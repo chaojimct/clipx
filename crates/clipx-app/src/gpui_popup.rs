@@ -1,0 +1,5896 @@
+//! GPUI 主弹窗。
+//!
+//! 逻辑线程照旧产出 [logic::PopupMsg]。这边只负责画，把点击和滚动变回 [logic::AppEvt]。
+//! 键盘仍走全局钩子：搜索框是显示，不是第二个输入源。
+//! 编辑文本 / 短语时钩子放行，窗口去掉不激活样式后由 GPUI 输入框接 IME。
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+/// 窗口滑入动画的代次。每次 Show / Hide 都 +1，后台动画线程发现代次变了就退出，
+/// 避免快速连按 Alt+` 时上一轮动画还在挪已经隐藏的窗口。
+static SLIDE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 最近一次弹窗主题；legacy 亚克力着色用。
+static ACRYLIC_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 液态玻璃材质：略抬透明、加大圆角观感（Accent tint 更薄）。
+static ACRYLIC_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 呼出时整窗从目标位置下方滑入的距离（逻辑像素，再按锚点屏 DPI 换算），
+/// 对齐 Win11 剪贴板那种「从下滑出」的观感。
+const SLIDE_IN_PX: f32 = 48.0;
+const SLIDE_IN_MS: f32 = 220.0;
+
+use anyhow::Context as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::logic::{self, AppEvt, PopupFrame, PopupMsg, PopupRow};
+
+/// 一帧的配色。和 settings_win::palette 同源：基色对齐 WPF，选中/悬停按
+/// 「模式主色 × 窗口底色」混出来（浅 5:20 / 10:15，深 7:18 / 12:13）。
+/// 以前这里写死深色，浅色主题下文字会直接隐形，模式色也跟不上。
+#[derive(Clone, Copy)]
+struct Pal {
+    dark: bool,
+    /// 液态玻璃：更大圆角 + 更强高光。
+    glass: bool,
+    /// 模式主色：普通用可配置主题色 / FIFO 蓝 / LIFO 琥珀（与托盘图标同源）。
+    mode: u32,
+    mode_hover: u32,
+    /// 选中条、序号这类落在主色上的亮色。浅色下用主色本身，深色用托盘浅条色。
+    accent_ink: u32,
+    card: u32,
+    surface: u32,
+    text: u32,
+    secondary: u32,
+    muted: u32,
+    border: u32,
+    separator: u32,
+    hover: u32,
+    selected: u32,
+    highlight: u32,
+    highlight_on_fill: u32,
+    danger: u32,
+    preview_bg: u32,
+}
+
+fn mix_hex(fg: u32, bg: u32, w_fg: u32, w_bg: u32) -> u32 {
+    let d = (w_fg + w_bg) as u32;
+    let ch = |shift: u32| {
+        let f = (fg >> shift) & 0xFF;
+        let b = (bg >> shift) & 0xFF;
+        ((f * w_fg + b * w_bg) / d) << shift
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+fn darken_hex(hex: u32, pct: u32) -> u32 {
+    let ch = |shift: u32| (((hex >> shift) & 0xFF) * pct / 100) << shift;
+    ch(16) | ch(8) | ch(0)
+}
+
+impl Pal {
+    fn new(dark: bool, mode: &str, accent: u32, glass: bool) -> Self {
+        // 对齐 OpenDesign：浅色 #14171B/#49525C，深色 #EEF2F6/#B7C1CB；
+        // 选中不再整行灌满主色，而是近白/近深卡面 + 左侧 accent 条。
+        let accent = accent & 0x00FF_FFFF;
+        let (mode_main, mode_bar) = match mode {
+            "Fifo" => (0x2563EB, 0xBFDBFE),
+            "Lifo" => (0xCA8A04, 0xFEF08A),
+            _ => (accent, mix_hex(0xFFFFFF, accent, 14, 6)),
+        };
+        let (card, hover, selected) = if dark {
+            (
+                0x1A1D22,
+                mix_hex(mode_main, 0x1A1D22, 5, 20),
+                mix_hex(0xFFFFFF, 0x1A1D22, 4, 22),
+            )
+        } else {
+            (
+                0xFCFDFE,
+                mix_hex(mode_main, 0xFCFDFE, 3, 22),
+                mix_hex(0xFFFFFF, 0xF0F4F8, 18, 6),
+            )
+        };
+        Self {
+            dark,
+            glass,
+            mode: mode_main,
+            mode_hover: darken_hex(mode_main, 82),
+            accent_ink: if dark { mode_bar } else { mode_main },
+            card,
+            surface: if dark { 0x22262C } else { 0xF0F4F8 },
+            text: if dark { 0xEEF2F6 } else { 0x14171B },
+            secondary: if dark { 0xB7C1CB } else { 0x49525C },
+            // 比原先略提对比，透底时时间/序号不至于洗掉。
+            muted: if dark { 0xA8B2BC } else { 0x55606B },
+            border: if dark { 0x3A414A } else { 0xD5DCE4 },
+            separator: if dark { 0x2E343C } else { 0xE3E8EE },
+            hover,
+            selected,
+            highlight: if dark { 0xFFD866 } else { 0x8A5A00 },
+            highlight_on_fill: if dark { 0xFFE9A8 } else { 0x5C3A00 },
+            danger: if dark { 0xF48771 } else { 0xD20F39 },
+            preview_bg: if dark { 0x12151A } else { 0xFFFFFF },
+        }
+    }
+
+    fn radius_panel(&self) -> f32 {
+        if self.glass { 24.0 } else { 14.0 }
+    }
+
+    fn radius_row(&self) -> f32 {
+        if self.glass { 12.0 } else { 10.0 }
+    }
+}
+
+struct ClearRoot;
+
+impl Render for ClearRoot {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl gpui_kit::base::RootPlugin for ClearRoot {
+    fn prepare(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // 只清主题底色。Accent/backdrop 的铺设放在 refresh_acrylic：那里会
+        // Transparent → SYSTEMBACKDROP=3 → clear_accent，顺序不能拆到每帧 prepare。
+        clear_window_fill(cx);
+    }
+
+    fn style(&self, surface: &mut Stateful<Div>, _: &mut Window, cx: &mut App) {
+        use gpui_kit::{Refineable as _, Styled as _};
+        // 必须盖过 WindowState 的 tokens.background。它在我们前面注册，
+        // 后注册的插件后 refine，这一下才是最终根底。
+        let _ = cx;
+        surface
+            .style()
+            .refine(&StyleRefinement::default().bg(transparent_black()));
+    }
+}
+
+/// 右侧独立预览浮层逻辑宽，对齐设计稿 ~344，略放宽一点给代码行号。
+const PREVIEW_FLOAT_W: f32 = 360.0;
+const PREVIEW_FLOAT_W_MIN: f32 = 280.0;
+const PREVIEW_FLOAT_W_MAX: f32 = 720.0;
+/// 主窗拖动时读这个，跟预览当前逻辑宽同步（用户拖宽/内容自适应都会写）。
+static PREVIEW_LOGICAL_W: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(PREVIEW_FLOAT_W.to_bits());
+/// 主窗与预览之间的物理像素缝（再按 DPI 也差不多这个量级，肉眼是一条空气缝）。
+const PREVIEW_GAP_PX: i32 = 10;
+
+/// 延后到 GPUI update 之外执行的 Win32 窗操作。
+#[derive(Clone)]
+enum HwndOp {
+    Place {
+        raw: isize,
+        w: f32,
+        h: f32,
+        x: i32,
+        y: i32,
+    },
+    Resize {
+        raw: isize,
+        w: f32,
+        h: f32,
+    },
+    Show {
+        raw: isize,
+    },
+    /// 呼出：先落到目标下方一截、显示，再逐帧上滑到位。整窗连亚克力一起动。
+    SlideIn {
+        raw: isize,
+    },
+    Hide {
+        raw: isize,
+    },
+    /// 主窗未激活时（焦点在预览浮层）也强制 present 列表脏区。
+    Invalidate {
+        raw: isize,
+    },
+    PlacePreview {
+        main: isize,
+        preview: isize,
+        w: f32,
+        h: f32,
+    },
+}
+
+fn run_hwnd_ops(ops: Vec<HwndOp>) {
+    for op in ops {
+        match op {
+            HwndOp::Place { raw, w, h, x, y } => {
+                crate::win_popup::place_hwnd(raw, w, h, x, y);
+            }
+            HwndOp::Resize { raw, w, h } => {
+                crate::win_popup::resize_hwnd(raw, w, h);
+            }
+            HwndOp::Show { raw } => show_hwnd_raw(raw),
+            HwndOp::SlideIn { raw } => slide_in_hwnd(raw),
+            HwndOp::Hide { raw } => hide_hwnd_raw(raw),
+            HwndOp::Invalidate { raw } => invalidate_hwnd_raw(raw),
+            HwndOp::PlacePreview {
+                main,
+                preview,
+                w,
+                h,
+            } => place_preview_beside(main, preview, w, h),
+        }
+    }
+}
+
+pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    if !logic::install_popup_sender(tx) {
+        anyhow::bail!("弹窗通道已经装过");
+    }
+    std::thread::Builder::new()
+        .name("clipx-gpui".into())
+        .spawn(move || run_loop(rx, evt_tx))
+        .context("GPUI 线程启动失败")?;
+    Ok(())
+}
+
+fn run_loop(rx: mpsc::Receiver<PopupMsg>, evt_tx: mpsc::Sender<AppEvt>) {
+    let incoming = Arc::new(Mutex::new(rx));
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(
+                gpui_kit::component::ThemeMode::Dark,
+                None,
+                cx,
+            );
+            // WindowState 每帧把 tokens.background 铺满整窗。那层是不透明的，
+            // 卡片再淡也只是叠在实心底上，亚克力永远透不出来。
+            clear_window_fill(cx);
+            gpui_kit::base::Root::register_plugin::<ClearRoot>(cx, |_, _| ClearRoot);
+            let preview_bounds = WindowBounds::centered(size(px(420.), px(560.)), cx);
+            // 不用 WindowKind::PopUp：GPUI 会建成 style=0 的工具窗，DWM 的
+            // SYSTEMBACKDROP 在这种 HWND 上只刷实心奶灰、不采样桌面（空窗探针已证实）。
+            // 对齐 FindX：普通顶层窗 + 透明标题栏，再在 apply_popup_style 里收成无边框。
+            let preview_options = WindowOptions {
+                window_bounds: Some(preview_bounds),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(size(px(280.), px(200.))),
+                ..Default::default()
+            };
+            let preview_tx = evt_tx.clone();
+            let preview_opened = gpui_kit::open_window(preview_options, cx, move |window, cx| {
+                cx.new(|cx| PreviewFloat::new(window, cx, preview_tx))
+            });
+            let (preview_win, preview_entity) = match preview_opened {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("clipx: GPUI 预览浮层打开失败: {err}");
+                    return;
+                }
+            };
+            // 创建尺寸必须就是卡片宽高。之前是 380×500，跨 DPI 时系统按这个旧宽度回写窗口，右侧「全部」和行号被裁掉。
+            let bounds = WindowBounds::centered(size(px(420.), px(592.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(bounds),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                // 双屏 DPI 下可 resize 会把 SetWindowPos 反馈当成用户拖拽，尺寸被写爆。
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(size(px(300.), px(240.))),
+                ..Default::default()
+            };
+            let incoming = incoming.clone();
+            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    Popup::new(window, cx, incoming.clone(), evt_tx, preview_entity, preview_win)
+                })
+            });
+            if let Err(err) = opened {
+                eprintln!("clipx: GPUI 弹窗打开失败: {err}");
+            }
+        });
+}
+
+struct Popup {
+    frame: PopupFrame,
+    rows: Arc<Vec<PopupRow>>,
+    thumbs: Arc<Vec<Option<Arc<RenderImage>>>>,
+    images: HashMap<usize, Arc<RenderImage>>,
+    preview: Option<Arc<RenderImage>>,
+    preview_key: usize,
+    /// 预览图已经要过一版高清。GPUI 在高 DPI 上首屏 520 会糊，开预览就拉一次。
+    preview_hires_asked: bool,
+    scroll: UniformListScrollHandle,
+    seen_top: Rc<Cell<i32>>,
+    /// 呼出后第一帧列表还停在上次的滚动位置。这一帧不要把它回传成逻辑层的首行。
+    hold_scroll: Rc<Cell<bool>>,
+    evt_tx: mpsc::Sender<AppEvt>,
+    search: Entity<InputState>,
+    /// 与逻辑层查询串对齐过的文本。用来区分「钩子推过来的」和「搜索框自己清掉的」。
+    search_seen: String,
+    search_focused: bool,
+    /// None = 下次显示要重打窗口样式。打字刷新不再碰 DWM。
+    chrome_editing: Option<bool>,
+    phrase: Entity<InputState>,
+    text: Entity<TextareaState>,
+    phrase_was_open: bool,
+    text_was_open: bool,
+    phrase_open: Rc<Cell<bool>>,
+    text_open: Rc<Cell<bool>>,
+    menu_pos: Point<Pixels>,
+    help_open: bool,
+    /// 右上角外观菜单（主题/材质/布局/密度/主题色）。
+    appearance_open: bool,
+    /// 类型筛选下拉。
+    filter_menu_open: bool,
+    /// 更多菜单（设置 / 关于 / 清空 / 快捷键）。
+    more_menu_open: bool,
+    /// 底栏模式 switch 滑块动画：从 → 到，gen 变了才重跑。
+    mode_anim_from: u8,
+    mode_anim_to: u8,
+    mode_anim_gen: u64,
+    /// 选区复制飞入列表：gen 变了重跑动画；id/text 来自逻辑帧一次性令牌。
+    /// t 由定时器推进（0→1），不依赖 with_animation——主窗未激活时 GPUI 动画帧会冻住。
+    insert_anim_gen: u64,
+    insert_anim_id: i32,
+    insert_anim_text: String,
+    insert_anim_t: f32,
+    /// uniform_list 世代：行内容变了就 +1，避免未激活窗复用脏槽。
+    list_gen: u64,
+    /// 外观菜单拖透明度时本地预览（未落盘前也即时变 tint）。
+    opacity_drag: Option<f64>,
+    /// 外观菜单透明度滑杆（0.4..=1.0）。
+    opacity_slider: Entity<SliderState>,
+    /// 已下发给 gpui-component 的明暗。变了才切主题，免得每帧重切。
+    themed_dark: Option<bool>,
+    /// 标题栏拖动起点：按下时的屏幕光标 + 窗口左上角（物理像素）。
+    drag_origin: Option<(i32, i32, i32, i32)>,
+    /// 右侧独立预览浮层。
+    preview_entity: Entity<PreviewFloat>,
+    preview_window: AnyWindowHandle,
+    visible: bool,
+    placed: bool,
+    /// 样式/定位都做完后，等首帧把内容画进树再 ShowWindow，避免空白亚克力闪一下。
+    pending_show: bool,
+    suppress_resize: u8,
+    last_resize: (f32, f32),
+    /// Win32 SetWindowPos/ShowWindow 不能在 GPUI update 里同步做：
+    /// 会立刻派发 WM_MOVE，再进 AsyncApp::update → RefCell 重入崩。
+    hwnd_ops: Vec<HwndOp>,
+    /// HWND 已按锚点屏 DPI 落位后，再 sync 一次 GPUI 逻辑尺寸（对齐 Slint）。
+    pending_logical_sync: Option<(f32, f32)>,
+}
+
+impl Popup {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        incoming: Arc<Mutex<mpsc::Receiver<PopupMsg>>>,
+        evt_tx: mpsc::Sender<AppEvt>,
+        preview_entity: Entity<PreviewFloat>,
+        preview_window: AnyWindowHandle,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
+        cx.subscribe(&search, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let value = this.search.read(cx).value().to_string();
+                if value != this.search_seen {
+                    this.search_seen = value.clone();
+                    this.send(AppEvt::SearchSet(value));
+                }
+            }
+        })
+        .detach();
+        let phrase = cx.new(|cx| InputState::new(window, cx).placeholder("短语"));
+        let text = cx.new(|cx| TextareaState::new(window, cx));
+        let phrase_open = Rc::new(Cell::new(false));
+        let text_open = Rc::new(Cell::new(false));
+        let phrase_flag = phrase_open.clone();
+        cx.subscribe(&phrase, move |this, _, event: &InputEvent, cx| {
+            if phrase_flag.get() && matches!(event, InputEvent::Change) {
+                let value = this.phrase.read(cx).value().to_string();
+                this.send(AppEvt::PhraseEditChanged(value));
+            }
+        })
+        .detach();
+        let text_flag = text_open.clone();
+        cx.subscribe(&text, move |this, _, event: &InputEvent, cx| {
+            if text_flag.get() && matches!(event, InputEvent::Change) {
+                let value = this.text.read(cx).value().to_string();
+                this.send(AppEvt::TextEditChanged(value));
+            }
+        })
+        .detach();
+
+        // 透明度：拖动时本地预览，松手再 AppearancePref 落盘。
+        let opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.4)
+                .max(1.0)
+                .step(0.01)
+                .default_value(1.0)
+        });
+        cx.subscribe(&opacity_slider, move |this, _, event: &SliderEvent, cx| {
+            let value = match event {
+                SliderEvent::Change(v) | SliderEvent::Release(v) => match *v {
+                    SliderValue::Single(n) => n as f64,
+                    SliderValue::Range(_, end) => end as f64,
+                },
+            }
+            .clamp(0.4, 1.0);
+            match event {
+                SliderEvent::Change(_) => {
+                    this.opacity_drag = Some(value);
+                    cx.notify();
+                }
+                SliderEvent::Release(_) => {
+                    this.opacity_drag = Some(value);
+                    this.send(AppEvt::AppearancePref {
+                        key: "opacity".into(),
+                        value: format!("{value:.2}"),
+                    });
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+
+        let handle = window.window_handle();
+        let pump_rx = incoming.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait_rx = pump_rx.clone();
+                let msg = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let guard = wait_rx.lock().ok()?;
+                        guard.recv().ok()
+                    })
+                    .await;
+                let Some(first) = msg else {
+                    break;
+                };
+                let mut batch = vec![first];
+                if let Ok(guard) = pump_rx.lock() {
+                    while batch.len() < 64 {
+                        match guard.try_recv() {
+                            Ok(extra) => batch.push(extra),
+                            Err(_) => break,
+                        }
+                    }
+                }
+                // 主窗消息 → 预览快照 → 各自独立 update_window；
+                // Win32 SetWindowPos/ShowWindow 一律在 update 外跑，
+                // 否则 WM_MOVE 同步重入 AsyncApp::update 直接崩。
+                let mut ops = Vec::new();
+                let mut logical_sync = None;
+                let preview_job = cx
+                    .update_window(handle, |_, window, cx| {
+                        this.update(cx, |popup, cx| {
+                            for msg in batch {
+                                popup.apply(msg, window, cx);
+                            }
+                            cx.notify();
+                            ops.extend(popup.take_hwnd_ops());
+                            logical_sync = popup.take_logical_sync();
+                            popup.preview_job(window)
+                        })
+                        .ok()
+                        .flatten()
+                    })
+                    .ok()
+                    .flatten();
+                // 宽度只走 Place/Resize。window.resize 是异步 SetWindowPos，
+                // 用创建屏的 scale 再写一遍，会盖掉按锚点屏 DPI 钉好的宽度：
+                // 右侧被裁，然后又弹回来。
+                // SlideIn 和 Show 同组：必须等 Place 定好最终位置后、只在最后执行一次。
+                // 归进 place_ops 的话 revealed 分支会重复执行，动画被触发两遍。
+                let (show_ops, place_ops): (Vec<_>, Vec<_>) = ops
+                    .into_iter()
+                    .partition(|op| matches!(op, HwndOp::Show { .. } | HwndOp::SlideIn { .. }));
+                let revealed = !show_ops.is_empty();
+                run_hwnd_ops(place_ops.clone());
+                if let Some((w, h)) = logical_sync {
+                    let size_changed = cx
+                        .update_window(handle, |_, window, _cx| {
+                            let bounds = window.bounds().size;
+                            (bounds.width.as_f32() - w).abs() >= 1.0
+                                || (bounds.height.as_f32() - h).abs() >= 1.0
+                        })
+                        .unwrap_or(true);
+                    // WM_DPICHANGED 会在第一次 SetWindowPos 里把宽度改成系统建议值（旧宽度）。
+                    // 再钉一次才是真正的卡片宽。尺寸没变就别再写，否则每帧都闪。
+                    if revealed || size_changed {
+                        run_hwnd_ops(place_ops);
+                    }
+                }
+                run_hwnd_ops(show_ops);
+                if let Some((entity, preview_handle, snap)) = preview_job {
+                    let mut preview_ops = Vec::new();
+                    let mut preview_sync = None;
+                    let _ = cx.update_window(preview_handle, |_, window, cx| {
+                        entity.update(cx, |preview, cx| {
+                            preview.apply(snap, window);
+                            cx.notify();
+                            preview_ops.extend(preview.take_hwnd_ops());
+                            preview_sync = preview.take_logical_sync();
+                        });
+                    });
+                    let (preview_show, preview_place): (Vec<_>, Vec<_>) = preview_ops
+                        .into_iter()
+                        .partition(|op| matches!(op, HwndOp::Show { .. }));
+                    run_hwnd_ops(preview_place.clone());
+                    if preview_sync.is_some() {
+                        run_hwnd_ops(preview_place);
+                    }
+                    run_hwnd_ops(preview_show);
+                }
+            }
+        })
+        .detach();
+
+
+        Self {
+            frame: PopupFrame::blank(),
+            rows: Arc::new(Vec::new()),
+            thumbs: Arc::new(Vec::new()),
+            images: HashMap::new(),
+            preview: None,
+            preview_key: 0,
+            preview_hires_asked: false,
+            scroll: UniformListScrollHandle::default(),
+            seen_top: Rc::new(Cell::new(0)),
+            hold_scroll: Rc::new(Cell::new(false)),
+            evt_tx,
+            search,
+            search_seen: String::new(),
+            search_focused: false,
+            chrome_editing: None,
+            phrase,
+            text,
+            phrase_was_open: false,
+            text_was_open: false,
+            phrase_open,
+            text_open,
+            menu_pos: point(px(24.), px(72.)),
+            help_open: false,
+            appearance_open: false,
+            filter_menu_open: false,
+            more_menu_open: false,
+            mode_anim_from: 0,
+            mode_anim_to: 0,
+            mode_anim_gen: 0,
+            insert_anim_gen: 0,
+            insert_anim_id: 0,
+            insert_anim_text: String::new(),
+            insert_anim_t: 1.0,
+            list_gen: 0,
+            opacity_drag: None,
+            opacity_slider,
+            themed_dark: None,
+            drag_origin: None,
+            preview_entity,
+            preview_window,
+            visible: false,
+            placed: false,
+            pending_show: false,
+            suppress_resize: 0,
+            last_resize: (0.0, 0.0),
+            hwnd_ops: Vec::new(),
+            pending_logical_sync: None,
+        }
+    }
+
+    fn take_hwnd_ops(&mut self) -> Vec<HwndOp> {
+        std::mem::take(&mut self.hwnd_ops)
+    }
+
+    fn take_logical_sync(&mut self) -> Option<(f32, f32)> {
+        self.pending_logical_sync.take()
+    }
+
+    /// 只打包预览快照，真正 update 预览窗在消息泵里单独做。
+    fn effective_opacity(&self) -> f64 {
+        self.opacity_drag
+            .unwrap_or(self.frame.opacity)
+            .clamp(0.4, 1.0)
+    }
+
+    fn preview_job(&self, main: &Window) -> Option<(Entity<PreviewFloat>, AnyWindowHandle, PreviewSnap)> {
+        let main_hwnd = hwnd_raw(main).unwrap_or(0);
+        let (mut kind_label, meta_source, meta_time, pinned, kind) = preview_meta_from_rows(
+            &self.rows,
+            self.frame.selected,
+        );
+        if logic::parse_clipboard_color(&self.frame.preview_text).is_some() {
+            kind_label = "颜色".into();
+        } else if self.frame.link_active {
+            kind_label = "链接".into();
+        } else if self.frame.preview_mono && kind == 0 {
+            kind_label = "代码".into();
+        }
+        let has_ocr = !self.frame.preview_ocr_lines.is_empty();
+        let actions = preview_actions_for(kind, pinned, has_ocr);
+        let mut file_images = self.frame.preview_file_images.clone();
+        if file_images.len() <= 1 && kind == 2 {
+            // 兜底：逻辑帧漏带 file_images 时，从路径清单里抠图片。
+            file_images = self
+                .frame
+                .preview_text
+                .lines()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && clipx_core::path_looks_like_image(p))
+                .map(str::to_string)
+                .collect();
+        }
+        let file_image_idx = self
+            .frame
+            .preview_file_image_idx
+            .min(file_images.len().saturating_sub(1));
+        let gallery = if !self.frame.preview_gallery.is_empty() {
+            self.frame
+                .preview_gallery
+                .iter()
+                .map(|img| raster(img))
+                .collect()
+        } else {
+            // 无预解码缩略图时仍占位，保证轮播条可见。
+            file_images.iter().map(|_| None).collect()
+        };
+        let snap = PreviewSnap {
+            active: self.visible && self.frame.preview_active,
+            loading: self.frame.preview_loading,
+            info: self.frame.preview_info.clone(),
+            text: self.frame.preview_text.clone(),
+            mono: self.frame.preview_mono,
+            image: self.preview.clone(),
+            img_w: self.frame.preview_img_w,
+            img_h: self.frame.preview_img_h,
+            ocr: self.frame.preview_ocr_lines.clone(),
+            sel: self.frame.preview_sel,
+            sel_on: self.frame.preview_sel_active,
+            dark: self.frame.dark,
+            batch_mode: self.frame.batch_mode.clone(),
+            ui_accent: self.frame.ui_accent,
+            glass: self.frame.ui_material.eq_ignore_ascii_case("Glass"),
+            opacity: self.effective_opacity(),
+            kind_label,
+            meta_source,
+            meta_time,
+            meta_detail: self.frame.preview_info.clone(),
+            actions,
+            file_images,
+            file_image_idx,
+            gallery,
+            link_active: self.frame.link_active,
+            link_loading: self.frame.link_loading,
+            link_title: self.frame.link_title.clone(),
+            link_description: self.frame.link_description.clone(),
+            link_url: self.frame.link_url.clone(),
+            link_image: raster(&self.frame.link_image),
+            link_favicon: raster(&self.frame.link_favicon),
+            main_h: self.frame.height.max(240.0),
+            follow_main: true,
+            main_hwnd,
+        };
+        Some((self.preview_entity.clone(), self.preview_window, snap))
+    }
+
+    fn send(&self, evt: AppEvt) {
+        let _ = self.evt_tx.send(evt);
+    }
+
+    fn pal(&self) -> Pal {
+        Pal::new(
+            self.frame.dark,
+            &self.frame.batch_mode,
+            self.frame.ui_accent,
+            self.frame.ui_material.eq_ignore_ascii_case("Glass"),
+        )
+    }
+
+    /// 标题栏拖动：Windows 上 GPUI 的 start_window_move 是空实现，
+    /// 这里自己记起点，后续 mousemove 里按屏幕光标位移挪 HWND。
+    fn begin_drag(&mut self) {
+        let raw = crate::mouse_hook::POPUP_HWND.load(std::sync::atomic::Ordering::SeqCst);
+        if raw == 0 {
+            return;
+        }
+        let (cx, cy) = cursor_screen();
+        let (ox, oy) = hwnd_origin(raw);
+        self.drag_origin = Some((cx, cy, ox, oy));
+    }
+
+    fn drag_move(&mut self, window: &Window) {
+        let Some((sx, sy, ox, oy)) = self.drag_origin else {
+            return;
+        };
+        let Some(raw) = hwnd_raw(window) else {
+            return;
+        };
+        let (cx, cy) = cursor_screen();
+        let nx = ox + (cx - sx);
+        let ny = oy + (cy - sy);
+        let preview_raw =
+            crate::mouse_hook::PREVIEW_HWND.load(std::sync::atomic::Ordering::SeqCst);
+        let (preview, pw, ph) = if preview_raw != 0 && self.frame.preview_active {
+            (
+                preview_raw,
+                f32::from_bits(PREVIEW_LOGICAL_W.load(std::sync::atomic::Ordering::SeqCst)),
+                self.frame.height.max(240.0),
+            )
+        } else {
+            (0, 0.0, 0.0)
+        };
+        // 不能在这次鼠标事件里直接 SetWindowPos。跨屏时 WM_MOVE 会同步进
+        // set_display → AsyncApp::update，而这次事件还占着 App，直接崩。
+        queue_drag_move(raw, nx, ny, preview, pw, ph);
+        self.placed = true;
+    }
+
+    fn apply(&mut self, msg: PopupMsg, window: &mut Window, cx: &mut Context<Self>) {
+        match msg {
+            PopupMsg::Hide => {
+                self.visible = false;
+                self.placed = false;
+                self.pending_show = false;
+                self.help_open = false;
+                self.appearance_open = false;
+                self.filter_menu_open = false;
+                self.more_menu_open = false;
+                self.drag_origin = None;
+                // 隐藏会重新定位。排队中的拖动位置不能再落下去。
+                cancel_queued_drag();
+                self.search_focused = false;
+                self.chrome_editing = None;
+                if let Some(raw) = hwnd_raw(window) {
+                    self.hwnd_ops.push(HwndOp::Hide { raw });
+                }
+                // 取消可能还在跑的滑入线程，别让它继续挪已经隐藏的窗口。
+                SLIDE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::mouse_hook::POPUP_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+            PopupMsg::Selection {
+                selected,
+                first_visible,
+                preview_active,
+                preview_loading,
+                preview_info,
+            } => {
+                let sel_changed = selected != self.frame.selected;
+                let first_changed = first_visible != self.frame.first_visible;
+                self.frame.selected = selected;
+                self.frame.first_visible = first_visible;
+                self.frame.preview_active = preview_active;
+                self.frame.preview_loading = preview_loading;
+                self.frame.preview_info = preview_info;
+                if preview_loading {
+                    self.frame.preview_has_image = false;
+                    self.preview = None;
+                }
+                self.follow_selection(sel_changed, first_changed);
+            }
+            PopupMsg::Frame(mut frame) => {
+                let glass = frame.ui_material.eq_ignore_ascii_case("Glass");
+                let glass_changed = ACRYLIC_GLASS.swap(glass, std::sync::atomic::Ordering::Relaxed) != glass;
+                // 明暗变了要同步三处：gpui-component 主题（输入框）、DWM 暗角、自己的调色板。
+                if self.themed_dark != Some(frame.dark) {
+                    self.themed_dark = Some(frame.dark);
+                    gpui_kit::component::Theme::change(
+                        if frame.dark {
+                            gpui_kit::component::ThemeMode::Dark
+                        } else {
+                            gpui_kit::component::ThemeMode::Light
+                        },
+                        None,
+                        cx,
+                    );
+                    // change 会把主题底色重新装回不透明，得再清一次。
+                    clear_window_fill(cx);
+                    self.chrome_editing = None;
+                }
+                let show = frame.show;
+                let reposition = frame.reposition;
+                let revealing = show && !self.visible;
+                let sel_changed = frame.selected != self.frame.selected || revealing;
+                // 每次呼出都把视口钉回 first_visible。只比上一帧的话，上次会话留下的滚动位置会把首行顶出去。
+                let first_changed = frame.first_visible != self.frame.first_visible || revealing;
+                if revealing {
+                    self.hold_scroll.set(true);
+                    self.seen_top.set(frame.first_visible);
+                }
+                let old_top = self.rows.first().map(|r| (r.id, r.time_ago.clone(), r.preview.clone()));
+                let old_len = self.rows.len();
+                self.rows = Arc::new(std::mem::take(&mut frame.rows));
+                // 列表内容变了但选中下标没变时，也要逼视口重贴一行，
+                // 否则 uniform_list 常驻槽位会继续画旧行，表现成「要点一下才刷」。
+                let rows_changed = old_len != self.rows.len()
+                    || old_top
+                        != self
+                            .rows
+                            .first()
+                            .map(|r| (r.id, r.time_ago.clone(), r.preview.clone()));
+                if rows_changed {
+                    self.list_gen = self.list_gen.wrapping_add(1);
+                    // 焦点在预览浮层时主窗可能不 present；强制 Invalidate。
+                    if let Some(raw) = hwnd_raw(window) {
+                        self.hwnd_ops.push(HwndOp::Invalidate { raw });
+                    }
+                }
+                self.rebuild_thumbs();
+                if frame.list_insert_id != 0 {
+                    self.insert_anim_gen = self.insert_anim_gen.wrapping_add(1);
+                    self.insert_anim_id = frame.list_insert_id;
+                    self.insert_anim_text = frame.list_insert_text.clone();
+                    self.insert_anim_t = 0.0;
+                    let gen = self.insert_anim_gen;
+                    let handle = window.window_handle();
+                    // 主窗未激活时 with_animation 会冻住；用定时器推进 t，每步 update_window + Invalidate。
+                    cx.spawn(async move |this, cx| {
+                        // ~130ms 飞入：未激活窗靠逐步 Invalidate，帧数别太多。
+                        const STEPS: u32 = 8;
+                        for step in 1..=STEPS {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(16))
+                                .await;
+                            let t = step as f32 / STEPS as f32;
+                            let done = step >= STEPS;
+                            let maybe_ops = cx.update_window(handle, |_, window, cx| {
+                                this.update(cx, |popup, cx| {
+                                    if popup.insert_anim_gen != gen {
+                                        return None;
+                                    }
+                                    if done {
+                                        popup.insert_anim_id = 0;
+                                        popup.insert_anim_text.clear();
+                                        popup.insert_anim_t = 1.0;
+                                    } else {
+                                        popup.insert_anim_t = t;
+                                    }
+                                    cx.notify();
+                                    if let Some(raw) = hwnd_raw(window) {
+                                        popup.hwnd_ops.push(HwndOp::Invalidate { raw });
+                                    }
+                                    Some(popup.take_hwnd_ops())
+                                })
+                                .ok()
+                                .flatten()
+                            });
+                            match maybe_ops {
+                                Ok(Some(ops)) => run_hwnd_ops(ops),
+                                _ => break,
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                self.sync_preview(&frame);
+                let old_mode = mode_idx(&self.frame.batch_mode);
+                let new_mode = mode_idx(&frame.batch_mode);
+                if old_mode != new_mode {
+                    self.mode_anim_from = old_mode;
+                    self.mode_anim_to = new_mode;
+                    self.mode_anim_gen = self.mode_anim_gen.wrapping_add(1);
+                } else {
+                    self.mode_anim_to = new_mode;
+                }
+                // 落盘透明度回来后才清本地拖动预览；拖动中别的 Frame 别冲掉。
+                if let Some(drag) = self.opacity_drag {
+                    if (frame.opacity - drag).abs() < 0.001 {
+                        self.opacity_drag = None;
+                    }
+                }
+                if self.opacity_drag.is_none() {
+                    let v = frame.opacity.clamp(0.4, 1.0) as f32;
+                    self.opacity_slider.update(cx, |state, cx| {
+                        if (state.value().end() - v).abs() > 0.001 {
+                            state.set_value(v, window, cx);
+                        }
+                    });
+                }
+                self.frame = frame;
+                self.frame.rows.clear();
+                if show {
+                    let was = self.visible;
+                    self.visible = true;
+                    self.present(window, reposition || !was, !was);
+                } else if self.visible {
+                    // 后续刷新的 show 是 false：那是「别重新定位」，不是「关掉」。
+                    // 打字、点选都会再推一帧，这里若当隐藏，窗口会在第一下交互时消失。
+                    self.fit(window);
+                    if glass_changed {
+                        refresh_acrylic(window);
+                    }
+                }
+                if self.visible {
+                    self.sync_edits(window, cx);
+                    self.sync_search(window, cx);
+                    // 内容变了即使选中下标不变，也按 first_changed 重钉视口，逼列表重画。
+                    self.follow_selection(sel_changed, first_changed || rows_changed);
+                }
+            }
+        }
+    }
+
+    fn follow_selection(&mut self, sel_changed: bool, first_changed: bool) {
+        let base = self.frame.row_base;
+        if first_changed {
+            let pos = (self.frame.first_visible - base).max(0) as usize;
+            self.scroll
+                .scroll_to_item_strict(pos, ScrollStrategy::Top);
+            self.seen_top.set(self.frame.first_visible);
+        } else if sel_changed {
+            let pos = (self.frame.selected - base).max(0) as usize;
+            let n = self.rows.len();
+            if n > 0 {
+                self.scroll
+                    .scroll_to_item(pos.min(n - 1), ScrollStrategy::Nearest);
+            }
+        }
+    }
+
+    fn row_px(&self) -> f32 {
+        if self.frame.row_height_px > 8.0 {
+            self.frame.row_height_px
+        } else {
+            40.0
+        }
+    }
+
+    /// 窗口宽是卡片宽，不是 Slint 那圈阴影。
+    /// frame.width 含左右各 16px 阴影边。GPUI 卡片铺满窗口，阴影在 DWM 外面，
+    /// 再带上这 32px，卡片就比原来宽一圈，右侧「全部」和行号会顶到边外。
+    fn outer_size(&self) -> (f32, f32) {
+        let w = (self.frame.width - 32.0).max(300.0);
+        let h = self.frame.height.max(240.0);
+        (w, h)
+    }
+
+    fn present(&mut self, window: &mut Window, reposition: bool, reveal: bool) {
+        let editing = self.frame.text_edit_open || self.frame.phrase_edit_open;
+        if self.chrome_editing != Some(editing) {
+            // 先打 DWM/扩展样式，但绝不在这里 Show——空白玻璃会早于内容露出来。
+            apply_popup_style(window, editing, self.frame.dark, false);
+            self.chrome_editing = Some(editing);
+        } else if reveal {
+            // 扩展样式没变时也要重铺亚克力。隐藏/Show 会冲掉 SYSTEMBACKDROP，
+            // 只在第一次铺的话，后面呼出又变成一块实心灰。
+            refresh_acrylic(window);
+        }
+        let (w, h) = self.outer_size();
+        self.suppress_resize = 4;
+        // 只按锚点所在屏 DPI 写物理宽高。不要再 window.resize：
+        // 那次异步 SetWindowPos 用的是创建屏 scale，会把宽度改窄，右侧被裁。
+        let raw = hwnd_raw(window).unwrap_or(0);
+        if raw != 0 {
+            if reposition || !self.placed {
+                self.hwnd_ops.push(HwndOp::Place {
+                    raw,
+                    w,
+                    h,
+                    x: self.frame.anchor_x,
+                    y: self.frame.anchor_y,
+                });
+                self.placed = true;
+            } else {
+                self.hwnd_ops.push(HwndOp::Resize { raw, w, h });
+            }
+            self.pending_logical_sync = Some((w, h));
+            if reveal {
+                self.pending_show = false;
+                // 鼠标钩子靠这个句柄区分「点在弹窗上」和「点回外部」。
+                // 留 0 的话，点列表会被记成外部点击，Explorer/桌面分支随后把键盘放行。
+                crate::mouse_hook::POPUP_HWND
+                    .store(raw, std::sync::atomic::Ordering::SeqCst);
+                self.hwnd_ops.push(HwndOp::SlideIn { raw });
+            }
+        }
+        self.last_resize = (w, h);
+        let _ = window;
+    }
+
+    /// 已经显示时只跟尺寸（预览展开会变宽变高），不撤销用户拖过的位置。
+    fn fit(&mut self, window: &mut Window) {
+        let (w, h) = self.outer_size();
+        let bounds = window.bounds().size;
+        if (bounds.width.as_f32() - w).abs() < 1.0 && (bounds.height.as_f32() - h).abs() < 1.0 {
+            return;
+        }
+        self.present(window, false, false);
+    }
+
+    /// 搜索框跟逻辑层的查询串。键盘仍由钩子吃掉，这里只把字填进真正的 Input，并给它内部焦点，光标才画得出来。
+    fn sync_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible || self.frame.text_edit_open || self.frame.phrase_edit_open {
+            self.search_focused = false;
+            return;
+        }
+        let next = self.frame.search_text.clone();
+        if next != self.search_seen {
+            self.search_seen = next.clone();
+            self.search
+                .update(cx, |state, cx| state.set_value(next.clone(), window, cx));
+        }
+        // 空查询时搜索条没画出来，别把焦点设到不在元素树里的 Input 上。
+        if next.is_empty() {
+            self.search_focused = false;
+            return;
+        }
+        if !self.search_focused {
+            let handle = self.search.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            self.search_focused = true;
+        }
+    }
+
+    fn sync_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text_open = self.frame.text_edit_open;
+        let phrase_open = self.frame.phrase_edit_open;
+        if text_open && !self.text_was_open {
+            let buf = self.frame.text_edit_buffer.clone();
+            self.text
+                .update(cx, |state, cx| state.set_value(buf, window, cx));
+            allow_activate(window, self.frame.dark);
+            let handle = self.text.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        if phrase_open && !self.phrase_was_open {
+            let buf = self.frame.phrase_edit_buffer.clone();
+            self.phrase
+                .update(cx, |state, cx| state.set_value(buf, window, cx));
+            allow_activate(window, self.frame.dark);
+            let handle = self.phrase.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        if !text_open && !phrase_open && (self.text_was_open || self.phrase_was_open) {
+            apply_popup_style(window, false, self.frame.dark, true);
+        }
+        self.text_was_open = text_open;
+        self.phrase_was_open = phrase_open;
+        self.text_open.set(text_open);
+        self.phrase_open.set(phrase_open);
+    }
+
+    fn rebuild_thumbs(&mut self) {
+        let sources: Vec<_> = self
+            .rows
+            .iter()
+            .map(|row| (row.thumb.clone(), row.has_thumb))
+            .collect();
+        let mut thumbs = Vec::with_capacity(sources.len());
+        for (thumb, present) in sources {
+            thumbs.push(self.cached_image(&thumb, present));
+        }
+        self.thumbs = Arc::new(thumbs);
+    }
+
+    fn sync_preview(&mut self, frame: &PopupFrame) {
+        if !frame.preview_has_image || frame.preview_loading {
+            self.preview = None;
+            self.preview_key = 0;
+            self.preview_hires_asked = false;
+            return;
+        }
+        let key = image_key(&frame.preview_image);
+        if key == 0 {
+            self.preview = None;
+            return;
+        }
+        if key != self.preview_key {
+            self.preview = raster(&frame.preview_image);
+            self.preview_key = key;
+            // 新图：首屏解码偏窄，高 DPI 下糊。立刻要一版高清（逻辑层按 zoom 阈值触发）。
+            self.preview_hires_asked = false;
+        }
+        if !self.preview_hires_asked && frame.preview_img_w > 0.0 && frame.preview_img_w < 1200.0 {
+            self.preview_hires_asked = true;
+            self.send(AppEvt::PreviewZoom(1.2));
+        }
+    }
+
+    fn cached_image(&mut self, data: &logic::ImageData, present: bool) -> Option<Arc<RenderImage>> {
+        if !present {
+            return None;
+        }
+        let key = image_key(data);
+        if key == 0 {
+            return None;
+        }
+        if let Some(img) = self.images.get(&key) {
+            return Some(img.clone());
+        }
+        let img = raster(data)?;
+        if self.images.len() >= 256 {
+            self.images.clear();
+        }
+        self.images.insert(key, img.clone());
+        Some(img)
+    }
+
+    fn note_resize(&mut self, window: &Window) {
+        if !self.visible {
+            return;
+        }
+        if self.suppress_resize > 0 {
+            self.suppress_resize -= 1;
+            return;
+        }
+        let bounds = window.bounds().size;
+        let w = bounds.width.as_f32();
+        let h = bounds.height.as_f32();
+        if (w - self.frame.width).abs() < 16.0 && (h - self.frame.height).abs() < 16.0 {
+            return;
+        }
+        if (w - self.last_resize.0).abs() < 1.0 && (h - self.last_resize.1).abs() < 1.0 {
+            return;
+        }
+        self.last_resize = (w, h);
+        // 主弹窗目前没有用户拖拽改尺寸；这里若把 SetWindowPos/DPI 反馈写回
+        // settings，会很快膨胀到 1200×900，下一次呼出再乘 DPI 铺满整屏。
+        // 真要支持改尺寸时再开 PopupResized，并且只认「用户手势」触发的变化。
+        let _ = window;
+    }
+}
+
+impl Render for Popup {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.note_resize(window);
+        if !self.visible {
+            return div().size_full();
+        }
+        // 诊断探针（环境变量 CLIPX_ACRYLIC_PROBE）：
+        // 1 = 空窗 + legacy 亚克力；2 = 空窗 + 关掉 backdrop/accent。
+        if let Ok(mode) = std::env::var("CLIPX_ACRYLIC_PROBE") {
+            let msg = if mode == "2" {
+                "probe2: 无亚克力。若见清晰桌面=swapchain透明OK；若仍实心=别处在填色"
+            } else {
+                "probe1: legacy亚克力。若见模糊桌面=通了；实心灰=Accent被DComp盖住"
+            };
+            return div()
+                .size_full()
+                .bg(transparent_black())
+                .border_1()
+                .border_color(rgba_hex(0x139493, 0xAA))
+                .child(
+                    div()
+                        .p(px(16.))
+                        .text_size(px(13.))
+                        .text_color(rgba_hex(0x139493, 0xFF))
+                        .child(msg),
+                );
+        }
+        let pal = self.pal();
+        let rows = self.rows.clone();
+        let thumbs = self.thumbs.clone();
+        let total = rows.len();
+        let selected = self.frame.selected;
+        let base = self.frame.row_base;
+        let row_h = self.row_px();
+        let tile = self.frame.ui_layout.eq_ignore_ascii_case("Tile");
+        let seen = self.seen_top.clone();
+        let hold = self.hold_scroll.clone();
+        let tx = self.evt_tx.clone();
+        let entity = cx.entity();
+        let insert_anim_gen = self.insert_anim_gen;
+        let insert_anim_id = self.insert_anim_id;
+        let insert_anim_text = self.insert_anim_text.clone();
+        let insert_anim_t = self.insert_anim_t.clamp(0.0, 1.0);
+        let list_gen = self.list_gen;
+        let list = if total == 0 {
+            div()
+                .p(px(16.))
+                .text_size(px(13.))
+                .text_color(ink_muted(pal))
+                .child(if self.frame.search_active {
+                    "没有匹配"
+                } else {
+                    "剪贴板还是空的"
+                })
+                .into_any_element()
+        } else if tile {
+            // 平铺：每行 uniform_list 槽位塞两张卡，对齐设计稿 2 列 grid。
+            let slots = total.div_ceil(2);
+            let tile_h = (row_h * 1.85).max(96.0);
+            uniform_list(("clipx-tiles", list_gen), slots, move |range, _, _| {
+                let mut first = seen.get();
+                if range.end.saturating_sub(range.start) > 0 {
+                    let start = base + (range.start as i32) * 2;
+                    if hold.get() {
+                        if start == seen.get() {
+                            hold.set(false);
+                        }
+                    } else if seen.get() != start {
+                        seen.set(start);
+                        let _ = tx.send(AppEvt::ListScrolled(start));
+                    }
+                    first = seen.get();
+                }
+                let mut items = Vec::with_capacity(range.len());
+                for slot in range {
+                    let left = slot * 2;
+                    let right = left + 1;
+                    let mut row = div()
+                        .id(("clipx-tile-row", slot))
+                        .h(px(tile_h))
+                        .px(px(10.))
+                        .pb(px(8.))
+                        .flex()
+                        .gap(px(8.));
+                    if left < rows.len() {
+                        let thumb = thumbs.get(left).and_then(|item| item.clone());
+                        row = row.child(
+                            div().flex_1().min_w(px(0.)).child(tile_view(
+                                &rows[left],
+                                left,
+                                thumb,
+                                rows[left].idx == selected,
+                                first,
+                                tile_h - 8.0,
+                                pal,
+                                entity.clone(),
+                            )),
+                        );
+                    }
+                    if right < rows.len() {
+                        let thumb = thumbs.get(right).and_then(|item| item.clone());
+                        row = row.child(
+                            div().flex_1().min_w(px(0.)).child(tile_view(
+                                &rows[right],
+                                right,
+                                thumb,
+                                rows[right].idx == selected,
+                                first,
+                                tile_h - 8.0,
+                                pal,
+                                entity.clone(),
+                            )),
+                        );
+                    } else {
+                        row = row.child(div().flex_1().min_w(px(0.)));
+                    }
+                    items.push(row);
+                }
+                items
+            })
+            .track_scroll(&self.scroll)
+            .size_full()
+            .into_any_element()
+        } else {
+            uniform_list(("clipx-rows", list_gen), total, move |range, _, _| {
+                let mut first = seen.get();
+                if range.end.saturating_sub(range.start) > 1 {
+                    let start = base + range.start as i32;
+                    if hold.get() {
+                        // 视口跟上逻辑层要的首行一致之后才恢复回传，避免呼出第一帧把旧滚动位写回去。
+                        if start == seen.get() {
+                            hold.set(false);
+                        }
+                    } else if seen.get() != start {
+                        seen.set(start);
+                        let _ = tx.send(AppEvt::ListScrolled(start));
+                    }
+                    first = seen.get();
+                }
+                let mut items = Vec::with_capacity(range.len());
+                for pos in range {
+                    let row = &rows[pos];
+                    let thumb = thumbs.get(pos).and_then(|item| item.clone());
+                    items.push(row_view(
+                        row,
+                        pos,
+                        thumb,
+                        row.idx == selected,
+                        first,
+                        row_h,
+                        pal,
+                        entity.clone(),
+                        insert_anim_gen,
+                        insert_anim_id,
+                        insert_anim_t,
+                    ));
+                }
+                items
+            })
+            .track_scroll(&self.scroll)
+            .size_full()
+            .into_any_element()
+        };
+
+        // 对照原生 Win+V：桌面仍要透一点，但列表时间/序号必须可读。
+        // 着色层与 overflow 拆开（同 spike）：overflow_hidden 不跟半透明 bg 绑在同一节点上。
+        // 以前 tint 过薄（浅色 0x08~0x10），亮壁纸下右侧 muted 文字直接洗白。
+        let base_a: u8 = if pal.glass {
+            if pal.dark { 0x5A } else { 0x48 }
+        } else if pal.dark {
+            0x78
+        } else {
+            0x62
+        };
+        let a = (self.effective_opacity().clamp(0.45, 1.0) * f64::from(base_a)) as u8;
+        let tint = if pal.dark {
+            rgba_hex(0x1A1D22, a)
+        } else {
+            rgba_hex(0xFCFDFE, a)
+        };
+        let radius = pal.radius_panel();
+        let body = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .rounded(px(radius))
+            .overflow_hidden()
+            .child(card_sheen(pal))
+            .child(self.header(cx))
+            .child(self.search_line())
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .relative()
+                    .child(list)
+                    .when(
+                        insert_anim_gen != 0 && !insert_anim_text.is_empty(),
+                        |this| {
+                            let text = insert_anim_text.clone();
+                            let gen = insert_anim_gen;
+                            // ease_out_quint 近似：1 - (1-t)^5
+                            let u = 1.0 - (1.0 - insert_anim_t).powi(5);
+                            let x = 160.0 * (1.0 - u);
+                            let op = if insert_anim_t >= 0.98 {
+                                0.0
+                            } else if insert_anim_t < 0.7 {
+                                1.0
+                            } else {
+                                ((1.0 - insert_anim_t) / 0.3).clamp(0.0, 1.0)
+                            };
+                            this.child(
+                                div()
+                                    .id(("clipx-insert-fly", gen))
+                                    .absolute()
+                                    .top(px(6.))
+                                    .left(px(12.0 + x))
+                                    .h(px(28.))
+                                    .max_w(px(220.))
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(rgba_hex(pal.mode, 0xEE))
+                                    .border_1()
+                                    .border_color(rgba_hex(0xFFFFFF, 0x22))
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .opacity(op)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(paint(0xFFFFFF))
+                                    .child(text),
+                            )
+                        },
+                    ),
+            )
+            .child(self.footer(cx));
+        let mut card = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            // 半径交给 DWM；这里对齐视觉，不在着色层上 overflow。
+            .rounded(px(radius))
+            .bg(tint)
+            .border_1()
+            .border_color(rgba_hex(
+                if pal.glass { 0xFFFFFF } else { pal.border },
+                if pal.glass {
+                    if pal.dark { 0x28 } else { 0x88 }
+                } else if pal.dark {
+                    0x55
+                } else {
+                    0x66
+                },
+            ))
+            .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, window, _cx| {
+                this.drag_move(window);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag_origin = None),
+            )
+            .child(body);
+
+        if self.frame.text_edit_open {
+            card = card.child(self.text_editor(cx));
+        } else if self.frame.phrase_edit_open {
+            card = card.child(self.phrase_editor(cx));
+        }
+        if self.filter_menu_open {
+            card = card.child(self.type_menu(cx));
+        }
+        if self.appearance_open {
+            card = card.child(self.appearance_menu(cx));
+        }
+        if self.more_menu_open {
+            card = card.child(self.more_menu(cx));
+        }
+        if self.help_open {
+            card = card.child(self.help_sheet(cx));
+        }
+        if self.frame.menu_visible {
+            card = card.child(self.menu(cx));
+        }
+        self.pending_show = false;
+        card
+    }
+}
+
+impl Popup {
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let count = self.frame.item_count.clone();
+        let pal = self.pal();
+        let mode = self.frame.batch_mode.clone();
+        let filter = self.frame.filter_label.clone();
+        let filter_on = !matches!(filter.as_str(), "全部" | "");
+        div()
+            .h(px(44.))
+            .flex_shrink_0()
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id("clipx-drag")
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .min_w(px(0.))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, {
+                        let entity = entity.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |this, _| this.begin_drag());
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink(pal))
+                            .child("剪贴板"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(ink_muted(pal))
+                            .child(count),
+                    ),
+            )
+            .child(div().flex_1().min_w(px(8.)))
+            // 模式放到顶栏，底栏腾给快捷键 / 页码 / 解锁。
+            .child(mode_switch(
+                &mode,
+                pal,
+                entity.clone(),
+                self.mode_anim_from,
+                self.mode_anim_to,
+                self.mode_anim_gen,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("clipx-filter-btn")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(if filter_on {
+                                paint(pal.accent_ink)
+                            } else {
+                                ink_secondary(pal)
+                            })
+                            .bg(if filter_on || self.filter_menu_open {
+                                rgba_hex(pal.mode, 0x33)
+                            } else {
+                                rgba_hex(pal.surface, 0xAA)
+                            })
+                            .border_1()
+                            .border_color(if filter_on {
+                                rgba_hex(pal.accent_ink, 0x55)
+                            } else {
+                                rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x66 })
+                            })
+                            .hover(|style| style.bg(paint(pal.hover)))
+                            .child(filter)
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(ink_muted(pal))
+                                    .child("▾"),
+                            )
+                            .on_mouse_down(MouseButton::Left, {
+                                let entity = entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.filter_menu_open = !this.filter_menu_open;
+                                        if this.filter_menu_open {
+                                            this.appearance_open = false;
+                                            this.more_menu_open = false;
+                                            this.help_open = false;
+                                        }
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            }),
+                    )
+                    .child(icon_button(
+                        "clipx-appearance",
+                        mark(IconName::Palette, ink_muted(pal), 15.),
+                        self.appearance_open,
+                        pal,
+                        {
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.appearance_open = !this.appearance_open;
+                                    if this.appearance_open {
+                                        this.filter_menu_open = false;
+                                        this.more_menu_open = false;
+                                        this.help_open = false;
+                                    }
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(icon_button(
+                        "clipx-more-btn",
+                        mark(IconName::EllipsisVertical, ink_muted(pal), 15.),
+                        self.more_menu_open,
+                        pal,
+                        {
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.more_menu_open = !this.more_menu_open;
+                                    if this.more_menu_open {
+                                        this.filter_menu_open = false;
+                                        this.appearance_open = false;
+                                        this.help_open = false;
+                                    }
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        },
+                    )),
+            )
+    }
+
+    fn search_line(&self) -> impl IntoElement {
+        let pal = self.pal();
+        // 对齐 Slint：空查询不画搜索条，列表自动占满这一段，窗口才清爽。
+        // 打字后 search_active 变 true，再画出占满整行的搜索框。
+        if self.frame.search_text.is_empty() {
+            return div().h(px(0.)).flex_shrink_0().into_any_element();
+        }
+        div()
+            .h(px(40.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(paint(pal.surface))
+                    .border_1()
+                    .border_color(rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x66 }))
+                    .px(px(2.))
+                    .child(
+                        Input::new(&self.search)
+                            .appearance(false)
+                            .cleanable(true)
+                            .h(px(30.))
+                            .w_full(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let entity = cx.entity();
+        let page = footer_page_label(
+            self.frame.selected,
+            self.frame.first_visible,
+            self.frame.total_count,
+            self.frame.row_height_px,
+            self.frame.height,
+        );
+        div()
+            .h(px(40.))
+            .flex_shrink_0()
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(paint(pal.separator))
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .overflow_hidden()
+                    .bg(rgba_hex(pal.surface, if pal.dark { 0x66 } else { 0xB8 }))
+                    .child(kbd_chip("↑", pal))
+                    .child(kbd_chip("↓", pal))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(ink_muted(pal))
+                            .child("选择"),
+                    )
+                    .child(kbd_chip("↵", pal))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(ink_muted(pal))
+                            .child("粘贴"),
+                    )
+                    .child(kbd_chip("空格", pal))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(ink_muted(pal))
+                            .child("预览"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(ink_muted(pal))
+                            .child(page),
+                    ),
+            )
+            // 解锁挪到右下角，解锁态实心显示「已解锁」。
+            .child(vault_chip(
+                &self.frame.vault_label,
+                self.frame.vault_unlocked,
+                self.frame.vault_busy,
+                &self.frame.vault_busy_label,
+                pal,
+                entity,
+            ))
+    }
+
+    fn type_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let entity = cx.entity();
+        let current = self.frame.filter_label.clone();
+        let rows: &[(&str, &str, IconName)] = &[
+            ("all", "全部", IconName::Clipboard),
+            ("text", "文本", IconName::Type),
+            ("code", "代码", IconName::Code),
+            ("image", "图片", IconName::Image),
+            ("link", "链接", IconName::Link),
+            ("color", "颜色", IconName::Pipette),
+            ("files", "文件", IconName::Folder),
+            ("phrase", "短语", IconName::Zap),
+        ];
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.filter_menu_open = false;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(44.))
+                    .right(px(78.))
+                    .w(px(188.))
+                    .rounded(px(12.))
+                    .bg(rgba_hex(pal.card, if pal.dark { 0xF2 } else { 0xF8 }))
+                    .border_1()
+                    .border_color(rgba_hex(pal.border, 0xAA))
+                    .py(px(6.))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .pb(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ink(pal))
+                                    .child("类型"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(ink_muted(pal))
+                                    .child("筛选"),
+                            ),
+                    )
+                    .children(rows.iter().enumerate().map(|(i, (key, label, icon))| {
+                        // 「来源 · xx」只精确匹配当前文案，不高亮「全部」。
+                        let on = current == *label;
+                        let key = (*key).to_string();
+                        let entity = entity.clone();
+                        div()
+                            .id(("clipx-type", i))
+                            .mx(px(6.))
+                            .px(px(8.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .bg(if on {
+                                rgba_hex(pal.mode, 0x33)
+                            } else {
+                                transparent_black()
+                            })
+                            .hover(|style| style.bg(paint(pal.hover)))
+                            .child(mark(
+                                *icon,
+                                if on {
+                                    paint(pal.accent_ink)
+                                } else {
+                                    ink_secondary(pal)
+                                },
+                                14.,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(if on {
+                                        paint(pal.accent_ink)
+                                    } else {
+                                        ink(pal)
+                                    })
+                                    .child(*label),
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.filter_menu_open = false;
+                                    this.send(AppEvt::FilterSet(key.clone()));
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            })
+                    })),
+            )
+    }
+
+    fn more_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let entity = cx.entity();
+        let pinned = self.frame.window_pinned;
+        let items: &[(&str, &str, bool)] = &[
+            ("settings", "设置", false),
+            ("about", "关于剪贴板", false),
+            ("pin", if pinned { "取消钉住窗口" } else { "钉住窗口" }, false),
+            ("help", "快捷键", false),
+            ("clear", "清除未固定", true),
+        ];
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.more_menu_open = false;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(44.))
+                    .right(px(12.))
+                    .w(px(188.))
+                    .rounded(px(12.))
+                    .bg(rgba_hex(pal.card, if pal.dark { 0xF2 } else { 0xF8 }))
+                    .border_1()
+                    .border_color(rgba_hex(pal.border, 0xAA))
+                    .py(px(6.))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(items.iter().enumerate().map(|(i, (key, label, danger))| {
+                        let key = (*key).to_string();
+                        let danger = *danger;
+                        let entity = entity.clone();
+                        let mut row = div()
+                            .id(("clipx-more", i))
+                            .mx(px(6.))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(if danger {
+                                paint(pal.danger)
+                            } else {
+                                ink(pal)
+                            })
+                            .hover(|style| style.bg(paint(pal.hover)))
+                            .child(*label)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.more_menu_open = false;
+                                    match key.as_str() {
+                                        "settings" => this.send(AppEvt::OpenPlugin),
+                                        "about" => {
+                                            this.send(AppEvt::OpenPluginAt("about".into()))
+                                        }
+                                        "pin" => this.send(AppEvt::PinWindow),
+                                        "help" => {
+                                            this.help_open = true;
+                                            this.appearance_open = false;
+                                            this.filter_menu_open = false;
+                                        }
+                                        "clear" => {
+                                            this.send(AppEvt::CfgAction("clear_unpinned".into()))
+                                        }
+                                        _ => {}
+                                    }
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            });
+                        if i == 3 {
+                            // 快捷键与清除之间加分隔：用外层包一层不够直观，这里靠间距区分。
+                            row = row.mt(px(2.));
+                        }
+                        row
+                    })),
+            )
+    }
+
+    fn appearance_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let entity = cx.entity();
+        let theme_key = self.frame.ui_theme.clone();
+        let material = self.frame.ui_material.clone();
+        let layout = self.frame.ui_layout.clone();
+        let density = self.frame.ui_density.clone();
+        let accent = self.frame.ui_accent;
+        const ACCENTS: &[(u32, &str)] = &[
+            (0x139493, "青绿"),
+            (0x0F6CBD, "雾蓝"),
+            (0x7C5CFC, "靛紫"),
+            (0xE11D48, "玫红"),
+            (0xD97706, "琥珀"),
+            (0x059669, "翠绿"),
+        ];
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.appearance_open = false;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(44.))
+                    .right(px(12.))
+                    .w(px(268.))
+                    .rounded(px(14.))
+                    .bg(rgba_hex(pal.card, if pal.dark { 0xF2 } else { 0xF8 }))
+                    .border_1()
+                    .border_color(rgba_hex(pal.border, 0xAA))
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ink(pal))
+                                    .child("外观"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(ink_muted(pal))
+                                    .child("本机"),
+                            ),
+                    )
+                    .child(pref_group(
+                        "主题",
+                        &[("Light", "浅色"), ("Dark", "深色"), ("System", "跟随")],
+                        &theme_key,
+                        "theme",
+                        pal,
+                        entity.clone(),
+                    ))
+                    .child(pref_group(
+                        "窗口材质",
+                        &[("Acrylic", "亚克力"), ("Glass", "液态玻璃")],
+                        &material,
+                        "material",
+                        pal,
+                        entity.clone(),
+                    ))
+                    .child(pref_group(
+                        "布局",
+                        &[("List", "列表"), ("Tile", "平铺")],
+                        &layout,
+                        "layout",
+                        pal,
+                        entity.clone(),
+                    ))
+                    .child(pref_group(
+                        "密度",
+                        &[
+                            ("Compact", "紧凑"),
+                            ("Standard", "适中"),
+                            ("Relaxed", "宽松"),
+                        ],
+                        &density,
+                        "density",
+                        pal,
+                        entity.clone(),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(ink_muted(pal))
+                                    .child("主题色"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .children(ACCENTS.iter().enumerate().map(|(i, (color, _label))| {
+                                        let on = *color == accent;
+                                        let color = *color;
+                                        let entity = entity.clone();
+                                        div()
+                                            .id(("clipx-accent", i))
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .rounded(px(11.))
+                                            .bg(paint(color))
+                                            .border_2()
+                                            .border_color(if on {
+                                                paint(0xFFFFFF)
+                                            } else {
+                                                rgba_hex(color, 0x40)
+                                            })
+                                            .when(on, |this| {
+                                                this.border_color(paint(pal.accent_ink))
+                                            })
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                entity.update(cx, |this, _| {
+                                                    this.send(AppEvt::AppearancePref {
+                                                        key: "accent".into(),
+                                                        value: format!("#{color:06X}"),
+                                                    });
+                                                });
+                                                cx.stop_propagation();
+                                            })
+                                    })),
+                            ),
+                    )
+                    .child({
+                        let opacity = self.effective_opacity();
+                        let pct = ((opacity - 0.4) / 0.6 * 100.0).round() as i32;
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(ink_muted(pal))
+                                            .child("透明度"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ink(pal))
+                                            .child(format!("{pct}%")),
+                                    ),
+                            )
+                            .child(
+                                Slider::new(&self.opacity_slider)
+                                    .horizontal()
+                                    .accessibility_label("弹窗透明度")
+                                    .w_full()
+                                    .h(px(22.)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(ink_muted(pal))
+                                    .child("40% – 100%，拖动即时预览"),
+                            )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(ink_muted(pal))
+                            .whitespace_normal()
+                            .child("主题、材质、布局和密度互相独立，可自由组合；主题色默认青绿 #139493。"),
+                    ),
+            )
+    }
+
+    fn help_sheet(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let entity = cx.entity();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom(px(32.))
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .on_mouse_down(MouseButton::Left, {
+                        let entity = entity.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.help_open = false;
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(292.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .p(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .bg(paint(pal.surface))
+                    .border_l_1()
+                    .border_color(paint(pal.separator))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(ink(pal))
+                            .child("快捷键"),
+                    )
+                    .children(HELP_LINES.iter().map(|line| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(ink_secondary(pal))
+                            .whitespace_normal()
+                            .child(*line)
+                    })),
+            )
+            .with_animation(
+                "clipx-help",
+                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                |this, t| this.opacity(t).relative().left(px((1.0 - t) * 14.)),
+            )
+    }
+
+    fn text_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let entity = cx.entity();
+        overlay_card(
+            pal,
+            "编辑文本",
+            "Ctrl+Enter 保存",
+            div().flex_1().min_h(px(0.)).child(
+                Textarea::new(&self.text).h(px(220.)).appearance(true),
+            ),
+            {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |this, _| {
+                        this.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::CtrlEnter))
+                    });
+                }
+            },
+            move |_, _, cx| {
+                entity.update(cx, |this, _| {
+                    this.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::Esc))
+                });
+            },
+        )
+    }
+
+    fn phrase_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let entity = cx.entity();
+        let preview = self.frame.phrase_edit_preview.clone();
+        overlay_card(
+            pal,
+            "设为短语",
+            "Enter 保存",
+            div().flex().flex_col().gap(px(8.)).child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(ink_muted(pal))
+                    .child(preview),
+            ).child(Input::new(&self.phrase).appearance(true).h(px(32.))),
+            {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |this, _| {
+                        this.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::Enter))
+                    });
+                }
+            },
+            move |_, _, cx| {
+                entity.update(cx, |this, _| {
+                    this.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::Esc))
+                });
+            },
+        )
+    }
+
+    fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let entity = cx.entity();
+        let rows = self.frame.menu_rows.clone();
+        let x = self.menu_pos.x.as_f32().clamp(8.0, (self.frame.width - 228.0).max(8.0));
+        let y = self.menu_pos.y.as_f32().clamp(8.0, (self.frame.height - 40.0).max(8.0));
+        div()
+            .id("clipx-menu-layer")
+            .absolute()
+            .inset_0()
+            // 挡住列表 hover：不 occlude 的话命中会穿到后面那一行。
+            .occlude()
+            .on_mouse_down(MouseButton::Left, {
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |this, _| this.send(AppEvt::MenuClose));
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("clipx-menu-panel")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(228.))
+                    .py(px(6.))
+                    .rounded(px(10.))
+                    .bg(paint(if pal.dark { pal.surface } else { 0xFFFFFF }))
+                    .border_1()
+                    .border_color(rgba_hex(pal.border, if pal.dark { 0x88 } else { 0xAA }))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .children(rows.into_iter().enumerate().map(|(index, row)| {
+                        let entity = entity.clone();
+                        let action = row.action.clone();
+                        let danger = row.danger;
+                        let hot = row.hot;
+                        let caption = menu_caption(&row.action, &row.label);
+                        let icon = menu_icon(&row.action);
+                        let icon_color = if danger {
+                            paint(pal.danger)
+                        } else if hot {
+                            paint(pal.accent_ink)
+                        } else {
+                            ink_secondary(pal)
+                        };
+                        let text_color = if danger {
+                            paint(pal.danger)
+                        } else {
+                            ink(pal)
+                        };
+                        div()
+                            .id(("clipx-menu", index))
+                            .mx(px(4.))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .cursor_pointer()
+                            .bg(if hot {
+                                paint(pal.selected)
+                            } else {
+                                transparent_black()
+                            })
+                            .hover(|style| {
+                                if hot {
+                                    style.bg(paint(pal.selected))
+                                } else {
+                                    style.bg(paint(pal.hover))
+                                }
+                            })
+                            .child(mark(icon, icon_color, 14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(12.))
+                                    .text_color(text_color)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(caption),
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                entity.update(cx, |this, _| {
+                                    if let Some(action) = logic::parse_menu_action(&action) {
+                                        this.send(AppEvt::MenuAction(action));
+                                    } else {
+                                        this.send(AppEvt::MenuClose);
+                                    }
+                                });
+                                cx.stop_propagation();
+                            })
+                    })),
+            )
+    }
+}
+
+fn row_view(
+    row: &PopupRow,
+    pos: usize,
+    thumb: Option<Arc<RenderImage>>,
+    selected: bool,
+    first: i32,
+    row_h: f32,
+    pal: Pal,
+    entity: Entity<Popup>,
+    insert_anim_gen: u64,
+    insert_anim_id: i32,
+    insert_anim_t: f32,
+) -> impl IntoElement {
+    let rel = row.idx - first + 1;
+    let badge = if (1..=9).contains(&rel) {
+        rel.to_string()
+    } else {
+        String::new()
+    };
+    let title = paint(pal.text);
+    let sub_color = paint(pal.secondary);
+    let pending = row.pending_delete;
+    let insert_flash = insert_anim_gen != 0
+        && insert_anim_id != 0
+        && row.id == insert_anim_id
+        && insert_anim_t < 0.98;
+    let row_el = div()
+        // 带上条目 id：顶行被新插入顶替时槽位必须换元素，不能只靠 pos 复用旧行。
+        .id(("clipx-row", row.id as u64))
+        .h(px(row_h))
+        .px(px(8.))
+        .py(px(2.))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, {
+            let entity = entity.clone();
+            move |event, _, cx| {
+                let index = pos as i32;
+                entity.update(cx, |this, _| {
+                    this.send(AppEvt::PreviewTextFocus(false));
+                    if event.click_count >= 2 {
+                        this.send(AppEvt::RowDoubleClicked(index));
+                    } else {
+                        this.send(AppEvt::RowClicked(index));
+                    }
+                });
+                // 吃掉这一下。玻璃窗命中测试若落到标题区，不拦的话 DefWindowProc 会开始拖窗，第二次按下到不了行。
+                cx.stop_propagation();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, {
+            let entity = entity.clone();
+            move |event, _, cx| {
+                entity.update(cx, |this, _| {
+                    this.menu_pos = event.position;
+                    this.send(AppEvt::MenuRequest(pos as i32));
+                });
+            }
+        })
+        .on_mouse_down(MouseButton::Middle, {
+            let entity = entity.clone();
+            move |_, _, cx| {
+                entity.update(cx, |this, _| this.send(AppEvt::MiddlePreview(pos as i32)));
+            }
+        })
+        .child(
+            div()
+                .size_full()
+                .rounded(px(pal.radius_row()))
+                .relative()
+                .overflow_hidden()
+                .when(selected && !pending, |this| {
+                    // 设计稿：左侧强调条 + 轻 tint，避免整行实心填色。
+                    this.bg(rgba_hex(pal.mode, if pal.dark { 0x28 } else { 0x18 }))
+                        .border_1()
+                        .border_color(rgba_hex(pal.accent_ink, 0x40))
+                })
+                .when(pending, |this| {
+                    this.bg(if pal.dark {
+                        rgba_hex(0x6E3030, 0xCC)
+                    } else {
+                        rgba_hex(pal.danger, 0x38)
+                    })
+                })
+                .when(!selected && row.picked, |this| {
+                    this.bg(rgba_hex(pal.mode, if pal.dark { 0x38 } else { 0x2E }))
+                })
+                .when(!selected && !pending, |this| {
+                    // 行底薄铺一层，避免时间/序号直接坐在亚克力透底上。
+                    this.bg(rgba_hex(pal.surface, if pal.dark { 0x4A } else { 0x5A }))
+                        .hover(|style| style.bg(rgba_hex(pal.hover, 0xAA)))
+                })
+                .when(selected, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(8.))
+                            .w(px(2.5))
+                            .h(px((row_h - 20.).max(8.)))
+                            .rounded_r(px(2.))
+                            .bg(paint(pal.accent_ink)),
+                    )
+                })
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .child(row_icon(row.kind, thumb, selected, pal, &row.preview))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w(px(0.))
+                                        .child(hit_line(
+                                            &row.hit_pre,
+                                            &row.hit,
+                                            &row.hit_post,
+                                            &row.preview,
+                                            13.,
+                                            title,
+                                            pal,
+                                            selected,
+                                        ))
+                                        .when(row.sub.contains("已置顶"), |this| {
+                                            this.child(mark(IconName::Pin, paint(pal.accent_ink), 11.))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w(px(0.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.))
+                                                .text_color(sub_color)
+                                                .child(row.sub.clone()),
+                                        )
+                                        .when(!row.time_ago.is_empty(), |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.))
+                                                    // secondary 比 muted 深一档，透底时仍可读。
+                                                    .text_color(ink_secondary(pal))
+                                                    .child(row.time_ago.clone()),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(hotkey_badge(&badge, selected, pal)),
+                ),
+        );
+    if insert_flash {
+        // 与飞入芯片同用 insert_anim_t，避免未激活窗 with_animation 冻住。
+        let u = 1.0 - (1.0 - insert_anim_t.clamp(0.0, 1.0)).powi(5);
+        row_el
+            .opacity(0.25 + 0.75 * u)
+            .relative()
+            .top(px((1.0 - u) * -(row_h * 0.75)))
+            .into_any_element()
+    } else {
+        row_el.into_any_element()
+    }
+}
+
+fn hit_line(
+    pre: &str,
+    hit: &str,
+    post: &str,
+    fallback: &str,
+    size: f32,
+    color: Hsla,
+    pal: Pal,
+    selected: bool,
+) -> impl IntoElement {
+    let line = div()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .text_size(px(size))
+        .text_color(color);
+    if hit.is_empty() {
+        line.child(fallback.to_string())
+    } else {
+        line.child(pre.to_string())
+            .child(
+                div()
+                    .text_color(paint(if selected {
+                        pal.highlight_on_fill
+                    } else {
+                        pal.highlight
+                    }))
+                    .child(hit.to_string()),
+            )
+            .child(post.to_string())
+    }
+}
+
+fn hotkey_badge(badge: &str, selected: bool, pal: Pal) -> impl IntoElement {
+    div()
+        .w(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .justify_end()
+        .text_size(px(11.))
+        .text_color(if selected {
+            paint(pal.accent_ink)
+        } else {
+            ink_secondary(pal)
+        })
+        .child(badge.to_string())
+}
+
+
+#[derive(Clone)]
+struct PreviewAction {
+    action: &'static str,
+    label: &'static str,
+    /// 只显示图标（copy / pin / delete）。
+    icon_only: bool,
+    danger: bool,
+    primary: bool,
+}
+
+fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAction> {
+    // 大「粘贴到前台」按钮没必要；回车/双击列表项已能粘贴。底栏留给类型操作 + 复制/置顶/删除。
+    let mut out = Vec::new();
+    match kind {
+        1 => {
+            if has_ocr {
+                out.push(PreviewAction {
+                    action: "ocr",
+                    label: "OCR",
+                    icon_only: false,
+                    danger: false,
+                    primary: false,
+                });
+            }
+            out.push(PreviewAction {
+                action: "saveimg",
+                label: "另存",
+                icon_only: false,
+                danger: false,
+                primary: false,
+            });
+        }
+        2 => {
+            out.push(PreviewAction {
+                action: "openfile",
+                label: "打开",
+                icon_only: false,
+                danger: false,
+                primary: false,
+            });
+            out.push(PreviewAction {
+                action: "copypath",
+                label: "路径",
+                icon_only: false,
+                danger: false,
+                primary: false,
+            });
+        }
+        4 => {
+            out.push(PreviewAction {
+                action: "phrase",
+                label: "改短语",
+                icon_only: false,
+                danger: false,
+                primary: false,
+            });
+        }
+        _ => {
+            out.push(PreviewAction {
+                action: "edit",
+                label: "编辑",
+                icon_only: false,
+                danger: false,
+                primary: false,
+            });
+        }
+    }
+    out.push(PreviewAction {
+        action: "copy",
+        label: "复制",
+        icon_only: true,
+        danger: false,
+        primary: false,
+    });
+    if kind != 4 {
+        out.push(PreviewAction {
+            action: "pin",
+            label: if pinned { "取消" } else { "置顶" },
+            icon_only: true,
+            danger: false,
+            primary: false,
+        });
+    }
+    out.push(PreviewAction {
+        action: "delete",
+        label: "删除",
+        icon_only: true,
+        danger: true,
+        primary: false,
+    });
+    out
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OcrDragKind {
+    /// 拖选：用按下时的鼠标位移换算图坐标（与 window 原点无关），再按 Y 行带命中。
+    Select {
+        anchor: usize,
+        origin_mx: f32,
+        origin_my: f32,
+        origin_nx: f32,
+        origin_ny: f32,
+    },
+    Pan,
+}
+
+struct PreviewSnap {
+    active: bool,
+    loading: bool,
+    info: String,
+    text: String,
+    mono: bool,
+    image: Option<Arc<RenderImage>>,
+    img_w: f32,
+    img_h: f32,
+    ocr: Vec<logic::OcrLineView>,
+    sel: [f32; 4],
+    sel_on: bool,
+    dark: bool,
+    batch_mode: String,
+    ui_accent: u32,
+    glass: bool,
+    opacity: f64,
+    kind_label: String,
+    meta_source: String,
+    meta_time: String,
+    meta_detail: String,
+    actions: Vec<PreviewAction>,
+    file_images: Vec<String>,
+    file_image_idx: usize,
+    gallery: Vec<Option<Arc<RenderImage>>>,
+    link_active: bool,
+    link_loading: bool,
+    link_title: String,
+    link_description: String,
+    link_url: String,
+    link_image: Option<Arc<RenderImage>>,
+    link_favicon: Option<Arc<RenderImage>>,
+    main_h: f32,
+    follow_main: bool,
+    main_hwnd: isize,
+}
+
+struct PreviewFloat {
+    active: bool,
+    loading: bool,
+    info: String,
+    text: String,
+    mono: bool,
+    image: Option<Arc<RenderImage>>,
+    img_w: f32,
+    img_h: f32,
+    ocr: Vec<logic::OcrLineView>,
+    /// 扁平字表缓存：拖选每帧用，禁止在 render 里反复 flatten。
+    ocr_flat: Arc<Vec<logic::OcrFlatWord>>,
+    sel: [f32; 4],
+    sel_on: bool,
+    dark: bool,
+    batch_mode: String,
+    ui_accent: u32,
+    glass: bool,
+    opacity: f64,
+    kind_label: String,
+    meta_source: String,
+    meta_time: String,
+    meta_detail: String,
+    actions: Vec<PreviewAction>,
+    file_images: Vec<String>,
+    file_image_idx: usize,
+    gallery: Vec<Option<Arc<RenderImage>>>,
+    link_active: bool,
+    link_loading: bool,
+    link_title: String,
+    link_description: String,
+    link_url: String,
+    link_image: Option<Arc<RenderImage>>,
+    link_favicon: Option<Arc<RenderImage>>,
+    main_h: f32,
+    main_hwnd: isize,
+    /// 用户拖左缘定下的宽；None 则按内容比例自适应。
+    user_w: Option<f32>,
+    /// 当前已提交的逻辑宽（跟 HWND / PREVIEW_LOGICAL_W 对齐）。
+    cur_w: f32,
+    /// 左缘拖宽：(起点屏幕 X, 起点宽度)。
+    resize_drag: Option<(i32, f32)>,
+    /// 预览图缩放/平移（条目切换时重置）。
+    img_zoom: f32,
+    img_pan_x: f32,
+    img_pan_y: f32,
+    img_token: u64,
+    /// 图片视口在窗口坐标下的 bounds，滚轮缩放绕鼠标用。
+    img_view_bounds: Option<(f32, f32, f32, f32)>,
+    ocr_drag: Option<OcrDragKind>,
+    ocr_range: Option<(usize, usize)>,
+    pan_last: Option<(f32, f32)>,
+    evt_tx: mpsc::Sender<AppEvt>,
+    chrome_dark: Option<bool>,
+    visible: bool,
+    pending_show: bool,
+    hwnd_ops: Vec<HwndOp>,
+    pending_logical_sync: Option<(f32, f32)>,
+}
+
+impl PreviewFloat {
+    fn new(_window: &mut Window, _cx: &mut Context<Self>, evt_tx: mpsc::Sender<AppEvt>) -> Self {
+        Self {
+            active: false,
+            loading: false,
+            info: String::new(),
+            text: String::new(),
+            mono: false,
+            image: None,
+            img_w: 1.0,
+            img_h: 1.0,
+            ocr: Vec::new(),
+            ocr_flat: Arc::new(Vec::new()),
+            sel: [0.0; 4],
+            sel_on: false,
+            dark: true,
+            batch_mode: "Off".into(),
+            ui_accent: 0x139493,
+            glass: false,
+            opacity: 1.0,
+            kind_label: String::new(),
+            meta_source: String::new(),
+            meta_time: String::new(),
+            meta_detail: String::new(),
+            actions: Vec::new(),
+            file_images: Vec::new(),
+            file_image_idx: 0,
+            gallery: Vec::new(),
+            link_active: false,
+            link_loading: false,
+            link_title: String::new(),
+            link_description: String::new(),
+            link_url: String::new(),
+            link_image: None,
+            link_favicon: None,
+            main_h: 480.0,
+            main_hwnd: 0,
+            user_w: None,
+            cur_w: PREVIEW_FLOAT_W,
+            resize_drag: None,
+            img_zoom: 1.0,
+            img_pan_x: 0.0,
+            img_pan_y: 0.0,
+            img_token: 0,
+            img_view_bounds: None,
+            ocr_drag: None,
+            ocr_range: None,
+            pan_last: None,
+            evt_tx,
+            chrome_dark: None,
+            visible: false,
+            pending_show: false,
+            hwnd_ops: Vec::new(),
+            pending_logical_sync: None,
+        }
+    }
+
+    fn take_hwnd_ops(&mut self) -> Vec<HwndOp> {
+        std::mem::take(&mut self.hwnd_ops)
+    }
+
+    fn take_logical_sync(&mut self) -> Option<(f32, f32)> {
+        self.pending_logical_sync.take()
+    }
+
+    fn pal(&self) -> Pal {
+        Pal::new(self.dark, &self.batch_mode, self.ui_accent, self.glass)
+    }
+
+    /// 按图片比例推宽；无图时用默认宽。去掉元信息行后 chrome 更矮。
+    fn content_width(&self) -> f32 {
+        let show_gallery = self.gallery.len() > 1 || self.file_images.len() > 1;
+        let chrome = if show_gallery { 170.0 } else { 100.0 };
+        let content_h = (self.main_h - chrome).clamp(100.0, 620.0);
+        if self.image.is_some() && self.img_w > 1.0 && self.img_h > 1.0 {
+            let body = content_h * (self.img_w / self.img_h);
+            return (body + 36.0).clamp(PREVIEW_FLOAT_W_MIN, PREVIEW_FLOAT_W_MAX);
+        }
+        if self.link_active {
+            return 420.0_f32.clamp(PREVIEW_FLOAT_W_MIN, PREVIEW_FLOAT_W_MAX);
+        }
+        PREVIEW_FLOAT_W
+    }
+
+    fn desired_width(&self) -> f32 {
+        self.user_w
+            .unwrap_or_else(|| self.content_width())
+            .clamp(PREVIEW_FLOAT_W_MIN, PREVIEW_FLOAT_W_MAX)
+    }
+
+    fn apply(&mut self, snap: PreviewSnap, window: &mut Window) {
+        let was = self.active && self.visible;
+        self.active = snap.active;
+        self.loading = snap.loading;
+        self.info = snap.info;
+        self.text = snap.text;
+        self.mono = snap.mono;
+        self.image = snap.image;
+        self.img_w = snap.img_w.max(1.0);
+        self.img_h = snap.img_h.max(1.0);
+        // flatten 本身很轻；贵的是「每字一个 div」。这里只缓存给 render 复用。
+        self.ocr_flat = Arc::new(logic::flatten_ocr_words(&snap.ocr));
+        self.ocr = snap.ocr;
+        self.sel = snap.sel;
+        self.sel_on = snap.sel_on;
+        self.dark = snap.dark;
+        self.batch_mode = snap.batch_mode;
+        self.ui_accent = snap.ui_accent;
+        self.glass = snap.glass;
+        self.opacity = snap.opacity;
+        self.kind_label = snap.kind_label;
+        self.meta_source = snap.meta_source;
+        self.meta_time = snap.meta_time;
+        self.meta_detail = snap.meta_detail;
+        self.actions = snap.actions;
+        self.file_images = snap.file_images;
+        self.file_image_idx = snap.file_image_idx;
+        self.gallery = snap.gallery;
+        self.link_active = snap.link_active;
+        self.link_loading = snap.link_loading;
+        self.link_title = snap.link_title;
+        self.link_description = snap.link_description;
+        self.link_url = snap.link_url;
+        self.link_image = snap.link_image;
+        self.link_favicon = snap.link_favicon;
+        self.main_h = snap.main_h;
+        self.main_hwnd = snap.main_hwnd;
+        let token = preview_image_token(&self.image, &self.ocr, &self.text);
+        if token != self.img_token {
+            self.img_token = token;
+            self.img_zoom = 1.0;
+            self.img_pan_x = 0.0;
+            self.img_pan_y = 0.0;
+            self.img_view_bounds = None;
+            self.ocr_drag = None;
+            self.ocr_range = None;
+            self.pan_last = None;
+            // 换内容后重新按比例；用户拖宽不跨条目残留。
+            self.user_w = None;
+        }
+        // 逻辑层提交的选区：用矩形覆盖词刷新本地 range（Ctrl+C 等路径）。
+        if !self.sel_on {
+            self.ocr_range = None;
+        }
+        self.present(window, snap.main_hwnd, snap.follow_main, !was && snap.active);
+    }
+
+    fn present(&mut self, window: &mut Window, main_hwnd: isize, follow: bool, reveal: bool) {
+        if !self.active {
+            self.pending_show = false;
+            if self.visible {
+                if let Some(raw) = hwnd_raw(window) {
+                    self.hwnd_ops.push(HwndOp::Hide { raw });
+                }
+                crate::mouse_hook::PREVIEW_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
+                self.visible = false;
+                self.chrome_dark = None;
+            }
+            return;
+        }
+        if self.chrome_dark != Some(self.dark) {
+            apply_popup_style(window, false, self.dark, false);
+            self.chrome_dark = Some(self.dark);
+        }
+        let w = self.desired_width();
+        // 与主弹窗同高；物理高度在 place_preview_beside 里按主 HWND 再钉一次。
+        let h = self.main_h.max(240.0);
+        let Some(raw) = hwnd_raw(window) else {
+            return;
+        };
+        let size_changed = (w - self.cur_w).abs() >= 1.0;
+        if follow || !self.visible || size_changed {
+            self.hwnd_ops.push(HwndOp::PlacePreview {
+                main: main_hwnd,
+                preview: raw,
+                w,
+                h,
+            });
+        } else {
+            // 只改尺寸，位置继续贴着（拖主窗时 drag_move 会重放）。
+            crate::mouse_hook::PREVIEW_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.cur_w = w;
+        PREVIEW_LOGICAL_W.store(w.to_bits(), std::sync::atomic::Ordering::SeqCst);
+        self.pending_logical_sync = Some((w, h));
+        self.visible = true;
+        if reveal {
+            self.pending_show = false;
+            self.hwnd_ops.push(HwndOp::Show { raw });
+        }
+    }
+}
+
+impl Render for PreviewFloat {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.active || !self.visible {
+            self.pending_show = false;
+            return div().size_full();
+        }
+        let pal = self.pal();
+        // 预览卡面要比主列表略实一点，避免正文/路径透底看不清。
+        let alpha = (self.opacity.clamp(0.45, 1.0) * 0xB8 as f64) as u8;
+        let loading = self.loading;
+        let text = clip_preview(&self.text);
+        let mono = self.mono;
+        let image = self.image.clone();
+        let lines = self.ocr.clone();
+        let _sel = self.sel;
+        let sel_on = self.sel_on;
+        let img_w = self.img_w;
+        let img_h = self.img_h;
+        let kind_label = if self.kind_label.is_empty() {
+            "条目".into()
+        } else {
+            self.kind_label.clone()
+        };
+        let actions = self.actions.clone();
+        let color_hit = logic::parse_clipboard_color(&self.text).is_some();
+        let gallery = self.gallery.clone();
+        let file_images = self.file_images.clone();
+        let file_image_idx = self.file_image_idx;
+        let show_gallery = gallery.len() > 1 || file_images.len() > 1;
+        let preview_w = self.desired_width();
+        let max_w = (preview_w - 36.0).max(160.0);
+        // 预留表头/元信息/底栏/缩略图条。
+        let max_h = (self.main_h - if show_gallery { 190.0 } else { 120.0 }).clamp(100.0, 620.0);
+        // 视口吃满可用舞台：宽图上下空白留给滚轮放大，而不是把容器缩成图片高。
+        // 图片本身仍由 contain_geom 在视口内居中 letterbox。
+        let box_w = max_w;
+        let box_h = max_h;
+        let tx = self.evt_tx.clone();
+        let entity = cx.entity();
+        let img_zoom = self.img_zoom.clamp(1.0, 6.0);
+        let img_pan_x = self.img_pan_x;
+        let img_pan_y = self.img_pan_y;
+        let ocr_range = self.ocr_range;
+        let flat_words = self.ocr_flat.clone();
+        let link_active = self.link_active;
+        let link_loading = self.link_loading;
+        let link_title = self.link_title.clone();
+        let link_description = self.link_description.clone();
+        let link_url = self.link_url.clone();
+        let link_image = self.link_image.clone();
+        let link_favicon = self.link_favicon.clone();
+        let meta_source = self.meta_source.clone();
+        let meta_time = self.meta_time.clone();
+        let meta_detail = self.meta_detail.clone();
+
+        let ui = div()
+            .size_full()
+            .relative()
+            .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, window, cx| {
+                let Some((sx0, w0)) = this.resize_drag else {
+                    return;
+                };
+                let (sx, _) = cursor_screen();
+                // 左缘外推加宽、内收变窄（贴主窗那一侧不动）。
+                let nw = (w0 + (sx0 - sx) as f32).clamp(PREVIEW_FLOAT_W_MIN, PREVIEW_FLOAT_W_MAX);
+                if (nw - this.desired_width()).abs() < 0.5 {
+                    return;
+                }
+                this.user_w = Some(nw);
+                let main = this.main_hwnd;
+                this.present(window, main, true, false);
+                // 拖拽中立刻落 HWND，不等下一轮 PopupMsg。
+                let ops = this.take_hwnd_ops();
+                let _ = this.take_logical_sync();
+                run_hwnd_ops(ops);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.resize_drag = None;
+                }),
+            )
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(pal.radius_panel()))
+                    .bg(rgba_hex(pal.card, alpha))
+                    .border_1()
+                    // 边框只用中性色；以前非 Glass 走 mode 主色，边缘会现出一圈强调色描边。
+                    .border_color(rgba_hex(
+                        if pal.glass { 0xFFFFFF } else { pal.border },
+                        if pal.glass {
+                            if pal.dark { 0x22 } else { 0x70 }
+                        } else if pal.dark {
+                            0x66
+                        } else {
+                            0x88
+                        },
+                    ))
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .relative()
+                            .rounded(px(pal.radius_panel()))
+                            .overflow_hidden()
+                            .child(card_sheen(pal))
+                            .child(
+                                div()
+                                    .h(px(36.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ink_muted(pal))
+                                            .child("预览"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgba_hex(pal.accent_ink, 0x55))
+                                            .bg(rgba_hex(pal.mode, 0x28))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(paint(pal.accent_ink))
+                                            .child(kind_label),
+                                    )
+                                    .child(div().flex_1())
+                                    .when(sel_on, |this| {
+                                        let tx = tx.clone();
+                                        this.child(
+                                            div()
+                                                .id("clipx-preview-copy")
+                                                .px(px(8.))
+                                                .py(px(3.))
+                                                .rounded(px(6.))
+                                                .cursor_pointer()
+                                                .bg(rgba_hex(pal.mode, 0x33))
+                                                .text_size(px(11.))
+                                                .text_color(paint(pal.accent_ink))
+                                                .child("复制选区")
+                                                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                                    let _ = tx.send(AppEvt::PreviewCopySelection);
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .m(px(12.))
+                                    .mt(px(2.))
+                                    .rounded(px(12.))
+                                    .bg(rgba_hex(pal.preview_bg, if pal.dark { 0xAA } else { 0xEE }))
+                                    .border_1()
+                                    .border_color(rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x70 }))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .on_scroll({
+                                        let entity = entity.clone();
+                                        let tx = tx.clone();
+                                        move |event: &ScrollEvent, _, cx| {
+                                            let up = scroll_up(event);
+                                            let mx = event.position.x.as_f32();
+                                            let my = event.position.y.as_f32();
+                                            entity.update(cx, |this, cx| {
+                                                let z0 = this.img_zoom.clamp(1.0, 6.0);
+                                                let z1 = (z0 * if up { 1.12 } else { 1.0 / 1.12 })
+                                                    .clamp(1.0, 6.0);
+                                                if (z1 - z0).abs() > 0.0001 {
+                                                    // 绕鼠标缩放：保持指针下的图内容不动。
+                                                    if let Some((vx, vy, _, _)) = this.img_view_bounds
+                                                    {
+                                                        let lx = mx - vx;
+                                                        let ly = my - vy;
+                                                        let f = z1 / z0;
+                                                        this.img_pan_x =
+                                                            lx - (lx - this.img_pan_x) * f;
+                                                        this.img_pan_y =
+                                                            ly - (ly - this.img_pan_y) * f;
+                                                    }
+                                                }
+                                                this.img_zoom = z1;
+                                                if this.img_zoom <= 1.01 {
+                                                    this.img_pan_x = 0.0;
+                                                    this.img_pan_y = 0.0;
+                                                }
+                                                let _ = tx.send(AppEvt::PreviewZoom(this.img_zoom));
+                                                cx.notify();
+                                            });
+                                            cx.stop_propagation();
+                                        }
+                                    })
+                                    .when(image.is_some() && !loading, |this| {
+                                        this.child(preview_image_ocr_viewport(
+                                            image.clone().unwrap(),
+                                            box_w,
+                                            box_h,
+                                            img_w,
+                                            img_h,
+                                            img_zoom,
+                                            img_pan_x,
+                                            img_pan_y,
+                                            flat_words,
+                                            ocr_range,
+                                            sel_on,
+                                            pal,
+                                            entity.clone(),
+                                            tx.clone(),
+                                        ))
+                                    })
+                                    .when(link_active && image.is_none() && !loading, |this| {
+                                        this.child(preview_link_body(
+                                            link_loading,
+                                            link_title.clone(),
+                                            link_description.clone(),
+                                            link_url.clone(),
+                                            link_image.clone(),
+                                            link_favicon.clone(),
+                                            text.clone(),
+                                            pal,
+                                            tx.clone(),
+                                        ))
+                                    })
+                                    .when(color_hit && image.is_none(), |this| {
+                                        this.child(preview_color_body(&text, pal, tx.clone()))
+                                    })
+                                    .when(!color_hit && mono && image.is_none() && lines.is_empty(), |this| {
+                                        this.child(preview_code_body(text.clone(), pal, tx.clone()))
+                                    })
+                                    .when(image.is_none() && !color_hit && !link_active && !show_gallery && !(mono && lines.is_empty()), |this| {
+                                        this.child(
+                                            div()
+                                                .id("clipx-preview-text")
+                                                .flex_1()
+                                                .min_h(px(0.))
+                                                .px(px(14.))
+                                                .py(px(12.))
+                                                .overflow_y_scroll()
+                                                .text_size(px(13.))
+                                                .text_color(ink(pal))
+                                                .when(mono, |style| style.font_family("Consolas"))
+                                                .cursor_text()
+                                                .child(text.clone())
+                                                .on_mouse_down(MouseButton::Left, {
+                                                    let tx = tx.clone();
+                                                    move |_, _, _| {
+                                                        let _ = tx.send(AppEvt::PreviewTextFocus(true));
+                                                    }
+                                                }),
+                                        )
+                                    }),
+                            )
+                            // 缩略图条放在预览内容区外，避免大图把轮播裁掉。
+                            .when(show_gallery, |this| {
+                                this.child(preview_gallery_strip(
+                                    gallery.clone(),
+                                    file_image_idx,
+                                    file_images.clone(),
+                                    pal,
+                                    tx.clone(),
+                                ))
+                            })
+                            // 左侧三行纯内容（无标题）+ 右侧操作。
+                            .child(
+                                div()
+                                    .mx(px(14.))
+                                    .mb(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .flex()
+                                            .flex_col()
+                                                                                        .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .items_baseline()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .max_w(px(140.))
+                                                            .child(preview_meta_line(meta_source, pal)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .child(preview_meta_line(meta_detail, pal)),
+                                                    ),
+                                            )
+                                            .child(preview_meta_line(meta_time, pal)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .flex_shrink_0()
+                                            .children(actions.into_iter().enumerate().map(|(i, act)| {
+                                                preview_action_btn(i as u64, act, pal, tx.clone())
+                                            })),
+                                    ),
+                            )
+                    ),
+            )
+            // 左缘拖宽热区。
+            .child(
+                div()
+                    .id("clipx-preview-resize")
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .h_full()
+                    .w(px(6.))
+                    .cursor_ew_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            let (sx, _) = cursor_screen();
+                            let w = this.desired_width();
+                            this.resize_drag = Some((sx, w));
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        self.pending_show = false;
+        ui
+    }
+}
+
+fn preview_action_btn(
+    id: u64,
+    act: PreviewAction,
+    pal: Pal,
+    tx: mpsc::Sender<AppEvt>,
+) -> AnyElement {
+    let action = act.action;
+    let on_click = move |_: &MouseDownEvent, _: &mut Window, _: &mut App| {
+        if let Some(parsed) = logic::parse_menu_action(action) {
+            let _ = tx.send(AppEvt::MenuAction(parsed));
+        }
+    };
+    if act.primary {
+        return div()
+            .id(("clipx-pv-act", id))
+            .flex_1()
+            .h(px(34.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .bg(paint(pal.mode))
+            .hover(|style| style.bg(paint(pal.mode_hover)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(paint(0xFFFFFF))
+            .child(mark(menu_icon(action), paint(0xFFFFFF), 14.))
+            .child(act.label)
+            .on_mouse_down(MouseButton::Left, on_click)
+            .into_any_element();
+    }
+    if act.icon_only {
+        let icon_color = if act.danger {
+            paint(pal.danger)
+        } else {
+            ink_secondary(pal)
+        };
+        return div()
+            .id(("clipx-pv-act", id))
+            .w(px(34.))
+            .h(px(34.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(rgba_hex(
+                if act.danger { pal.danger } else { pal.border },
+                if pal.dark { 0x66 } else { 0x88 },
+            ))
+            .bg(rgba_hex(pal.surface, if pal.dark { 0x66 } else { 0xCC }))
+            .hover(|style| style.bg(paint(pal.hover)))
+            .child(mark(menu_icon(action), icon_color, 14.))
+            .on_mouse_down(MouseButton::Left, on_click)
+            .into_any_element();
+    }
+    div()
+        .id(("clipx-pv-act", id))
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(9.))
+        .cursor_pointer()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(rgba_hex(pal.border, if pal.dark { 0x66 } else { 0x88 }))
+        .bg(rgba_hex(pal.surface, if pal.dark { 0x66 } else { 0xCC }))
+        .hover(|style| style.bg(paint(pal.hover)))
+        .text_size(px(11.))
+        .text_color(ink_secondary(pal))
+        .child(act.label)
+        .on_mouse_down(MouseButton::Left, on_click)
+        .into_any_element()
+}
+
+fn preview_meta_line(value: String, pal: Pal) -> impl IntoElement {
+    let text = if value.trim().is_empty() {
+        "—".to_string()
+    } else {
+        value
+    };
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(px(11.))
+        .text_color(ink_secondary(pal))
+        .child(text)
+}
+
+#[allow(dead_code)]
+fn preview_meta_cell(label: &str, value: String, pal: Pal, with_divider: bool) -> impl IntoElement {
+    let _ = (label, with_divider);
+    preview_meta_line(value, pal)
+}
+
+fn preview_meta_from_rows(
+    rows: &[PopupRow],
+    selected: i32,
+) -> (String, String, String, bool, i32) {
+    let Some(row) = rows.iter().find(|r| r.idx == selected) else {
+        return ("条目".into(), String::new(), String::new(), false, 0);
+    };
+    let kind_label = match row.kind {
+        1 => "图片",
+        2 => "文件",
+        3 => "富文本",
+        4 => "短语",
+        _ => "文本",
+    }
+    .to_string();
+    let pinned = row.sub.contains("已置顶");
+    let source = row
+        .sub
+        .split(" · ")
+        .map(str::trim)
+        .find(|part| {
+            !part.is_empty()
+                && *part != "已置顶"
+                && *part != "正文命中"
+                && !part.starts_with("队列 ")
+                && !part.ends_with("个文件")
+                && !part.starts_with("短语")
+        })
+        .unwrap_or("")
+        .to_string();
+    (kind_label, source, row.time_ago.clone(), pinned, row.kind)
+}
+
+fn color_to_rgb(hex: u32) -> (u8, u8, u8) {
+    (((hex >> 16) & 0xFF) as u8, ((hex >> 8) & 0xFF) as u8, (hex & 0xFF) as u8)
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u32, u32, u32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < f32::EPSILON {
+        return (0, 0, (l * 100.0).round() as u32);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if (max - rf).abs() < f32::EPSILON {
+        (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
+    } else if (max - gf).abs() < f32::EPSILON {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    } / 6.0;
+    (
+        (h * 360.0).round() as u32,
+        (s * 100.0).round() as u32,
+        (l * 100.0).round() as u32,
+    )
+}
+
+fn preview_color_body(text: &str, pal: Pal, tx: mpsc::Sender<AppEvt>) -> AnyElement {
+    let Some((rgb, hex)) = logic::parse_clipboard_color(text) else {
+        return div().into_any_element();
+    };
+    let (r, g, b) = color_to_rgb(rgb);
+    let (h, s, l) = rgb_to_hsl(r, g, b);
+    let desc = text
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let rows = [
+        ("HEX", hex.clone()),
+        ("RGB", format!("{r}, {g}, {b}")),
+        ("HSL", format!("{h}°, {s}%, {l}%")),
+    ];
+    div()
+        .id("clipx-preview-color")
+        .flex_1()
+        .min_h(px(0.))
+        .px(px(14.))
+        .py(px(12.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .h(px(118.))
+                .rounded(px(11.))
+                .border_1()
+                .border_color(rgba_hex(pal.border, if pal.dark { 0x55 } else { 0x77 }))
+                .bg(paint(rgb)),
+        )
+        .child(
+            div()
+                .mt(px(12.))
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_family("Consolas")
+                .text_color(ink(pal))
+                .child(hex),
+        )
+        .when(!desc.is_empty(), |this| {
+            this.child(
+                div()
+                    .mt(px(4.))
+                    .text_size(px(12.))
+                    .text_color(ink_secondary(pal))
+                    .child(desc),
+            )
+        })
+        .child(
+            div()
+                .mt(px(12.))
+                .rounded(px(8.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgba_hex(pal.border, if pal.dark { 0x44 } else { 0x66 }))
+                .flex()
+                .flex_col()
+                .children(rows.into_iter().enumerate().map(|(i, (k, v))| {
+                    let tx = tx.clone();
+                    let copy_v = v.clone();
+                    div()
+                        .id(("clipx-color-row", i as u64))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .bg(rgba_hex(pal.surface, if pal.dark { 0x88 } else { 0xCC }))
+                        .when(i + 1 < 3, |this| {
+                            this.border_b_1().border_color(rgba_hex(
+                                pal.border,
+                                if pal.dark { 0x33 } else { 0x55 },
+                            ))
+                        })
+                        .child(
+                            div()
+                                .w(px(32.))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink_muted(pal))
+                                .child(k),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .font_family("Consolas")
+                                .text_size(px(11.))
+                                .text_color(ink(pal))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(v),
+                        )
+                        .child(
+                            div()
+                                .id(("clipx-color-copy", i as u64))
+                                .h(px(22.))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(rgba_hex(pal.border, if pal.dark { 0x55 } else { 0x77 }))
+                                .bg(rgba_hex(pal.surface, if pal.dark { 0x66 } else { 0xAA }))
+                                .hover(|style| style.border_color(paint(pal.accent_ink)))
+                                .text_size(px(10.))
+                                .text_color(ink_secondary(pal))
+                                .child("复制")
+                                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                    let _ = tx.send(AppEvt::CopyPlain(copy_v.clone()));
+                                }),
+                        )
+                })),
+        )
+        .into_any_element()
+}
+
+fn preview_code_body(text: String, pal: Pal, tx: mpsc::Sender<AppEvt>) -> AnyElement {
+    let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let mut col = div()
+        .id("clipx-preview-code")
+        .flex_1()
+        .min_h(px(0.))
+        .px(px(10.))
+        .py(px(10.))
+        .overflow_y_scroll()
+        .font_family("Consolas")
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+            let _ = tx.send(AppEvt::PreviewTextFocus(true));
+        });
+    for (i, line) in lines.into_iter().take(400).enumerate() {
+        col = col.child(
+            div()
+                .id(("clipx-code-line", i as u64))
+                .flex()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(28.))
+                        .text_size(px(10.))
+                        .text_color(ink_muted(pal))
+                        .child(format!("{}", i + 1)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(12.))
+                        .text_color(ink(pal))
+                        .child(if line.is_empty() { " ".into() } else { line }),
+                ),
+        );
+    }
+    col.into_any_element()
+}
+
+fn preview_gallery_strip(
+    gallery: Vec<Option<Arc<RenderImage>>>,
+    idx: usize,
+    paths: Vec<String>,
+    pal: Pal,
+    tx: mpsc::Sender<AppEvt>,
+) -> impl IntoElement {
+    let n = gallery.len().max(paths.len());
+    div()
+        .id("clipx-gallery-strip")
+        .w_full()
+        .flex_shrink_0()
+        .px(px(12.))
+        .pb(px(10.))
+        .pt(px(2.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child({
+            let tx = tx.clone();
+            div()
+                .id("clipx-gallery-prev")
+                .w(px(26.))
+                .h(px(46.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(rgba_hex(pal.border, if pal.dark { 0x55 } else { 0x77 }))
+                .bg(rgba_hex(pal.surface, if pal.dark { 0x66 } else { 0xCC }))
+                .hover(|style| style.bg(paint(pal.hover)))
+                .child(mark(IconName::ChevronLeft, ink_secondary(pal), 14.))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    let _ = tx.send(AppEvt::PreviewStepImage(-1));
+                })
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_x_hidden()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .children((0..n).map(|i| {
+                    let on = i == idx;
+                    let tx = tx.clone();
+                    let thumb = gallery.get(i).and_then(|t| t.clone());
+                    div()
+                        .id(("clipx-gallery-thumb", i as u64))
+                        .w(px(46.))
+                        .h(px(46.))
+                        .rounded(px(8.))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(if on {
+                            paint(pal.accent_ink)
+                        } else {
+                            rgba_hex(pal.border, if pal.dark { 0x55 } else { 0x77 })
+                        })
+                        .bg(rgba_hex(pal.surface, 0x88))
+                        .when(on, |this| this.border_2())
+                        .child(match thumb {
+                            Some(image) => img(ImageSource::Render(image))
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element(),
+                            None => div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .text_color(ink_muted(pal))
+                                .child(format!("{}", i + 1))
+                                .into_any_element(),
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            let _ = tx.send(AppEvt::PreviewSelectImage(i));
+                        })
+                })),
+        )
+        .child({
+            let tx = tx.clone();
+            div()
+                .id("clipx-gallery-next")
+                .w(px(26.))
+                .h(px(46.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(rgba_hex(pal.border, if pal.dark { 0x55 } else { 0x77 }))
+                .bg(rgba_hex(pal.surface, if pal.dark { 0x66 } else { 0xCC }))
+                .hover(|style| style.bg(paint(pal.hover)))
+                .child(mark(IconName::ChevronRight, ink_secondary(pal), 14.))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    let _ = tx.send(AppEvt::PreviewStepImage(1));
+                })
+        })
+}
+
+fn place_preview_beside(main: isize, preview: isize, logical_w: f32, logical_h: f32) {
+    if main == 0 || preview == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        unsafe {
+            use windows::Win32::Foundation::{HWND, RECT};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+            };
+            let main_hwnd = HWND(main as *mut std::ffi::c_void);
+            let preview_hwnd = HWND(preview as *mut std::ffi::c_void);
+            let mut rc = RECT::default();
+            if GetWindowRect(main_hwnd, &mut rc).is_err() {
+                return;
+            }
+            let (work, (sx, _sy)) = crate::win_popup::monitor_work_and_dpi(rc.left, rc.top);
+            let pw = ((logical_w as f64 * sx).round() as i32).max(1);
+            // 高度直接跟主弹窗物理像素对齐，避免逻辑高 × DPI 与 HWND 实际高度差一截。
+            let ph = (rc.bottom - rc.top).max(1);
+            let _ = logical_h;
+            let gap = PREVIEW_GAP_PX;
+            let mut x = rc.right + gap;
+            let mut y = rc.top;
+            // 右侧放不下就翻到左侧。
+            if x + pw > work.2 {
+                x = rc.left - gap - pw;
+            }
+            if x < work.0 {
+                x = work.0;
+            }
+            if y + ph > work.3 {
+                y = (work.3 - ph).max(work.1);
+            }
+            if y < work.1 {
+                y = work.1;
+            }
+            let _ = SetWindowPos(
+                preview_hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                pw,
+                ph,
+                SWP_NOACTIVATE,
+            );
+            crate::mouse_hook::PREVIEW_HWND
+                .store(preview, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (main, preview, logical_w, logical_h);
+    }
+}
+
+fn menu_icon(action: &str) -> IconName {
+    match action {
+        "paste" | "batchall" => IconName::ClipboardPaste,
+        "copy" | "copypath" => IconName::Copy,
+        "copyuser" => IconName::User,
+        "ocr" => IconName::FileText,
+        "ocrcopy" => IconName::ClipboardCopy,
+        "file" | "json" => IconName::FolderOpen,
+        "edit" => IconName::SquarePen,
+        "pin" => IconName::Pin,
+        "saveimg" => IconName::Download,
+        "openfile" => IconName::ExternalLink,
+        "revealfile" => IconName::FolderSearch,
+        "source" => IconName::ListFilter,
+        "phrase" => IconName::Zap,
+        "delete" => IconName::Trash,
+        _ => IconName::Clipboard,
+    }
+}
+
+/// 逻辑层标签带 emoji，GPUI 软件渲染下又糊又歪；这里剥掉前缀只留文案。
+fn menu_caption(action: &str, label: &str) -> String {
+    let stripped = strip_leading_symbols(label);
+    match action {
+        "paste" => "粘贴".into(),
+        "copy" => "复制到剪贴板".into(),
+        "copyuser" => "复制账号".into(),
+        "ocr" => "粘贴文字（OCR）".into(),
+        "ocrcopy" => "复制文字（OCR）".into(),
+        "file" => "作为文件粘贴".into(),
+        "json" => "粘贴为 JSON 文件".into(),
+        "edit" => "编辑文本".into(),
+        "pin" => {
+            if stripped.contains("取消") {
+                "取消置顶".into()
+            } else {
+                "置顶".into()
+            }
+        }
+        "saveimg" => "图片另存为".into(),
+        "copypath" => "复制路径".into(),
+        "openfile" => "打开文件".into(),
+        "revealfile" => "在文件管理器中定位".into(),
+        "phrase" => {
+            if stripped.contains("修改") {
+                "修改快捷短语".into()
+            } else {
+                "设为快捷短语".into()
+            }
+        }
+        "delete" => "删除".into(),
+        "batchall" => "批量粘贴".into(),
+        "source" => stripped,
+        _ => stripped,
+    }
+}
+
+fn strip_leading_symbols(label: &str) -> String {
+    let mut start = 0;
+    for (idx, ch) in label.char_indices() {
+        let code = ch as u32;
+        let emoji = (0x1F300..=0x1FAFF).contains(&code)
+            || (0x2600..=0x27BF).contains(&code)
+            || matches!(code, 0xFE0F | 0x200D | 0x20E3);
+        let keep = ch.is_ascii_alphanumeric()
+            || ('一'..='鿿').contains(&ch)
+            || matches!(ch, '（' | '）' | '(' | ')');
+        if keep && !emoji {
+            start = idx;
+            break;
+        }
+        start = idx + ch.len_utf8();
+    }
+    label[start..].trim().to_string()
+}
+
+fn row_icon(
+    kind: i32,
+    thumb: Option<Arc<RenderImage>>,
+    selected: bool,
+    pal: Pal,
+    preview: &str,
+) -> AnyElement {
+    // 对齐设计稿左侧 38px 圆角 glyph / 缩略图槽。
+    let slot = div()
+        .w(px(38.))
+        .h(px(38.))
+        .rounded(px(10.))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba_hex(
+            if selected { pal.mode } else { pal.surface },
+            if selected {
+                0x33
+            } else if pal.dark {
+                0x99
+            } else {
+                0xCC
+            },
+        ));
+    if kind == 0 {
+        if let Some((rgb, _)) = logic::parse_clipboard_color(preview) {
+            return slot
+                .child(
+                    div()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgba_hex(0xFFFFFF, if pal.dark { 0x33 } else { 0x66 }))
+                        .bg(paint(rgb)),
+                )
+                .into_any_element();
+        }
+    }
+    // 剪贴板位图，或 Files 里带缩略图的图片文件，一律出缩略图（别再只认 kind==Image）。
+    if let Some(image) = thumb {
+        return slot
+            .child(
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element();
+    }
+    let color = if selected {
+        paint(pal.accent_ink)
+    } else {
+        ink_secondary(pal)
+    };
+    // 无缩略图时：纯图片条目仍用图片框，其它按 kind。
+    let icon = if kind == 1 {
+        IconName::Image
+    } else {
+        icon_for(kind)
+    };
+    slot.child(mark(icon, color, 16.)).into_any_element()
+}
+
+fn icon_for(kind: i32) -> IconName {
+    match kind {
+        1 => IconName::Image,
+        2 => IconName::Folder,
+        3 => IconName::FileText,
+        4 => IconName::Zap,
+        _ => IconName::Type,
+    }
+}
+
+fn mark(name: IconName, color: Hsla, size_px: f32) -> Icon {
+    Icon::new(name).size(px(size_px)).text_color(color)
+}
+
+fn card_sheen(pal: Pal) -> impl IntoElement {
+    // 液态玻璃：顶沿更亮的反射高光，对齐设计稿 panel::before。
+    let (inset, alpha) = if pal.glass {
+        (px(18.), if pal.dark { 0x6A_u8 } else { 0xD8 })
+    } else {
+        (px(10.), if pal.dark { 0x18 } else { 0x55 })
+    };
+    div()
+        .absolute()
+        .top(px(0.))
+        .left(inset)
+        .right(inset)
+        .h(px(if pal.glass { 1.5 } else { 1.0 }))
+        .bg(rgba_hex(0xFFFFFF, alpha))
+}
+
+const HELP_LINES: &[&str] = &[
+    "主键+N 快贴当前可见序号",
+    "↑↓ 选择 · ←→ / PgUp/Dn 翻页 · Home/End 首尾",
+    "Enter 粘贴（多选=连贴/合并） · Ctrl+Enter 每条换行",
+    "Shift+Enter 粘贴图片 OCR 文字",
+    "Tab 筛选类型 · 主键+Tab 仅看短语",
+    "a-z 拼音搜索 · Space/中键 预览",
+    "Shift+↑↓ / Shift+单击 连选 · Ctrl+单击 加减",
+    "Del×2 删除 · Alt 菜单",
+    "Esc 关菜单/预览/搜索/面板",
+];
+
+#[allow(dead_code)]
+fn batch_pill(label: String, pal: Pal, entity: Entity<Popup>) -> impl IntoElement {
+    div()
+        .id("clipx-batch")
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(paint(0xFFFFFF))
+        .bg(paint(pal.mode))
+        .hover(|style| style.bg(paint(pal.mode_hover)))
+        .child(label)
+        .on_mouse_down(MouseButton::Left, {
+            let entity = entity.clone();
+            move |_, _, cx| {
+                entity.update(cx, |this, _| this.send(AppEvt::BatchCycle));
+                cx.stop_propagation();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+            entity.update(cx, |this, _| this.send(AppEvt::BatchMenu));
+            cx.stop_propagation();
+        })
+}
+
+fn pref_group(
+    label: &'static str,
+    options: &[(&'static str, &'static str)],
+    current: &str,
+    key: &'static str,
+    pal: Pal,
+    entity: Entity<Popup>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(ink_muted(pal))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(4.))
+                .children(options.iter().enumerate().map(|(i, (value, text))| {
+                    let on = current.eq_ignore_ascii_case(value);
+                    let value = (*value).to_string();
+                    let entity = entity.clone();
+                    div()
+                        .id((key, i))
+                        .flex_1()
+                        .px(px(6.))
+                        .py(px(5.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(if on {
+                            paint(0xFFFFFF)
+                        } else {
+                            ink_secondary(pal)
+                        })
+                        .bg(if on {
+                            paint(pal.mode)
+                        } else {
+                            rgba_hex(pal.surface, 0xCC)
+                        })
+                        .hover(|style| {
+                            if on {
+                                style.bg(paint(pal.mode_hover))
+                            } else {
+                                style.bg(paint(pal.hover))
+                            }
+                        })
+                        .child(*text)
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            entity.update(cx, |this, _| {
+                                this.send(AppEvt::AppearancePref {
+                                    key: key.into(),
+                                    value: value.clone(),
+                                });
+                            });
+                            cx.stop_propagation();
+                        })
+                })),
+        )
+}
+
+fn tile_view(
+    row: &PopupRow,
+    pos: usize,
+    thumb: Option<Arc<RenderImage>>,
+    selected: bool,
+    first: i32,
+    row_h: f32,
+    pal: Pal,
+    entity: Entity<Popup>,
+) -> impl IntoElement {
+    let rel = row.idx - first + 1;
+    let badge = if (1..=9).contains(&rel) {
+        rel.to_string()
+    } else {
+        String::new()
+    };
+    let pending = row.pending_delete;
+    div()
+        .id(("clipx-tile", pos))
+        .h(px(row_h))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, {
+            let entity = entity.clone();
+            move |event, _, cx| {
+                let index = pos as i32;
+                entity.update(cx, |this, _| {
+                    this.send(AppEvt::PreviewTextFocus(false));
+                    if event.click_count >= 2 {
+                        this.send(AppEvt::RowDoubleClicked(index));
+                    } else {
+                        this.send(AppEvt::RowClicked(index));
+                    }
+                });
+                cx.stop_propagation();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, {
+            let entity = entity.clone();
+            move |event, _, cx| {
+                entity.update(cx, |this, _| {
+                    this.menu_pos = event.position;
+                    this.send(AppEvt::MenuRequest(pos as i32));
+                });
+            }
+        })
+        .child(
+            div()
+                .size_full()
+                .rounded(px(if pal.glass { 16.0 } else { 12.0 }))
+                .relative()
+                .overflow_hidden()
+                .px(px(10.))
+                .py(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .border_1()
+                .border_color(rgba_hex(
+                    if selected { pal.accent_ink } else { pal.border },
+                    if selected {
+                        0x88
+                    } else if pal.dark {
+                        0x55
+                    } else {
+                        0x70
+                    },
+                ))
+                .when(selected && !pending, |this| this.bg(rgba_hex(pal.selected, 0xEE)))
+                .when(pending, |this| {
+                    this.bg(if pal.dark {
+                        rgba_hex(0x6E3030, 0xCC)
+                    } else {
+                        rgba_hex(pal.danger, 0x38)
+                    })
+                })
+                .when(!selected && !pending, |this| {
+                    this.bg(rgba_hex(pal.surface, if pal.dark { 0x88 } else { 0xB8 }))
+                        .hover(|style| style.bg(rgba_hex(pal.hover, 0xAA)))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(row_icon(row.kind, thumb, selected, pal, &row.preview))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .text_color(paint(pal.text))
+                                .child(row.preview.clone()),
+                        )
+                        .child(hotkey_badge(&badge, selected, pal)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_hidden()
+                        .text_size(px(11.))
+                        .text_color(paint(pal.secondary))
+                        .child(row.sub.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(ink_secondary(pal))
+                                .child(row.time_ago.clone()),
+                        )
+                        .when(row.sub.contains("已置顶"), |this| {
+                            this.child(mark(IconName::Pin, paint(pal.accent_ink), 11.))
+                        }),
+                ),
+        )
+}
+
+fn footer_page_label(
+    selected: i32,
+    first_visible: i32,
+    total: i32,
+    row_h: f32,
+    win_h: f32,
+) -> String {
+    if total <= 0 {
+        return String::new();
+    }
+    let vis = ((win_h - 44.0 - 40.0) / row_h.max(1.0)).floor().max(1.0) as i32;
+    let page_items = vis.max(1);
+    let page = (first_visible.max(0) / page_items) + 1;
+    let pages = ((total + page_items - 1) / page_items).max(1);
+    let sel = (selected + 1).clamp(1, total);
+    format!("第 {page}/{pages} 页 · {sel}/{total}")
+}
+
+/// 底栏密码库快捷钮。锁定空心「解锁」、已解锁实心「已解锁」；忙时换 busy 文案。
+fn vault_chip(
+    label: &str,
+    unlocked: bool,
+    busy: bool,
+    busy_label: &str,
+    pal: Pal,
+    entity: Entity<Popup>,
+) -> impl IntoElement {
+    let text = if busy {
+        if busy_label.is_empty() {
+            "处理中…".to_string()
+        } else {
+            format!("{busy_label}…")
+        }
+    } else if label.is_empty() {
+        if unlocked {
+            "已解锁".into()
+        } else {
+            "解锁".into()
+        }
+    } else {
+        label.to_string()
+    };
+    let filled = unlocked && !busy;
+    div()
+        .id("clipx-vault")
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .cursor_pointer()
+        .border_1()
+        .border_color(if filled {
+            paint(pal.mode)
+        } else {
+            rgba_hex(pal.border, if pal.dark { 0x66 } else { 0x99 })
+        })
+        .bg(if filled {
+            paint(pal.mode)
+        } else {
+            rgba_hex(pal.surface, if pal.dark { 0x88 } else { 0xD0 })
+        })
+        .hover(|style| {
+            if filled {
+                style.bg(paint(pal.mode_hover))
+            } else {
+                style.bg(rgba_hex(pal.hover, 0xAA))
+            }
+        })
+        .child(
+            div()
+                .w(px(6.))
+                .h(px(6.))
+                .rounded(px(3.))
+                .bg(if filled {
+                    paint(0xFFFFFF)
+                } else if unlocked {
+                    paint(pal.accent_ink)
+                } else {
+                    rgba_hex(pal.muted, 0xCC)
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(if filled {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if filled {
+                    paint(0xFFFFFF)
+                } else {
+                    ink_secondary(pal)
+                })
+                .child(text),
+        )
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            entity.update(cx, |this, _| this.send(AppEvt::VaultPopupBtn));
+            cx.stop_propagation();
+        })
+}
+
+fn kbd_chip(label: &'static str, pal: Pal) -> impl IntoElement {
+    div()
+        .h(px(18.))
+        .min_w(px(18.))
+        .px(px(5.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.))
+        .text_color(ink_secondary(pal))
+        .bg(rgba_hex(if pal.dark { 0xFFFFFF } else { 0xFFFFFF }, if pal.dark { 0x12 } else { 0xD1 }))
+        .border_1()
+        .border_color(rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x88 }))
+        .child(label)
+}
+
+fn mode_idx(mode: &str) -> u8 {
+    match mode {
+        "Fifo" | "FIFO" | "fifo" => 1,
+        "Lifo" | "LIFO" | "lifo" => 2,
+        _ => 0,
+    }
+}
+
+fn mode_color_at(idx: u8, pal: Pal) -> u32 {
+    match idx {
+        1 => 0x0F6CBD,
+        2 => 0xD97706,
+        _ => pal.mode,
+    }
+}
+
+/// 一体 segmented switch：滑块在三段之间 ease 滑动。
+fn mode_switch(
+    current: &str,
+    pal: Pal,
+    entity: Entity<Popup>,
+    from: u8,
+    to: u8,
+    gen: u64,
+) -> impl IntoElement {
+    // 顶栏空间紧：段宽/高度压紧，避免挡住「全部」与右侧图标组。
+    const SEG: f32 = 38.0;
+    const PAD: f32 = 1.5;
+    let idx = mode_idx(current);
+    let thumb_color = mode_color_at(to.max(idx), pal);
+    let labels: &[(&str, &str)] = &[("普通", "Off"), ("FIFO", "Fifo"), ("LIFO", "Lifo")];
+    div()
+        .id("clipx-mode-switch")
+        .relative()
+        .h(px(24.))
+        .w(px(PAD * 2.0 + SEG * 3.0))
+        .rounded(px(12.))
+        .flex_shrink_0()
+        .bg(rgba_hex(pal.surface, if pal.dark { 0x88 } else { 0xD0 }))
+        .border_1()
+        .border_color(rgba_hex(pal.border, if pal.dark { 0x44 } else { 0x77 }))
+        .overflow_hidden()
+        .child(
+            div()
+                .id(("clipx-mode-thumb", gen))
+                .absolute()
+                .top(px(PAD))
+                .h(px(21.))
+                .w(px(SEG))
+                .rounded(px(10.))
+                .bg(paint(thumb_color))
+                .with_animation(
+                    ("clipx-mode-slide", gen),
+                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                    move |this, t| {
+                        let x = PAD + from as f32 * SEG + (to as f32 - from as f32) * SEG * t;
+                        this.left(px(x))
+                    },
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .children(labels.iter().enumerate().map(|(i, (label, value))| {
+                    let on = i as u8 == idx;
+                    let value = (*value).to_string();
+                    let entity = entity.clone();
+                    div()
+                        .id(("clipx-mode-seg", i as u64))
+                        .w(px(SEG))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .font_weight(if on {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if on {
+                            paint(0xFFFFFF)
+                        } else {
+                            ink_secondary(pal)
+                        })
+                        .child(*label)
+                        .on_mouse_down(MouseButton::Left, {
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, _| {
+                                    this.send(AppEvt::BatchSet(value.clone()));
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                            if i > 0 {
+                                entity.update(cx, |this, _| this.send(AppEvt::BatchMenu));
+                            }
+                            cx.stop_propagation();
+                        })
+                })),
+        )
+}
+
+fn chip(
+    id: &'static str,
+    label: String,
+    on: bool,
+    pal: Pal,
+    click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(if on { paint(0xFFFFFF) } else { ink_secondary(pal) })
+        .bg(if on { paint(pal.mode) } else { paint(pal.surface) })
+        .hover(|style| style.bg(paint(pal.hover)))
+        .child(label)
+        .on_mouse_down(MouseButton::Left, click)
+}
+
+fn icon_button(
+    id: &'static str,
+    label: impl IntoElement,
+    on: bool,
+    pal: Pal,
+    click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(28.))
+        .h(px(28.))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(14.))
+        .text_color(if on { paint(pal.accent_ink) } else { ink_muted(pal) })
+        .when(on, |this| this.bg(rgba_hex(pal.mode, 0x44)))
+        .hover(|style| style.bg(paint(pal.hover)).text_color(ink(pal)))
+        .child(label)
+        .on_mouse_down(MouseButton::Left, click)
+}
+
+fn overlay_card<E: IntoElement>(
+    pal: Pal,
+    title: &'static str,
+    save_label: &'static str,
+    body: E,
+    save: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    cancel: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba_hex(0x000000, 0x55))
+        .child(
+            div()
+                .w(px(320.))
+                .max_h(px(360.))
+                .p(px(12.))
+                .rounded(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .bg(paint(pal.surface))
+                .border_1()
+                .border_color(paint(pal.separator))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(ink(pal))
+                        .child(title),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(chip("clipx-edit-cancel", "取消".into(), false, pal, cancel))
+                        .child(chip("clipx-edit-save", save_label.into(), true, pal, save)),
+                ),
+        )
+}
+
+fn clip_preview(text: &str) -> String {
+    const CAP: usize = 12_000;
+    if text.len() <= CAP {
+        return text.to_string();
+    }
+    let mut end = CAP;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…", &text[..end])
+}
+
+
+fn preview_image_token(
+    image: &Option<Arc<RenderImage>>,
+    ocr: &[logic::OcrLineView],
+    text: &str,
+) -> u64 {
+    let mut h: u64 = image.as_ref().map(|i| Arc::as_ptr(i) as u64).unwrap_or(0);
+    h ^= (ocr.len() as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    h ^= text.len() as u64;
+    h
+}
+
+fn contain_geom(box_w: f32, box_h: f32, img_w: f32, img_h: f32) -> (f32, f32, f32, f32) {
+    let scale = (box_w / img_w.max(1.0)).min(box_h / img_h.max(1.0));
+    let cw = (img_w * scale).max(1.0);
+    let ch = (img_h * scale).max(1.0);
+    let ox = (box_w - cw) * 0.5;
+    let oy = (box_h - ch) * 0.5;
+    (ox, oy, cw, ch)
+}
+
+
+fn preview_image_ocr_viewport(
+    image: Arc<RenderImage>,
+    box_w: f32,
+    box_h: f32,
+    img_w: f32,
+    img_h: f32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    words: Arc<Vec<logic::OcrFlatWord>>,
+    range: Option<(usize, usize)>,
+    _sel_on: bool,
+    pal: Pal,
+    entity: Entity<PreviewFloat>,
+    tx: mpsc::Sender<AppEvt>,
+) -> AnyElement {
+    let zoom = zoom.clamp(1.0, 6.0);
+    let view_w = box_w;
+    let view_h = box_h;
+    let disp_w = box_w * zoom;
+    let disp_h = box_h * zoom;
+    let (ox, oy, cw, ch) = contain_geom(disp_w, disp_h, img_w, img_h);
+
+    // 选区高亮：按行合并成连续条，填字缝（编辑器划选观感）。
+    let mut overlays = div().absolute().inset_0();
+    if let Some((a, b)) = range {
+        for (ri, run) in logic::ocr_selection_runs(&words, a, b).into_iter().enumerate() {
+            let x = ox + run[0] * cw;
+            let y = oy + run[1] * ch;
+            let ww = ((run[2] - run[0]) * cw).max(2.0);
+            let hh = ((run[3] - run[1]) * ch).max(4.0);
+            overlays = overlays.child(
+                div()
+                    .id(("clipx-ocr-run", ri as u64))
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(ww))
+                    .h(px(hh))
+                    .rounded(px(3.))
+                    .bg(rgba_hex(0x3B82F6, 0x55))
+                    .border_1()
+                    .border_color(rgba_hex(0x60A5FA, 0x88)),
+            );
+        }
+    }
+
+    // 命中不再为每个字建 div（OCR 几百~上千字时拖选会卡死）。
+    // 选区条只负责绘制；交互统一走视口上的一层透明 hit layer。
+
+    // 浮条挂在视口层（不是平移层）：用 pan + 字盒换算到视口坐标，
+    // 放大/平移后仍贴着选区；clamp 也用 view_*，避免被 disp 坐标夹飞。
+    let toolbar = if let Some((a, b)) = range {
+        let lo = a.min(b);
+        let hi = a.max(b);
+        if hi < words.len() {
+            let mut min_y = f32::MAX;
+            let mut min_x = f32::MAX;
+            for w in &words[lo..=hi] {
+                min_y = min_y.min(pan_y + oy + w.y * ch);
+                min_x = min_x.min(pan_x + ox + w.x * cw);
+            }
+            let bar_y = (min_y - 36.0).clamp(4.0, (view_h - 34.0).max(4.0));
+            let bar_x = min_x.clamp(4.0, (view_w - 120.0).max(4.0));
+            let tx_c = tx.clone();
+            let tx_s = tx.clone();
+            Some(
+                div()
+                    .absolute()
+                    .left(px(bar_x))
+                    .top(px(bar_y))
+                    .h(px(30.))
+                    .px(px(6.))
+                    .rounded(px(8.))
+                    .bg(rgba_hex(if pal.dark { 0x1F2937 } else { 0x111827 }, 0xF2))
+                    .border_1()
+                    .border_color(rgba_hex(0xFFFFFF, 0x22))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("clipx-ocr-copy")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(paint(0xF9FAFB))
+                            .child("复制")
+                            .on_mouse_down(MouseButton::Left, {
+                                let entity = entity.clone();
+                                move |_, _, cx| {
+                                    let _ = tx_c.send(AppEvt::PreviewCopySelection);
+                                    entity.update(cx, |this, cx| {
+                                        this.ocr_range = None;
+                                        this.ocr_drag = None;
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("clipx-ocr-search")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(paint(0xF9FAFB))
+                            .child("搜索")
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx_s.send(AppEvt::PreviewSearchSelection);
+                                cx.stop_propagation();
+                            }),
+                    ),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let words_hit = words.clone();
+    let ox_h = ox;
+    let oy_h = oy;
+    let cw_h = cw;
+    let ch_h = ch;
+
+    div()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .p(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("clipx-preview-image-view")
+                .relative()
+                .w(px(view_w))
+                .h(px(view_h))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(rgba_hex(pal.surface, 0x66))
+                .child(
+                    canvas(
+                        {
+                            let entity = entity.clone();
+                            move |bounds, _, cx| {
+                                let b = (
+                                    bounds.origin.x.as_f32(),
+                                    bounds.origin.y.as_f32(),
+                                    bounds.size.width.as_f32(),
+                                    bounds.size.height.as_f32(),
+                                );
+                                entity.update(cx, |this, _| {
+                                    if this.img_view_bounds != Some(b) {
+                                        this.img_view_bounds = Some(b);
+                                    }
+                                });
+                            }
+                        },
+                        |_bounds, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(pan_x))
+                        .top(px(pan_y))
+                        .w(px(disp_w))
+                        .h(px(disp_h))
+                        .child(
+                            div()
+                                .id("clipx-preview-image")
+                                .relative()
+                                .size_full()
+                                .child(
+                                    img(ImageSource::Render(image))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .child(overlays),
+                        ),
+                )
+                // 单层 hit：点选/拖选/平移都在这里算归一化坐标，不再铺字盒节点。
+                .child(
+                    div()
+                        .id("clipx-ocr-hit")
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .cursor_text()
+                        .on_mouse_down(MouseButton::Left, {
+                            let entity = entity.clone();
+                            let words_dn = words_hit.clone();
+                            move |event, _, cx| {
+                                let mx = event.position.x.as_f32();
+                                let my = event.position.y.as_f32();
+                                entity.update(cx, |this, cx| {
+                                    let zoomed = this.img_zoom > 1.01;
+                                    let (vx, vy) = this
+                                        .img_view_bounds
+                                        .map(|(x, y, _, _)| (x, y))
+                                        .unwrap_or((0.0, 0.0));
+                                    let nx = if cw_h > 1.0 {
+                                        ((mx - vx - this.img_pan_x - ox_h) / cw_h).clamp(0.0, 1.0)
+                                    } else {
+                                        0.5
+                                    };
+                                    let ny = if ch_h > 1.0 {
+                                        ((my - vy - this.img_pan_y - oy_h) / ch_h).clamp(0.0, 1.0)
+                                    } else {
+                                        0.5
+                                    };
+                                    if event.click_count >= 2 {
+                                        if let Some(idx) =
+                                            logic::ocr_nearest_word(&words_dn, nx, ny)
+                                        {
+                                            if let Some((a, b)) =
+                                                logic::ocr_line_range(&words_dn, idx)
+                                            {
+                                                this.ocr_drag = None;
+                                                this.ocr_range = Some((a, b));
+                                                let _ = this.evt_tx.send(
+                                                    AppEvt::PreviewSelectOcrWords {
+                                                        from: a,
+                                                        to: b,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }
+                                        }
+                                        return;
+                                    }
+                                    if let Some(idx) = logic::ocr_nearest_word(&words_dn, nx, ny) {
+                                        this.ocr_drag = Some(OcrDragKind::Select {
+                                            anchor: idx,
+                                            origin_mx: mx,
+                                            origin_my: my,
+                                            origin_nx: nx,
+                                            origin_ny: ny,
+                                        });
+                                        this.ocr_range = Some((idx, idx));
+                                        this.pan_last = None;
+                                    } else if zoomed {
+                                        this.ocr_drag = Some(OcrDragKind::Pan);
+                                        this.pan_last = Some((mx, my));
+                                    } else {
+                                        this.ocr_range = None;
+                                        this.ocr_drag = None;
+                                        let _ = this
+                                            .evt_tx
+                                            .send(AppEvt::PreviewSelectOcrPoint(-1.0, -1.0));
+                                    }
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Middle, {
+                            let entity = entity.clone();
+                            move |event, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.ocr_drag = Some(OcrDragKind::Pan);
+                                    this.pan_last = Some((
+                                        event.position.x.as_f32(),
+                                        event.position.y.as_f32(),
+                                    ));
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Right, {
+                            let tx_bg = tx.clone();
+                            move |_, _, cx| {
+                                let _ = tx_bg.send(AppEvt::PreviewCopySelection);
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_mouse_up(MouseButton::Left, {
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    if let Some(OcrDragKind::Select { .. }) = this.ocr_drag.take()
+                                    {
+                                        if let Some((a, b)) = this.ocr_range {
+                                            let _ = this.evt_tx.send(
+                                                AppEvt::PreviewSelectOcrWords { from: a, to: b },
+                                            );
+                                        }
+                                    }
+                                    this.pan_last = None;
+                                    this.ocr_drag = None;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .on_mouse_up(MouseButton::Middle, {
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.ocr_drag = None;
+                                    this.pan_last = None;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .on_mouse_move({
+                            let entity = entity.clone();
+                            let words_mv = words_hit;
+                            move |event: &MouseMoveEvent, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    if matches!(this.ocr_drag, Some(OcrDragKind::Pan)) {
+                                        if let Some((lx, ly)) = this.pan_last {
+                                            let x = event.position.x.as_f32();
+                                            let y = event.position.y.as_f32();
+                                            this.img_pan_x += x - lx;
+                                            this.img_pan_y += y - ly;
+                                            this.pan_last = Some((x, y));
+                                            cx.notify();
+                                        }
+                                        return;
+                                    }
+                                    if let Some(OcrDragKind::Select {
+                                        anchor,
+                                        origin_mx,
+                                        origin_my,
+                                        origin_nx,
+                                        origin_ny,
+                                    }) = this.ocr_drag
+                                    {
+                                        if cw_h > 1.0 && ch_h > 1.0 {
+                                            let mx = event.position.x.as_f32();
+                                            let my = event.position.y.as_f32();
+                                            let nx = (origin_nx + (mx - origin_mx) / cw_h)
+                                                .clamp(0.0, 1.0);
+                                            let ny = (origin_ny + (my - origin_my) / ch_h)
+                                                .clamp(0.0, 1.0);
+                                            if let Some(idx) =
+                                                logic::ocr_nearest_word(&words_mv, nx, ny)
+                                            {
+                                                let next = Some((anchor, idx));
+                                                if this.ocr_range != next {
+                                                    this.ocr_range = next;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }),
+                )
+                .children(toolbar),
+        )
+        .into_any_element()
+}
+fn preview_link_body(
+    loading: bool,
+    title: String,
+    description: String,
+    url: String,
+    image: Option<Arc<RenderImage>>,
+    favicon: Option<Arc<RenderImage>>,
+    fallback_text: String,
+    pal: Pal,
+    tx: mpsc::Sender<AppEvt>,
+) -> AnyElement {
+    let display_url = if url.is_empty() {
+        fallback_text.clone()
+    } else {
+        url.clone()
+    };
+    let heading = if !title.is_empty() {
+        title
+    } else if loading {
+        "正在获取网页概述…".into()
+    } else {
+        display_url.clone()
+    };
+
+    let mut card = div()
+        .id("clipx-link-preview")
+        .flex_1()
+        .min_h(px(0.))
+        .p(px(14.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(10.));
+
+    card = card.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child({
+                let mut icon = div()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(7.))
+                    .bg(rgba_hex(pal.mode, 0x33))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                if let Some(fav) = favicon {
+                    icon = icon.child(
+                        img(ImageSource::Render(fav))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    );
+                } else {
+                    icon = icon.child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(paint(pal.accent_ink))
+                            .child("🔗"),
+                    );
+                }
+                icon
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink(pal))
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(paint(pal.accent_ink))
+                            .child(display_url.clone()),
+                    ),
+            ),
+    );
+
+    if let Some(og) = image {
+        card = card.child(
+            div()
+                .w_full()
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(rgba_hex(pal.surface, 0x66))
+                .child(
+                    img(ImageSource::Render(og))
+                        .w_full()
+                        .h(px(160.))
+                        .object_fit(ObjectFit::Cover),
+                ),
+        );
+    }
+
+    if !description.is_empty() {
+        card = card.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(ink_muted(pal))
+                .child(description),
+        );
+    } else if loading {
+        card = card.child(
+            div()
+                .text_size(px(12.))
+                .text_color(ink_muted(pal))
+                .child("拉取标题与概述中…"),
+        );
+    }
+
+    let copy_url = display_url.clone();
+    card = card.child(
+        div()
+            .flex()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("clipx-link-copy")
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(rgba_hex(pal.mode, 0x33))
+                    .text_size(px(11.))
+                    .text_color(paint(pal.accent_ink))
+                    .child("复制链接")
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        let _ = tx.send(AppEvt::CopyPlain(copy_url.clone()));
+                    }),
+            ),
+    );
+
+    card.into_any_element()
+}
+
+#[allow(dead_code)]
+fn boxes_overlap(x: f32, y: f32, w: f32, h: f32, sel: [f32; 4]) -> bool {
+    x < sel[2] && x + w > sel[0] && y < sel[3] && y + h > sel[1]
+}
+
+fn scroll_up(event: &ScrollEvent) -> bool {
+    match event.delta {
+        ScrollDelta::Pixels(delta) => delta.y.as_f32() > 0.0,
+        ScrollDelta::Lines(delta) => delta.y > 0.0,
+    }
+}
+
+fn image_key(data: &logic::ImageData) -> usize {
+    let bytes = data.bytes();
+    if bytes.is_empty() || data.width() == 0 {
+        0
+    } else {
+        bytes.as_ptr() as usize
+    }
+}
+
+fn raster(data: &logic::ImageData) -> Option<Arc<RenderImage>> {
+    let w = data.width();
+    let h = data.height();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let bytes = data.bytes();
+    let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if bytes.len() < need {
+        return None;
+    }
+    let buf = image::RgbaImage::from_raw(w, h, bytes[..need].to_vec())?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+}
+
+fn paint(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+fn ink(pal: Pal) -> Hsla {
+    paint(pal.text)
+}
+fn ink_secondary(pal: Pal) -> Hsla {
+    paint(pal.secondary)
+}
+fn ink_muted(pal: Pal) -> Hsla {
+    paint(pal.muted)
+}
+
+fn rgba_hex(hex: u32, a: u8) -> Hsla {
+    let mixed = (hex << 8) | a as u32;
+    rgba(mixed).into()
+}
+
+fn hwnd_raw(window: &Window) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(raw) => Some(raw.hwnd.get() as isize),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn hide_hwnd(window: &Window) {
+    if let Some(raw) = hwnd_raw(window) {
+        hide_hwnd_raw(raw);
+    }
+}
+
+fn hide_hwnd_raw(raw: isize) {
+    #[cfg(windows)]
+    {
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            let _ = ShowWindow(HWND(raw as *mut std::ffi::c_void), SW_HIDE);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw;
+    }
+}
+fn invalidate_hwnd_raw(raw: isize) {
+    #[cfg(windows)]
+    {
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Gdi::{
+                RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
+            };
+            use windows::Win32::Graphics::Gdi::InvalidateRect;
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw;
+    }
+}
+
+
+fn allow_activate(window: &Window, dark: bool) {
+    apply_popup_style(window, true, dark, true);
+    #[cfg(windows)]
+    {
+        let Some(raw) = hwnd_raw(window) else {
+            return;
+        };
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+            let _ = SetForegroundWindow(HWND(raw as *mut std::ffi::c_void));
+        }
+    }
+}
+
+fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool) {
+    #[cfg(windows)]
+    {
+        let Some(raw) = hwnd_raw(window) else {
+            return;
+        };
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+                ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
+                WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            };
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            // 不要挂到 message-only owner 上。那种 owner 不在桌面合成树里，
+            // DWMWA_SYSTEMBACKDROP_TYPE 会设上却画不出来，窗口只剩自己的实心底。
+            // PopUp 出生就带 TOOLWINDOW，任务栏按钮不会出现。
+            // 普通顶层窗：只剥 CAPTION/SIZEBOX/SYSMENU，保留重叠窗身份。
+            // 再强行 OR WS_POPUP 会回到「style 从 0 长出来的工具弹窗」，
+            // 空窗探针已证明那种 HWND 上 SYSTEMBACKDROP 只刷实心奶灰。
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let drop = (0x00C0_0000i32) // WS_CAPTION
+                | (0x0004_0000i32) // WS_SIZEBOX / THICKFRAME
+                | (0x0008_0000i32) // WS_SYSMENU
+                | (0x0002_0000i32) // WS_MINIMIZEBOX
+                | (0x0001_0000i32); // WS_MAXIMIZEBOX
+            let keep = 0x0400_0000i32; // WS_CLIPSIBLINGS
+            let _ = SetWindowLongW(hwnd, GWL_STYLE, (style | keep) & !drop);
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            // 保住直接合成位。掉了它，交换链 alpha 被丢弃，亚克力永远被实心像素盖住。
+            let mut add = (WS_EX_TOOLWINDOW.0
+                | WS_EX_TOPMOST.0
+                | WS_EX_NOREDIRECTIONBITMAP.0) as isize;
+            // 诊断探针需要可激活：部分机子上 NOACTIVATE 会让 TransientWindow
+            // 亚克力退化成实心奶灰。日常路径仍保持不抢前台。
+            let probe = std::env::var_os("CLIPX_ACRYLIC_PROBE").is_some();
+            if !editing && !probe {
+                add |= WS_EX_NOACTIVATE.0 as isize;
+            }
+            let remove = WS_EX_APPWINDOW.0 as isize;
+            // 呼出路径把 show=false：先定位/画内容，再由 show_hwnd 亮窗，避免空玻璃闪帧。
+            let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
+            if show {
+                flags |= SWP_SHOWWINDOW;
+            }
+            if !editing {
+                flags |= SWP_NOACTIVATE;
+            }
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current | add) & !remove);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            if show && !editing {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            let dark_attr: u32 = if dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(20),
+                &dark_attr as *const _ as *const _,
+                std::mem::size_of_val(&dark_attr) as u32,
+            );
+            // 交给系统圆角。自定义 SetWindowRgn 是硬裁，缩放下会出锯齿；
+            // DWM 的圆角带抗锯齿，和亚克力一起才顺。卡片半径对齐系统约 8px。
+            let round: u32 = 2;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(33),
+                &round as *const _ as *const _,
+                std::mem::size_of_val(&round) as u32,
+            );
+            clear_round_region(hwnd);
+            let border: u32 = 0xFFFF_FFFE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(34),
+                &border as *const _ as *const _,
+                std::mem::size_of_val(&border) as u32,
+            );
+            install_click_subclass(raw);
+            // 亚克力着色跟主题走；apply_acrylic_hwnd 在别的线程/路径也会调。
+            ACRYLIC_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
+            // 亚克力放在扩展样式之后重铺。见 refresh_acrylic。
+            refresh_acrylic(window);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, editing, dark, show);
+    }
+}
+
+/// GPUI 的窗口过程对 WM_MOUSEACTIVATE 固定回 MA_ACTIVATE。
+/// 弹窗同时又是 WS_EX_NOACTIVATE，激活被系统拒绝，按下的那下鼠标常常直接丢弃，
+/// 列表点了没反应。这里抢在 GPUI 前面：不激活，但把点击交回去。
+/// 双击在 Win32 上是 WM_*BUTTONDBLCLK，GPUI 不处理，第二次按下到不了行，
+/// 「双击才粘贴」永远等不到第二下。转成再一次 BUTTONDOWN 交给原来的过程。
+#[cfg(windows)]
+fn install_click_subclass(raw: isize) {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
+        GWLP_WNDPROC, HTCLIENT, HTNOWHERE, HTTRANSPARENT, MA_NOACTIVATE, WM_LBUTTONDBLCLK,
+        WM_LBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WS_EX_NOACTIVATE,
+    };
+
+    static HWNDS: [AtomicIsize; 4] = [
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+    ];
+    static ORIGS: [AtomicIsize; 4] = [
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+    ];
+
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let current = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        let mine = wndproc as *const () as usize as isize;
+        if current == mine {
+            return;
+        }
+        let mut slot = 0usize;
+        let mut found = false;
+        for i in 0..HWNDS.len() {
+            let h = HWNDS[i].load(Ordering::SeqCst);
+            if h == raw || h == 0 {
+                slot = i;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            slot = 0;
+        }
+        ORIGS[slot].store(current, Ordering::SeqCst);
+        HWNDS[slot].store(raw, Ordering::SeqCst);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, mine);
+    }
+
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let raw = hwnd.0 as isize;
+        let mut orig = 0isize;
+        for i in 0..HWNDS.len() {
+            if HWNDS[i].load(Ordering::SeqCst) == raw {
+                orig = ORIGS[i].load(Ordering::SeqCst);
+                break;
+            }
+        }
+        if orig == 0 {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let forward = |message: u32| {
+            CallWindowProcW(Some(std::mem::transmute(orig)), hwnd, message, wparam, lparam)
+        };
+        match msg {
+            WM_MOUSEACTIVATE => {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if ex & (WS_EX_NOACTIVATE.0 as isize) != 0 {
+                    return LRESULT(MA_NOACTIVATE as isize);
+                }
+            }
+            // 整窗玻璃时命中测试会落到 HTTRANSPARENT，点击直接穿到后面的程序。
+            WM_NCHITTEST => {
+                let hit = forward(msg);
+                if hit.0 == HTTRANSPARENT as isize || hit.0 == HTNOWHERE as isize {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                return hit;
+            }
+            WM_LBUTTONDBLCLK => return forward(WM_LBUTTONDOWN),
+            WM_RBUTTONDBLCLK => return forward(WM_RBUTTONDOWN),
+            WM_MBUTTONDBLCLK => return forward(WM_MBUTTONDOWN),
+            // 拖动挪窗。等鼠标消息把 App 还回去再 SetWindowPos，
+            // 否则跨显示器时 WM_MOVE 重入 update 会崩。
+            WM_CLIPX_APPLY_DRAG => {
+                apply_queued_drag();
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        forward(msg)
+    }
+}
+
+#[allow(dead_code)]
+fn show_hwnd(window: &Window) {
+    if let Some(raw) = hwnd_raw(window) {
+        show_hwnd_raw(raw);
+    }
+}
+
+/// 呼出的整窗滑入：对齐 Win11 剪贴板「从下滑出」的观感。
+/// 调用时 Place 已经把窗口钉在最终位置、且仍是隐藏态。这里读回最终位置，
+/// 先把它挪到下方一截再 Show，然后后台线程用 ease-out 逐帧滑回原位。
+/// 代次变化时（连按呼出 / 隐藏）立即停手，避免旧动画继续挪新窗口。
+#[cfg(windows)]
+fn slide_in_hwnd(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    let (x, to_y) = hwnd_origin(raw);
+    let (_, (sx, _)) = crate::win_popup::monitor_work_and_dpi(x, to_y);
+    let dist = (SLIDE_IN_PX as f64 * sx).round() as i32;
+    let from_y = to_y + dist;
+    let gen = SLIDE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
+    // 先落到下方、再显示，避免目标位置先闪一帧。
+    move_hwnd_to(raw, x, from_y);
+    show_hwnd_raw(raw);
+
+    std::thread::Builder::new()
+        .name("clipx-slide".into())
+        .spawn(move || {
+            let start = std::time::Instant::now();
+            loop {
+                if SLIDE_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                    break;
+                }
+                let t = (start.elapsed().as_secs_f32() * 1000.0 / SLIDE_IN_MS).min(1.0);
+                // ease-out：先快后慢，落地更自然。
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let y = from_y - (dist as f32 * eased).round() as i32;
+                move_hwnd_to(raw, x, y);
+                if t >= 1.0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            // 滑入期间的 SetWindowPos 会把刚铺上的系统背景冲掉。落地后再铺一次。
+            apply_acrylic_hwnd(raw, true);
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+fn slide_in_hwnd(raw: isize) {
+    let _ = raw;
+}
+
+/// 重铺亚克力（legacy Accent state=4）。
+/// 本机 SYSTEMBACKDROP=3 只刷实心奶灰；改为 ExtendFrame + backdrop=NONE + Accent=4。
+/// Transparent 清屏（会写 Accent state=2），apply_acrylic_hwnd 随后覆盖成 4。
+/// 每次呼出都做；隐藏/Show 会冲掉合成属性。
+fn refresh_acrylic(window: &Window) {
+    #[cfg(windows)]
+    {
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+        let Some(raw) = hwnd_raw(window) else {
+            return;
+        };
+        let probe2 = std::env::var("CLIPX_ACRYLIC_PROBE").ok().as_deref() == Some("2");
+        if probe2 {
+            clear_backdrop_hwnd(raw);
+        } else {
+            apply_acrylic_hwnd(raw, true);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
+/// 拿掉 gpui-component 铺在根表面上的不透明 tokens.background。
+/// Theme::change 会把这个颜色装回来，所以每次切主题之后都要再调。
+fn clear_window_fill(cx: &mut gpui_kit::App) {
+    gpui_kit::component::Theme::update(cx, |theme| {
+        // 主题根底保持全透明。它再铺一层半透明，会把上面的色圈叠实。
+        let plate = transparent_black();
+        theme.colors.background = plate;
+        theme.tokens.background = plate.into();
+    });
+}
+
+/// 诊断用：关掉 SYSTEMBACKDROP，只留透明清屏。
+#[cfg(windows)]
+fn clear_backdrop_hwnd(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let none: u32 = 1; // DWMSBT_NONE
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            &none as *const _ as *const _,
+            std::mem::size_of_val(&none) as u32,
+        );
+        let _ = clear_accent(hwnd);
+        note_acrylic(hwnd, None, Some("probe2-cleared".into()), true);
+    }
+}
+
+/// Legacy 亚克力（Accent state=4）。
+/// 圆角 / 去描边 → ExtendFrame(-1) → SYSTEMBACKDROP=NONE → Accent acrylic。
+/// SYSTEMBACKDROP=3 在本机只刷实心奶灰，必须显式关掉。
+#[cfg(windows)]
+fn apply_acrylic_hwnd(raw: isize, log_diag: bool) {
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
+        };
+        use windows::Win32::UI::Controls::MARGINS;
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let round: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(33),
+            &round as *const _ as *const _,
+            std::mem::size_of_val(&round) as u32,
+        );
+        let border: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(34),
+            &border as *const _ as *const _,
+            std::mem::size_of_val(&border) as u32,
+        );
+        // legacy 亚克力要整窗进框，否则客户区仍是实心。
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let frame = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // 关掉 SYSTEMBACKDROP：本机设成 3 只会得到不采样的奶灰刷。
+        let backdrop: u32 = 1; // DWMSBT_NONE
+        let set = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            &backdrop as *const _ as *const _,
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+        let dark = ACRYLIC_DARK.load(std::sync::atomic::Ordering::Relaxed);
+        let glass = ACRYLIC_GLASS.load(std::sync::atomic::Ordering::Relaxed);
+        // gradient 是 0xAABBGGRR。仍留一点桌面透感，但 alpha 抬高保证正文可读。
+        // 液态玻璃比亚克力略透；浅色尤其不能再薄到海滩壁纸洗掉灰色时间戳。
+        let tint: u32 = match (dark, glass) {
+            (true, true) => 0xB02D_2D2D,
+            (true, false) => 0xC42D_2D2D,
+            (false, true) => 0x8CF2_F2F2,
+            (false, false) => 0xA8F2_F2F2,
+        };
+        let accent_ok = set_accent(hwnd, 4, tint);
+        let set_err = set.err().map(|err| err.to_string());
+        let frame_err = frame.err().map(|err| err.to_string());
+        if log_diag {
+            note_acrylic(hwnd, set_err, frame_err, accent_ok);
+        } else {
+            let _ = (set_err, frame_err, accent_ok);
+        }
+    }
+}
+
+/// 呼出时记一行：系统背景是否真的留在 3（TransientWindow），
+/// 以及窗口是不是还带直接合成位。亚克力不出来时先看 Data/acrylic.log。
+#[cfg(windows)]
+fn note_acrylic(
+    hwnd: windows::Win32::Foundation::HWND,
+    set_err: Option<String>,
+    frame_err: Option<String>,
+    accent_cleared: bool,
+) {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongPtrW, GetWindowLongW, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    };
+    unsafe {
+        let mut got: u32 = 0xFFFF_FFFF;
+        let read = DwmGetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            &mut got as *mut _ as *mut _,
+            std::mem::size_of_val(&got) as u32,
+        );
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let owner = GetWindow(hwnd, GW_OWNER).map(|h| h.0 as isize).unwrap_or(0);
+        crate::win_popup::write_data_log(
+            "acrylic.log",
+            &format!(
+                "set={:?} frame={:?} read={:?} backdrop={got} accent_ok={accent_cleared} style={style:#x} ex={ex:#x} noredirect={} owner={owner}",
+                set_err,
+                frame_err,
+                read.err().map(|err| err.to_string()),
+                ex & 0x0020_0000 != 0,
+            ),
+        );
+    }
+}
+
+/// `SetWindowCompositionAttribute` Accent Policy。
+/// state 0=关 / 3=普通模糊 / 4=亚克力。gradient 为 0xAABBGGRR。
+/// Transparent 会先写 state=2，必须在其后覆盖成 4，否则只剩实心混色。
+#[cfg(windows)]
+fn set_accent(hwnd: windows::Win32::Foundation::HWND, state: u32, gradient: u32) -> bool {
+    use windows::core::{BOOL, PCSTR};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    #[repr(C)]
+    struct AccentPolicy {
+        state: u32,
+        flags: u32,
+        gradient: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct CompositionData {
+        attrib: u32,
+        data: *mut std::ffi::c_void,
+        count: usize,
+    }
+
+    unsafe {
+        type FnTy = unsafe extern "system" fn(
+            windows::Win32::Foundation::HWND,
+            *mut CompositionData,
+        ) -> BOOL;
+        let Ok(user32) = GetModuleHandleA(PCSTR::from_raw(c"user32.dll".as_ptr() as *const u8))
+        else {
+            return false;
+        };
+        if user32.is_invalid() {
+            return false;
+        }
+        let Some(proc) = GetProcAddress(
+            user32,
+            PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr() as *const u8),
+        ) else {
+            return false;
+        };
+        let set: FnTy = std::mem::transmute(proc);
+        // 与 gpui-pre-windows / FindX 一致：亚克力 alpha=0 时抬到 1，否则什么都不画。
+        let mut gradient = gradient;
+        if state == 4 && gradient >> 24 == 0 {
+            gradient |= 0x0100_0000;
+        }
+        let mut policy = AccentPolicy {
+            state,
+            flags: if state == 4 { 0 } else { 2 },
+            gradient,
+            animation: 0,
+        };
+        let mut data = CompositionData {
+            attrib: 19,
+            data: &mut policy as *mut _ as *mut _,
+            count: std::mem::size_of::<AccentPolicy>(),
+        };
+        set(hwnd, &mut data).as_bool()
+    }
+}
+
+#[cfg(windows)]
+fn clear_accent(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    set_accent(hwnd, 0, 0)
+}
+
+fn show_hwnd_raw(raw: isize) {
+    #[cfg(windows)]
+    {
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+            };
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            install_click_subclass(raw);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // 隐藏期间设的 backdrop 会被这次 Show 丢掉，亮窗之后再铺。
+            apply_acrylic_hwnd(raw, true);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw;
+    }
+}
+
+/// 清掉旧版自定义 region。硬裁会盖住 DWM 抗锯齿圆角，毛边就是这么来的。
+#[cfg(windows)]
+fn clear_round_region(hwnd: windows::Win32::Foundation::HWND) {
+    unsafe {
+        use windows::Win32::Graphics::Gdi::SetWindowRgn;
+        let _ = SetWindowRgn(hwnd, None, true);
+    }
+}
+
+#[cfg(windows)]
+fn cursor_screen() -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+    }
+    (point.x, point.y)
+}
+
+#[cfg(not(windows))]
+fn cursor_screen() -> (i32, i32) {
+    (0, 0)
+}
+
+#[cfg(windows)]
+fn hwnd_origin(raw: isize) -> (i32, i32) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rect = RECT::default();
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return (0, 0);
+        }
+    }
+    (rect.left, rect.top)
+}
+
+#[cfg(not(windows))]
+fn hwnd_origin(_raw: isize) -> (i32, i32) {
+    (0, 0)
+}
+
+/// 拖动挪窗的自定义消息。WM_USER 段被 GPUI 占用，这里用 WM_APP。
+#[cfg(windows)]
+const WM_CLIPX_APPLY_DRAG: u32 = 0x8000 + 0x21;
+
+#[cfg(windows)]
+struct DragPost {
+    posted: std::sync::atomic::AtomicBool,
+    gen: std::sync::atomic::AtomicU64,
+    raw: std::sync::atomic::AtomicIsize,
+    x: std::sync::atomic::AtomicI32,
+    y: std::sync::atomic::AtomicI32,
+    preview: std::sync::atomic::AtomicIsize,
+    pw: std::sync::atomic::AtomicU32,
+    ph: std::sync::atomic::AtomicU32,
+    queued_gen: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+static DRAG_POST: DragPost = DragPost {
+    posted: std::sync::atomic::AtomicBool::new(false),
+    gen: std::sync::atomic::AtomicU64::new(0),
+    raw: std::sync::atomic::AtomicIsize::new(0),
+    x: std::sync::atomic::AtomicI32::new(0),
+    y: std::sync::atomic::AtomicI32::new(0),
+    preview: std::sync::atomic::AtomicIsize::new(0),
+    pw: std::sync::atomic::AtomicU32::new(0),
+    ph: std::sync::atomic::AtomicU32::new(0),
+    queued_gen: std::sync::atomic::AtomicU64::new(0),
+};
+
+/// 把挪窗排到当前消息处理完之后。同一时刻只保留最后一个位置。
+fn queue_drag_move(raw: isize, x: i32, y: i32, preview: isize, pw: f32, ph: f32) {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        let gen = DRAG_POST.gen.load(Ordering::SeqCst);
+        DRAG_POST.raw.store(raw, Ordering::SeqCst);
+        DRAG_POST.x.store(x, Ordering::SeqCst);
+        DRAG_POST.y.store(y, Ordering::SeqCst);
+        DRAG_POST.preview.store(preview, Ordering::SeqCst);
+        DRAG_POST.pw.store(pw.to_bits(), Ordering::SeqCst);
+        DRAG_POST.ph.store(ph.to_bits(), Ordering::SeqCst);
+        DRAG_POST.queued_gen.store(gen, Ordering::SeqCst);
+        if DRAG_POST.posted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+            let posted = PostMessageW(
+                Some(HWND(raw as *mut std::ffi::c_void)),
+                WM_CLIPX_APPLY_DRAG,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            if posted.is_err() {
+                DRAG_POST.posted.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        move_hwnd_to(raw, x, y);
+        if preview != 0 {
+            place_preview_beside(raw, preview, pw, ph);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_queued_drag() {
+    use std::sync::atomic::Ordering;
+    DRAG_POST.posted.store(false, Ordering::SeqCst);
+    let gen = DRAG_POST.queued_gen.load(Ordering::SeqCst);
+    if gen != DRAG_POST.gen.load(Ordering::SeqCst) {
+        return;
+    }
+    let raw = DRAG_POST.raw.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let x = DRAG_POST.x.load(Ordering::SeqCst);
+    let y = DRAG_POST.y.load(Ordering::SeqCst);
+    move_hwnd_to(raw, x, y);
+    let preview = DRAG_POST.preview.load(Ordering::SeqCst);
+    if preview != 0 {
+        let pw = f32::from_bits(DRAG_POST.pw.load(Ordering::SeqCst));
+        let ph = f32::from_bits(DRAG_POST.ph.load(Ordering::SeqCst));
+        place_preview_beside(raw, preview, pw, ph);
+    }
+}
+
+fn cancel_queued_drag() {
+    #[cfg(windows)]
+    {
+        DRAG_POST
+            .gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+fn move_hwnd_to(raw: isize, x: i32, y: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+#[cfg(not(windows))]
+fn move_hwnd_to(_raw: isize, _x: i32, _y: i32) {}
+

@@ -30,6 +30,7 @@ clipx-filejump = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 anyhow = { workspace = true }
 zeroize = { workspace = true }
+gpui-kit = "=0.9.1"
 slint = { version = "1", default-features = false, features = [
     "std",
     "backend-winit",
@@ -46,6 +47,8 @@ serde_json = "1"
 sha2 = "0.10"
 zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
 global-hotkey = "0.8.0"
+# 链接预览抓 OG（外网 https）；vault 里的 ureq 关了 TLS，这里单独开 rustls。
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.59", features = [
@@ -66,6 +69,7 @@ windows = { version = "0.59", features = [
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Ime",
@@ -75,6 +79,7 @@ windows = { version = "0.59", features = [
     "Win32_UI_Shell_Common",
     "Win32_System_WinRT",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
     # 控制台程序输出按 OEM 代码页解码（schtasks 的中文错误信息）
     "Win32_Globalization",

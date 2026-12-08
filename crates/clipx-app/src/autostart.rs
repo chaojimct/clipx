@@ -267,6 +267,9 @@ pub fn restart_elevated() -> bool {
 }
 
 /// 从已提升进程拉起非提升实例。成功则调用方应退出。
+///
+/// 不用 `cmd /c start`：那条路走 ShellExecute，未签名的 debug exe 会弹出
+/// 「无法验证发布者」安全警告。这里改拿 Explorer 的令牌直接 CreateProcess。
 #[cfg(windows)]
 pub fn restart_unelevated() -> bool {
     let Ok(exe) = std::env::current_exe() else {
@@ -279,17 +282,115 @@ pub fn restart_unelevated() -> bool {
     {
         return false;
     }
-    let path = exe.to_string_lossy();
-    let mut cmd = std::process::Command::new("cmd");
-    silent(&mut cmd);
-    cmd.args(["/c", "start", "", &path, "--restart"]);
-    cmd.spawn().is_ok()
+    if !is_elevated() {
+        return std::process::Command::new(&exe)
+            .arg("--restart")
+            .spawn()
+            .is_ok();
+    }
+    unsafe { spawn_with_shell_token(&exe) }
+}
+
+/// 用 Explorer（中完整性）的主令牌拉起自己，从而丢掉提升。
+/// 失败则退回普通 CreateProcess（可能仍是提升进程，但不会弹出区域安全警告）。
+#[cfg(windows)]
+unsafe fn spawn_with_shell_token(exe: &std::path::Path) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessWithTokenW, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetShellWindow, GetWindowThreadProcessId,
+    };
+
+    let shell = GetShellWindow();
+    if shell.0.is_null() {
+        return std::process::Command::new(exe)
+            .arg("--restart")
+            .spawn()
+            .is_ok();
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(shell, Some(&mut pid));
+    let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return std::process::Command::new(exe)
+            .arg("--restart")
+            .spawn()
+            .is_ok();
+    };
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    let token_ok = OpenProcessToken(proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token).is_ok();
+    let _ = CloseHandle(proc);
+    if !token_ok || token.is_invalid() {
+        return std::process::Command::new(exe)
+            .arg("--restart")
+            .spawn()
+            .is_ok();
+    }
+    let mut primary = windows::Win32::Foundation::HANDLE::default();
+    let access = TOKEN_QUERY
+        | TOKEN_DUPLICATE
+        | TOKEN_ASSIGN_PRIMARY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_SESSIONID;
+    let dup_ok = DuplicateTokenEx(
+        token,
+        access,
+        None,
+        SecurityImpersonation,
+        TokenPrimary,
+        &mut primary,
+    )
+    .is_ok();
+    let _ = CloseHandle(token);
+    if !dup_ok || primary.is_invalid() {
+        return std::process::Command::new(exe)
+            .arg("--restart")
+            .spawn()
+            .is_ok();
+    }
+    let mut cmd: Vec<u16> = format!("\"{}\" --restart", exe.display())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut si = STARTUPINFOW::default();
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi = PROCESS_INFORMATION::default();
+    let created = CreateProcessWithTokenW(
+        primary,
+        Default::default(),
+        PCWSTR::null(),
+        Some(windows::core::PWSTR(cmd.as_mut_ptr())),
+        Default::default(),
+        None,
+        PCWSTR::null(),
+        &si,
+        &mut pi,
+    )
+    .is_ok();
+    let _ = CloseHandle(primary);
+    if created {
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(pi.hThread);
+        true
+    } else {
+        std::process::Command::new(exe)
+            .arg("--restart")
+            .spawn()
+            .is_ok()
+    }
 }
 
 #[cfg(windows)]
 fn restart_with_verb(elevated: bool) -> bool {
-    use windows::core::HSTRING;
-    use windows::Win32::UI::Shell::{ShellExecuteW, SEE_MASK_NOCLOSEPROCESS};
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -308,10 +409,19 @@ fn restart_with_verb(elevated: bool) -> bool {
     } else {
         HSTRING::from("open")
     };
-    let _ = SEE_MASK_NOCLOSEPROCESS;
+    // ShellExecuteW 会走区域检查：未签名的 exe 弹出「无法验证发布者」。
+    // SEE_MASK_NOZONECHECKS 关掉这张警告；runas 仍会出正常的 UAC。
     unsafe {
-        let ret = ShellExecuteW(None, &verb, &file, &args, None, SW_SHOWNORMAL);
-        ret.0 as isize > 32
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOZONECHECKS,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info).is_ok()
     }
 }
 

@@ -6,3 +6,5 @@
 .idea/
 # AI 辅助开发工具的项目数据（工作日志/记忆），本地保留不入库
 .workbuddy/
+# GPUI 原型是独立 workspace，在子目录里 cargo run 会写到这里
+spikes/gpui-popup/target/

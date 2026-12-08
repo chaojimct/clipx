@@ -310,6 +310,18 @@ pub struct Settings {
     pub batch_hotkey: Hotkey,
     #[serde(default = "default_theme", alias = "Theme")]
     pub theme: String,
+    /// 弹窗窗口材质：Acrylic=亚克力 / Glass=液态玻璃（视觉层；Win32 仍走 legacy Accent）。
+    #[serde(default = "default_ui_material")]
+    pub ui_material: String,
+    /// 列表布局：List=列表 / Tile=平铺。
+    #[serde(default = "default_ui_layout")]
+    pub ui_layout: String,
+    /// 行密度：Compact / Standard / Relaxed。
+    #[serde(default = "default_ui_density")]
+    pub ui_density: String,
+    /// 主题色（普通模式强调色），如 `#139493`。
+    #[serde(default = "default_ui_accent")]
+    pub ui_accent: String,
     #[serde(default = "default_caret", alias = "PopupPosition")]
     pub popup_position: String,
     #[serde(default = "default_true", alias = "HideOnSameAppClick")]
@@ -553,6 +565,29 @@ fn default_image_bytes() -> u64 {
 fn default_theme() -> String {
     "System".into()
 }
+fn default_ui_material() -> String {
+    "Acrylic".into()
+}
+fn default_ui_layout() -> String {
+    "List".into()
+}
+fn default_ui_density() -> String {
+    "Standard".into()
+}
+fn default_ui_accent() -> String {
+    "#139493".into()
+}
+
+/// 解析 `#RRGGBB` / `RRGGBB`；非法回落到青绿品牌色。
+pub fn parse_accent_hex(s: &str) -> u32 {
+    let t = s.trim().trim_start_matches('#');
+    if t.len() == 6 {
+        if let Ok(v) = u32::from_str_radix(t, 16) {
+            return v & 0x00FF_FFFF;
+        }
+    }
+    0x139493
+}
 fn default_caret() -> String {
     "Caret".into()
 }
@@ -604,6 +639,10 @@ impl Settings {
             hotkey: default_hotkey(),
             batch_hotkey: default_batch_hotkey(),
             theme: default_theme(),
+            ui_material: default_ui_material(),
+            ui_layout: default_ui_layout(),
+            ui_density: default_ui_density(),
+            ui_accent: default_ui_accent(),
             popup_position: default_caret(),
             hide_on_click_outside: true,
             popup_opacity: default_opacity(),
@@ -683,8 +722,11 @@ impl Settings {
 
     /// 加载：缺字段补默认 → 旧字段迁移 → `normalize()`。
     pub fn load(path: &Path) -> Settings {
+        // PowerShell Set-Content -Encoding UTF8 会写 BOM；serde_json 遇 BOM 直接失败，
+        // 整份配置回落到 Default（热键变回 Ctrl+Backquote），表现为「改了热键不生效 / 呼不出」。
         let mut s: Settings = std::fs::read_to_string(path)
             .ok()
+            .map(|t| t.trim_start_matches('\u{feff}').to_string())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         s.migrate_legacy();
@@ -726,6 +768,18 @@ impl Settings {
         if !["System", "Dark", "Light"].contains(&self.theme.as_str()) {
             self.theme = default_theme();
         }
+        if !["Acrylic", "Glass"].contains(&self.ui_material.as_str()) {
+            self.ui_material = default_ui_material();
+        }
+        if !["List", "Tile"].contains(&self.ui_layout.as_str()) {
+            self.ui_layout = default_ui_layout();
+        }
+        if !["Compact", "Standard", "Relaxed"].contains(&self.ui_density.as_str()) {
+            self.ui_density = default_ui_density();
+        }
+        // 非法色值统一回写标准 `#RRGGBB`，避免脏配置反复污染 UI。
+        let accent = parse_accent_hex(&self.ui_accent);
+        self.ui_accent = format!("#{accent:06X}");
         if !["Caret", "Mouse"].contains(&self.popup_position.as_str()) {
             self.popup_position = default_caret();
         }

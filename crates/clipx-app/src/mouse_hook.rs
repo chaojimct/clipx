@@ -4,9 +4,11 @@
 
 use std::sync::atomic::AtomicIsize;
 
-/// 弹窗 HWND（isize），显示时由逻辑层写入。预览面板与弹窗同窗口，
-/// 点击预览区域天然属于"内部"，无需单独登记。
+/// 弹窗 HWND（isize），显示时由逻辑层写入。
 pub static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 独立预览浮层 HWND。主列表窗之外的右侧卡片，点它不能当外部点击。
+pub static PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// FileJump Picker HWND（isize）：点击落在任一窗口内都视为内部，不关闭。
 pub static FJ_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -35,7 +37,7 @@ pub fn hide_channel() -> std::sync::mpsc::Receiver<()> {
 
 #[cfg(windows)]
 mod platform {
-    use super::{FJ_HWND, POPUP_HWND, SENDER};
+    use super::{FJ_HWND, POPUP_HWND, PREVIEW_HWND, SENDER};
 
     use std::sync::atomic::Ordering;
 
@@ -71,30 +73,62 @@ mod platform {
         }
     }
 
+    /// 点在已登记的弹窗矩形内，或者落在本进程可见的 GPUI 窗上。
+    /// GPUI 同时有 Zed::Window 和 Zed::PlatformWindow，登记到的 HWND 不一定是光标命中的那个。
+    fn cursor_hits_popup(popup: isize) -> bool {
+        if cursor_inside(HWND(popup as *mut _)) {
+            return true;
+        }
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetClassNameW, IsWindowVisible, WindowFromPoint,
+            };
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return true;
+            }
+            let hit = WindowFromPoint(pt);
+            if hit.0.is_null() {
+                return false;
+            }
+            if hit.0 as isize == popup {
+                return true;
+            }
+            if !crate::win_popup::window_is_own_process(hit.0 as isize)
+                || !IsWindowVisible(hit).as_bool()
+            {
+                return false;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(hit, &mut class) as usize;
+            if n == 0 {
+                return false;
+            }
+            let name = String::from_utf16_lossy(&class[..n.min(class.len())]);
+            name.starts_with("Zed::")
+        }
+    }
+
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code == 0 && (wparam.0 == WM_LBUTTONDOWN || wparam.0 == WM_RBUTTONDOWN) {
-            // 存活心跳：前 3 次点击全记，之后每 50 次记一次。
+            // 不在 LL 鼠标钩子里写盘。写日志一旦卡住超过系统超时，钩子会被静默摘掉。
             {
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let n = N.fetch_add(1, Ordering::Relaxed);
-                if n < 3 || n % 50 == 0 {
-                    crate::win_popup::append_debug_log(
-                        "hotkey_debug.log",
-                        &format!("mouse hook alive #{n} wp=0x{:X}", wparam.0),
-                    );
-                }
+                N.fetch_add(1, Ordering::Relaxed);
             }
             let popup = POPUP_HWND.load(Ordering::SeqCst);
+            let preview = PREVIEW_HWND.load(Ordering::SeqCst);
             let fj = FJ_HWND.load(Ordering::SeqCst);
-            if popup == 0 && fj == 0 {
+            if popup == 0 && preview == 0 && fj == 0 {
                 // 无弹窗可见：FileJump 自动跳转的"首次左键兜底"由前台轮询覆盖，此处不处理
             } else {
-                let inside_popup = popup != 0 && cursor_inside(HWND(popup as *mut _));
+                let inside_popup = popup != 0 && cursor_hits_popup(popup);
+                let inside_preview = preview != 0 && cursor_hits_popup(preview);
                 let inside_fj = fj != 0 && cursor_inside(HWND(fj as *mut _));
                 if fj != 0 {
                     crate::keyboard_hook::fj_note_click(inside_fj);
                 }
-                if !inside_popup && !inside_fj && !crate::win_popup::is_resizing() {
+                if !inside_popup && !inside_preview && !inside_fj && !crate::win_popup::is_resizing() {
                     if let Some(tx) = SENDER.lock().unwrap().as_ref() {
                         let _ = tx.send(());
                     }
@@ -107,9 +141,12 @@ mod platform {
             // （NOACTIVATE 弹窗不抢焦点，那种点击的前台还是目标应用，
             // 落点却是弹窗位置，会把锚点钉错地方）。
             let popup = POPUP_HWND.load(Ordering::SeqCst);
+            let preview = PREVIEW_HWND.load(Ordering::SeqCst);
             let fj = FJ_HWND.load(Ordering::SeqCst);
-            let inside_popup = popup != 0 && cursor_inside(HWND(popup as *mut _));
+            let inside_popup = popup != 0 && cursor_hits_popup(popup);
+            let inside_preview = preview != 0 && cursor_hits_popup(preview);
             let inside_fj = fj != 0 && cursor_inside(HWND(fj as *mut _));
+            let inside_popup = inside_popup || inside_preview;
             if !inside_popup && !inside_fj {
                 unsafe {
                     let fg = GetForegroundWindow();
@@ -118,13 +155,7 @@ mod platform {
                     {
                         let mut pt = POINT::default();
                         if GetCursorPos(&mut pt).is_ok() {
-                            crate::win_popup::write_data_log(
-                                "inline_focus.log",
-                                &format!(
-                                    "click-rec fg={} x={} y={}",
-                                    fg.0 as isize, pt.x, pt.y
-                                ),
-                            );
+                            // 不在 LL 钩子里写盘。写日志卡住超过系统超时，钩子会被静默摘掉。
                             if let Ok(mut g) = super::LAST_CLICK.lock() {
                                 *g = Some((
                                     fg.0 as isize,
@@ -149,8 +180,12 @@ mod platform {
 
     /// 在**专用线程**安装 LL 鼠标钩子并跑消息循环（同 keyboard_hook::install，
     /// 同步等待安装结果；避免 Slint UI 线程卡顿导致系统静默摘钩）。
+    pub fn hook_alive() -> bool {
+        HOOK.load(Ordering::SeqCst) != 0 && HOOK_TID.load(Ordering::SeqCst) != 0
+    }
+
     pub fn install() -> bool {
-        if HOOK.load(Ordering::SeqCst) != 0 {
+        if hook_alive() {
             return true;
         }
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
@@ -213,8 +248,13 @@ mod platform {
 pub use platform::{install, uninstall};
 
 /// 同 keyboard_hook::reinstall（钩子已搬专用线程，本函数保留为看门狗兜底）。
+/// 看门狗每 30 秒都进来。活钩子先卸再装会空一截，这段时间点外部关不了窗。
+/// 线程还在就不动；只有句柄或线程已经没了才重装。
 #[cfg(windows)]
 pub fn reinstall() {
+    if platform::hook_alive() {
+        return;
+    }
     uninstall();
     let _ = install();
 }

@@ -15,7 +15,7 @@ use clipx_host::model::ItemId;
 use clipx_vault::{Vault, VaultItem};
 use zeroize::Zeroizing;
 use clipx_core::{now_ms, time::time_ago, ClipboardGate, EntryKind, EntryMeta, NewEntry};
-use clipx_store::Store;
+use clipx_store::{InsertOutcome, Store};
 use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel, WindowSize};
 
 use crate::keyboard_hook::{self, KeyEvt};
@@ -25,6 +25,8 @@ use crate::settings::{QuickPaste, Settings};
 use crate::mouse_hook;
 use crate::{paste, win_popup, MenuRow, OcrLine, OcrWord, PopupWindow, RowData};
 
+/// 旧内嵌预览宽度；现已改为独立浮层 PREVIEW_FLOAT_W，保留常量以免外部脚本/注释失联。
+#[allow(dead_code)]
 const PREVIEW_W: f32 = 440.0;
 const WIN_MIN_H: f32 = 200.0;
 const HEADER_H: f32 = 44.0;
@@ -74,6 +76,28 @@ impl Default for ImageData {
     }
 }
 
+impl ImageData {
+    pub(crate) fn empty() -> Self {
+        Self {
+            w: 0,
+            h: 0,
+            rgba: Vec::new().into(),
+        }
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.w
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.h
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.rgba
+    }
+}
+
 /// 新建插件窗口实例的 weak（`slint::Weak` 未实现 Debug，包一层手写）。
 #[derive(Clone)]
 pub struct PluginWinReady(pub slint::Weak<crate::PluginWindow>);
@@ -114,6 +138,10 @@ pub enum AppEvt {
     RowClicked(i32),
     RowDoubleClicked(i32),
     FilterCycle,
+    /// 类型菜单点选：all / text / image / files / phrase。
+    FilterSet(String),
+    /// 搜索框清空或整段替换。键盘仍走钩子，这里只接界面上的清除。
+    SearchSet(String),
     /// 批量模式胶囊右键：打开「贴完全部队列」菜单
     BatchMenu,
     /// 右键某行 / Menu 键：打开上下文菜单
@@ -146,8 +174,12 @@ pub enum AppEvt {
     CustomDel(i32),
     /// 批量模式循环切换（Phase B 实现）
     BatchCycle,
+    /// 底栏模式三段点选：Off / Fifo / Lifo
+    BatchSet(String),
     /// 标题栏图钉：钉住弹窗
     PinWindow,
+    /// 弹窗外观偏好即时切换并落盘：theme / material / layout / density / accent。
+    AppearancePref { key: String, value: String },
     /// 标题栏拖拽
     PopupDragged(f32, f32),
     /// 用户拖边缘改尺寸后的逻辑宽高（含 chrome）
@@ -166,8 +198,22 @@ pub enum AppEvt {
     PreviewSelectOcrRect(f32, f32, f32, f32),
     /// 复制当前图上选区（右键/复制条/Ctrl+C）：弹窗与选区都保留
     PreviewCopySelection,
+    /// 用当前图上选区文本打开系统默认浏览器搜索。
+    PreviewSearchSelection,
+    /// 阅读序词区间选中（含端点）；from/to 为扁平词下标。
+    PreviewSelectOcrWords { from: usize, to: usize },
+    /// 多图预览左右切图（delta = ±1）。
+    PreviewStepImage(i32),
+    /// 多图预览点选缩略图（绝对下标）。
+    PreviewSelectImage(usize),
+    /// 把一段纯文本写进系统剪贴板（颜色 HEX/RGB/HSL 等格式复制）。
+    CopyPlain(String),
     /// 预览滚轮缩放：阈值以上补高清源图，不 bump preview_seq。
     PreviewZoom(f32),
+    /// 链接元数据抓取中（先出占位卡）。
+    LinkMetaLoading { url: String },
+    /// 链接元数据就绪（缓存命中或网络返回）。
+    LinkMetaReady { url: String, meta: crate::link_meta::LinkMeta },
     /// 滚轮自由滚动跟随：Slint 侧估算的首行（全局行号），越过切片边距时重切片。
     /// 不动选中项（序号/快贴编号随首行重算，与 WPF 一致）。
     ListScrolled(i32),
@@ -1816,6 +1862,12 @@ struct State {
     /// 图上 OCR 选区（归一化有序矩形）：松开不清，右键/复制条/Ctrl+C 才拷；
     /// 切条/关预览/隐藏时清。
     preview_sel: Option<[f32; 4]>,
+    /// 阅读序选区文本（GPUI 拖选提交）；优先于矩形命中拼接。
+    preview_sel_text: Option<String>,
+    /// 链接预览元数据（按 URL 对齐当前预览正文）。
+    link_meta: Option<crate::link_meta::LinkMeta>,
+    link_meta_url: String,
+    link_meta_loading: bool,
     /// 预览异步代际：方向键连按时丢弃过期解码。
     preview_gen: u64,
     /// 预览条目序号（Slint 重置缩放）。
@@ -1854,6 +1906,8 @@ struct State {
     vault_cache: VaultCache,
     /// 面板主键+Tab：只显示快捷短语
     phrase_only: bool,
+    /// 内容型软过滤：code / link / color（在文本类结果上再筛）。
+    soft_filter: Option<&'static str>,
     /// 加成/编辑短语浮层
     phrase_edit: Option<PhraseEdit>,
     /// 编辑文本侧栏
@@ -1884,6 +1938,9 @@ struct State {
     preview_cache: HashMap<i64, PreviewData>,
     /// 多图文件：路径 → 已解码预览（左右切图命中则零 IO）
     file_preview_cache: HashMap<String, ImageData>,
+    /// 多图预览底部缩略图条（按路径列表缓存，切图不重解）。
+    preview_gallery: Vec<ImageData>,
+    preview_gallery_key: Vec<String>,
     /// 单预览 worker 投递口（最新优先，替代每导航一起线程）
     preview_loader: PreviewLoader,
     /// 输入去抖：Some(t) 表示 query 已变但列表还没刷（t 为最后一次输入时刻）
@@ -1895,6 +1952,8 @@ struct State {
     /// 搜索会话缓存（增量复用）：query 扩展时内存过滤上轮完整结果集，
     /// 不再每键全量扫 DB（见 `session_reusable`）。
     search_session: SearchSession,
+    /// 选区复制刚入库：一次性飞入动画令牌（id + 预览文案）。
+    pending_list_insert: Option<(i64, String)>,
     /// 托盘清空两段确认的武装时刻
     clear_armed_at: Option<std::time::Instant>,
     /// 快速查找会话状态（M4）
@@ -2023,6 +2082,10 @@ impl State {
             preview: None,
             preview_text_focused: false,
             preview_sel: None,
+            preview_sel_text: None,
+            link_meta: None,
+            link_meta_url: String::new(),
+            link_meta_loading: false,
             preview_gen: 0,
             preview_seq: 0,
             preview_hires_requested: false,
@@ -2051,6 +2114,7 @@ impl State {
             },
             vault_cache: VaultCache::default(),
             phrase_only: false,
+            soft_filter: None,
             phrase_edit: None,
             text_edit: None,
             window_pinned: false,
@@ -2065,11 +2129,14 @@ impl State {
             pending_delete: None,
             preview_cache: HashMap::new(),
             file_preview_cache: HashMap::new(),
+            preview_gallery: Vec::new(),
+            preview_gallery_key: Vec::new(),
             preview_loader: PreviewLoader { tx: preview_tx },
             query_dirty_at: None,
             last_refresh_at: None,
             source_filter: None,
             search_session: SearchSession::default(),
+            pending_list_insert: None,
             notice: String::new(),
             toast_visible: false,
             toast_hide_at: None,
@@ -2656,10 +2723,13 @@ fn handle(
                 // 主弹窗弹出时终结快速查找会话（钩子键路由切回弹窗优先）
                 state.qf.end_if_active(&deps.qf);
                 state.vault_autotype = false;
+                // 必须在 show_popup 清掉记账位之前快照。否则呼出修饰键还按着也会被看成已松开，
+                // 键盘自动重复的下一下就变成 Toggle，刚打开的窗口立刻关掉。
+                let summon_held = keyboard_hook::clip_mod_satisfied();
                 show_popup(state, deps, weak);
                 // 连打轮选会话起点（issue #5）：呼出瞬间修饰键按着 = 按住不放，
                 // 后续重复热键走轮选；tray/鼠标呼出（没按着）保持正常 Toggle 语义。
-                keyboard_hook::note_cycle_shown(keyboard_hook::clip_mod_satisfied());
+                keyboard_hook::note_cycle_shown(summon_held);
             }
         }
         AppEvt::VaultShow => {
@@ -2939,6 +3009,7 @@ fn handle(
             }
             state.preview = Some(preview);
             state.preview_loading = false;
+            maybe_request_link_meta(state, deps);
             // 只换图，不再 set selected-index（避免和大图上传挤在同一帧）。
             push_preview_image(state, weak, !state.preview_hires_requested && tier < 4);
         }
@@ -2956,10 +3027,22 @@ fn handle(
             }
             prune_thumb_cache(state);
             if state.visible && !patches.is_empty() {
-                patch_row_thumbs(weak, patches);
+                if popup_renderer_on() {
+                    push_ui(state, weak);
+                } else {
+                    patch_row_thumbs(weak, patches);
+                }
             }
         }
         AppEvt::RowClicked(i) => {
+            #[cfg(windows)]
+            crate::win_popup::append_debug_log(
+                "hotkey_debug.log",
+                &format!(
+                    "row-click i={i} visible={} dblclick_setting={}",
+                    state.visible, state.settings.paste_double_click
+                ),
+            );
             if state.visible {
                 // i 为切片相对号，还原全局行号。
                 let idx = (state.row_base + i.max(0) as usize).min(state.items.len().saturating_sub(1));
@@ -2998,6 +3081,11 @@ fn handle(
             }
         }
         AppEvt::RowDoubleClicked(i) => {
+            #[cfg(windows)]
+            crate::win_popup::append_debug_log(
+                "hotkey_debug.log",
+                &format!("row-dblclick i={i} visible={}", state.visible),
+            );
             if state.visible {
                 let idx = (state.row_base + i.max(0) as usize)
                     .min(state.items.len().saturating_sub(1));
@@ -3007,11 +3095,27 @@ fn handle(
         AppEvt::FilterCycle => {
             if state.visible {
                 state.phrase_only = false;
+                state.soft_filter = None;
                 if state.source_filter.take().is_some() {
                     refresh(state, deps, weak, true);
                 } else {
                     state.filter = cycle_filter(state.filter);
                     refresh(state, deps, weak, true);
+                }
+            }
+        }
+        AppEvt::FilterSet(kind) => {
+            if state.visible {
+                apply_filter_set(state, &kind);
+                refresh(state, deps, weak, true);
+            }
+        }
+        AppEvt::SearchSet(s) => {
+            if state.visible && state.text_edit.is_none() && state.phrase_edit.is_none() {
+                let s: String = s.chars().take(QUERY_MAX_CHARS).collect();
+                if s != state.query {
+                    state.query = s;
+                    refresh_input(state, deps, weak);
                 }
             }
         }
@@ -3033,6 +3137,11 @@ fn handle(
         }
         AppEvt::MenuAction(action) => {
             if state.visible {
+                // 预览底栏快捷钮也会发 MenuAction；菜单没开时 menu_index 是 -1，
+                // 回落到当前选中行，避免误操作第 0 条。
+                if state.menu_index < 0 {
+                    state.menu_index = state.selected as i32;
+                }
                 menu_action(action, state, deps, weak, clipboard);
             }
         }
@@ -3529,9 +3638,18 @@ fn handle(
                     notify_error(state, deps, "设置保存失败");
                 } else if let Some(err) = apply_live_settings(state, deps, weak) {
                     notify_error(state, deps, err);
-                } else if let Some(ui) = weak.upgrade() {
-                    // 滑杆拖动实时预览：只推 opacity，不重建列表（issue #3）。
-                    ui.set_panel_opacity(state.settings.popup_opacity.clamp(0.4, 1.0) as f32);
+                } else {
+                    if let Some(ui) = weak.upgrade() {
+                        // 滑杆拖动实时预览：只推 opacity，不重建列表（issue #3）。
+                        ui.set_panel_opacity(state.settings.popup_opacity.clamp(0.4, 1.0) as f32);
+                    }
+                    // GPUI 路径：推一帧，tint 立刻跟 opacity 走。
+                    if state.visible && crate::logic::popup_renderer_on() {
+                        // popup_renderer_on 可能不在此可见；直接 push_ui 即可。
+                    }
+                    if state.visible {
+                        push_ui(state, weak);
+                    }
                 }
             }
             // 其它滑杆拖动中不 push（重建会抖）；松手后的值已落盘，下次 push 即一致。
@@ -3805,6 +3923,9 @@ fn handle(
         AppEvt::BatchCycle => {
             cycle_batch_mode(state, deps, weak);
         }
+        AppEvt::BatchSet(mode) => {
+            apply_batch_set(state, deps, weak, &mode);
+        }
         AppEvt::BatchMenu => {
             if state.visible {
                 let idx = if state.items.is_empty() {
@@ -3822,6 +3943,23 @@ fn handle(
                 push_ui(state, weak);
             }
         }
+        AppEvt::AppearancePref { key, value } => {
+            if apply_appearance_pref(&mut state.settings, &key, &value) {
+                if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
+                    notify_error(state, deps, "设置保存失败");
+                } else {
+                    if key == "theme" {
+                        crate::settings_win::apply_theme(&state.settings.theme, weak);
+                    }
+                    if let Some(err) = apply_live_settings(state, deps, weak) {
+                        notify_error(state, deps, err);
+                    }
+                    if state.visible {
+                        push_ui(state, weak);
+                    }
+                }
+            }
+        }
         AppEvt::PopupDragged(dx, dy) => {
             let weak_ui = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -3832,10 +3970,19 @@ fn handle(
         }
         AppEvt::PopupResized { width, height } => {
             let chrome = POPUP_CHROME * 2.0;
-            let extra = if state.preview_open { PREVIEW_W } else { 0.0 };
-            state.settings.popup_width =
-                (width - chrome - extra).clamp(280.0, 1200.0) as f64;
-            let content_h = (height - chrome).clamp(200.0, 900.0);
+            // 预览是独立右侧浮层，主窗宽度不再含 PREVIEW_W。
+            // 丢弃明显是 DPI/SetWindowPos 反馈的异常尺寸，避免写爆 settings。
+            if width > 900.0 || height > 800.0 {
+                return;
+            }
+            let next_w = (width - chrome).clamp(280.0, 720.0);
+            let content_h = (height - chrome).clamp(200.0, 720.0);
+            if (next_w as f64 - state.settings.popup_width).abs() < 1.0
+                && (content_h as f64 - state.settings.popup_height).abs() < 1.0
+            {
+                return;
+            }
+            state.settings.popup_width = next_w as f64;
             state.settings.popup_height = content_h as f64;
             state.settings.popup_max_height =
                 state.settings.popup_max_height.max(content_h as f64);
@@ -3853,11 +4000,7 @@ fn handle(
         }
         AppEvt::PreviewZoom(z) => request_preview_hires(state, z),
         AppEvt::PreviewDoubleClick => {
-            // 图片预览双击 = 复制 OCR 全文（PixPin 式直拷整文；选行见行列表）。
-            // 文本条目双击复制正文，顺手且无歧义。
-            if state.visible && state.preview_open && !state.items.is_empty() {
-                copy_ocr(state, deps, weak, clipboard, state.selected);
-            }
+            // GPUI 图上双击已在 PreviewFloat 内选整行；不再复制全文关窗。
         }
         AppEvt::PreviewTextFocus(focused) => {
             state.preview_text_focused = focused && state.preview_open;
@@ -3870,10 +4013,17 @@ fn handle(
                 return;
             };
             // 点中取框选中，点空清选区；一律不复制不关弹窗。
-            state.preview_sel = ocr_unit_at(&p.ocr_lines, x, y).map(|(_, r)| {
-                let (xa, xb, ya, yb) = (r[0], r[1], r[2], r[3]);
-                [xa.min(xb), ya.min(yb), xa.max(xb), ya.max(yb)]
-            });
+            match ocr_unit_at(&p.ocr_lines, x, y) {
+                Some((text, r)) => {
+                    let (xa, xb, ya, yb) = (r[0], r[1], r[2], r[3]);
+                    state.preview_sel = Some([xa.min(xb), ya.min(yb), xa.max(xb), ya.max(yb)]);
+                    state.preview_sel_text = Some(text);
+                }
+                None => {
+                    state.preview_sel = None;
+                    state.preview_sel_text = None;
+                }
+            }
             push_ui(state, weak);
         }
         AppEvt::PreviewSelectOcrRect(x0, y0, x1, y1) => {
@@ -3890,9 +4040,56 @@ fn handle(
             );
             if xb - xa < 0.005 && yb - ya < 0.005 {
                 state.preview_sel = None;
+                state.preview_sel_text = None;
             } else {
                 state.preview_sel = Some([xa, ya, xb, yb]);
+                let text = state
+                    .preview
+                    .as_ref()
+                    .map(|p| ocr_lines_in_rect(&p.ocr_lines, xa, ya, xb, yb))
+                    .unwrap_or_default();
+                state.preview_sel_text = if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(text)
+                };
             }
+            push_ui(state, weak);
+        }
+        AppEvt::PreviewSelectOcrWords { from, to } => {
+            if !state.visible || !state.preview_open {
+                return;
+            }
+            let Some(p) = state.preview.as_ref() else {
+                return;
+            };
+            let words = flatten_ocr_words(&p.ocr_lines);
+            if words.is_empty() {
+                state.preview_sel = None;
+                state.preview_sel_text = None;
+                push_ui(state, weak);
+                return;
+            }
+            let last = words.len() - 1;
+            let a = from.min(to).min(last);
+            let b = from.max(to).min(last);
+            let text = ocr_text_in_word_range(&words, a, b);
+            let mut x0 = 1.0f32;
+            let mut y0 = 1.0f32;
+            let mut x1 = 0.0f32;
+            let mut y1 = 0.0f32;
+            for w in &words[a..=b] {
+                x0 = x0.min(w.x);
+                y0 = y0.min(w.y);
+                x1 = x1.max(w.x + w.w);
+                y1 = y1.max(w.y + w.h);
+            }
+            state.preview_sel = Some([x0, y0, x1.min(1.0), y1.min(1.0)]);
+            state.preview_sel_text = if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            };
             push_ui(state, weak);
         }
         AppEvt::PreviewCopySelection => {
@@ -3900,6 +4097,83 @@ fn handle(
                 return;
             }
             copy_preview_sel(state, deps, weak, clipboard);
+        }
+        AppEvt::PreviewSearchSelection => {
+            if !state.visible || !state.preview_open {
+                return;
+            }
+            search_preview_sel(state, deps);
+        }
+        AppEvt::LinkMetaLoading { url } => {
+            if !state.preview_open {
+                return;
+            }
+            let cur = state
+                .preview
+                .as_ref()
+                .map(|p| p.text.trim().to_string())
+                .unwrap_or_default();
+            let Some(norm) = crate::link_meta::normalize_url(&cur) else {
+                return;
+            };
+            if norm != url {
+                return;
+            }
+            state.link_meta_url = url;
+            state.link_meta_loading = true;
+            push_ui(state, weak);
+        }
+        AppEvt::LinkMetaReady { url, meta } => {
+            if !state.preview_open {
+                return;
+            }
+            let cur = state
+                .preview
+                .as_ref()
+                .map(|p| p.text.trim().to_string())
+                .unwrap_or_default();
+            let Some(norm) = crate::link_meta::normalize_url(&cur) else {
+                return;
+            };
+            if norm != url {
+                return;
+            }
+            state.link_meta_url = url;
+            state.link_meta_loading = false;
+            state.link_meta = Some(meta);
+            push_ui(state, weak);
+        }
+        AppEvt::PreviewStepImage(delta) => {
+            if !state.visible || !state.preview_open {
+                return;
+            }
+            let _ = preview_step_image(state, deps, weak, delta);
+        }
+        AppEvt::PreviewSelectImage(idx) => {
+            if !state.visible || !state.preview_open {
+                return;
+            }
+            let Some(p) = state.preview.as_ref() else { return };
+            if p.file_images.is_empty() { return; }
+            let cur = p.file_image_idx as i32;
+            let target = idx.min(p.file_images.len() - 1) as i32;
+            let delta = target - cur;
+            if delta != 0 {
+                let _ = preview_step_image(state, deps, weak, delta);
+            }
+        }
+        AppEvt::CopyPlain(text) => {
+            if text.is_empty() { return; }
+            let Some(ctx) = clipboard else {
+                notify_error(state, deps, "剪贴板不可用");
+                return;
+            };
+            deps.gate.arm();
+            if paste::write_text(ctx, &text).is_ok() {
+                notify(state, deps, format!("已复制 {text}"));
+            } else {
+                notify_error(state, deps, "复制失败");
+            }
         }
         AppEvt::MiddlePreview(i) => {
             if i >= 0 {
@@ -4628,6 +4902,7 @@ fn handle_key(
         }
         KeyEvt::QuickTab => {
             state.phrase_only = !state.phrase_only;
+            state.soft_filter = None;
             if state.phrase_only {
                 state.filter = None;
             }
@@ -4635,6 +4910,7 @@ fn handle_key(
         }
         KeyEvt::Tab => {
             state.phrase_only = false;
+            state.soft_filter = None;
             if state.source_filter.take().is_some() {
                 refresh(state, deps, weak, true);
             } else {
@@ -4797,6 +5073,7 @@ fn toggle_preview(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupW
         state.preview_loading = false;
         state.preview_text_focused = false;
         state.preview_sel = None;
+        state.preview_sel_text = None;
     } else {
         // 用 get() 而非裸索引：selected 理论上被 clamp_selection 钳位，
         // 但任何漏钳路径都不应 panic 闪退（2026-10-22 用户实测闪退排查）。
@@ -4831,10 +5108,13 @@ fn begin_preview_nav(state: &mut State, item: &ListItem) {
     state.preview_loading = true;
     // 切条清选区（选区属于旧条目）。
     state.preview_sel = None;
+    state.preview_sel_text = None;
+    state.link_meta = None;
+    state.link_meta_url.clear();
+    state.link_meta_loading = false;
     state.preview = Some(preview_placeholder(&item.meta, &state.thumb_cache));
 }
 
-/// 后台解码 / 缓存命中（逻辑线程，不碰 slint::Image）。
 fn dispatch_preview_load(state: &mut State, deps: &LogicDeps, item: &ListItem) {
     let gen = state.preview_gen;
     let meta = &item.meta;
@@ -5162,12 +5442,21 @@ fn image_preview_data(
         grouped_ocr_text(&ocr_lines)
     };
     let info = match ocr_state {
-        2 if ocr_text.trim().is_empty() => format!("{dims} · OCR：未识别到文字"),
-        2 if ocr_lines.is_empty() => format!("{dims} · OCR 文本"),
-        2 => format!("{dims} · OCR 文本 · {nblocks} 块"),
-        3 => format!("{dims} · OCR 失败"),
-        _ => format!("{dims} · OCR 进行中…"),
+
+        // 详情只报尺寸/状态；识别正文只在图上拖选，不在底栏/文本层展示。
+
+        2 if ocr_text.trim().is_empty() => format!("{dims} · 无文字"),
+
+        2 if ocr_lines.is_empty() => dims.clone(),
+
+        2 => format!("{dims} · {nblocks} 行"),
+
+        3 => format!("{dims} · 识别失败"),
+
+        _ => format!("{dims} · 识别中…"),
+
     };
+
     PreviewData {
         has_image: true,
         image,
@@ -5314,6 +5603,235 @@ fn ocr_unit_at(lines: &[OcrLineView], x: f32, y: f32) -> Option<(String, [f32; 4
         }
     }
     best.map(|(_, t, r)| (t, r))
+}
+
+/// 扁平阅读序「字」表：多字词盒均分为单字命中，才能拖选句中局部。
+/// 无 words 的整行也按字均分，避免整行一坨只能整选。
+/// 产出后再按视觉 Y/X 重排并重聚类行号——OCR 原 line 序常与屏幕上下不一致，
+/// 直接用原序做区间会「跳过」中间明明可单选的行。
+pub(crate) fn flatten_ocr_words(lines: &[OcrLineView]) -> Vec<OcrFlatWord> {
+    let mut out = Vec::new();
+    for (li, l) in lines.iter().enumerate() {
+        if l.words.is_empty() {
+            push_char_cells(&mut out, &l.text, l.x, l.y, l.w, l.h, li);
+            continue;
+        }
+        for w in &l.words {
+            push_char_cells(&mut out, &w.text, w.x, w.y, w.w, w.h, li);
+        }
+    }
+    // 保留 OCR 原始行号与字盒几何；不要按坐标重聚类，否则高亮框会错位/被撑歪。
+    out
+}
+
+fn push_char_cells(
+    out: &mut Vec<OcrFlatWord>,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    line: usize,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() == 1 {
+        out.push(OcrFlatWord {
+            text: trimmed.to_string(),
+            x,
+            y,
+            w: w.max(0.0005),
+            h,
+            line,
+        });
+        return;
+    }
+    // 一律按字切：拉丁长串（路径/文件名）若不拆，拖选只能整词，无法局部选。
+    // 等宽近似对比例字体略有偏差，但可拖选优先于完美贴字。
+    let n = chars.len().max(1) as f32;
+    for (k, ch) in chars.into_iter().enumerate() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let x0 = x + w * (k as f32 / n);
+        let x1 = x + w * ((k + 1) as f32 / n);
+        out.push(OcrFlatWord {
+            text: ch.to_string(),
+            x: x0,
+            y,
+            w: (x1 - x0).max(0.0005),
+            h,
+            line,
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+
+pub(crate) struct OcrFlatWord {
+
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub line: usize,
+
+}
+
+/// 选区高亮带：同行且水平相邻的字合成一段；大空隙（左右栏）拆开。
+/// 框体严格贴合字盒几何（min/max），不做中位数重算，避免选区错位。
+pub(crate) fn ocr_selection_runs(
+    words: &[OcrFlatWord],
+    from: usize,
+    to: usize,
+) -> Vec<[f32; 4]> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let last = words.len() - 1;
+    let a = from.min(to).min(last);
+    let b = from.max(to).min(last);
+    let slice = &words[a..=b];
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < slice.len() {
+        let line = slice[i].line;
+        let mut j = i + 1;
+        while j < slice.len() && slice[j].line == line {
+            let prev = &slice[j - 1];
+            let cur = &slice[j];
+            let gap = cur.x - (prev.x + prev.w);
+            let limit = (prev.w.max(cur.w).max(0.004) * 2.2).max(0.012);
+            if gap > limit {
+                break;
+            }
+            j += 1;
+        }
+        let run = &slice[i..j];
+        let mut x0 = f32::MAX;
+        let mut y0 = f32::MAX;
+        let mut x1 = 0.0f32;
+        let mut y1 = 0.0f32;
+        for w in run {
+            x0 = x0.min(w.x);
+            y0 = y0.min(w.y);
+            x1 = x1.max(w.x + w.w);
+            y1 = y1.max(w.y + w.h);
+        }
+        runs.push([x0, y0, x1, y1]);
+        i = j;
+    }
+    runs
+}
+
+/// 给定字下标，返回其所在视觉行的 [first, last]。
+pub(crate) fn ocr_line_range(words: &[OcrFlatWord], idx: usize) -> Option<(usize, usize)> {
+    let w = words.get(idx)?;
+    let line = w.line;
+    let mut a = idx;
+    let mut b = idx;
+    while a > 0 && words[a - 1].line == line {
+        a -= 1;
+    }
+    while b + 1 < words.len() && words[b + 1].line == line {
+        b += 1;
+    }
+    Some((a, b))
+
+}
+
+/// 在归一化图坐标下找落点字：先命中盒内；否则按 Y 行带吸附，行内再按 X 投影。
+/// 不必压在字盒上——落在同行上下空白也算命中；离所有行都太远则 None。
+pub(crate) fn ocr_nearest_word(words: &[OcrFlatWord], x: f32, y: f32) -> Option<usize> {
+    if words.is_empty() {
+        return None;
+    }
+    // 1) 严格命中
+    for (i, w) in words.iter().enumerate() {
+        if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
+            return Some(i);
+        }
+    }
+    // 2) 按行聚中心 Y / 行高，用 Y 行带命中（可超出字盒）
+    let mut line_stats: Vec<(usize, f32, f32)> = Vec::new(); // (line, cy, h)
+    for w in words {
+        match line_stats.iter_mut().find(|(l, _, _)| *l == w.line) {
+            Some((_, cy, h)) => {
+                *cy = (*cy + w.y + w.h * 0.5) * 0.5;
+                *h = h.max(w.h);
+            }
+            None => line_stats.push((w.line, w.y + w.h * 0.5, w.h.max(0.004))),
+        }
+    }
+    let mut best_line = None;
+    let mut best_line_d = f32::MAX;
+    for (line, cy, h) in &line_stats {
+        let d = (y - cy).abs();
+        // 约一行高的 Y 容差：字上/字下空白可命中，但跨到更远行仍拒绝
+        let thr = h.max(0.006) * 1.05;
+        if d <= thr && d < best_line_d {
+            best_line_d = d;
+            best_line = Some(*line);
+        }
+    }
+    let line = best_line?;
+    // 3) 该行内按 X 投影（左/中/右夹到字）
+    let mut best = None;
+    let mut best_dx = f32::MAX;
+    for (i, w) in words.iter().enumerate() {
+        if w.line != line {
+            continue;
+        }
+        let dx = if x < w.x {
+            w.x - x
+        } else if x > w.x + w.w {
+            x - (w.x + w.w)
+        } else {
+            0.0
+        };
+        if dx < best_dx {
+            best_dx = dx;
+            best = Some(i);
+            if dx == 0.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// 阅读序区间拼文本：换行按 line 下标，行内走 CJK 感知拼接。
+pub(crate) fn ocr_text_in_word_range(words: &[OcrFlatWord], a: usize, b: usize) -> String {
+    if words.is_empty() || a > b || b >= words.len() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut cur_line = words[a].line;
+    let mut line_buf: Vec<&str> = Vec::new();
+    let flush = |out: &mut String, buf: &mut Vec<&str>| {
+        if buf.is_empty() {
+            return;
+        }
+        let joined = clipx_ocr::postprocess::join_words(buf);
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&joined);
+        buf.clear();
+    };
+    for w in &words[a..=b] {
+        if w.line != cur_line {
+            flush(&mut out, &mut line_buf);
+            cur_line = w.line;
+        }
+        line_buf.push(w.text.trim());
+    }
+    flush(&mut out, &mut line_buf);
+    out
 }
 
 /// 框选命中：有词用词，无词回退行。行中心/词中心落在归一化矩形内即选中，
@@ -5502,15 +6020,145 @@ fn json_shape_label(v: &serde_json::Value) -> String {
     }
 }
 
-/// 识别 JSON 则 pretty-print，便于看层级；否则原样展示。
+/// 识别剪贴板色值：#RGB / #RRGGBB / RRGGBB / rgb(r,g,b)。
+pub(crate) fn parse_clipboard_color(text: &str) -> Option<(u32, String)> {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let lower = first.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<_> = rest.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            let r = parts[0].parse::<u32>().ok()?;
+            let g = parts[1].parse::<u32>().ok()?;
+            let b = parts[2].parse::<u32>().ok()?;
+            if r <= 255 && g <= 255 && b <= 255 {
+                let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+                return Some(((r << 16) | (g << 8) | b, hex));
+            }
+        }
+        return None;
+    }
+    let h = first.trim().trim_start_matches('#');
+    let h = if h.len() == 3 {
+        let mut expanded = String::with_capacity(6);
+        for c in h.chars() {
+            expanded.push(c);
+            expanded.push(c);
+        }
+        expanded
+    } else {
+        h.to_string()
+    };
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    // 整段内容应几乎只有色值（最多再跟一两行说明），避免把长文里的 #abc 误判成颜色。
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() > 3 {
+        return None;
+    }
+    let n = u32::from_str_radix(&h, 16).ok()?;
+    Some((n, format!("#{}", h.to_ascii_uppercase())))
+}
+
+pub(crate) fn looks_like_link(text: &str) -> bool {
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() || lines.len() > 2 {
+        return false;
+    }
+    let first = lines[0];
+    if first.len() > 2048 {
+        return false;
+    }
+    let lower = first.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+}
+
+fn maybe_request_link_meta(state: &mut State, deps: &LogicDeps) {
+    let Some(p) = state.preview.as_ref() else {
+        return;
+    };
+    if p.has_image {
+        return;
+    }
+    if !looks_like_link(&p.text) {
+        return;
+    }
+    let Some(url) = crate::link_meta::normalize_url(&p.text) else {
+        return;
+    };
+    if state.link_meta_url == url && (state.link_meta.is_some() || state.link_meta_loading) {
+        return;
+    }
+    state.link_meta = None;
+    state.link_meta_url = url.clone();
+    state.link_meta_loading = true;
+    crate::link_meta::request(data_dir_of(deps), &url, deps.evt_tx.clone());
+}
+
+pub(crate) fn looks_like_code(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 24 {
+        return false;
+    }
+    let lines = trimmed.lines().count();
+    if lines < 2 {
+        return false;
+    }
+    let has_brace = trimmed.contains('{') || trimmed.contains('}');
+    let has_semi = trimmed.contains(';');
+    let keywords = [
+        "fn ", "def ", "function ", "const ", "let ", "var ", "import ", "export ",
+        "class ", "struct ", "impl ", "public ", "private ", "return ", "#include",
+    ];
+    let hit = keywords.iter().any(|k| trimmed.contains(k));
+    (has_brace && (has_semi || hit)) || (hit && lines >= 3)
+}
+
+fn code_shape_label(text: &str) -> String {
+    let lines = text.lines().count();
+    format!("代码 · {lines} 行")
+}
+
+/// 识别 JSON 则 pretty-print；色值 / 代码走专用展示。
 fn format_preview_text(raw: String) -> (String, bool, Option<String>) {
     let trimmed = raw.trim();
+    if let Some((_, hex)) = parse_clipboard_color(trimmed) {
+        let mut body = hex;
+        for line in trimmed.lines().skip(1) {
+            let t = line.trim();
+            if !t.is_empty() && parse_clipboard_color(t).is_none() {
+                body.push('\n');
+                body.push_str(t);
+            }
+        }
+        return (body, false, Some("HEX 色值".into()));
+    }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
             let extra = json_shape_label(&v);
             let pretty = serde_json::to_string_pretty(&v).unwrap_or_else(|_| raw.clone());
             return (truncate_preview_text(&pretty), true, Some(extra));
         }
+    }
+    if looks_like_code(trimmed) {
+        return (
+            truncate_preview_text(trimmed),
+            true,
+            Some(code_shape_label(trimmed)),
+        );
     }
     (truncate_preview_text(&raw), false, None)
 }
@@ -5869,6 +6517,7 @@ fn show_popup(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindo
     state.last_refresh_at = Some(std::time::Instant::now());
     state.filter = None;
     state.phrase_only = false;
+    state.soft_filter = None;
     state.phrase_edit = None;
     state.preview_open = false;
     state.preview = None;
@@ -5883,15 +6532,28 @@ fn show_popup(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindo
     state.pending_delete = None;
     ensure_window_thumbs(state, deps);
     state.visible = true;
+    // 必须先于 set_visible(true)。可见之后才武装的话，Alt 自动重复会把 keyup 吞掉，
+    // 第二次呼出系统一直认为 Alt 按着。
+    keyboard_hook::arm_show_modifiers();
     keyboard_hook::set_visible(true);
     keyboard_hook::arm_click_modifiers();
+    // 活钩不换。换钩放在这里而不是等界面刷新：刷新回调来得晚，
+    // 会把已经在吃键的钩子拆掉，表现就是第一次能打字、后面全部失效。
+    keyboard_hook::revive();
     // 自愈上次会话遗留的「修饰键按下」假象（Alt↑ 被残留 armed 位吞掉 /
     // 显隐时 reinstall 的无钩间隙丢 keyup）：不修的话本次会话所有普通键
     // 都被判成修饰组合放行给前台应用 —— 用户看到「所有按键监听失效」。
     keyboard_hook::heal_stuck_modifiers();
+    // 热键修饰键可能还按着：清空记账，忽略物理态到真正 keyup（Alt+` 呼出路径）。
+    // 这里不注入 keyup。注入会让系统补一发 keydown，第二次呼出后记账停在 Alt 按下。
+    keyboard_hook::release_hotkey_modifiers();
     #[cfg(windows)]
     {
         state.foreground_at_show = win_popup::foreground_hwnd();
+        crate::win_popup::append_debug_log(
+            "hotkey_debug.log",
+            &format!("show {}", keyboard_hook::modifier_debug()),
+        );
     }
     let mut bundle = ui_bundle(state);
     bundle.show = true;
@@ -6441,6 +7103,9 @@ fn set_vaultkey_visible(state: &mut State, deps: &LogicDeps, show: bool, x: i32,
 }
 
 fn hide_popup(state: &mut State, weak: &slint::Weak<PopupWindow>) {
+    if popup_renderer_on() {
+        publish_popup(PopupMsg::Hide);
+    }
     state.visible = false;
     state.cycle_active = false;
     state.query_dirty_at = None;
@@ -6450,6 +7115,7 @@ fn hide_popup(state: &mut State, weak: &slint::Weak<PopupWindow>) {
     state.preview_loading = false;
     state.preview_text_focused = false;
     state.preview_sel = None;
+        state.preview_sel_text = None;
     state.file_preview_cache.clear();
     state.menu_open = false;
     state.menu_index = -1;
@@ -6460,7 +7126,17 @@ fn hide_popup(state: &mut State, weak: &slint::Weak<PopupWindow>) {
     state.shown_at = None;
     keyboard_hook::set_visible(false);
     #[cfg(windows)]
-    mouse_hook::POPUP_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
+    {
+        mouse_hook::POPUP_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
+        crate::win_popup::append_debug_log(
+            "hotkey_debug.log",
+            &format!(
+                "hide kbd_hits={} {}",
+                keyboard_hook::hook_hits(),
+                keyboard_hook::modifier_debug(),
+            ),
+        );
+    }
     let weak = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
@@ -7011,6 +7687,9 @@ fn do_paste(
         }
     }
     if state.settings.paste_simulate {
+        // 呼出热键留下的 Alt/Ctrl 若还卡在系统侧，Ctrl+V 会变成组合键：
+        // 窗口关了，内容却贴不进目标。先抬起再模拟粘贴。
+        keyboard_hook::heal_stuck_modifiers();
         // hide 走 UI 线程，先让出一轮再抢回呼出时的目标窗，否则 Ctrl+V 打到空处
         std::thread::sleep(Duration::from_millis(80));
         #[cfg(windows)]
@@ -8046,9 +8725,25 @@ fn row_window(first_visible: usize, vis: usize, len: usize) -> (usize, usize) {
 
 /// 当前列表可视行数（用于翻页夹紧首行）。
 fn visible_rows(s: &State) -> usize {
-    let search = !s.query.is_empty();
-    let max_h = s.settings.popup_max_height as f32;
     let rh = row_h(&s.settings);
+    if popup_renderer_on() {
+        let desired = if s.settings.popup_height > 0.0 {
+            (s.settings.popup_height as f32 + POPUP_CHROME * 2.0)
+                .clamp(WIN_MIN_H, 900.0 + POPUP_CHROME * 2.0)
+        } else {
+            window_height(
+                s.items.len(),
+                true,
+                s.settings.popup_max_height as f32,
+                rh,
+            ) + POPUP_CHROME * 2.0
+        };
+        let list = (desired - HEADER_H - SEARCH_H - FOOTER_H).max(rh);
+        let cap = (s.items.len().max(1) as f32 * rh).max(rh);
+        return ((list.min(cap)) / rh).floor().max(1.0) as usize;
+    }
+    let search = search_takes_row(!s.query.is_empty());
+    let max_h = s.settings.popup_max_height as f32;
     let chrome = HEADER_H + FOOTER_H + if search { SEARCH_H } else { 0.0 };
     let list_h = (max_h - chrome)
         .min(s.items.len() as f32 * rh)
@@ -8224,7 +8919,7 @@ fn build_menu_rows(state: &State, deps: &LogicDeps) -> Vec<(String, String, bool
     rows
 }
 
-fn slint_menu_rows(state: &State) -> Vec<MenuRow> {
+fn menu_entries(state: &State) -> Vec<MenuEntry> {
     if !state.menu_open {
         return Vec::new();
     }
@@ -8232,11 +8927,22 @@ fn slint_menu_rows(state: &State) -> Vec<MenuRow> {
         .menu_rows_cache
         .iter()
         .enumerate()
-        .map(|(i, (label, action, danger))| MenuRow {
-            label: label.into(),
-            action: action.into(),
+        .map(|(i, (label, action, danger))| MenuEntry {
+            label: label.clone(),
+            action: action.clone(),
             danger: *danger,
             hot: i == state.menu_hl,
+        })
+        .collect()
+}
+
+fn to_slint_menu(rows: Vec<MenuEntry>) -> Vec<MenuRow> {
+    rows.into_iter()
+        .map(|row| MenuRow {
+            label: row.label.into(),
+            action: row.action.into(),
+            danger: row.danger,
+            hot: row.hot,
         })
         .collect()
 }
@@ -8245,7 +8951,7 @@ fn menu_action_at(state: &State, hl: usize) -> Option<MenuAction> {
     parse_menu_action(state.menu_rows_cache.get(hl)?.1.as_str())
 }
 
-fn parse_menu_action(s: &str) -> Option<MenuAction> {
+pub(crate) fn parse_menu_action(s: &str) -> Option<MenuAction> {
     Some(match s {
         "paste" => MenuAction::Paste,
         "copy" => MenuAction::Copy,
@@ -8556,58 +9262,394 @@ struct RowSource {
     pending_delete: bool,
 }
 
+/// 右键菜单一行。动作串仍是 paste / copy / ocr 这套，界面回 MenuAction。
+#[derive(Clone, Debug)]
+pub(crate) struct MenuEntry {
+    pub label: String,
+    pub action: String,
+    pub danger: bool,
+    pub hot: bool,
+}
+
+/// 列表一行，给界面画。不含 Slint 类型。
+#[derive(Clone, Debug)]
+pub(crate) struct PopupRow {
+    /// 条目 id。列表用全局行号画，这个留给后续定位。
+    #[allow(dead_code)]
+    pub id: i32,
+    pub kind: i32,
+    /// 逻辑侧算好的快贴序号。滚动中界面按视口重算，这里保留原值。
+    #[allow(dead_code)]
+    pub index_label: String,
+    pub preview: String,
+    pub hit_pre: String,
+    pub hit: String,
+    pub hit_post: String,
+    pub sub: String,
+    pub time_ago: String,
+    /// 全局行号（快贴序号按视口首行现算）。
+    pub idx: i32,
+    pub thumb: ImageData,
+    pub has_thumb: bool,
+    pub picked: bool,
+    /// 逻辑侧的选中标记。界面用全局行号和 `selected` 比，避免只改选中时整表重画。
+    #[allow(dead_code)]
+    pub current: bool,
+    pub pending_delete: bool,
+}
+
+/// 一帧主弹窗。逻辑线程产出，GPUI 或 Slint 只负责画和回事件。
+#[derive(Clone, Debug)]
+pub(crate) struct PopupFrame {
+    pub show: bool,
+    pub reposition: bool,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub width: f32,
+    pub height: f32,
+    pub rows: Vec<PopupRow>,
+    pub selected: i32,
+    pub search_active: bool,
+    pub search_text: String,
+    /// 结果条数。界面改到标题栏的计数后，这栏先留着，避免帧结构再改一圈。
+    #[allow(dead_code)]
+    pub search_count: String,
+    pub vault_label: String,
+    pub vault_unlocked: bool,
+    pub vault_busy: bool,
+    pub vault_busy_label: String,
+    pub filter_label: String,
+    pub item_count: String,
+    pub preview_active: bool,
+    pub preview_has_image: bool,
+    pub preview_image: ImageData,
+    pub preview_text: String,
+    pub preview_info: String,
+    pub preview_mono: bool,
+    pub preview_loading: bool,
+    pub preview_ocr_lines: Vec<OcrLineView>,
+    pub preview_img_w: f32,
+    pub preview_img_h: f32,
+    pub preview_sel: [f32; 4],
+    pub preview_sel_active: bool,
+    /// 多图文件预览：路径列表 / 当前下标 / 缩略图条。
+    pub preview_file_images: Vec<String>,
+    pub preview_file_image_idx: usize,
+    pub preview_gallery: Vec<ImageData>,
+    pub link_active: bool,
+    pub link_loading: bool,
+    pub link_title: String,
+    pub link_description: String,
+    pub link_url: String,
+    pub link_image: ImageData,
+    pub link_favicon: ImageData,
+    pub menu_visible: bool,
+    /// 菜单锚在哪一行。界面右键时记鼠标位置，键盘菜单再用这个行号。
+    #[allow(dead_code)]
+    pub menu_index: i32,
+    pub menu_rows: Vec<MenuEntry>,
+    /// 旧内嵌分栏用；独立预览后主窗不再读它，字段先留着以免帧协议再改一圈。
+    #[allow(dead_code)]
+    pub list_width: f32,
+    /// 旧底栏胶囊文案；GPUI 改用三段 mode pill 后暂不读，字段先留着以免帧协议再改。
+    #[allow(dead_code)]
+    pub batch_label: String,
+    /// 批次模式原值（Off/Fifo/Lifo）。界面按它上色，不能从带计数的文案里猜。
+    pub batch_mode: String,
+    /// 当前生效的是深色还是浅色（System 已在逻辑层判定完）。GPUI 不再写死深色。
+    pub dark: bool,
+    /// 设置里的主题原值：System / Dark / Light（外观菜单回显用）。
+    pub ui_theme: String,
+    /// Acrylic / Glass。
+    pub ui_material: String,
+    /// List / Tile。
+    pub ui_layout: String,
+    /// Compact / Standard / Relaxed。
+    pub ui_density: String,
+    /// 主题色 RGB（不含 alpha），默认 0x139493。
+    pub ui_accent: u32,
+    /// 旧底栏提示文案；GPUI 改用 kbd 胶囊后暂不读。
+    #[allow(dead_code)]
+    pub footer_hint: String,
+    pub opacity: f64,
+    pub phrase_edit_open: bool,
+    pub phrase_edit_preview: String,
+    pub phrase_edit_buffer: String,
+    pub text_edit_open: bool,
+    pub text_edit_buffer: String,
+    pub row_height_px: f32,
+    pub window_pinned: bool,
+    pub first_visible: i32,
+    pub row_base: i32,
+    /// 全局总行数。标题栏用 `item_count` 文案，这个数字留给滚动条。
+    #[allow(dead_code)]
+    pub total_count: i32,
+    /// 一次性：刚插入历史的行 id（0=无）；GPUI 用来播飞入/顶开动画。
+    pub list_insert_id: i32,
+    pub list_insert_text: String,
+}
+
+impl PopupFrame {
+    pub(crate) fn blank() -> Self {
+        Self {
+            show: false,
+            reposition: false,
+            anchor_x: 0,
+            anchor_y: 0,
+            width: 416.0,
+            height: 528.0,
+            rows: Vec::new(),
+            selected: 0,
+            search_active: false,
+            search_text: String::new(),
+            search_count: String::new(),
+            vault_label: String::new(),
+            vault_unlocked: false,
+            vault_busy: false,
+            vault_busy_label: String::new(),
+            filter_label: String::new(),
+            item_count: String::new(),
+            preview_active: false,
+            preview_has_image: false,
+            preview_image: ImageData::default(),
+            preview_text: String::new(),
+            preview_info: String::new(),
+            preview_mono: false,
+            preview_loading: false,
+            preview_ocr_lines: Vec::new(),
+            preview_img_w: 1.0,
+            preview_img_h: 1.0,
+            preview_sel: [0.0; 4],
+            preview_sel_active: false,
+            preview_file_images: Vec::new(),
+            preview_file_image_idx: 0,
+            preview_gallery: Vec::new(),
+            link_active: false,
+            link_loading: false,
+            link_title: String::new(),
+            link_description: String::new(),
+            link_url: String::new(),
+            link_image: ImageData::empty(),
+            link_favicon: ImageData::empty(),
+            menu_visible: false,
+            menu_index: -1,
+            menu_rows: Vec::new(),
+            list_width: 404.0,
+            batch_label: String::new(),
+            batch_mode: "Off".into(),
+            dark: true,
+            ui_theme: "System".into(),
+            ui_material: "Acrylic".into(),
+            ui_layout: "List".into(),
+            ui_density: "Standard".into(),
+            ui_accent: 0x139493,
+            footer_hint: String::new(),
+            opacity: 1.0,
+            phrase_edit_open: false,
+            phrase_edit_preview: String::new(),
+            phrase_edit_buffer: String::new(),
+            text_edit_open: false,
+            text_edit_buffer: String::new(),
+            row_height_px: 40.0,
+            window_pinned: false,
+            first_visible: 0,
+            row_base: 0,
+            total_count: 0,
+            list_insert_id: 0,
+            list_insert_text: String::new(),
+        }
+    }
+}
+
+/// GPUI 主弹窗的增量消息。全量帧走 Frame，方向键只改选中。
+pub(crate) enum PopupMsg {
+    Frame(PopupFrame),
+    Hide,
+    Selection {
+        selected: i32,
+        first_visible: i32,
+        preview_active: bool,
+        preview_loading: bool,
+        preview_info: String,
+    },
+}
+
+static POPUP_TX: std::sync::OnceLock<std::sync::mpsc::Sender<PopupMsg>> = std::sync::OnceLock::new();
+
+pub(crate) fn install_popup_sender(tx: std::sync::mpsc::Sender<PopupMsg>) -> bool {
+    POPUP_TX.set(tx).is_ok()
+}
+
+pub(crate) fn popup_renderer_on() -> bool {
+    POPUP_TX.get().is_some()
+}
+
+fn publish_popup(msg: PopupMsg) {
+    if let Some(tx) = POPUP_TX.get() {
+        let _ = tx.send(msg);
+    }
+}
+
+fn frame_of(bundle: UiBundle) -> PopupFrame {
+    PopupFrame {
+        show: bundle.show,
+        reposition: bundle.reposition,
+        anchor_x: bundle.anchor_x,
+        anchor_y: bundle.anchor_y,
+        width: bundle.width,
+        height: bundle.height,
+        rows: bundle
+            .rows
+            .into_iter()
+            .map(|row| PopupRow {
+                id: row.id,
+                kind: row.kind,
+                index_label: row.index_label,
+                preview: row.preview,
+                hit_pre: row.hit_pre,
+                hit: row.hit,
+                hit_post: row.hit_post,
+                sub: row.sub,
+                time_ago: row.time_ago,
+                idx: row.idx,
+                thumb: row.thumb,
+                has_thumb: row.has_thumb,
+                picked: row.picked,
+                current: row.current,
+                pending_delete: row.pending_delete,
+            })
+            .collect(),
+        selected: bundle.selected,
+        search_active: bundle.search_active,
+        search_text: bundle.search_text,
+        search_count: bundle.search_count,
+        vault_label: bundle.vault_label,
+        vault_unlocked: bundle.vault_unlocked,
+        vault_busy: bundle.vault_busy,
+        vault_busy_label: bundle.vault_busy_label,
+        filter_label: bundle.filter_label,
+        item_count: bundle.item_count,
+        preview_active: bundle.preview_active,
+        preview_has_image: bundle.preview_has_image,
+        preview_image: bundle.preview_image,
+        preview_text: bundle.preview_text,
+        preview_info: bundle.preview_info,
+        preview_mono: bundle.preview_mono,
+        preview_loading: bundle.preview_loading,
+        preview_ocr_lines: bundle.preview_ocr_lines,
+        preview_img_w: bundle.preview_img_w,
+        preview_img_h: bundle.preview_img_h,
+        preview_sel: bundle.preview_sel,
+        preview_sel_active: bundle.preview_sel_active,
+        preview_file_images: bundle.preview_file_images,
+        preview_file_image_idx: bundle.preview_file_image_idx,
+        preview_gallery: bundle.preview_gallery,
+        link_active: bundle.link_active,
+        link_loading: bundle.link_loading,
+        link_title: bundle.link_title,
+        link_description: bundle.link_description,
+        link_url: bundle.link_url,
+        link_image: bundle.link_image,
+        link_favicon: bundle.link_favicon,
+        menu_visible: bundle.menu_visible,
+        menu_index: bundle.menu_index,
+        menu_rows: bundle.menu_rows,
+        list_width: bundle.list_width,
+        batch_label: bundle.batch_label,
+        batch_mode: bundle.batch_mode,
+        dark: bundle.dark,
+        ui_theme: bundle.ui_theme,
+        ui_material: bundle.ui_material,
+        ui_layout: bundle.ui_layout,
+        ui_density: bundle.ui_density,
+        ui_accent: bundle.ui_accent,
+        footer_hint: bundle.footer_hint,
+        opacity: bundle.opacity,
+        phrase_edit_open: bundle.phrase_edit_open,
+        phrase_edit_preview: bundle.phrase_edit_preview,
+        phrase_edit_buffer: bundle.phrase_edit_buffer,
+        text_edit_open: bundle.text_edit_open,
+        text_edit_buffer: bundle.text_edit_buffer,
+        row_height_px: bundle.row_height_px,
+        window_pinned: bundle.window_pinned,
+        first_visible: bundle.first_visible,
+        row_base: bundle.row_base,
+        total_count: bundle.total_count,
+        list_insert_id: bundle.list_insert_id,
+        list_insert_text: bundle.list_insert_text,
+    }
+}
+
 struct UiBundle {
     rows: Vec<RowSource>,
     selected: i32,
     search_active: bool,
-    search_text: SharedString,
-    search_count: SharedString,
-    vault_label: SharedString,
+    search_text: String,
+    search_count: String,
+    vault_label: String,
     vault_unlocked: bool,
     vault_busy: bool,
-    vault_busy_label: SharedString,
-    filter_label: SharedString,
-    item_count: SharedString,
+    vault_busy_label: String,
+    filter_label: String,
+    item_count: String,
     width: f32,
     height: f32,
     show: bool,
     preview_active: bool,
     preview_has_image: bool,
     preview_image: ImageData,
-    preview_text: SharedString,
-    preview_info: SharedString,
+    preview_text: String,
+    preview_info: String,
     preview_mono: bool,
     preview_seq: u32,
     preview_loading: bool,
-    preview_ocr_lines: Vec<OcrLine>,
-    preview_ocr_words: Vec<OcrWord>,
+    preview_ocr_lines: Vec<OcrLineView>,
     preview_img_w: f32,
     preview_img_h: f32,
     preview_sel: [f32; 4],
     preview_sel_active: bool,
+    preview_file_images: Vec<String>,
+    preview_file_image_idx: usize,
+    preview_gallery: Vec<ImageData>,
+    link_active: bool,
+    link_loading: bool,
+    link_title: String,
+    link_description: String,
+    link_url: String,
+    link_image: ImageData,
+    link_favicon: ImageData,
     menu_visible: bool,
     menu_index: i32,
-    menu_rows: Vec<MenuRow>,
+    menu_rows: Vec<MenuEntry>,
     menu_position_keyboard: bool,
     list_width: f32,
-    batch_label: SharedString,
-    footer_hint: SharedString,
+    batch_label: String,
+    batch_mode: String,
+    dark: bool,
+    ui_theme: String,
+    ui_material: String,
+    ui_layout: String,
+    ui_density: String,
+    ui_accent: u32,
+    footer_hint: String,
     /// 仅首次 show 时定位；后续刷新只 clamp，避免每次重算贴到鼠标。
     reposition: bool,
     anchor_x: i32,
     anchor_y: i32,
     opacity: f64,
     phrase_edit_open: bool,
-    phrase_edit_preview: SharedString,
-    phrase_edit_buffer: SharedString,
+    phrase_edit_preview: String,
+    phrase_edit_buffer: String,
     text_edit_open: bool,
-    text_edit_buffer: SharedString,
+    text_edit_buffer: String,
     row_height_px: f32,
     window_pinned: bool,
     first_visible: i32,
     /// 切片基址（rows[k] 对应全局行 row_base+k）与全局总行数（滚动条用）。
     row_base: i32,
     total_count: i32,
+    list_insert_id: i32,
+    list_insert_text: String,
 }
 
 /// 弹窗 vault 状态（左下角按钮展示用；读存量不 spawn，与 VaultStatusReady 同源）。
@@ -8618,8 +9660,64 @@ fn vault_is_unlocked(state: &State) -> bool {
         .starts_with("已解锁")
 }
 
+fn ensure_preview_gallery(state: &mut State) -> Vec<ImageData> {
+    const THUMB: u32 = 56;
+    const CAP: usize = 12;
+    let Some(p) = state.preview.as_ref() else {
+        state.preview_gallery.clear();
+        state.preview_gallery_key.clear();
+        return Vec::new();
+    };
+    if p.file_images.len() <= 1 {
+        state.preview_gallery.clear();
+        state.preview_gallery_key.clear();
+        return Vec::new();
+    }
+    if state.preview_gallery_key == p.file_images && !state.preview_gallery.is_empty() {
+        return state.preview_gallery.clone();
+    }
+    let thumbs: Vec<ImageData> = p
+        .file_images
+        .iter()
+        .take(CAP)
+        .map(|path| decode_image_limited_path(path, THUMB))
+        .collect();
+    state.preview_gallery_key = p.file_images.clone();
+    state.preview_gallery = thumbs.clone();
+    thumbs
+}
+
 fn ui_bundle(state: &mut State) -> UiBundle {
     clamp_first_visible(state);
+    let preview_gallery = ensure_preview_gallery(state);
+    let mut link_active = false;
+    let mut link_title = String::new();
+    let mut link_description = String::new();
+    let mut link_url = String::new();
+    let mut link_image = ImageData::empty();
+    let mut link_favicon = ImageData::empty();
+    if let Some(p) = state.preview.as_ref() {
+        if !p.has_image && looks_like_link(&p.text) {
+            link_active = true;
+            if let Some(u) = crate::link_meta::normalize_url(&p.text) {
+                link_url = u;
+            }
+            if let Some(m) = state.link_meta.as_ref() {
+                link_title = m.title.clone();
+                link_description = m.description.clone();
+                if link_url.is_empty() {
+                    link_url = m.url.clone();
+                }
+                if !m.image_path.is_empty() {
+                    link_image = decode_image_limited_path(&m.image_path, 720);
+                }
+                if !m.favicon_path.is_empty() {
+                    link_favicon = decode_image_limited_path(&m.favicon_path, 64);
+                }
+            }
+        }
+    }
+
     let (
         preview_active,
         preview_has_image,
@@ -8630,28 +9728,34 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         preview_ocr_lines,
         preview_img_w,
         preview_img_h,
+        preview_file_images,
+        preview_file_image_idx,
     ) = match state.preview.as_ref() {
         Some(p) => (
             state.preview_open,
             p.has_image,
             p.image.clone(),
-            p.text.clone().into(),
-            p.info.clone().into(),
+            p.text.clone(),
+            p.info.clone(),
             p.mono,
             p.ocr_lines.clone(),
             p.image.w.max(1) as f32,
             p.image.h.max(1) as f32,
+            p.file_images.clone(),
+            p.file_image_idx,
         ),
         None => (
             false,
             false,
             ImageData::default(),
-            SharedString::new(),
-            SharedString::new(),
+            String::new(),
+            String::new(),
             false,
             Vec::new(),
             1.0,
             1.0,
+            Vec::new(),
+            0,
         ),
     };
     let menu_index = if state.menu_open {
@@ -8662,6 +9766,10 @@ fn ui_bundle(state: &mut State) -> UiBundle {
     let (phrase_preview, phrase_buf) = match state.phrase_edit.as_ref() {
         Some(e) => (truncate_preview(&e.content, 2), e.buffer.clone()),
         None => (String::new(), String::new()),
+    };
+    let (list_insert_id, list_insert_text) = match state.pending_list_insert.take() {
+        Some((id, text)) => (id as i32, text),
+        None => (0, String::new()),
     };
     let bundle = UiBundle {
         rows: {
@@ -8684,8 +9792,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         row_base: state.row_base as i32,
         selected: state.selected as i32,
         search_active: !state.query.is_empty(),
-        search_text: state.query.clone().into(),
-        search_count: format!("{} 条结果", state.items.len()).into(),
+        search_text: state.query.clone(),
+        search_count: format!("{} 条结果", state.items.len()),
         vault_label: if vault_is_unlocked(state) {
             "已解锁".into()
         } else {
@@ -8693,31 +9801,46 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         },
         vault_unlocked: vault_is_unlocked(state),
         vault_busy: state.vault_busy,
-        vault_busy_label: state.vault_busy_label.clone().into(),
-        filter_label: filter_label(state).into(),
-        item_count: if state.items.is_empty() {
-            SharedString::default()
-        } else {
-            format!("({})", state.items.len()).into()
+        vault_busy_label: state.vault_busy_label.clone(),
+        filter_label: filter_label(state),
+        item_count: {
+            let n = state.items.len();
+            if n == 0 {
+                String::new()
+            } else {
+                let pinned = state.items.iter().filter(|it| it.meta.pinned).count();
+                if pinned > 0 {
+                    format!("共 {n} 项 · 固定 {pinned} 项")
+                } else {
+                    format!("共 {n} 项")
+                }
+            }
         },
-        width: if preview_active {
-            popup_w(&state.settings) + PREVIEW_W + POPUP_CHROME * 2.0
-        } else {
-            popup_w(&state.settings) + POPUP_CHROME * 2.0
+        // 主列表窗固定原宽；预览走 GPUI 独立浮层，不再把主窗撑开。
+        // 平铺双列需要更宽的卡片面，对齐设计稿 ~604。
+        width: {
+            let base = popup_w(&state.settings);
+            let w = if state.settings.ui_layout == "Tile" {
+                base.max(580.0)
+            } else {
+                base
+            };
+            w + POPUP_CHROME * 2.0
         },
         height: {
             let auto = window_height(
                 state.items.len(),
-                !state.query.is_empty(),
+                search_takes_row(!state.query.is_empty()),
                 state.settings.popup_max_height as f32,
                 row_h(&state.settings),
             ) + POPUP_CHROME * 2.0;
-            if state.settings.popup_height > 0.0 {
+            let raw = if state.settings.popup_height > 0.0 {
                 (state.settings.popup_height as f32 + POPUP_CHROME * 2.0)
                     .clamp(WIN_MIN_H, 900.0 + POPUP_CHROME * 2.0)
             } else {
                 auto
-            }
+            };
+            raw
         },
         show: false,
         preview_active,
@@ -8728,36 +9851,57 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         preview_mono,
         preview_seq: state.preview_seq,
         preview_loading: state.preview_loading,
-        preview_ocr_words: slint_ocr_words(&preview_ocr_lines),
-        preview_ocr_lines: slint_ocr_lines(&preview_ocr_lines),
+        preview_ocr_lines,
         preview_sel: state.preview_sel.unwrap_or([0.0, 0.0, 0.0, 0.0]),
         preview_sel_active: state.preview_sel.is_some(),
         preview_img_w,
         preview_img_h,
+        preview_file_images,
+        preview_file_image_idx,
+        preview_gallery,
+        link_active,
+        link_loading: state.link_meta_loading,
+        link_title,
+        link_description,
+        link_url,
+        link_image,
+        link_favicon,
         menu_visible: state.menu_open,
         menu_index,
-        menu_rows: slint_menu_rows(state),
+        menu_rows: menu_entries(state),
         menu_position_keyboard: state.menu_keyboard_pending,
         list_width: popup_w(&state.settings).max(260.0),
-        batch_label: batch_label(state).into(),
-        footer_hint: footer_hint(state).into(),
+        batch_label: batch_label(state),
+        batch_mode: state.settings.batch_mode.clone(),
+        dark: match state.settings.theme.as_str() {
+            "Light" => false,
+            "Dark" => true,
+            _ => !crate::settings_win::system_uses_light(),
+        },
+        ui_theme: state.settings.theme.clone(),
+        ui_material: state.settings.ui_material.clone(),
+        ui_layout: state.settings.ui_layout.clone(),
+        ui_density: state.settings.ui_density.clone(),
+        ui_accent: crate::settings::parse_accent_hex(&state.settings.ui_accent),
+        footer_hint: footer_hint(state),
         reposition: false,
         anchor_x: 0,
         anchor_y: 0,
         opacity: state.settings.popup_opacity,
         phrase_edit_open: state.phrase_edit.is_some(),
-        phrase_edit_preview: phrase_preview.into(),
-        phrase_edit_buffer: phrase_buf.into(),
+        phrase_edit_preview: phrase_preview,
+        phrase_edit_buffer: phrase_buf,
         text_edit_open: state.text_edit.is_some(),
         text_edit_buffer: state
             .text_edit
             .as_ref()
             .map(|e| e.buffer.clone())
-            .unwrap_or_default()
-            .into(),
+            .unwrap_or_default(),
         row_height_px: row_h(&state.settings),
         window_pinned: state.window_pinned,
         first_visible: state.first_visible as i32,
+        list_insert_id,
+        list_insert_text,
     };
     state.menu_keyboard_pending = false;
     bundle
@@ -8869,6 +10013,21 @@ fn patch_row_thumbs(weak: &slint::Weak<PopupWindow>, patches: Vec<(usize, i64, I
 
 /// 只推列表选中 + 预览加载壳（零像素上传，选中必须跟手）。
 fn push_selection_only(state: &State, weak: &slint::Weak<PopupWindow>) {
+    if popup_renderer_on() {
+        let info = state
+            .preview
+            .as_ref()
+            .map(|p| p.info.clone())
+            .unwrap_or_else(|| "加载中…".into());
+        publish_popup(PopupMsg::Selection {
+            selected: state.selected as i32,
+            first_visible: state.first_visible as i32,
+            preview_active: state.preview_open,
+            preview_loading: state.preview_loading,
+            preview_info: info,
+        });
+        return;
+    }
     let selected = state.selected as i32;
     let first_visible = state.first_visible as i32;
     let preview_active = state.preview_open;
@@ -8913,6 +10072,21 @@ fn push_preview_ui(state: &mut State, weak: &slint::Weak<PopupWindow>) {
 
 /// 只刷新预览区加载壳（多图切图等，不改列表选中）。
 fn push_preview_loading_shell(state: &State, weak: &slint::Weak<PopupWindow>) {
+    if popup_renderer_on() {
+        let info = state
+            .preview
+            .as_ref()
+            .map(|p| p.info.clone())
+            .unwrap_or_else(|| "加载中…".into());
+        publish_popup(PopupMsg::Selection {
+            selected: state.selected as i32,
+            first_visible: state.first_visible as i32,
+            preview_active: true,
+            preview_loading: state.preview_loading,
+            preview_info: info,
+        });
+        return;
+    }
     let loading = state.preview_loading;
     let seq = state.preview_seq as i32;
     let info = state
@@ -8934,6 +10108,10 @@ fn push_preview_loading_shell(state: &State, weak: &slint::Weak<PopupWindow>) {
 
 /// 预览像素就绪：下一拍再上传，让选中那一帧先画出来。
 fn push_preview_image(state: &mut State, weak: &slint::Weak<PopupWindow>, reset_zoom: bool) {
+    if popup_renderer_on() {
+        push_ui(state, weak);
+        return;
+    }
     let seq = state.preview_seq as i32;
     let loading = state.preview_loading;
     let (has_image, image, text, info, mono, ocr_lines, img_w, img_h) =
@@ -8986,15 +10164,22 @@ fn push_preview_image(state: &mut State, weak: &slint::Weak<PopupWindow>, reset_
 }
 
 fn invoke_ui(weak: &slint::Weak<PopupWindow>, bundle: UiBundle) {
+    if popup_renderer_on() {
+        publish_popup(PopupMsg::Frame(frame_of(bundle)));
+        let weak = weak.clone();
+        // 钩子在 show_popup 里已经处理过。界面刷新再 revive / 抬修饰键会晚一拍：
+        // 第一下字还在旧钩上，随后换钩把它拆掉，后面的键就失效。
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.window().hide();
+            }
+        });
+        return;
+    }
     let weak = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = weak.upgrade() else { return };
-        if bundle.show {
-            // 先复活钩子：上一次全量推行若寨住主线程，系统可能已静默摘钩。
-            // 必须在事件循环线程执行（LL 钩子与安装线程绑定）。
-            crate::keyboard_hook::reinstall();
-            crate::mouse_hook::reinstall();
-        }
+        // 钩子在 show_popup 里处理。这里再换一次会落在首帧之后，把正在吃的键拆掉。
         let t0 = std::time::Instant::now();
         let rows = slint_rows(bundle.rows);
         let nrows = rows.len();
@@ -9009,11 +10194,15 @@ fn invoke_ui(weak: &slint::Weak<PopupWindow>, bundle: UiBundle) {
             } else {
                 to_slint_image(bundle.preview_image)
             });
-            ui.set_preview_text(bundle.preview_text);
-            ui.set_preview_info(bundle.preview_info);
+            ui.set_preview_text(bundle.preview_text.into());
+            ui.set_preview_info(bundle.preview_info.into());
             ui.set_preview_mono(bundle.preview_mono);
-            ui.set_preview_ocr_lines(ModelRc::new(VecModel::from(bundle.preview_ocr_lines)));
-            ui.set_preview_ocr_words(ModelRc::new(VecModel::from(bundle.preview_ocr_words)));
+            ui.set_preview_ocr_lines(ModelRc::new(VecModel::from(slint_ocr_lines(
+                &bundle.preview_ocr_lines,
+            ))));
+            ui.set_preview_ocr_words(ModelRc::new(VecModel::from(slint_ocr_words(
+                &bundle.preview_ocr_lines,
+            ))));
             ui.set_preview_sel_x0(bundle.preview_sel[0]);
             ui.set_preview_sel_y0(bundle.preview_sel[1]);
             ui.set_preview_sel_x1(bundle.preview_sel[2]);
@@ -9026,30 +10215,30 @@ fn invoke_ui(weak: &slint::Weak<PopupWindow>, bundle: UiBundle) {
         }
         ui.set_rows(ModelRc::new(VecModel::from(rows)));
         ui.set_search_active(bundle.search_active);
-        ui.set_search_text(bundle.search_text);
-        ui.set_vault_label(bundle.vault_label);
+        ui.set_search_text(bundle.search_text.into());
+        ui.set_vault_label(bundle.vault_label.into());
         ui.set_vault_unlocked(bundle.vault_unlocked);
         ui.set_vault_busy(bundle.vault_busy);
-        ui.set_vault_busy_label(bundle.vault_busy_label);
-        ui.set_search_count(bundle.search_count);
+        ui.set_vault_busy_label(bundle.vault_busy_label.into());
+        ui.set_search_count(bundle.search_count.into());
         ui.set_type_filter_label(bundle.filter_label.into());
-        ui.set_item_count(bundle.item_count);
-        ui.set_batch_label(bundle.batch_label);
-        ui.set_footer_hint(bundle.footer_hint);
+        ui.set_item_count(bundle.item_count.into());
+        ui.set_batch_label(bundle.batch_label.into());
+        ui.set_footer_hint(bundle.footer_hint.into());
         ui.set_list_width_px(bundle.list_width);
         ui.set_menu_visible(bundle.menu_visible);
         ui.set_menu_index(bundle.menu_index);
-        ui.set_menu_rows(ModelRc::new(VecModel::from(bundle.menu_rows)));
+        ui.set_menu_rows(ModelRc::new(VecModel::from(to_slint_menu(bundle.menu_rows))));
         let phrase_was = ui.get_phrase_edit_open();
         let text_was = ui.get_text_edit_open();
         ui.set_phrase_edit_open(bundle.phrase_edit_open);
-        ui.set_phrase_edit_preview(bundle.phrase_edit_preview);
+        ui.set_phrase_edit_preview(bundle.phrase_edit_preview.into());
         if bundle.phrase_edit_open != phrase_was {
-            ui.set_phrase_edit_buffer(bundle.phrase_edit_buffer);
+            ui.set_phrase_edit_buffer(bundle.phrase_edit_buffer.into());
         }
         ui.set_text_edit_open(bundle.text_edit_open);
         if bundle.text_edit_open != text_was {
-            ui.set_text_edit_buffer(bundle.text_edit_buffer);
+            ui.set_text_edit_buffer(bundle.text_edit_buffer.into());
         }
         ui.set_window_pinned(bundle.window_pinned);
         ui.set_row_height_px(bundle.row_height_px);
@@ -9241,16 +10430,22 @@ fn kind_sub(item: &ListItem, settings: &Settings) -> String {
 
 fn filter_label(state: &State) -> String {
     if state.phrase_only {
-        return "⚡ 短语".into();
+        return "短语".into();
     }
     if let Some(src) = state.source_filter.as_deref() {
         return format!("来源 · {src}");
     }
+    match state.soft_filter {
+        Some("code") => return "代码".into(),
+        Some("link") => return "链接".into(),
+        Some("color") => return "颜色".into(),
+        _ => {}
+    }
     match state.filter {
         None => "全部".into(),
-        Some(EntryKind::Text | EntryKind::RichText) => "📝 文本".into(),
-        Some(EntryKind::Image) => "🖼️ 图片".into(),
-        Some(EntryKind::Files) => "📁 文件".into(),
+        Some(EntryKind::Text | EntryKind::RichText) => "文本".into(),
+        Some(EntryKind::Image) => "图片".into(),
+        Some(EntryKind::Files) => "文件".into(),
     }
 }
 
@@ -9263,6 +10458,12 @@ fn cycle_filter(filter: Option<EntryKind>) -> Option<EntryKind> {
     }
 }
 
+/// GPUI 搜索条一直占 40px；Slint 只在有查询时画出来。
+/// 口径不一致时，空查询和打字会差整整一条，窗口高度跟着跳。
+fn search_takes_row(query_active: bool) -> bool {
+    query_active || popup_renderer_on()
+}
+
 fn window_height(rows: usize, search: bool, max_h: f32, row_h: f32) -> f32 {
     let max_h = max_h.clamp(WIN_MIN_H, 900.0);
     let chrome = HEADER_H + FOOTER_H + if search { SEARCH_H } else { 0.0 };
@@ -9272,7 +10473,138 @@ fn window_height(rows: usize, search: bool, max_h: f32, row_h: f32) -> f32 {
 
 fn row_h(s: &Settings) -> f32 {
     let n = s.preview_max_lines.clamp(1, 10);
-    (ROW_H + (n as f32 - 1.0) * 16.0).min(92.0)
+    let base = (ROW_H + (n as f32 - 1.0) * 16.0).min(92.0);
+    match s.ui_density.as_str() {
+        "Compact" => (base * 0.88).max(36.0),
+        "Relaxed" => (base * 1.18).min(110.0),
+        _ => base,
+    }
+}
+
+/// 弹窗右上角外观菜单写回 settings；非法值返回 false。
+fn apply_appearance_pref(s: &mut Settings, key: &str, value: &str) -> bool {
+    match key {
+        "theme" => {
+            if !["Light", "Dark", "System"].contains(&value) {
+                return false;
+            }
+            s.theme = value.to_string();
+            true
+        }
+        "material" => {
+            if !["Acrylic", "Glass"].contains(&value) {
+                return false;
+            }
+            s.ui_material = value.to_string();
+            true
+        }
+        "layout" => {
+            if !["List", "Tile"].contains(&value) {
+                return false;
+            }
+            s.ui_layout = value.to_string();
+            true
+        }
+        "density" => {
+            if !["Compact", "Standard", "Relaxed"].contains(&value) {
+                return false;
+            }
+            s.ui_density = value.to_string();
+            true
+        }
+        "accent" => {
+            let hex = crate::settings::parse_accent_hex(value);
+            s.ui_accent = format!("#{hex:06X}");
+            true
+        }
+        "opacity" => {
+            let Ok(v) = value.parse::<f64>() else {
+                return false;
+            };
+            s.popup_opacity = v.clamp(0.4, 1.0);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 类型菜单点选：all / text / code / image / link / color / files / phrase。
+fn apply_filter_set(state: &mut State, kind: &str) {
+    state.source_filter = None;
+    // 软过滤条件变了，会话缓存作废，避免旧 kind 结果被复用。
+    state.search_session = SearchSession::default();
+    match kind {
+        "text" => {
+            state.phrase_only = false;
+            state.soft_filter = None;
+            state.filter = Some(EntryKind::Text);
+        }
+        "code" => {
+            state.phrase_only = false;
+            state.soft_filter = Some("code");
+            state.filter = Some(EntryKind::Text);
+        }
+        "link" => {
+            state.phrase_only = false;
+            state.soft_filter = Some("link");
+            state.filter = Some(EntryKind::Text);
+        }
+        "color" => {
+            state.phrase_only = false;
+            state.soft_filter = Some("color");
+            state.filter = Some(EntryKind::Text);
+        }
+        "image" => {
+            state.phrase_only = false;
+            state.soft_filter = None;
+            state.filter = Some(EntryKind::Image);
+        }
+        "files" => {
+            state.phrase_only = false;
+            state.soft_filter = None;
+            state.filter = Some(EntryKind::Files);
+        }
+        "phrase" => {
+            state.phrase_only = true;
+            state.soft_filter = None;
+            state.filter = None;
+        }
+        _ => {
+            // all / 未知值 → 全部
+            state.phrase_only = false;
+            state.soft_filter = None;
+            state.filter = None;
+        }
+    }
+}
+
+/// 底栏三段点选：Off / Fifo / Lifo（也接受中文别名）。
+fn apply_batch_set(
+    state: &mut State,
+    deps: &LogicDeps,
+    weak: &slint::Weak<PopupWindow>,
+    mode: &str,
+) {
+    let next = match mode {
+        "Fifo" | "FIFO" | "fifo" => "Fifo",
+        "Lifo" | "LIFO" | "lifo" => "Lifo",
+        _ => "Off",
+    };
+    if state.settings.batch_mode == next {
+        return;
+    }
+    state.settings.batch_mode = next.to_string();
+    if next == "Off" {
+        state.batch_queue.clear();
+    }
+    let _ = crate::settings::save(&deps.settings_path, &state.settings);
+    crate::settings_win::set_last_mode(&state.settings.batch_mode);
+    crate::settings_win::refresh_palette(weak);
+    sync_batch_watch(state);
+    refresh_tray(state, deps);
+    if state.visible {
+        push_ui(state, weak);
+    }
 }
 
 /// 底栏胶囊文案：空队只显模式，有队带计数；非批量模式显「普通」。
@@ -10163,6 +11495,10 @@ fn sync_edit_chrome(state: &State, weak: &slint::Weak<PopupWindow>) {
         0
     };
     crate::keyboard_hook::set_edit_mode(mode);
+    // GPUI 弹窗自己去掉 NOACTIVATE 并聚焦输入框。隐藏的 Slint 窗若抢前台，键盘会进错窗口。
+    if popup_renderer_on() {
+        return;
+    }
     let on = mode != 0;
     let weak = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
@@ -11183,8 +12519,8 @@ fn merge_list_items(state: &mut State, deps: &LogicDeps) -> Vec<ListItem> {
             state.settings.deep_search,
         )
     };
-    let hist: Vec<ListItem>;
-    let rows: Vec<SessionRow>;
+    let mut hist: Vec<ListItem>;
+    let mut rows: Vec<SessionRow>;
     if reuse {
         // 复用：旧缓存行直接过滤，lower/blob 零重算（listary #6 的全部意义）。
         rows = state
@@ -11229,6 +12565,16 @@ fn merge_list_items(state: &mut State, deps: &LogicDeps) -> Vec<ListItem> {
     }
     // 会话只记历史行（短语每次现算）；结果数 < limit 即完备，可供下轮过滤。
     // 复用分支的 rows 已是旧缓存过滤结果，直接存（零重算）；新查分支刚算好。
+    if let Some(sf) = state.soft_filter {
+        let keep = |preview: &str| match sf {
+            "code" => looks_like_code(preview),
+            "link" => looks_like_link(preview),
+            "color" => parse_clipboard_color(preview).is_some(),
+            _ => true,
+        };
+        hist.retain(|it| keep(&it.meta.preview));
+        rows.retain(|r| keep(&r.meta.preview));
+    }
     state.search_session = SearchSession {
         query: q,
         kind: state.filter,
@@ -12221,29 +13567,104 @@ fn copy_ocr(
     }
 }
 
-/// 复制当前图上选区：只写剪贴板（不模拟粘贴），弹窗与选区都保留，
-/// 可连续复制。无选区时不做任何事（不吞剪贴板）。
+/// 复制当前图上选区：写剪贴板（gate 武装，监控会收进左侧列表），
+/// 成功后清选区 + toast，给一点「复制完成」的交互反馈。
 fn copy_preview_sel(
     state: &mut State,
     deps: &LogicDeps,
-    _weak: &slint::Weak<PopupWindow>,
+    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {
-    let Some(p) = state.preview.as_ref() else {
-        return;
-    };
-    let Some(r) = state.preview_sel else {
-        return;
-    };
-    let text = ocr_lines_in_rect(&p.ocr_lines, r[0], r[1], r[2], r[3]);
+    let text = preview_sel_text_now(state);
     if text.trim().is_empty() {
         return;
     }
     let Some(ctx) = clipboard else {
         return;
     };
+    // 门挡监控自采；选区复制是用户主动「拷进历史」，这里显式入库。
     deps.gate.arm();
-    let _ = paste::write_text(ctx, &text);
+    if paste::write_text(ctx, &text).is_err() {
+        notify_error(state, deps, "复制失败");
+        return;
+    }
+    let inserted_id = match deps.store.insert(NewEntry::from_text(text.clone())) {
+        Ok(InsertOutcome::Inserted(id) | InsertOutcome::Bumped(id)) => Some(id),
+        Err(e) => {
+            eprintln!("选区复制入库失败: {e}");
+            notify_error(state, deps, "已复制，但写入历史失败");
+            return;
+        }
+    };
+    state.preview_sel = None;
+    state.preview_sel_text = None;
+    // 废掉会话缓存，否则空查询以外的复用路径可能看不到刚插入的行。
+    state.search_session = SearchSession::default();
+    if let Some(id) = inserted_id {
+        let snip: String = text.chars().take(48).collect();
+        state.pending_list_insert = Some((id, snip));
+    }
+    // 保住当前预览条目（多半是正在 OCR 的那张图），只让列表顶上冒出新行。
+    let stay = state.items.get(state.selected).map(|it| it.id);
+    state.first_visible = 0;
+    if state.visible {
+        refresh(state, deps, weak, false);
+        if let Some(id) = stay {
+            if let Some(idx) = state.items.iter().position(|it| it.id == id) {
+                if idx != state.selected {
+                    select_single(state, idx);
+                    // 不要 ensure_selection_visible：会把 first_visible 拉离顶部，新行滚出视口像「没刷」。
+                    state.first_visible = 0;
+                    push_ui(state, weak);
+                }
+            }
+        }
+    } else {
+        push_ui(state, weak);
+    }
+    notify(state, deps, "已复制选区");
+}
+fn preview_sel_text_now(state: &State) -> String {
+    if let Some(t) = state.preview_sel_text.as_ref() {
+        if !t.trim().is_empty() {
+            return t.clone();
+        }
+    }
+    let Some(p) = state.preview.as_ref() else {
+        return String::new();
+    };
+    let Some(r) = state.preview_sel else {
+        return String::new();
+    };
+    ocr_lines_in_rect(&p.ocr_lines, r[0], r[1], r[2], r[3])
+}
+
+fn search_preview_sel(state: &mut State, deps: &LogicDeps) {
+    let text = preview_sel_text_now(state);
+    let q = text.trim();
+    if q.is_empty() {
+        notify(state, deps, "先选中一段文字再搜索");
+        return;
+    }
+    let enc = urlencoding_minimal(q);
+    let url = format!("https://www.bing.com/search?q={enc}");
+    if crate::update::open_url(&url) {
+        notify(state, deps, "已打开搜索");
+    } else {
+        notify_error(state, deps, "打开搜索失败");
+    }
+}
+
+fn urlencoding_minimal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn paste_as_file(
@@ -13521,6 +14942,28 @@ mod tests {
         let extra = extra.expect("array shape");
         assert!(extra.contains("数组"));
         assert!(extra.contains("3 项"));
+    }
+
+    #[test]
+    fn color_preview_normalizes_hex() {
+        let (text, mono, extra) = format_preview_text("#0b1220\n深海墨".into());
+        assert!(!mono);
+        assert!(text.starts_with("#0B1220"));
+        assert!(text.contains("深海墨"));
+        assert_eq!(extra.as_deref(), Some("HEX 色值"));
+        let (rgb, hex) = parse_clipboard_color("#8fe9c9").expect("color");
+        assert_eq!(hex, "#8FE9C9");
+        assert_eq!(rgb, 0x8FE9C9);
+    }
+
+    #[test]
+    fn code_preview_uses_mono() {
+        let src = "export function apply() {\n  return 1;\n}\n";
+        let (text, mono, extra) = format_preview_text(src.into());
+        assert!(mono);
+        assert!(text.contains("export function"));
+        let extra = extra.expect("code shape");
+        assert!(extra.contains("代码"));
     }
 
     #[test]

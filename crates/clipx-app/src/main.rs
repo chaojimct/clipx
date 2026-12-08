@@ -9,6 +9,7 @@ mod hello;
 mod inline;
 mod keyboard_hook;
 mod legacy_wpf;
+mod link_meta;
 mod logic;
 mod mouse_hook;
 #[cfg(feature = "ocr-rapid")]
@@ -34,6 +35,7 @@ mod ux_status;
 mod vault_dialog;
 mod vault_fill;
 mod vault_inline;
+mod gpui_popup;
 mod win_popup;
 #[cfg(windows)]
 mod wic;
@@ -909,6 +911,8 @@ fn main() -> Result<()> {
     if settings.check_updates {
         crate::update::spawn(evt_tx.clone(), settings.last_update_tag.clone());
     }
+
+    gpui_popup::start(evt_tx.clone()).context("GPUI 弹窗启动失败")?;
 
     logic::spawn(
         logic::LogicDeps {

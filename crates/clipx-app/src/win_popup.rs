@@ -1182,6 +1182,69 @@ pub fn position_at(window: &Window, logical_w: f32, logical_h: f32, _x: i32, _y:
     position_near_cursor(window, logical_w, logical_h);
 }
 
+/// GPUI 主弹窗用同一套锚点矩形。调用方已经拿到 HWND。
+#[cfg(windows)]
+pub fn place_hwnd(raw: isize, logical_w: f32, logical_h: f32, x: i32, y: i32) {
+    if raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE};
+    let (work, (sx, sy)) = monitor_work_and_dpi(x, y);
+    let (x, y, pw, ph) = popup_rect(x, y, logical_w, logical_h, sx, sy, work);
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            pw.max(1),
+            ph.max(1),
+            SWP_NOACTIVATE,
+        );
+    }
+    crate::mouse_hook::POPUP_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 只改尺寸，不动已拖过的位置。预览展开这种刷新走这里。
+#[cfg(windows)]
+pub fn resize_hwnd(raw: isize, logical_w: f32, logical_h: f32) {
+    if raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    };
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        let (_, (sx, sy)) = monitor_work_and_dpi(rc.left, rc.top);
+        let pw = ((logical_w as f64 * sx).round() as i32).max(1);
+        let ph = ((logical_h as f64 * sy).round() as i32).max(1);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            pw,
+            ph,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    crate::mouse_hook::POPUP_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(windows))]
+pub fn place_hwnd(_raw: isize, _logical_w: f32, _logical_h: f32, _x: i32, _y: i32) {}
+
+#[cfg(not(windows))]
+pub fn resize_hwnd(_raw: isize, _logical_w: f32, _logical_h: f32) {}
+
 /// 启动时预热 UIA，避免第一次从 Word/Chromium 呼出时冷启动超时落到鼠标。
 pub fn warmup_caret_uia() {
     #[cfg(windows)]
