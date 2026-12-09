@@ -6750,7 +6750,8 @@ fn move_hwnd_to(_raw: isize, _x: i32, _y: i32) {}
 
 const TOAST_W: f32 = 360.0;
 const TOAST_H: f32 = 96.0;
-const TOAST_ANIM: f32 = 0.16;
+// 对齐 Win11 通知：约 220ms，ease-out 曲线。
+const TOAST_ANIM: f32 = 0.22;
 const TOAST_INNER_W: f32 = TOAST_W - 24.0;
 
 struct Toast {
@@ -6916,14 +6917,16 @@ impl Toast {
 enum ToastOp {
     Place(bool),
 }impl Render for Toast {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().size_full();
         }
         {
             let el = self.started.elapsed().as_secs_f32() / TOAST_ANIM;
             let p = el.clamp(0.0, 1.0);
-            self.t = if self.leaving { 1.0 - p } else { p };
+            // ease-out cubic：系统通知就是「快起慢收」，线性会显得生硬。
+            let eased = 1.0 - (1.0 - p).powi(3);
+            self.t = if self.leaving { 1.0 - eased } else { eased };
             if el < 1.0 {
                 window.request_animation_frame();
             }
@@ -6935,15 +6938,21 @@ enum ToastOp {
         let card = if self.dark { 0x2B2D31 } else { 0xFAFAFA };
         let edge = if self.dark { 0x3C4046 } else { 0xE2E6EA };
         // 入场：从下方 10px 升上来 + 淡入；出场反过来。
-        let lift = (1.0 - self.t) * 10.0;
+        let lift = (1.0 - self.t) * 16.0;
         let body = self.body.clone();
         let title = self.title.clone();
         let progress = self.progress;
+        let this = cx.entity();
         div()
             .size_full()
             .flex()
             .items_end()
             .justify_end()
+            // 点一下即收起（对齐系统通知：点卡片就消失，不等超时）。
+            .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                this.update(cx, |toast, cx| toast.begin_leave(cx));
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .w(px(TOAST_W))
