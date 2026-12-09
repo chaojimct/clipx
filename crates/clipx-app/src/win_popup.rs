@@ -5330,3 +5330,52 @@ pub fn fj_rect(
 ) -> (i32, i32, i32, i32) {
     (0, 0, (logical_w.max(1.0)) as i32, (logical_h.max(1.0)) as i32)
 }
+/// 把浮层夹回所在显示器工作区（只挪位置，不改尺寸）。
+/// 停靠/结果增多导致长高时，贴底或贴右的窗口会顶出屏幕——这里兜底。
+#[cfg(windows)]
+pub fn clamp_floating(raw: isize) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        let monitor = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi as *mut MONITORINFO).as_bool() {
+            return;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        let work = mi.rcWork;
+        let x = rc.left.clamp(work.left, (work.right - w).max(work.left));
+        let y = rc.top.clamp(work.top, (work.bottom - h).max(work.top));
+        if x != rc.left || y != rc.top {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clamp_floating(_raw: isize) {}

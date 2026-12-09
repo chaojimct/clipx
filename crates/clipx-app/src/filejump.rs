@@ -1283,22 +1283,29 @@ pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool) {
                 _ => format!("{parent}  ·  {label}"),
             };
             let visible = i >= vis_lo && i < vis_hi;
-            let (name_pre, name_hit, name_post) = if visible {
+            // split_hit 在「查询为空 / 没命中」时返回三段全空 —— 直接照抄会
+            // 画出空行（实测：空查询下只剩序号）。没命中就把整段放 post。
+            let (mut name_pre, name_hit, mut name_post) = if visible {
                 let (pre, hit, post) = crate::logic::split_hit(&name, &ql);
                 (tail_ellipsis(&pre, 18), hit, head_ellipsis(&post, 18))
             } else {
                 (String::new(), String::new(), name.clone())
             };
-            let (sub_pre, sub_hit, sub_post) = if visible {
+            if name_pre.is_empty() && name_hit.is_empty() && name_post.is_empty() {
+                name_post = name.clone();
+            }
+            let (mut sub_pre, sub_hit, mut sub_post) = if visible {
                 let (pre, hit, post) = crate::logic::split_hit(&sub, &ql);
-                if hit.is_empty() {
-                    (String::new(), String::new(), String::new())
-                } else {
-                    (tail_ellipsis(&pre, 20), hit, head_ellipsis(&post, 20))
-                }
+                (tail_ellipsis(&pre, 20), hit, head_ellipsis(&post, 20))
             } else {
                 (String::new(), String::new(), String::new())
             };
+            if sub_pre.is_empty() && sub_hit.is_empty() && sub_post.is_empty() {
+                sub_post = sub.clone();
+            }
+            if sub_hit.is_empty() && !sub_post.is_empty() {
+                sub_pre.clear();
+            }
             FjRowVm {
                 index_label: {
                     let rel = i as i32 - st.first_visible as i32 + 1;

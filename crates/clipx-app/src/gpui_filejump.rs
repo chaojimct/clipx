@@ -83,9 +83,14 @@ impl FileJumpFloat {
                                 h,
                             );
                             show_floating(raw, dark, x, y, w, h);
+                            crate::win_popup::clamp_floating(raw);
                         }
                         FjOp::Hide => hide_floating(raw),
-                        FjOp::Resize { w, h } => crate::win_popup::resize_hwnd(raw, w, h),
+                        FjOp::Resize { w, h } => {
+                            crate::win_popup::resize_hwnd(raw, w, h);
+                            // 高度变化后可能顶出工作区（贴底停靠时最常见），再夹一次。
+                            crate::win_popup::clamp_floating(raw);
+                        }
                     }
                 }
             }
@@ -126,14 +131,16 @@ impl FileJumpFloat {
         self.frame = frame;
         if show {
             self.visible = true;
-            if !was {
+        }
+        if self.visible {
+            if show && !was {
                 // 首次显示才重新定位：用户拖过的窗口不能因为打字被拽回去。
                 self.intro_gen = self.intro_gen.wrapping_add(1);
                 self.intro = 0.0;
                 self.intro_started = std::time::Instant::now();
                 ops.push(FjOp::Show { dark, w, h, dialog });
             } else if (w - self.last_w).abs() > 0.5 || (h - self.last_h).abs() > 0.5 {
-                // 结果条数变化只改高度，位置保持不动。
+                // 结果条数变化只改高度，位置保持不动；show=false 的增量帧也会走到这里。
                 ops.push(FjOp::Resize { w, h });
             }
             self.last_w = w;
@@ -350,7 +357,6 @@ impl Render for FileJumpFloat {
                         div()
                             .flex_1()
                             .min_h(px(0.))
-                            .py(px(4.))
                             .when(empty, |this| {
                                 this.child(
                                     div()
