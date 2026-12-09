@@ -6255,6 +6255,58 @@ fn clear_window_fill(cx: &mut gpui_kit::App) {
     });
 }
 
+/// 提示条专用亚克力：和主弹窗同一条 legacy Accent 链路（ExtendFrame + Accent=4），
+/// 但 tint 更薄 —— 提示条面积小、文字有卡面再兜一层，可以多透一点模糊。
+#[cfg(windows)]
+fn apply_toast_acrylic(raw: isize, dark: bool) {
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
+        };
+        use windows::Win32::UI::Controls::MARGINS;
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        // DWM 圆角交给系统（8px 量级，抗锯齿由 DWM 出）。
+        let round: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(33),
+            &round as *const _ as *const _,
+            std::mem::size_of_val(&round) as u32,
+        );
+        let border: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(34),
+            &border as *const _ as *const _,
+            std::mem::size_of_val(&border) as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let backdrop: u32 = 1; // DWMSBT_NONE
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            &backdrop as *const _ as *const _,
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+        // 0xAABBGGRR：AA 越小越透。提示条比主窗薄一档（主窗 0xA8/0xC4）。
+        let tint: u32 = if dark { 0x501E_1E1E } else { 0x40F2_F2F2 };
+        let _ = set_accent(hwnd, 4, tint);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_toast_acrylic(_raw: isize, _dark: bool) {}
+
 /// 诊断用：关掉 SYSTEMBACKDROP，只留透明清屏。
 #[cfg(windows)]
 fn clear_backdrop_hwnd(raw: isize) {
@@ -6748,18 +6800,11 @@ impl Toast {
                     })
                 });
                 // borrow 已释放：这时才碰 HWND。
-                let mut placed = false;
                 for op in ops {
                     match op {
-                        ToastOp::Place(dark) => {
-                            place_toast(raw, dark);
-                            placed = true;
-                        }
+                        ToastOp::Place(dark) => place_toast(raw, dark),
                     }
                 }
-                // 先挪到目标屏，GPUI 收到 WM_DPICHANGED 拿到新的 scale，
-                // 再按逻辑尺寸 resize —— 顺序反了会被按旧屏的 2x 放大成 720x192。
-                let _ = placed;
             }
         })
         .detach();
@@ -6885,6 +6930,8 @@ enum ToastOp {
         }
         let pal = Pal::new(self.dark, "Off", self.accent, false);
         let dot = if self.is_error { 0xE11D48 } else { pal.mode };
+        // 半透明卡面：底下是 DWM 的模糊桌面（亚克力），全不透明就把它闷死了。
+        let card_a: u8 = if self.dark { 0xB4 } else { 0xC4 };
         let card = if self.dark { 0x2B2D31 } else { 0xFAFAFA };
         let edge = if self.dark { 0x3C4046 } else { 0xE2E6EA };
         // 入场：从下方 10px 升上来 + 淡入；出场反过来。
@@ -6904,7 +6951,7 @@ enum ToastOp {
                     .mb(px(lift))
                     .opacity(self.t)
                     .rounded(px(8.))
-                    .bg(paint(card))
+                    .bg(rgba_hex(card, card_a))
                     .border_1()
                     .border_color(paint(edge))
                     .overflow_hidden()
@@ -7041,6 +7088,9 @@ fn place_toast(raw: isize, dark: bool) {
         );
     }
     crate::win_popup::resize_hwnd(raw, TOAST_W, TOAST_H);
+    // 亚克力：和主弹窗同一条链路（legacy Accent）。隐藏/Show 会冲掉合成属性，
+    // 所以每次弹出都重铺一次；颜色跟主题走。
+    apply_toast_acrylic(raw, dark);
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
             hwnd,
