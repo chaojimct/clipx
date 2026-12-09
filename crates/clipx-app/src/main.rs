@@ -403,18 +403,6 @@ fn main() -> Result<()> {
     win_popup::ensure_resize_hook(ui.window());
     ui.window().hide().ok();
 
-    // 右下角提示条：托盘动作 / 更新进度唯一的可见反馈落点（见 logic::toast）。
-    // 常驻单实例，每次弹出前 logic 侧会按当前主题重新上色。
-    let toast_ui = ToastWindow::new().context("创建提示条窗口失败")?;
-    win_popup::apply_style(toast_ui.window());
-    toast_ui.window().hide().ok();
-    {
-        let tx = evt_tx.clone();
-        toast_ui.on_dismissed(move || {
-            let _ = tx.send(AppEvt::ToastDismiss);
-        });
-    }
-
     let tray = match TrayIcon::new() {
         Ok(tray) => Some(tray),
         Err(e) => {
@@ -855,7 +843,6 @@ fn main() -> Result<()> {
             evt_tx: evt_tx.clone(),
             plugin_win: std::cell::RefCell::new(slint::Weak::default()),
             tray: tray.as_ref().map(|t| t.as_weak()),
-            toast: toast_ui.as_weak(),
             hotkey_tx,
             settings_path: settings_path.clone(),
             rendition: rendition_queue,
@@ -983,44 +970,17 @@ fn main() -> Result<()> {
     {
         let tx = evt_tx.clone();
         let popup_weak = ui.as_weak();
-        let toast_weak = toast_ui.as_weak();
         std::thread::Builder::new()
             .name("clipx-uitest".into())
             .spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(400));
-                // --toast-demo：只弹提示条（不弹主列表），模拟「更新下载中」
+                // --toast-demo：只弹提示条（不弹主列表），模拟「更新下载中」。
+                // 已统一 GPUI：快照由外部 PrintWindow 抓，进程内只负责显示/退出。
                 if toast_demo || toast_demo_error {
-                    let tw = toast_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(t) = tw.upgrade() {
-                            crate::settings_win::paint_theme_handle(t.global::<crate::Theme>());
-                            if toast_demo_error {
-                                t.set_heading("操作失败".into());
-                                t.set_message(
-                                    "导出失败：磁盘空间不足（目标目录 5.1 MB 可用）".into(),
-                                );
-                                t.set_has_progress(false);
-                                t.set_is_error(true);
-                            } else {
-                                t.set_heading("正在更新".into());
-                                t.set_message(
-                                    "正在下载 clipx-0.10.6-setup.exe · 3.2 MB / 9.6 MB".into(),
-                                );
-                                t.set_has_progress(true);
-                                t.set_progress(0.33);
-                                t.set_is_error(false);
-                            }
-                            crate::win_popup::show_toast(t.window(), 400.0, 108.0);
-                        }
-                    });
-                    if let Some(path) = snap_path {
-                        std::thread::sleep(std::time::Duration::from_millis(900));
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(t) = toast_weak.upgrade() {
-                                save_snapshot(t.window(), &path);
-                            }
-                            let _ = slint::quit_event_loop();
-                        });
+                    crate::logic::toast_demo_gpui(toast_demo_error, if toast_demo_error { None } else { Some(0.33) }, false);
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    if snap_path.is_some() {
+                        let _ = slint::quit_event_loop();
                     }
                     return;
                 }

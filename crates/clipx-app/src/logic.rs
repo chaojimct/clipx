@@ -434,7 +434,6 @@ pub struct LogicDeps {
     /// 托盘图标（标签/tooltip 刷新；无托盘时为空）
     pub tray: Option<slint::Weak<crate::TrayIcon>>,
     /// 右下角提示条：托盘动作/更新进度的唯一可见反馈通道（见 `toast()`）
-    pub toast: slint::Weak<crate::ToastWindow>,
     /// 热键热更新通道（设置保存后重注册）
     pub hotkey_tx: std::sync::mpsc::Sender<crate::HotkeySet>,
     /// 行内补全小窗（常驻实例，显隐复用）
@@ -12294,97 +12293,40 @@ fn toast(
     if progress.is_none() && state.settings.system_notify && crate::sys_notify::show(title, msg) {
         return;
     }
-    // 提示条优先 GPUI（高刷、和主界面同一套渲染）；Slint 那份只在自检快照
-    // （--toast-demo）和 GPUI 通道没装时兜底。
-    let demo = std::env::args().any(|a| a == "--toast-demo" || a == "--toast-demo-error");
-    if !demo && toast_renderer_on() {
-        let dark = match state.settings.theme.as_str() {
-            "Light" => false,
-            "Dark" => true,
-            _ => !crate::settings_win::system_uses_light(),
-        };
-        let req = ToastReq {
-            title: title.to_string(),
-            body: msg.to_string(),
-            progress,
-            is_error,
-            dark,
-            glass: theme_glass(&state.settings),
-            accent: crate::settings::parse_accent_hex(&state.settings.ui_accent),
-        };
-        if publish_toast(ToastMsg::Show(req)) {
-            state.toast_visible = true;
-            state.toast_hide_at = if progress.is_some() {
-                None
-            } else {
-                Some(std::time::Instant::now() + Duration::from_millis(4500))
-            };
-            return;
-        }
-    }
-    // Slint Weak::upgrade 有创建线程亲和性（1.17.1 api.rs:1145）：跨线程恒返回 None。
-    // 逻辑线程禁止直接 upgrade，所有 UI 触碰走事件循环线程；窗口存活由 push 侧的
-    // upgrade（事件循环线程内）判定，死了就是空操作，不炸。
-    let weak = deps.toast.clone();
-    let heading: slint::SharedString = title.into();
-    let message: slint::SharedString = msg.into();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        // 提示条是常驻单实例，主题切换不会自动刷到它身上（各 Window 的 Theme global 独立），
-        // 每次弹出前按当前主题重新上色，代价是 20 次属性写入。
-        crate::settings_win::paint_theme_handle(ui.global::<crate::Theme>());
-        ui.set_heading(heading);
-        ui.set_message(message);
-        ui.set_has_progress(progress.is_some());
-        if let Some(p) = progress {
-            ui.set_progress(p.clamp(0.0, 1.0));
-        }
-        ui.set_is_error(is_error);
-        // 常驻单实例 hide→show 会复用脏缓冲，只重绘脏区，卡片背景/描边这些
-        // "没变化"的元素整块留白——看着就是"丢失样式"（qf/fj 同症已修）。
-        // 先抖小 1px 再 show（首帧重建缓冲全量重绘），下一帧恢复目标尺寸。
-        crate::win_popup::force_full_repaint_before_show(
-            ui.window(),
-            TOAST_LOGICAL_W,
-            TOAST_LOGICAL_H,
-        );
-        crate::win_popup::show_toast(ui.window(), TOAST_LOGICAL_W, TOAST_LOGICAL_H);
-        #[cfg(windows)]
-        {
-            // 与钥匙窗同根：show 之后重打无焦点样式（创建时的那次 HWND 尚不
-            // 存在，白调了——否则任务栏多图标、可激活抢焦点）。
-            crate::win_popup::apply_style(ui.window());
-        }
-        crate::win_popup::restore_size_after_show(&weak, TOAST_LOGICAL_W, TOAST_LOGICAL_H);
-    });
-    state.toast_visible = true;
-    state.toast_hide_at = if progress.is_some() {
-        None
-    } else {
-        Some(std::time::Instant::now() + Duration::from_millis(4500))
+    // 提示条统一走 GPUI（高刷、和主界面同一套渲染）。
+    let dark = match state.settings.theme.as_str() {
+        "Light" => false,
+        "Dark" => true,
+        _ => !crate::settings_win::system_uses_light(),
     };
+    let req = ToastReq {
+        title: title.to_string(),
+        body: msg.to_string(),
+        progress,
+        is_error,
+        dark,
+        glass: theme_glass(&state.settings),
+        accent: crate::settings::parse_accent_hex(&state.settings.ui_accent),
+    };
+    if publish_toast(ToastMsg::Show(req)) {
+        state.toast_visible = true;
+        state.toast_hide_at = if progress.is_some() {
+            None
+        } else {
+            Some(std::time::Instant::now() + Duration::from_millis(4500))
+        };
+    }
 }
-
 /// 提示条逻辑尺寸（与 ui/toast.slint 的 Window 尺寸一致）。
 const TOAST_LOGICAL_W: f32 = 400.0;
 const TOAST_LOGICAL_H: f32 = 108.0;
 
 fn hide_toast(state: &mut State, deps: &LogicDeps) {
+    let _ = deps;
     if !state.toast_visible {
         return;
     }
-    if toast_renderer_on() && publish_toast(ToastMsg::Hide) {
-        state.toast_visible = false;
-        state.toast_hide_at = None;
-        return;
-    }
-    // 同 toast：upgrade 必须在事件循环线程做。
-    let weak = deps.toast.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            ui.hide().ok();
-        }
-    });
+    let _ = publish_toast(ToastMsg::Hide);
     state.toast_visible = false;
     state.toast_hide_at = None;
 }
