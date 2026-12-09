@@ -22,6 +22,13 @@ static ACRYLIC_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// 对齐 Win11 剪贴板那种「从下滑出」的观感。
 const SLIDE_IN_PX: f32 = 48.0;
 const SLIDE_IN_MS: f32 = 220.0;
+/// 复制飞入动画时长（秒）。跟随 vsync 排帧，60Hz 约 11 帧、144Hz 约 26 帧。
+const INSERT_FLY_SECS: f32 = 0.18;
+/// 呼出入场时长（秒）。内容淡入 + 微升，不再逐帧移动窗口。
+const INTRO_SECS: f32 = 0.16;
+/// 入场时卡片下移的起点距离（逻辑像素），随后上浮到位。
+/// 别调太大：偏移期间会在上沿露出一条底色带。
+const INTRO_RISE: f32 = 6.0;
 
 use anyhow::Context as _;
 use gpui_kit::assets::IconName;
@@ -123,7 +130,10 @@ impl Pal {
     }
 
     fn radius_panel(&self) -> f32 {
-        if self.glass { 24.0 } else { 14.0 }
+        // 必须和 DWM 的窗口圆角一致（DWMWCP_ROUND 在 100% 缩放下是 8px）。
+        // 卡片圆角更大时，外层的系统圆弧和内层的卡片弧会同时露出来，
+        // 视觉上就是「边缘有两层圆角」。
+        8.0
     }
 
     fn radius_row(&self) -> f32 {
@@ -186,6 +196,7 @@ enum HwndOp {
         raw: isize,
     },
     /// 呼出：先落到目标下方一截、显示，再逐帧上滑到位。整窗连亚克力一起动。
+    #[allow(dead_code)]
     SlideIn {
         raw: isize,
     },
@@ -204,8 +215,164 @@ enum HwndOp {
     },
 }
 
+// ---------------- 帧率探针 ----------------
+// CLIPX_FPS=1 时每秒往 Data/fps.log 写一行真实帧间隔统计。
+// 用来看「上限是不是刷新率」以及哪一段在掉帧；默认零开销（一次 OnceLock 后只读 bool）。
+static FPS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static FPS_ACC: std::sync::Mutex<Option<FpsAcc>> = std::sync::Mutex::new(None);
+
+struct FpsAcc {
+    last: std::time::Instant,
+    since: std::time::Instant,
+    frames: u32,
+    sum_ms: f64,
+    max_ms: f64,
+    slow: u32,
+    tags: String,
+}
+
+fn fps_tick(tag: &str) {
+    let on = *FPS_ENABLED
+        .get_or_init(|| std::env::var("CLIPX_FPS").ok().as_deref() == Some("1"));
+    if !on {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut guard = match FPS_ACC.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    match guard.as_mut() {
+        Some(acc) => {
+            let dt = now.duration_since(acc.last).as_secs_f64() * 1000.0;
+            acc.last = now;
+            acc.frames += 1;
+            acc.sum_ms += dt;
+            if dt > acc.max_ms {
+                acc.max_ms = dt;
+            }
+            if dt > 20.0 {
+                acc.slow += 1;
+            }
+            if !acc.tags.contains(tag) {
+                acc.tags.push_str(tag);
+                acc.tags.push(',');
+            }
+            let span = now.duration_since(acc.since).as_secs_f64();
+            // 0.5s 一档：呼出/预览这类短会话常常不到 1 秒，按 1 秒汇总会什么都不落。
+            if span >= 0.5 {
+                let avg = acc.sum_ms / acc.frames.max(1) as f64;
+                crate::win_popup::write_data_log(
+                    "fps.log",
+                    &format!(
+                        "fps={:.1} frames={} avg={:.1}ms max={:.1}ms slow>20ms={} tags={}",
+                        acc.frames as f64 / span,
+                        acc.frames,
+                        avg,
+                        acc.max_ms,
+                        acc.slow,
+                        acc.tags.trim_end_matches(',')
+                    ),
+                );
+                *acc = FpsAcc {
+                    last: now,
+                    since: now,
+                    frames: 0,
+                    sum_ms: 0.0,
+                    max_ms: 0.0,
+                    slow: 0,
+                    tags: String::new(),
+                };
+            }
+        }
+        None => {
+            *guard = Some(FpsAcc {
+                last: now,
+                since: now,
+                frames: 0,
+                sum_ms: 0.0,
+                max_ms: 0.0,
+                slow: 0,
+                tags: String::new(),
+            });
+        }
+    }
+}
+
+/// OCR 拖选诊断：把窗口坐标→归一化坐标的换算、命中的字、最终高亮带都记下来。
+/// 只在 CLIPX_FPS=1 时写 Data/fps.log，生产路径零开销。
+fn note_hit(
+    phase: &str,
+    mouse: (f32, f32, f32, f32, f32, f32, f32, f32),
+    geom: (f32, f32, f32, f32),
+    words: &[logic::OcrFlatWord],
+    idx: Option<usize>,
+    range: Option<(usize, Vec<[f32; 4]>)>,
+) {
+    let on = *FPS_ENABLED
+        .get_or_init(|| std::env::var("CLIPX_FPS").ok().as_deref() == Some("1"));
+    if !on {
+        return;
+    }
+    let (mx, my, nx, ny, vx, vy, vw, vh) = mouse;
+    let (ox, oy, cw, ch) = geom;
+    let mut line = format!(
+        "hit {phase} mouse=({mx:.1},{my:.1}) n=({nx:.4},{ny:.4}) view=({vx:.1},{vy:.1},{vw:.1}x{vh:.1}) geom=({ox:.1},{oy:.1},{cw:.1},{ch:.1})"
+    );
+    if let Some(i) = idx {
+        if let Some(w) = words.get(i) {
+            line.push_str(&format!(
+                " idx={i} text={:?} box=({:.4},{:.4},{:.4},{:.4}) line={}",
+                w.text, w.x, w.y, w.w, w.h, w.line
+            ));
+        }
+    }
+    if let Some((b, runs)) = range {
+        line.push_str(&format!(" range=..{b}"));
+        for r in runs.iter().take(4) {
+            line.push_str(&format!(
+                " run=({:.4},{:.4},{:.4},{:.4})",
+                r[0], r[1], r[2], r[3]
+            ));
+        }
+    }
+    crate::win_popup::write_data_log("fps.log", &line);
+}
+
+/// 关键生命周期事件（显示/隐藏/尺寸变更），CLIPX_FPS=1 时落盘。
+fn note_event(label: &str) {
+    let on = *FPS_ENABLED
+        .get_or_init(|| std::env::var("CLIPX_FPS").ok().as_deref() == Some("1"));
+    if on {
+        crate::win_popup::write_data_log("fps.log", &format!("event {label}"));
+    }
+}
+
+/// 记录一段可能卡 UI 的同步工作（>20ms 才写日志）。CLIPX_FPS=1 时开启。
+fn slow_span(label: &str, started: std::time::Instant) {
+    let on = *FPS_ENABLED
+        .get_or_init(|| std::env::var("CLIPX_FPS").ok().as_deref() == Some("1"));
+    if !on {
+        return;
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if ms >= 20.0 {
+        crate::win_popup::write_data_log("fps.log", &format!("slow {label} {ms:.1}ms"));
+    }
+}
+
 fn run_hwnd_ops(ops: Vec<HwndOp>) {
     for op in ops {
+        let started = std::time::Instant::now();
+        let label = match &op {
+            HwndOp::Place { .. } => "hwnd.place",
+            HwndOp::Resize { .. } => "hwnd.resize",
+            HwndOp::Show { .. } => "hwnd.show",
+            HwndOp::SlideIn { .. } => "hwnd.slide",
+            HwndOp::Hide { .. } => "hwnd.hide",
+            HwndOp::Invalidate { .. } => "hwnd.invalidate",
+            HwndOp::PlacePreview { .. } => "hwnd.place_preview",
+        };
         match op {
             HwndOp::Place { raw, w, h, x, y } => {
                 crate::win_popup::place_hwnd(raw, w, h, x, y);
@@ -224,6 +391,7 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
                 h,
             } => place_preview_beside(main, preview, w, h),
         }
+        slow_span(label, started);
     }
 }
 
@@ -273,6 +441,9 @@ fn run_loop(rx: mpsc::Receiver<PopupMsg>, evt_tx: mpsc::Sender<AppEvt>) {
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_min_size: Some(size(px(280.), px(200.))),
+                // 浮层是 NOACTIVATE 显示的，永远算「非激活」；GPUI 默认给非激活窗
+                // 33.3ms 帧间隔（30fps），动画会明显发涩。这里放行到刷新率。
+                inactive_frame_interval: None,
                 ..Default::default()
             };
             let preview_tx = evt_tx.clone();
@@ -304,6 +475,8 @@ fn run_loop(rx: mpsc::Receiver<PopupMsg>, evt_tx: mpsc::Sender<AppEvt>) {
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_min_size: Some(size(px(300.), px(240.))),
+                // 同上：主弹窗不抢焦点，必须自己解除 30fps 的非激活节流。
+                inactive_frame_interval: None,
                 ..Default::default()
             };
             let incoming = incoming.clone();
@@ -362,8 +535,19 @@ struct Popup {
     insert_anim_id: i32,
     insert_anim_text: String,
     insert_anim_t: f32,
+    /// 飞入动画起点：t 由单调时钟算，帧靠 request_animation_frame 跟 vsync。
+    insert_anim_started: std::time::Instant,
+    /// 呼出入场：窗口直接落在终点，卡片内容自己淡入 + 微升。
+    /// 不走「逐帧移动 HWND」——那会让 DWM 每帧重新合成一次，远程桌面下只有 6 步。
+    intro_gen: u64,
+    intro_started: std::time::Instant,
+    intro_t: f32,
     /// uniform_list 世代：行内容变了就 +1，避免未激活窗复用脏槽。
     list_gen: u64,
+    /// 列表视口的窗口坐标，右键菜单据此换算「点到的是哪一行」。
+    list_bounds: Option<(f32, f32, f32, f32)>,
+    /// 多选集合的指纹：只有它变了也要重建行，否则 Shift/Ctrl 多选在界面上不显示。
+    picked_sig: u64,
     /// 外观菜单拖透明度时本地预览（未落盘前也即时变 tint）。
     opacity_drag: Option<f64>,
     /// 外观菜单透明度滑杆（0.4..=1.0）。
@@ -591,7 +775,13 @@ impl Popup {
             insert_anim_id: 0,
             insert_anim_text: String::new(),
             insert_anim_t: 1.0,
+            insert_anim_started: std::time::Instant::now(),
+            intro_gen: 0,
+            intro_started: std::time::Instant::now(),
+            intro_t: 1.0,
             list_gen: 0,
+            list_bounds: None,
+            picked_sig: 0,
             opacity_drag: None,
             opacity_slider,
             themed_dark: None,
@@ -756,6 +946,12 @@ impl Popup {
     }
 
     fn apply(&mut self, msg: PopupMsg, window: &mut Window, cx: &mut Context<Self>) {
+        let _apply_span = std::time::Instant::now();
+        let _apply_label = match &msg {
+            PopupMsg::Frame(_) => "popup.apply.frame",
+            PopupMsg::Hide => "popup.apply.hide",
+            PopupMsg::Selection { .. } => "popup.apply.selection",
+        };
         match msg {
             PopupMsg::Hide => {
                 self.visible = false;
@@ -820,6 +1016,33 @@ impl Popup {
                 let reposition = frame.reposition;
                 let revealing = show && !self.visible;
                 let sel_changed = frame.selected != self.frame.selected || revealing;
+                // 多选（Shift/Ctrl）只改选中集合，不改行数/首行：
+                // 不 bump 世代的话 uniform_list 会继续复用旧行，
+                // 表现就是「Shift 点了一下，界面没反应」（逻辑层其实已经选中了）。
+                let picked_sig: u64 = frame
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |acc, (i, r)| {
+                        let bit = if r.picked || r.queue_pos > 0 {
+                            1u64 << (i % 63)
+                        } else {
+                            0
+                        };
+                        acc.wrapping_add(bit + (r.queue_pos as u64).wrapping_mul(7))
+                    });
+                let picked_changed = picked_sig != self.picked_sig;
+                self.picked_sig = picked_sig;
+                #[cfg(windows)]
+                crate::win_popup::append_debug_log(
+                    "hotkey_debug.log",
+                    &format!(
+                        "frame picked_rows={} sig>0={} changed={picked_changed} sel={}",
+                        frame.rows.iter().filter(|r| r.picked).count(),
+                        picked_sig != 0,
+                        frame.selected
+                    ),
+                );
                 // 每次呼出都把视口钉回 first_visible。只比上一帧的话，上次会话留下的滚动位置会把首行顶出去。
                 let first_changed = frame.first_visible != self.frame.first_visible || revealing;
                 if revealing {
@@ -837,59 +1060,24 @@ impl Popup {
                             .rows
                             .first()
                             .map(|r| (r.id, r.time_ago.clone(), r.preview.clone()));
-                if rows_changed {
+                if rows_changed || sel_changed || picked_changed {
                     self.list_gen = self.list_gen.wrapping_add(1);
                     // 焦点在预览浮层时主窗可能不 present；强制 Invalidate。
                     if let Some(raw) = hwnd_raw(window) {
                         self.hwnd_ops.push(HwndOp::Invalidate { raw });
                     }
                 }
+                let thumbs_span = std::time::Instant::now();
                 self.rebuild_thumbs();
+                slow_span("popup.rebuild_thumbs", thumbs_span);
                 if frame.list_insert_id != 0 {
                     self.insert_anim_gen = self.insert_anim_gen.wrapping_add(1);
                     self.insert_anim_id = frame.list_insert_id;
                     self.insert_anim_text = frame.list_insert_text.clone();
                     self.insert_anim_t = 0.0;
-                    let gen = self.insert_anim_gen;
-                    let handle = window.window_handle();
-                    // 主窗未激活时 with_animation 会冻住；用定时器推进 t，每步 update_window + Invalidate。
-                    cx.spawn(async move |this, cx| {
-                        // ~130ms 飞入：未激活窗靠逐步 Invalidate，帧数别太多。
-                        const STEPS: u32 = 8;
-                        for step in 1..=STEPS {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(16))
-                                .await;
-                            let t = step as f32 / STEPS as f32;
-                            let done = step >= STEPS;
-                            let maybe_ops = cx.update_window(handle, |_, window, cx| {
-                                this.update(cx, |popup, cx| {
-                                    if popup.insert_anim_gen != gen {
-                                        return None;
-                                    }
-                                    if done {
-                                        popup.insert_anim_id = 0;
-                                        popup.insert_anim_text.clear();
-                                        popup.insert_anim_t = 1.0;
-                                    } else {
-                                        popup.insert_anim_t = t;
-                                    }
-                                    cx.notify();
-                                    if let Some(raw) = hwnd_raw(window) {
-                                        popup.hwnd_ops.push(HwndOp::Invalidate { raw });
-                                    }
-                                    Some(popup.take_hwnd_ops())
-                                })
-                                .ok()
-                                .flatten()
-                            });
-                            match maybe_ops {
-                                Ok(Some(ops)) => run_hwnd_ops(ops),
-                                _ => break,
-                            }
-                        }
-                    })
-                    .detach();
+                    self.insert_anim_started = std::time::Instant::now();
+                    // 帧由 render 里的 request_animation_frame 排（跟 vsync），不用定时器：
+                    // Win32 定时器默认只有 15.6ms 精度，16ms 步长会抖成 30fps 还不可控。
                 }
                 self.sync_preview(&frame);
                 let old_mode = mode_idx(&self.frame.batch_mode);
@@ -921,6 +1109,39 @@ impl Popup {
                     let was = self.visible;
                     self.visible = true;
                     self.present(window, reposition || !was, !was);
+                    if !was {
+                        // 入场兜底：万一 request_animation_frame 没排上（远程桌面/未激活窗
+                        // 偶发），这里强制收尾，卡片不会停在「上浮一半」的位置露出底色带。
+                        let gen = self.intro_gen;
+                        let handle = window.window_handle();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(
+                                    (INTRO_SECS * 1000.0) as u64 + 140,
+                                ))
+                                .await;
+                            let ops = cx
+                                .update_window(handle, |_, window, cx| {
+                                    this.update(cx, |popup, cx| {
+                                        if popup.intro_gen == gen && popup.intro_t < 1.0 {
+                                            popup.intro_t = 1.0;
+                                            cx.notify();
+                                            if let Some(raw) = hwnd_raw(window) {
+                                                popup.hwnd_ops.push(HwndOp::Invalidate { raw });
+                                            }
+                                        }
+                                        popup.take_hwnd_ops()
+                                    })
+                                    .ok()
+                                })
+                                .ok()
+                                .flatten();
+                            if let Some(ops) = ops {
+                                run_hwnd_ops(ops);
+                            }
+                        })
+                        .detach();
+                    }
                 } else if self.visible {
                     // 后续刷新的 show 是 false：那是「别重新定位」，不是「关掉」。
                     // 打字、点选都会再推一帧，这里若当隐藏，窗口会在第一下交互时消失。
@@ -937,6 +1158,7 @@ impl Popup {
                 }
             }
         }
+        slow_span(_apply_label, _apply_span);
     }
 
     fn follow_selection(&mut self, sel_changed: bool, first_changed: bool) {
@@ -974,6 +1196,9 @@ impl Popup {
     }
 
     fn present(&mut self, window: &mut Window, reposition: bool, reveal: bool) {
+        if reveal {
+            note_event(if reposition { "popup.show.move" } else { "popup.show" });
+        }
         let editing = self.frame.text_edit_open || self.frame.phrase_edit_open;
         if self.chrome_editing != Some(editing) {
             // 先打 DWM/扩展样式，但绝不在这里 Show——空白玻璃会早于内容露出来。
@@ -1009,7 +1234,13 @@ impl Popup {
                 // 留 0 的话，点列表会被记成外部点击，Explorer/桌面分支随后把键盘放行。
                 crate::mouse_hook::POPUP_HWND
                     .store(raw, std::sync::atomic::Ordering::SeqCst);
-                self.hwnd_ops.push(HwndOp::SlideIn { raw });
+                // 直接在终点显示。入场位移已关闭：
+                // request_animation_frame 偶尔不再来帧，卡片会永远停在偏移位置，
+                // 顶部露出一条窗口底色（还和外层 DWM 圆角叠成「两层圆角」）。
+                self.hwnd_ops.push(HwndOp::Show { raw });
+                self.intro_gen = self.intro_gen.wrapping_add(1);
+                self.intro_started = std::time::Instant::now();
+                self.intro_t = 0.0;
             }
         }
         self.last_resize = (w, h);
@@ -1161,9 +1392,30 @@ impl Popup {
 
 impl Render for Popup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fps_tick("popup");
         self.note_resize(window);
         if !self.visible {
             return div().size_full();
+        }
+        // 飞入动画：t 用单调时钟算，帧由 request_animation_frame 跟随 vsync 排。
+        // 不再用 16ms 定时器——Win32 定时器默认 15.6ms 精度，步进会抖成 30fps。
+        if self.intro_gen != 0 && self.intro_t < 1.0 {
+            let el = self.intro_started.elapsed().as_secs_f32() / INTRO_SECS;
+            self.intro_t = el.clamp(0.0, 1.0);
+            if el < 1.0 {
+                window.request_animation_frame();
+            }
+        }
+        if self.insert_anim_id != 0 && !self.insert_anim_text.is_empty() {
+            let el = self.insert_anim_started.elapsed().as_secs_f32() / INSERT_FLY_SECS;
+            self.insert_anim_t = el.clamp(0.0, 1.0);
+            if el >= 1.0 {
+                self.insert_anim_id = 0;
+                self.insert_anim_text.clear();
+                self.insert_anim_t = 1.0;
+            } else {
+                window.request_animation_frame();
+            }
         }
         // 诊断探针（环境变量 CLIPX_ACRYLIC_PROBE）：
         // 1 = 空窗 + legacy 亚克力；2 = 空窗 + 关掉 backdrop/accent。
@@ -1203,6 +1455,8 @@ impl Render for Popup {
         let insert_anim_text = self.insert_anim_text.clone();
         let insert_anim_t = self.insert_anim_t.clamp(0.0, 1.0);
         let list_gen = self.list_gen;
+        // list 的闭包会消费 entity，这里单独留一份给列表视口 canvas。
+        let list_bounds_entity = entity.clone();
         let list = if total == 0 {
             div()
                 .p(px(16.))
@@ -1357,6 +1611,31 @@ impl Render for Popup {
                     .min_h(px(0.))
                     .overflow_hidden()
                     .relative()
+                    // 记录列表视口的窗口坐标：右键菜单靠它把点击位置换算成行号。
+                    .child(
+                        canvas(
+                            {
+                                let entity = list_bounds_entity.clone();
+                                move |bounds, _, cx| {
+                                    let b = (
+                                        bounds.origin.x.as_f32(),
+                                        bounds.origin.y.as_f32(),
+                                        bounds.size.width.as_f32(),
+                                        bounds.size.height.as_f32(),
+                                    );
+                                    entity.update(cx, |this, _| {
+                                        if this.list_bounds != Some(b) {
+                                            this.list_bounds = Some(b);
+                                        }
+                                    });
+                                }
+                            },
+                            |_bounds, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .child(list)
                     .when(
                         insert_anim_gen != 0 && !insert_anim_text.is_empty(),
@@ -1408,16 +1687,17 @@ impl Render for Popup {
             .rounded(px(radius))
             .bg(tint)
             .border_1()
-            .border_color(rgba_hex(
-                if pal.glass { 0xFFFFFF } else { pal.border },
-                if pal.glass {
-                    if pal.dark { 0x28 } else { 0x88 }
-                } else if pal.dark {
-                    0x55
-                } else {
-                    0x66
-                },
-            ))
+            // 浅色卡面用深色发丝线；以前用浅白边框，深色壁纸下整圈会发光，
+            // 圆角处只露出一段弧，看着像「多余的 L 形白边」。
+            .border_color(if pal.dark {
+                rgba_hex(0xFFFFFF, 0x1C)
+            } else {
+                rgba_hex(0x0F172A, 0x22)
+            })
+            .when(
+                std::env::var("CLIPX_DEBUG_ROOT").ok().as_deref() == Some("1"),
+                |d| d.border_2().border_color(rgba_hex(0xFF0000, 0xFF)),
+            )
             .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, window, _cx| {
                 this.drag_move(window);
             }))
@@ -1426,6 +1706,16 @@ impl Render for Popup {
                 cx.listener(|this, _, _, _| this.drag_origin = None),
             )
             .child(body);
+
+        // 入场：淡入 + 上浮 6px。t 走单调时钟，帧由 request_animation_frame 排，
+        // 另有一个兜底定时器保证一定收尾（见 apply 里的 intro 收尾任务）。
+        if self.intro_t < 1.0 {
+            let e = 1.0 - (1.0 - self.intro_t).powi(3);
+            card = card
+                .relative()
+                .top(px((1.0 - e) * INTRO_RISE))
+                .opacity(0.55 + 0.45 * e);
+        }
 
         if self.frame.text_edit_open {
             card = card.child(self.text_editor(cx));
@@ -1511,6 +1801,62 @@ impl Popup {
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .when(self.frame.queue_count > 0 || self.frame.queue_view, |this| {
+                        let entity_t = entity.clone();
+                        let entity_c = entity.clone();
+                        let active = self.frame.queue_view;
+                        let n = self.frame.queue_count;
+                        this.child(
+                            div()
+                                .id("clipx-queue-pill")
+                                // 一位数 20=正圆；两位数靠 min_w + px 撑成胶囊。
+                                .min_w(px(20.))
+                                .h(px(20.))
+                                .px(px(5.))
+                                .rounded(px(10.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(if active {
+                                    paint(pal.mode)
+                                } else if pal.dark {
+                                    rgba_hex(pal.mode, 0xE6)
+                                } else {
+                                    rgba_hex(0xFFFFFF, 0xF6)
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    rgba_hex(0xFFFFFF, 0x33)
+                                } else {
+                                    rgba_hex(pal.mode, if pal.dark { 0x00 } else { 0x99 })
+                                })
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active || pal.dark {
+                                    paint(0xFFFFFF)
+                                } else {
+                                    paint(pal.mode)
+                                })
+                                .child(format!("{n}"))
+                                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                    // 双击 = 清空队列；单击 = 进入/退出队列视图。
+                                    let dbl = event.click_count >= 2;
+                                    entity_t.update(cx, |this, _| {
+                                        this.send(if dbl {
+                                            AppEvt::QueueClear
+                                        } else {
+                                            AppEvt::QueueViewToggle
+                                        })
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                    entity_c.update(cx, |this, _| this.send(AppEvt::QueueClear));
+                                    cx.stop_propagation();
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id("clipx-filter-btn")
@@ -1656,8 +2002,13 @@ impl Popup {
             .flex()
             .items_center()
             .gap(px(8.))
+            // 分隔线用深色发丝线：浅色 separator 铺在半透明卡片上会变成一条亮白线。
             .border_t_1()
-            .border_color(paint(pal.separator))
+            .border_color(if pal.dark {
+                rgba_hex(0xFFFFFF, 0x12)
+            } else {
+                rgba_hex(0x0F172A, 0x18)
+            })
             .child(
                 div()
                     .h(px(28.))
@@ -2236,8 +2587,22 @@ impl Popup {
         let pal = self.pal();
         let entity = cx.entity();
         let rows = self.frame.menu_rows.clone();
-        let x = self.menu_pos.x.as_f32().clamp(8.0, (self.frame.width - 228.0).max(8.0));
-        let y = self.menu_pos.y.as_f32().clamp(8.0, (self.frame.height - 40.0).max(8.0));
+        let panel_w = 228.0f32;
+        // 菜单高度按行数算：原来只 clamp 到「40px」，贴底右键时面板下半截会被窗口裁掉。
+        let panel_h = rows.len() as f32 * 34.0 + 12.0;
+        // frame.width 含两侧各 16px 阴影，实际卡片宽是 outer_size().0；
+        // 用 frame.width 会把菜单右缘顶出窗口，贴右边右键就被裁掉。
+        let win_w = self.outer_size().0;
+        let x = self
+            .menu_pos
+            .x
+            .as_f32()
+            .clamp(8.0, (win_w - panel_w - 8.0).max(8.0));
+        let y = self
+            .menu_pos
+            .y
+            .as_f32()
+            .clamp(8.0, (self.frame.height - panel_h - 8.0).max(8.0));
         div()
             .id("clipx-menu-layer")
             .absolute()
@@ -2251,19 +2616,53 @@ impl Popup {
                     cx.stop_propagation();
                 }
             })
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, {
+                let entity = entity.clone();
+                move |event, _, cx| {
+                    // 菜单开着时右击另一行：直接在该行重开菜单，不用先左键关掉再右键。
+                    let mx = event.position.x.as_f32();
+                    let my = event.position.y.as_f32();
+                    entity.update(cx, |this, _| {
+                        // 位置必须跟着这一次点击走，否则菜单会留在上一行的位置。
+                        this.menu_pos = event.position;
+                        let mut target = None;
+                        if let Some((bx, by, bw, bh)) = this.list_bounds {
+                            if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
+                                if !this.frame.ui_layout.eq_ignore_ascii_case("Tile") {
+                                    let row_h = this.row_px();
+                                    let pos = ((my - by) / row_h).floor() as i32;
+                                    target = Some(this.frame.row_base + pos.max(0));
+                                }
+                            }
+                        }
+                        match target {
+                            Some(i) => this.send(AppEvt::MenuRequest(i)),
+                            None => this.send(AppEvt::MenuClose),
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+            })
             .child(
                 div()
                     .id("clipx-menu-panel")
                     .absolute()
                     .left(px(x))
                     .top(px(y))
-                    .w(px(228.))
+                    .w(px(panel_w))
                     .py(px(6.))
                     .rounded(px(10.))
-                    .bg(paint(if pal.dark { pal.surface } else { 0xFFFFFF }))
+                    // 跟上窗口材质：半透明卡面，不要一块死白。
+                    .bg(rgba_hex(
+                        if pal.dark { 0x1B2027 } else { 0xFFFFFF },
+                        if pal.dark { 0xE8 } else { 0xEA },
+                    ))
                     .border_1()
-                    .border_color(rgba_hex(pal.border, if pal.dark { 0x88 } else { 0xAA }))
+                    .border_color(if pal.dark {
+                        rgba_hex(0xFFFFFF, 0x1C)
+                    } else {
+                        rgba_hex(0x0F172A, 0x22)
+                    })
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -2372,12 +2771,39 @@ fn row_view(
             let entity = entity.clone();
             move |event, _, cx| {
                 let index = pos as i32;
+                // 修饰键取自 GPUI 事件本身：keyboard_hook 的记账位在「弹窗不抢焦点」时
+                // 读不到 Shift/Ctrl，这正是多选突然失效的根源。
+                // 两个来源取并集：GPUI 事件（激活时准） + 键盘钩子记账位（不抢焦点时准）。
+                // 只信任何一边都会出现「Shift/Ctrl 点了没反应」。
+                // Alt+左键：入队/出队，不粘贴、不关窗。
+                let alt = event.modifiers.alt || crate::keyboard_hook::alt_down();
+                if alt {
+                    entity.update(cx, |this, _| {
+                        this.send(AppEvt::RowAltToggle(pos as i32));
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                let shift = event.modifiers.shift || crate::keyboard_hook::click_shift();
+                let ctrl = event.modifiers.control || crate::keyboard_hook::click_ctrl();
+                #[cfg(windows)]
+                crate::win_popup::append_debug_log(
+                    "hotkey_debug.log",
+                    &format!(
+                        "row-ev evmods(sh={},ct={}) hook(sh={},ct={}) -> sh={shift} ct={ctrl} click={}",
+                        event.modifiers.shift,
+                        event.modifiers.control,
+                        crate::keyboard_hook::click_shift(),
+                        crate::keyboard_hook::click_ctrl(),
+                        event.click_count
+                    ),
+                );
                 entity.update(cx, |this, _| {
                     this.send(AppEvt::PreviewTextFocus(false));
-                    if event.click_count >= 2 {
+                    if event.click_count >= 2 && !shift && !ctrl {
                         this.send(AppEvt::RowDoubleClicked(index));
                     } else {
-                        this.send(AppEvt::RowClicked(index));
+                        this.send(AppEvt::RowClickMod { idx: index, shift, ctrl });
                     }
                 });
                 // 吃掉这一下。玻璃窗命中测试若落到标题区，不拦的话 DefWindowProc 会开始拖窗，第二次按下到不了行。
@@ -2418,10 +2844,14 @@ fn row_view(
                         rgba_hex(pal.danger, 0x38)
                     })
                 })
+                // 多选行：底色必须在「中性行底」之后仍然可见，
+                // 所以下面那条 neutral bg 要排除 picked —— 否则刚刷上就被盖掉。
                 .when(!selected && row.picked, |this| {
-                    this.bg(rgba_hex(pal.mode, if pal.dark { 0x38 } else { 0x2E }))
+                    this.bg(rgba_hex(pal.mode, if pal.dark { 0x4C } else { 0x3C }))
+                        .border_1()
+                        .border_color(rgba_hex(pal.accent_ink, 0x4A))
                 })
-                .when(!selected && !pending, |this| {
+                .when(!selected && !pending && !row.picked, |this| {
                     // 行底薄铺一层，避免时间/序号直接坐在亚克力透底上。
                     this.bg(rgba_hex(pal.surface, if pal.dark { 0x4A } else { 0x5A }))
                         .hover(|style| style.bg(rgba_hex(pal.hover, 0xAA)))
@@ -2445,7 +2875,53 @@ fn row_view(
                         .items_center()
                         .gap(px(8.))
                         .px(px(10.))
-                        .child(row_icon(row.kind, thumb, selected, pal, &row.preview))
+                                                .child(
+                            div()
+                                .relative()
+                                .flex_shrink_0()
+                                .child(row_icon(row.kind, thumb, selected, pal, &row.preview))
+                                // 队列角标回到图标左上角（位置不变），只把样式做细：
+                                // 浅色用白底 + 主色描边，深色用主色实心 + 白字。
+                                .when(row.queue_pos > 0, |this| {
+                                    // 一位数 = 正圆；两位数加宽成同高的胶囊，
+                                    // 否则 22/23 这种会被 16px 的圆cut掉。
+                                    let qn = row.queue_pos;
+                                    let bw = if qn >= 10 { 22.0 } else { 16.0 };
+                                    this.child(
+                                        // 外圈用卡片底色「挖」出缺口当描边：
+                                        // 比 1px 边框的圆弧更圆，也不会有描边锯齿。
+                                        div()
+                                            .absolute()
+                                            .left(px(-6.))
+                                            .top(px(-6.))
+                                            .w(px(bw + 4.0))
+                                            .h(px(20.))
+                                            .rounded(px(10.))
+                                            .bg(rgba_hex(
+                                                if pal.dark { 0x1B2027 } else { 0xFFFFFF },
+                                                0xF2,
+                                            ))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .w(px(bw))
+                                                    .h(px(16.))
+                                                    .rounded(px(8.))
+                                                    .bg(paint(pal.mode))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(if qn >= 10 { 9.0 } else { 9.5 }))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(paint(0xFFFFFF))
+                                                    .line_height(px(16.))
+                                                    .child(qn.to_string()),
+                                            ),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -2756,6 +3232,9 @@ struct PreviewFloat {
     cur_w: f32,
     /// 左缘拖宽：(起点屏幕 X, 起点宽度)。
     resize_drag: Option<(i32, f32)>,
+    /// 主窗旁可用宽度上限：屏幕放不下时收窄，绝不压到主弹窗上。
+    /// 每次 present 重新算，用户拖宽仍然优先。
+    width_cap: Option<f32>,
     /// 预览图缩放/平移（条目切换时重置）。
     img_zoom: f32,
     img_pan_x: f32,
@@ -2814,6 +3293,7 @@ impl PreviewFloat {
             user_w: None,
             cur_w: PREVIEW_FLOAT_W,
             resize_drag: None,
+            width_cap: None,
             img_zoom: 1.0,
             img_pan_x: 0.0,
             img_pan_y: 0.0,
@@ -2859,12 +3339,19 @@ impl PreviewFloat {
     }
 
     fn desired_width(&self) -> f32 {
-        self.user_w
+        let base = self
+            .user_w
             .unwrap_or_else(|| self.content_width())
-            .clamp(PREVIEW_FLOAT_W_MIN, PREVIEW_FLOAT_W_MAX)
+            .clamp(PREVIEW_FLOAT_W_MIN, PREVIEW_FLOAT_W_MAX);
+        match self.width_cap {
+            // 可用宽度比下限还小时也要听上限：宁可窄，也不压住主弹窗。
+            Some(cap) => base.min(cap.max(160.0)),
+            None => base,
+        }
     }
 
     fn apply(&mut self, snap: PreviewSnap, window: &mut Window) {
+        let _span = std::time::Instant::now();
         let was = self.active && self.visible;
         self.active = snap.active;
         self.loading = snap.loading;
@@ -2918,7 +3405,14 @@ impl PreviewFloat {
         if !self.sel_on {
             self.ocr_range = None;
         }
+        let present_span = std::time::Instant::now();
+        let now_visible = snap.active;
+        if now_visible != was {
+            note_event(if now_visible { "preview.on" } else { "preview.off" });
+        }
         self.present(window, snap.main_hwnd, snap.follow_main, !was && snap.active);
+        slow_span("preview.present", present_span);
+        slow_span("preview.apply", _span);
     }
 
     fn present(&mut self, window: &mut Window, main_hwnd: isize, follow: bool, reveal: bool) {
@@ -2938,6 +3432,15 @@ impl PreviewFloat {
             apply_popup_style(window, false, self.dark, false);
             self.chrome_dark = Some(self.dark);
         }
+        // 首次出现必须一次到位：宽度依赖主窗位置和图片比例，
+        // 任一还没就绪就先别亮窗，否则会「先窄后宽」闪一下。
+        if reveal && (main_hwnd == 0 || self.loading) {
+            self.pending_show = true;
+            self.visible = false;
+            return;
+        }
+        // 先量主窗两侧还有多少地方：放不下就收窄预览，别让它盖到列表上。
+        self.width_cap = preview_width_cap(main_hwnd);
         let w = self.desired_width();
         // 与主弹窗同高；物理高度在 place_preview_beside 里按主 HWND 再钉一次。
         let h = self.main_h.max(240.0);
@@ -2969,6 +3472,7 @@ impl PreviewFloat {
 
 impl Render for PreviewFloat {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fps_tick("preview");
         if !self.active || !self.visible {
             self.pending_show = false;
             return div().size_full();
@@ -3002,8 +3506,12 @@ impl Render for PreviewFloat {
         let max_h = (self.main_h - if show_gallery { 190.0 } else { 120.0 }).clamp(100.0, 620.0);
         // 视口吃满可用舞台：宽图上下空白留给滚轮放大，而不是把容器缩成图片高。
         // 图片本身仍由 contain_geom 在视口内居中 letterbox。
-        let box_w = max_w;
-        let box_h = max_h;
+        //
+        // 关键：这里的尺寸必须等于「真正布局出来的视口」。外层舞台还有 p(8px)，
+        // 不减它的话图层会比视口大一圈：图片右/下被裁，overlay 越往边越偏，
+        // 而且偏多少随图片长宽比变化（表现为「有时准有时不准」）。
+        let box_w = (max_w - 16.0).max(120.0);
+        let box_h = (max_h - 16.0).max(120.0);
         let tx = self.evt_tx.clone();
         let entity = cx.entity();
         let img_zoom = self.img_zoom.clamp(1.0, 6.0);
@@ -3056,17 +3564,12 @@ impl Render for PreviewFloat {
                     .rounded(px(pal.radius_panel()))
                     .bg(rgba_hex(pal.card, alpha))
                     .border_1()
-                    // 边框只用中性色；以前非 Glass 走 mode 主色，边缘会现出一圈强调色描边。
-                    .border_color(rgba_hex(
-                        if pal.glass { 0xFFFFFF } else { pal.border },
-                        if pal.glass {
-                            if pal.dark { 0x22 } else { 0x70 }
-                        } else if pal.dark {
-                            0x66
-                        } else {
-                            0x88
-                        },
-                    ))
+                    // 和主卡片同一条规则：浅色底用深色发丝线，别让圆角在深壁纸上发光。
+                    .border_color(if pal.dark {
+                        rgba_hex(0xFFFFFF, 0x1C)
+                    } else {
+                        rgba_hex(0x0F172A, 0x22)
+                    })
                     .child(
                         div()
                             .size_full()
@@ -3755,6 +4258,33 @@ fn preview_gallery_strip(
         })
 }
 
+/// 主窗两侧可用宽度的较大者（逻辑像素）。放不下时用它收窄预览。
+#[cfg(windows)]
+fn preview_width_cap(main: isize) -> Option<f32> {
+    if main == 0 {
+        return None;
+    }
+    unsafe {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut rc = RECT::default();
+        if GetWindowRect(HWND(main as *mut std::ffi::c_void), &mut rc).is_err() {
+            return None;
+        }
+        let (work, (sx, _sy)) = crate::win_popup::monitor_work_and_dpi(rc.left, rc.top);
+        let gap = PREVIEW_GAP_PX;
+        let right = work.2 - (rc.right + gap);
+        let left = (rc.left - gap) - work.0;
+        let avail_px = right.max(left).max(0);
+        Some(avail_px as f32 / sx as f32)
+    }
+}
+
+#[cfg(not(windows))]
+fn preview_width_cap(_main: isize) -> Option<f32> {
+    None
+}
+
 fn place_preview_beside(main: isize, preview: isize, logical_w: f32, logical_h: f32) {
     if main == 0 || preview == 0 {
         return;
@@ -3968,20 +4498,11 @@ fn mark(name: IconName, color: Hsla, size_px: f32) -> Icon {
     Icon::new(name).size(px(size_px)).text_color(color)
 }
 
-fn card_sheen(pal: Pal) -> impl IntoElement {
-    // 液态玻璃：顶沿更亮的反射高光，对齐设计稿 panel::before。
-    let (inset, alpha) = if pal.glass {
-        (px(18.), if pal.dark { 0x6A_u8 } else { 0xD8 })
-    } else {
-        (px(10.), if pal.dark { 0x18 } else { 0x55 })
-    };
+/// 顶部高光条：**不要画**。
+/// 玻璃材质下这是一条 1px 白线，正好压在卡片上沿，看起来就是「窗口顶上有一根白线」；
+/// 普通材质下它还会和卡片边框叠成双白边。层次感交给卡片自身的着色与边框。
+fn card_sheen(_pal: Pal) -> impl IntoElement {
     div()
-        .absolute()
-        .top(px(0.))
-        .left(inset)
-        .right(inset)
-        .h(px(if pal.glass { 1.5 } else { 1.0 }))
-        .bg(rgba_hex(0xFFFFFF, alpha))
 }
 
 const HELP_LINES: &[&str] = &[
@@ -4112,12 +4633,39 @@ fn tile_view(
             let entity = entity.clone();
             move |event, _, cx| {
                 let index = pos as i32;
+                // 修饰键取自 GPUI 事件本身：keyboard_hook 的记账位在「弹窗不抢焦点」时
+                // 读不到 Shift/Ctrl，这正是多选突然失效的根源。
+                // 两个来源取并集：GPUI 事件（激活时准） + 键盘钩子记账位（不抢焦点时准）。
+                // 只信任何一边都会出现「Shift/Ctrl 点了没反应」。
+                // Alt+左键：入队/出队，不粘贴、不关窗。
+                let alt = event.modifiers.alt || crate::keyboard_hook::alt_down();
+                if alt {
+                    entity.update(cx, |this, _| {
+                        this.send(AppEvt::RowAltToggle(pos as i32));
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                let shift = event.modifiers.shift || crate::keyboard_hook::click_shift();
+                let ctrl = event.modifiers.control || crate::keyboard_hook::click_ctrl();
+                #[cfg(windows)]
+                crate::win_popup::append_debug_log(
+                    "hotkey_debug.log",
+                    &format!(
+                        "row-ev evmods(sh={},ct={}) hook(sh={},ct={}) -> sh={shift} ct={ctrl} click={}",
+                        event.modifiers.shift,
+                        event.modifiers.control,
+                        crate::keyboard_hook::click_shift(),
+                        crate::keyboard_hook::click_ctrl(),
+                        event.click_count
+                    ),
+                );
                 entity.update(cx, |this, _| {
                     this.send(AppEvt::PreviewTextFocus(false));
-                    if event.click_count >= 2 {
+                    if event.click_count >= 2 && !shift && !ctrl {
                         this.send(AppEvt::RowDoubleClicked(index));
                     } else {
-                        this.send(AppEvt::RowClicked(index));
+                        this.send(AppEvt::RowClickMod { idx: index, shift, ctrl });
                     }
                 });
                 cx.stop_propagation();
@@ -4171,7 +4719,53 @@ fn tile_view(
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(row_icon(row.kind, thumb, selected, pal, &row.preview))
+                                                .child(
+                            div()
+                                .relative()
+                                .flex_shrink_0()
+                                .child(row_icon(row.kind, thumb, selected, pal, &row.preview))
+                                // 队列角标回到图标左上角（位置不变），只把样式做细：
+                                // 浅色用白底 + 主色描边，深色用主色实心 + 白字。
+                                .when(row.queue_pos > 0, |this| {
+                                    // 一位数 = 正圆；两位数加宽成同高的胶囊，
+                                    // 否则 22/23 这种会被 16px 的圆cut掉。
+                                    let qn = row.queue_pos;
+                                    let bw = if qn >= 10 { 22.0 } else { 16.0 };
+                                    this.child(
+                                        // 外圈用卡片底色「挖」出缺口当描边：
+                                        // 比 1px 边框的圆弧更圆，也不会有描边锯齿。
+                                        div()
+                                            .absolute()
+                                            .left(px(-6.))
+                                            .top(px(-6.))
+                                            .w(px(bw + 4.0))
+                                            .h(px(20.))
+                                            .rounded(px(10.))
+                                            .bg(rgba_hex(
+                                                if pal.dark { 0x1B2027 } else { 0xFFFFFF },
+                                                0xF2,
+                                            ))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .w(px(bw))
+                                                    .h(px(16.))
+                                                    .rounded(px(8.))
+                                                    .bg(paint(pal.mode))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(if qn >= 10 { 9.0 } else { 9.5 }))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(paint(0xFFFFFF))
+                                                    .line_height(px(16.))
+                                                    .child(qn.to_string()),
+                                            ),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -4590,8 +5184,52 @@ fn preview_image_ocr_viewport(
     let disp_h = box_h * zoom;
     let (ox, oy, cw, ch) = contain_geom(disp_w, disp_h, img_w, img_h);
 
-    // 选区高亮：按行合并成连续条，填字缝（编辑器划选观感）。
+    // CLIPX_OCR_BOXES=1：把每个字盒描出来。用来分辨「字盒本身和字没对齐」
+    // 还是「拖动区间跨行把别处的字圈进来了」——两种问题的修法完全不同。
     let mut overlays = div().absolute().inset_0();
+    let debug_boxes = std::env::var("CLIPX_OCR_BOXES").ok().as_deref() == Some("1");
+    if debug_boxes {
+        // 程序认为的图片范围：红框 + 中心十字。
+        // 红框贴着图片边 = 叠加坐标系对；红框和图片错开 = 几何算错。
+        overlays = overlays
+            .child(
+                div()
+                    .id("clipx-ocr-img-rect")
+                    .absolute()
+                    .left(px(ox))
+                    .top(px(oy))
+                    .w(px(cw))
+                    .h(px(ch))
+                    .border_1()
+                    .border_color(rgba_hex(0xFF0000, 0xEE)),
+            )
+            .child(
+                div()
+                    .id("clipx-ocr-img-center")
+                    .absolute()
+                    .left(px(ox + cw * 0.5 - 6.0))
+                    .top(px(oy + ch * 0.5 - 1.0))
+                    .w(px(12.0))
+                    .h(px(2.0))
+                    .bg(rgba_hex(0xFF00FF, 0xFF)),
+            );
+    }
+    if debug_boxes {
+        for (i, w) in words.iter().enumerate() {
+            overlays = overlays.child(
+                div()
+                    .id(("clipx-ocr-box", i as u64))
+                    .absolute()
+                    .left(px(ox + w.x * cw))
+                    .top(px(oy + w.y * ch))
+                    .w(px((w.w * cw).max(1.0)))
+                    .h(px((w.h * ch).max(1.0)))
+                    .border_1()
+                    .border_color(rgba_hex(0x22C55E, 0x99)),
+            );
+        }
+    }
+    // 选区高亮：按行合并成连续条，填字缝（编辑器划选观感）。
     if let Some((a, b)) = range {
         for (ri, run) in logic::ocr_selection_runs(&words, a, b).into_iter().enumerate() {
             let x = ox + run[0] * cw;
@@ -4624,12 +5262,22 @@ fn preview_image_ocr_viewport(
         let hi = a.max(b);
         if hi < words.len() {
             let mut min_y = f32::MAX;
+            let mut max_y = 0.0f32;
             let mut min_x = f32::MAX;
             for w in &words[lo..=hi] {
-                min_y = min_y.min(pan_y + oy + w.y * ch);
+                let top = pan_y + oy + w.y * ch;
+                min_y = min_y.min(top);
+                max_y = max_y.max(top + w.h * ch);
                 min_x = min_x.min(pan_x + ox + w.x * cw);
             }
-            let bar_y = (min_y - 36.0).clamp(4.0, (view_h - 34.0).max(4.0));
+            // 上方放不下就翻到选区下方：选区贴着图片顶部时，浮层会被 clamp 到 4px，
+            // 正好压住刚选中的那一行，看起来像「选中没了」。
+            let above = min_y - 34.0;
+            let bar_y = if above >= 4.0 {
+                above
+            } else {
+                (max_y + 6.0).clamp(4.0, (view_h - 34.0).max(4.0))
+            };
             let bar_x = min_x.clamp(4.0, (view_w - 120.0).max(4.0));
             let tx_c = tx.clone();
             let tx_s = tx.clone();
@@ -4711,6 +5359,9 @@ fn preview_image_ocr_viewport(
             div()
                 .id("clipx-preview-image-view")
                 .relative()
+                // 不许 flex 再压：overlay 的 contain 几何就是按 view_w×view_h 算的，
+                // 一旦被压缩两者就对不上。
+                .flex_shrink_0()
                 .w(px(view_w))
                 .h(px(view_h))
                 .rounded(px(10.))
@@ -4752,10 +5403,17 @@ fn preview_image_ocr_viewport(
                                 .id("clipx-preview-image")
                                 .relative()
                                 .size_full()
+                                // 不用 object_fit：Contain 由 GPUI 自己算矩形，和我们的
+                                // contain_geom 只要有一丁点差异，叠加层就会从上往下累积偏移。
+                                // 这里按算出来的矩形硬画，图片和高亮共用同一套坐标。
                                 .child(
-                                    img(ImageSource::Render(image))
-                                        .size_full()
-                                        .object_fit(ObjectFit::Contain),
+                                    div()
+                                        .absolute()
+                                        .left(px(ox))
+                                        .top(px(oy))
+                                        .w(px(cw))
+                                        .h(px(ch))
+                                        .child(img(ImageSource::Render(image)).size_full()),
                                 )
                                 .child(overlays),
                         ),
@@ -4776,10 +5434,9 @@ fn preview_image_ocr_viewport(
                                 let my = event.position.y.as_f32();
                                 entity.update(cx, |this, cx| {
                                     let zoomed = this.img_zoom > 1.01;
-                                    let (vx, vy) = this
+                                    let (vx, vy, vw, vh) = this
                                         .img_view_bounds
-                                        .map(|(x, y, _, _)| (x, y))
-                                        .unwrap_or((0.0, 0.0));
+                                        .unwrap_or((0.0, 0.0, 0.0, 0.0));
                                     let nx = if cw_h > 1.0 {
                                         ((mx - vx - this.img_pan_x - ox_h) / cw_h).clamp(0.0, 1.0)
                                     } else {
@@ -4811,6 +5468,15 @@ fn preview_image_ocr_viewport(
                                         return;
                                     }
                                     if let Some(idx) = logic::ocr_nearest_word(&words_dn, nx, ny) {
+                                        // 诊断：拖选命中靠坐标换算，错位时先看这几个数。
+                                        note_hit(
+                                            "down",
+                                            (mx, my, nx, ny, vx, vy, vw, vh),
+                                            (ox_h, oy_h, cw_h, ch_h),
+                                            &words_dn,
+                                            Some(idx),
+                                            None,
+                                        );
                                         this.ocr_drag = Some(OcrDragKind::Select {
                                             anchor: idx,
                                             origin_mx: mx,
@@ -4858,11 +5524,21 @@ fn preview_image_ocr_viewport(
                         })
                         .on_mouse_up(MouseButton::Left, {
                             let entity = entity.clone();
+                            let words_up = words.clone();
                             move |_, _, cx| {
                                 entity.update(cx, |this, cx| {
                                     if let Some(OcrDragKind::Select { .. }) = this.ocr_drag.take()
                                     {
                                         if let Some((a, b)) = this.ocr_range {
+                                            let runs = logic::ocr_selection_runs(&words_up, a, b);
+                                            note_hit(
+                                                "up",
+                                                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                                                (0.0, 0.0, 0.0, 0.0),
+                                                &words_up,
+                                                Some(a),
+                                                Some((b, runs)),
+                                            );
                                             let _ = this.evt_tx.send(
                                                 AppEvt::PreviewSelectOcrWords { from: a, to: b },
                                             );
@@ -5432,6 +6108,13 @@ fn show_hwnd(window: &Window) {
 /// 代次变化时（连按呼出 / 隐藏）立即停手，避免旧动画继续挪新窗口。
 #[cfg(windows)]
 fn slide_in_hwnd(raw: isize) {
+    // 入场已经改成「内容自己动」：窗口直接出现在终点，卡片在 render 里淡入 + 微升。
+    // 保留这个入口给旧调用点，避免再有人误用逐帧 SetWindowPos（远程桌面下只有 ~6 步）。
+    show_hwnd_raw(raw);
+}
+
+#[allow(dead_code)]
+fn slide_in_hwnd_legacy(raw: isize) {
     if raw == 0 {
         return;
     }
@@ -5449,6 +6132,8 @@ fn slide_in_hwnd(raw: isize) {
         .name("clipx-slide".into())
         .spawn(move || {
             let start = std::time::Instant::now();
+            let mut last_y = i32::MIN;
+            let mut steps = 0u32;
             loop {
                 if SLIDE_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
                     break;
@@ -5457,14 +6142,29 @@ fn slide_in_hwnd(raw: isize) {
                 // ease-out：先快后慢，落地更自然。
                 let eased = 1.0 - (1.0 - t).powi(3);
                 let y = from_y - (dist as f32 * eased).round() as i32;
-                move_hwnd_to(raw, x, y);
+                // 同一像素不重复 SetWindowPos（重复打会让 DWM 每帧重合成）。
+                if y != last_y {
+                    move_hwnd_to(raw, x, y);
+                    last_y = y;
+                    steps += 1;
+                }
                 if t >= 1.0 {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(12));
+                // 跟合成帧走：60/120/144Hz 都是一个刷新周期一帧。
+                // sleep(12ms) 在默认 15.6ms 定时器精度下会抖成 30~60fps 不匀。
+                if !flush_composition() {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
             }
             // 滑入期间的 SetWindowPos 会把刚铺上的系统背景冲掉。落地后再铺一次。
             apply_acrylic_hwnd(raw, true);
+            note_event(&format!(
+                "slide done={}ms steps={} target={}ms",
+                start.elapsed().as_millis(),
+                steps,
+                SLIDE_IN_MS as u32
+            ));
         })
         .ok();
 }
@@ -5506,6 +6206,9 @@ fn clear_window_fill(cx: &mut gpui_kit::App) {
         let plate = transparent_black();
         theme.colors.background = plate;
         theme.tokens.background = plate.into();
+        // gpui-component 的 WindowBorder 还会沿整窗画一圈 1px 的 window_border，
+        // 不清掉就是卡片外那圈白线 + 四角的亮弧（深壁纸下看得很清楚）。
+        theme.colors.window_border = plate;
     });
 }
 
@@ -5714,6 +6417,13 @@ fn show_hwnd_raw(raw: isize) {
             };
             let hwnd = HWND(raw as *mut std::ffi::c_void);
             install_click_subclass(raw);
+            // 跨屏（两屏 DPI 不同）首次呼出：Place 已经把 HWND 改到目标屏的物理尺寸，
+            // 但交换链要等 GPUI 在新 DPI 上真正 present 一帧才会重建；
+            // 在那之前 DComp 会把旧尺寸的缓冲**拉伸**显示 —— 就是那一帧「整体放大」。
+            //
+            // 隐藏态的重画不算数（不可见窗口 GPUI 不 present），所以这里用 DWM cloak：
+            // 先隐形，再显示并逼出一帧，用户全程看不到旧的拉伸帧，最后才解开 cloak。
+            cloak_window(raw, true);
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -5724,6 +6434,12 @@ fn show_hwnd_raw(raw: isize) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // 让 GPUI 在「可见但在 cloak 下」的状态里按新 DPI 画一帧。
+            invalidate_hwnd_raw(raw);
+            let _ = flush_composition();
+            invalidate_hwnd_raw(raw);
+            let _ = flush_composition();
+            cloak_window(raw, false);
             // 隐藏期间设的 backdrop 会被这次 Show 丢掉，亮窗之后再铺。
             apply_acrylic_hwnd(raw, true);
         }
@@ -5733,6 +6449,31 @@ fn show_hwnd_raw(raw: isize) {
         let _ = raw;
     }
 }
+
+/// DWM cloak：窗口不显示给用户，但仍在合成树里、仍会走 present。
+/// 跨 DPI 首帧要靠它把「旧缓冲拉伸」那一帧藏起来。
+#[cfg(windows)]
+fn cloak_window(raw: isize, on: bool) {
+    if raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    let v: i32 = if on { 1 } else { 0 };
+    // DWMWA_CLOAK = 13
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(13),
+            &v as *const _ as *const _,
+            std::mem::size_of_val(&v) as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn cloak_window(_raw: isize, _on: bool) {}
 
 /// 清掉旧版自定义 region。硬裁会盖住 DWM 抗锯齿圆角，毛边就是这么来的。
 #[cfg(windows)]
@@ -5880,6 +6621,18 @@ fn cancel_queued_drag() {
 }
 
 #[cfg(windows)]
+/// 阻塞到下一个 DWM 合成帧（约等于 vsync）。失败返回 false，调用方退回短睡眠。
+#[cfg(windows)]
+fn flush_composition() -> bool {
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    unsafe { DwmFlush().is_ok() }
+}
+
+#[cfg(not(windows))]
+fn flush_composition() -> bool {
+    false
+}
+
 fn move_hwnd_to(raw: isize, x: i32, y: i32) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{

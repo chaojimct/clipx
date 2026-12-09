@@ -40,6 +40,8 @@ pub enum KeyEvt {
     QuickTab,
     /// 批量队列：目标应用 Ctrl+V / Shift+Insert 松键后推进队首
     BatchAdvance,
+    /// Ctrl+Shift+V：把当前队列一次性按顺序拼成多行粘贴
+    PasteQueueAll,
     /// Shift+↑ / Shift+↓：扩选
     ShiftUp,
     ShiftDown,
@@ -250,6 +252,11 @@ pub fn click_shift() -> bool {
 
 pub fn click_ctrl() -> bool {
     CTRL_HELD.load(Ordering::SeqCst) && CTRL_CLICK_OK.load(Ordering::SeqCst)
+}
+
+/// Alt 是否处于按下（只读自记账位；鼠标点击时判断 Alt+点击入队）。
+pub fn alt_down() -> bool {
+    ALT_HELD.load(Ordering::SeqCst)
 }
 
 fn note_modifier(vk: u32, down: bool, injected: bool) {
@@ -2253,6 +2260,10 @@ mod platform {
                     return Some(KeyEvt::ShiftDown);
                 }
             }
+        }
+        // Ctrl+Shift+V：队列一次性合并粘贴（必须在「修饰键一律放行」之前判）。
+        if vk == 0x56 && shift_down() && ctrl_only_down() {
+            return Some(KeyEvt::PasteQueueAll);
         }
         if ctrl_or_alt_or_win_down() {
             return None;

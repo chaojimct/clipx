@@ -136,6 +136,18 @@ pub enum AppEvt {
     /// 历史文件条目补完的缩略图
     FileThumbsReady(Vec<(i64, ImageData)>),
     RowClicked(i32),
+    /// 带修饰键的单击：GPUI 事件里直接带 Shift/Ctrl，不再依赖键盘钩子记账。
+    RowClickMod {
+        idx: i32,
+        shift: bool,
+        ctrl: bool,
+    },
+    /// Alt+单击：加入/移出粘贴队列（不粘贴、不隐藏窗口）。
+    RowAltToggle(i32),
+    /// 切换「只看队列」视图。
+    QueueViewToggle,
+    /// 清空队列。
+    QueueClear,
     RowDoubleClicked(i32),
     FilterCycle,
     /// 类型菜单点选：all / text / image / files / phrase。
@@ -1900,6 +1912,10 @@ struct State {
     last_paste_at: Option<std::time::Instant>,
     /// FIFO/LIFO 队列（entry id，队首在 [0]）
     batch_queue: Vec<ItemId>,
+    /// 「只看队列」视图：列表只显示队列条目，按粘贴顺序排列。
+    queue_view: bool,
+    /// 本次 Alt 按下期间用过 Alt+点击入队：松开 Alt 时不要当成「Alt 轻点」去开菜单。
+    alt_click_used: bool,
     /// 密码库会话（内存会话，解锁 UI 落地前靠启动环境 `BW_SESSION`）。
     vault: Vault,
     /// 密码库查询缓存（精确 query 命中 + TTL，避免每键 spawn）。
@@ -2106,6 +2122,8 @@ impl State {
             last_click_at: None,
             last_paste_at: None,
             batch_queue: Vec::new(),
+            queue_view: false,
+            alt_click_used: false,
             // 启动环境 BW_SESSION（终端 bw unlock --raw 后导出）优先，
             // 否则空会话（`bw ` 显示锁定提示行）。路径经内建包解析。
             vault: {
@@ -2511,6 +2529,7 @@ fn plugin_clear_flow(state: &mut State, deps: &LogicDeps) {
     state.file_preview_cache.clear();
     let _ = std::fs::remove_dir_all(&deps.rendition_dir);
     state.batch_queue.clear();
+    state.queue_view = false;
     sync_batch_watch(state);
     state.query.clear();
     notify(state, deps, format!("已清空 {n} 条历史（快捷短语保留）"));
@@ -2695,6 +2714,61 @@ fn plugin_win_snapshot(
     }
 }
 
+
+/// 行单击：多选语义由调用方传入修饰键（GPUI 事件 / 键盘钩子两路来源）。
+fn handle_row_click(
+    state: &mut State,
+    deps: &LogicDeps,
+    weak: &slint::Weak<PopupWindow>,
+    clipboard: Option<&ClipboardContext>,
+    i: i32,
+    shift: bool,
+    ctrl: bool,
+) {
+
+    #[cfg(windows)]
+    crate::win_popup::append_debug_log(
+        "hotkey_debug.log",
+        &format!(
+            "row-apply i={i} shift={shift} ctrl={ctrl} visible={} sel={} set={}",
+            state.visible, state.selected, state.sel_set.len()
+        ),
+    );
+    if state.visible {
+        // i 为切片相对号，还原全局行号。
+        let idx = (state.row_base + i.max(0) as usize).min(state.items.len().saturating_sub(1));
+        let is_double = !shift
+            && !ctrl
+            && state.last_click_idx == Some(idx)
+            && state
+                .last_click_at
+                .map(|t| {
+                    t.elapsed()
+                        < Duration::from_millis(
+                            crate::win_popup::double_click_interval_ms(),
+                        )
+                })
+                .unwrap_or(false);
+        if shift {
+            select_extend(state, idx);
+        } else if ctrl {
+            select_toggle(state, idx);
+        } else {
+            select_single(state, idx);
+        }
+        state.last_click_idx = Some(idx);
+        state.last_click_at = Some(std::time::Instant::now());
+        if shift || ctrl {
+            reload_preview_if_open(state, deps);
+            push_ui(state, weak);
+        } else if !state.settings.paste_double_click || is_double {
+            activate_item(state, deps, weak, clipboard, idx);
+        } else {
+            reload_preview_if_open(state, deps);
+            push_ui(state, weak);
+        }
+    }
+}
 fn handle(
     evt: AppEvt,
     state: &mut State,
@@ -3034,51 +3108,71 @@ fn handle(
                 }
             }
         }
-        AppEvt::RowClicked(i) => {
-            #[cfg(windows)]
-            crate::win_popup::append_debug_log(
-                "hotkey_debug.log",
-                &format!(
-                    "row-click i={i} visible={} dblclick_setting={}",
-                    state.visible, state.settings.paste_double_click
-                ),
-            );
-            if state.visible {
-                // i 为切片相对号，还原全局行号。
-                let idx = (state.row_base + i.max(0) as usize).min(state.items.len().saturating_sub(1));
-                let shift = keyboard_hook::click_shift();
-                let ctrl = keyboard_hook::click_ctrl();
-                let is_double = !shift
-                    && !ctrl
-                    && state.last_click_idx == Some(idx)
-                    && state
-                        .last_click_at
-                        .map(|t| {
-                            t.elapsed()
-                                < Duration::from_millis(
-                                    crate::win_popup::double_click_interval_ms(),
-                                )
-                        })
-                        .unwrap_or(false);
-                if shift {
-                    select_extend(state, idx);
-                } else if ctrl {
-                    select_toggle(state, idx);
-                } else {
-                    select_single(state, idx);
-                }
-                state.last_click_idx = Some(idx);
-                state.last_click_at = Some(std::time::Instant::now());
-                if shift || ctrl {
-                    reload_preview_if_open(state, deps);
-                    push_ui(state, weak);
-                } else if !state.settings.paste_double_click || is_double {
-                    activate_item(state, deps, weak, clipboard, idx);
-                } else {
-                    reload_preview_if_open(state, deps);
-                    push_ui(state, weak);
-                }
+        AppEvt::QueueViewToggle => {
+            if state.batch_queue.is_empty() && !state.queue_view {
+                notify(state, deps, "队列是空的：Alt+点击 先加几条");
+                return;
             }
+            state.queue_view = !state.queue_view;
+            refresh(state, deps, weak, false);
+            push_ui(state, weak);
+        }
+        AppEvt::QueueClear => {
+            let n = state.batch_queue.len();
+            state.batch_queue.clear();
+            state.queue_view = false;
+            sync_batch_watch(state);
+            refresh_tray(state, deps);
+            refresh(state, deps, weak, false);
+            push_ui(state, weak);
+            notify(state, deps, format!("已清空队列（{n} 项）"));
+        }
+        AppEvt::RowAltToggle(i) => {
+            if !state.visible || state.items.is_empty() {
+                return;
+            }
+            let idx = (state.row_base + i.max(0) as usize)
+                .min(state.items.len().saturating_sub(1));
+            let Some(item) = state.items.get(idx).cloned() else {
+                return;
+            };
+            let id = item.id;
+            // 标记「这次 Alt 是用来点选的」，松开 Alt 时不要再弹菜单。
+            state.alt_click_used = true;
+            // Off 模式下 Alt 点击自动切 FIFO：否则用户点半天没反应。
+            if state.settings.batch_mode == "Off" {
+                state.settings.batch_mode = "Fifo".to_string();
+                let _ = crate::settings::save(&deps.settings_path, &state.settings);
+            }
+            if let Some(pos) = state.batch_queue.iter().position(|q| *q == id) {
+                state.batch_queue.remove(pos);
+            } else {
+                state.batch_queue.push(id);
+            }
+            sync_batch_watch(state);
+            refresh_tray(state, deps);
+            // 选中跟随这次点击：否则默认高亮还停在第 1 行，
+            // Alt 连续点其它行时看起来像「没选中」。
+            if let Some(pos) = state.items.iter().position(|m| m.id == id) {
+                select_single(state, pos);
+                ensure_selection_visible(state);
+            }
+            refresh(state, deps, weak, false);
+            push_ui(state, weak);
+        }
+        AppEvt::RowClickMod { idx, shift, ctrl } => {
+            handle_row_click(state, deps, weak, clipboard, idx, shift, ctrl);
+        }
+        AppEvt::RowClicked(i) => {
+            handle_row_click(
+                state,
+                deps,
+                weak,
+                clipboard,
+                i,
+                keyboard_hook::click_shift(),
+                keyboard_hook::click_ctrl(),
+            );
         }
         AppEvt::RowDoubleClicked(i) => {
             #[cfg(windows)]
@@ -3161,6 +3255,13 @@ fn handle(
             }
             if matches!(k, KeyEvt::BatchAdvance) {
                 batch_advance(state, deps, weak, clipboard);
+                return;
+            }
+            // Ctrl+Shift+V：队列一次性合并粘贴（弹窗可见时才处理）。
+            if matches!(k, KeyEvt::PasteQueueAll) {
+                if state.visible {
+                    paste_queue_all(state, deps, weak, clipboard);
+                }
                 return;
             }
             // 面板可见时呼出热键由钩子翻成 KeyEvt，勿再当搜索字符。
@@ -4707,6 +4808,13 @@ fn handle_key(
     }
     match k {
         KeyEvt::Esc => {
+            // 队列视图优先退出：第一次 Esc 只回到全部列表。
+            if state.queue_view {
+                state.queue_view = false;
+                refresh(state, deps, weak, false);
+                push_ui(state, weak);
+                return;
+            }
             if state.preview_open {
                 state.preview_open = false;
                 state.preview = None;
@@ -4725,6 +4833,11 @@ fn handle_key(
         KeyEvt::CtrlEnter => paste_selection(state, deps, weak, clipboard, true),
         KeyEvt::ShiftEnter => paste_ocr(state, deps, weak, clipboard, state.selected),
         KeyEvt::AltTap => {
+            // Alt 用来点选入队了：这一次松开 Alt 不该再弹上下文菜单。
+            if state.alt_click_used {
+                state.alt_click_used = false;
+                return;
+            }
             if !state.items.is_empty() {
                 open_menu(
                     state,
@@ -5502,20 +5615,20 @@ pub fn grouped_ocr_text(lines: &[OcrLineView]) -> (String, usize) {
         .map(|g| {
             // 组内按视觉行拼回
             let mut runs: Vec<String> = Vec::new();
-            let mut run: Vec<&str> = Vec::new();
+            let mut run: Vec<&OcrLineView> = Vec::new();
             let mut run_prev: Option<&OcrLineView> = None;
             for l in g {
                 if run_prev.is_some_and(|p| !same_visual_line(p, l)) {
                     if !run.is_empty() {
-                        runs.push(join_block_lines(&run));
+                        runs.push(join_visual_fragments(&run));
                         run.clear();
                     }
                 }
-                run.push(l.text.trim());
+                run.push(l);
                 run_prev = Some(l);
             }
             if !run.is_empty() {
-                runs.push(join_block_lines(&run));
+                runs.push(join_visual_fragments(&run));
             }
             runs.join("\n")
         })
@@ -5531,8 +5644,42 @@ fn same_visual_line(a: &OcrLineView, b: &OcrLineView) -> bool {
     bot - top > 0.5 * a.h.min(b.h).max(0.001)
 }
 
+/// 同视觉行碎片拼接：按**几何间距**决定要不要空格。
+///
+/// 以前只看字符类型（两个字母/数字之间就补空格），遇到 OCR 一字一行的输出
+/// 会把 `7465` 拼成 `7 4 6 5`、`geom=` 拼成 `g e o m=`。
+/// 现在先看碎片之间有没有真实空隙：紧挨着就是同一个词，不补。
+fn join_visual_fragments(frags: &[&OcrLineView]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&OcrLineView> = None;
+    for f in frags {
+        let text = f.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(p) = prev {
+            // 归一化坐标下，字高约等于一个字符格；半格空隙才算空格。
+            let unit = p.h.max(f.h).max(0.001);
+            let gap = f.x - (p.x + p.w);
+            let looks_separate = gap > 0.18 * unit;
+            let both_alnum = out
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && text.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+            if both_alnum && looks_separate {
+                out.push(' ');
+            }
+        }
+        out.push_str(text);
+        prev = Some(f);
+    }
+    out
+}
+
 /// 块内行拼接（同视觉行碎片用）：拉丁词间补空格，CJK 相接不补
 /// （与 postprocess::join_words 同规则，按行粒度）。
+#[allow(dead_code)]
 fn join_block_lines(texts: &[&str]) -> String {
     let mut out = String::new();
     for t in texts {
@@ -5611,13 +5758,16 @@ fn ocr_unit_at(lines: &[OcrLineView], x: f32, y: f32) -> Option<(String, [f32; 4
 /// 直接用原序做区间会「跳过」中间明明可单选的行。
 pub(crate) fn flatten_ocr_words(lines: &[OcrLineView]) -> Vec<OcrFlatWord> {
     let mut out = Vec::new();
+    let mut group = 0u32;
     for (li, l) in lines.iter().enumerate() {
         if l.words.is_empty() {
-            push_char_cells(&mut out, &l.text, l.x, l.y, l.w, l.h, li);
+            push_char_cells(&mut out, &l.text, l.x, l.y, l.w, l.h, li, group);
+            group = group.wrapping_add(1);
             continue;
         }
         for w in &l.words {
-            push_char_cells(&mut out, &w.text, w.x, w.y, w.w, w.h, li);
+            push_char_cells(&mut out, &w.text, w.x, w.y, w.w, w.h, li, group);
+            group = group.wrapping_add(1);
         }
     }
     // 保留 OCR 原始行号与字盒几何；不要按坐标重聚类，否则高亮框会错位/被撑歪。
@@ -5632,6 +5782,7 @@ fn push_char_cells(
     w: f32,
     h: f32,
     line: usize,
+    group: u32,
 ) {
     let trimmed = text.trim();
     if trimmed.is_empty() || w <= 0.0 || h <= 0.0 {
@@ -5646,18 +5797,35 @@ fn push_char_cells(
             w: w.max(0.0005),
             h,
             line,
+            group,
         });
         return;
     }
     // 一律按字切：拉丁长串（路径/文件名）若不拆，拖选只能整词，无法局部选。
-    // 等宽近似对比例字体略有偏差，但可拖选优先于完美贴字。
-    let n = chars.len().max(1) as f32;
-    for (k, ch) in chars.into_iter().enumerate() {
+    // 宽度按字符类别加权，别用等宽均分：
+    //   中文/全角占满格，拉丁/数字约半格，空格更窄。
+    // 等宽均分会把「geomet=(ox=8, ...)」这种中英混排行的字盒摊到空白处，
+    // 表现就是「有的行很准、有的行整体飘」。
+    let weight = |c: char| -> f32 {
+        if c.is_whitespace() {
+            0.5
+        } else if (c as u32) < 0x2E80 {
+            0.55
+        } else {
+            1.0
+        }
+    };
+    let total: f32 = chars.iter().map(|c| weight(*c)).sum();
+    let total = if total > 0.0 { total } else { 1.0 };
+    let mut acc = 0.0f32;
+    for ch in chars {
+        let wk = weight(ch);
+        let x0 = x + w * (acc / total);
+        acc += wk;
+        let x1 = x + w * (acc / total);
         if ch.is_whitespace() {
             continue;
         }
-        let x0 = x + w * (k as f32 / n);
-        let x1 = x + w * ((k + 1) as f32 / n);
         out.push(OcrFlatWord {
             text: ch.to_string(),
             x: x0,
@@ -5665,6 +5833,7 @@ fn push_char_cells(
             w: (x1 - x0).max(0.0005),
             h,
             line,
+            group,
         });
     }
 }
@@ -5679,6 +5848,9 @@ pub(crate) struct OcrFlatWord {
     pub w: f32,
     pub h: f32,
     pub line: usize,
+    /// 同一个 OCR 词拆出来的字共用一个 group。拼文本时同组直接相连，
+    /// 否则 7465 会被当成 4 个 Latin 词，拼成「7 4 6 5」。
+    pub group: u32,
 
 }
 
@@ -5811,12 +5983,17 @@ pub(crate) fn ocr_text_in_word_range(words: &[OcrFlatWord], a: usize, b: usize) 
     }
     let mut out = String::new();
     let mut cur_line = words[a].line;
-    let mut line_buf: Vec<&str> = Vec::new();
-    let flush = |out: &mut String, buf: &mut Vec<&str>| {
+    // 同一 group（同一个 OCR 词）先拼成一个 token，再交给 join_words：
+    // 否则逐字条目会被当成多个 Latin 词，7465 变成「7 4 6 5」。
+    let mut line_buf: Vec<String> = Vec::new();
+    let mut cur_group = words[a].group;
+    let mut cur_tok = String::new();
+    let flush = |out: &mut String, buf: &mut Vec<String>| {
         if buf.is_empty() {
             return;
         }
-        let joined = clipx_ocr::postprocess::join_words(buf);
+        let refs: Vec<&str> = buf.iter().map(String::as_str).collect();
+        let joined = clipx_ocr::postprocess::join_words(&refs);
         if !out.is_empty() {
             out.push('\n');
         }
@@ -5825,10 +6002,23 @@ pub(crate) fn ocr_text_in_word_range(words: &[OcrFlatWord], a: usize, b: usize) 
     };
     for w in &words[a..=b] {
         if w.line != cur_line {
+            if !cur_tok.is_empty() {
+                line_buf.push(std::mem::take(&mut cur_tok));
+            }
             flush(&mut out, &mut line_buf);
             cur_line = w.line;
+            cur_group = w.group;
         }
-        line_buf.push(w.text.trim());
+        if w.group != cur_group {
+            if !cur_tok.is_empty() {
+                line_buf.push(std::mem::take(&mut cur_tok));
+            }
+            cur_group = w.group;
+        }
+        cur_tok.push_str(w.text.trim());
+    }
+    if !cur_tok.is_empty() {
+        line_buf.push(cur_tok);
     }
     flush(&mut out, &mut line_buf);
     out
@@ -6526,6 +6716,8 @@ fn show_popup(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindo
     state.cycle_active = false;
     state.hidden_at = None;
     state.shown_at = Some(std::time::Instant::now());
+    // 队列视图只属于上一次会话：呼出时回到全部列表。
+    state.queue_view = false;
     state.items = merge_list_items(state, deps);
     select_single(state, 0);
     state.first_visible = 0;
@@ -8448,14 +8640,34 @@ fn next_batch_mode(mode: &str) -> &'static str {
     }
 }
 
-/// 入队：先摘掉同 id 的旧位置（重复入队 = 移到队尾/队首，而非忽略），再按模式插。
-/// Fifo 尾插（先来先贴）、Lifo 头插（后来先贴）。
-fn push_batch_queue(queue: &mut Vec<ItemId>, mode: &str, id: ItemId) {
+/// 入队：先摘掉同 id 的旧位置（重复入队 = 移到队尾），然后**永远 append**。
+///
+/// FIFO / LIFO 只在「消费端」体现：FIFO 从队首取，LIFO 从队尾取。
+/// 以前 LIFO 用头插，导致队列顺序与点击顺序相反，再叠加列表重排就完全对不上；
+/// 现在队列只表示「加入顺序」，语义唯一。
+fn push_batch_queue(queue: &mut Vec<ItemId>, _mode: &str, id: ItemId) {
     queue.retain(|qid| *qid != id);
-    if mode == "Fifo" {
-        queue.push(id);
+    queue.push(id);
+}
+
+/// 下一条要粘贴的条目：FIFO 取队首，LIFO 取队尾。
+fn queue_next(mode: &str, queue: &[ItemId]) -> Option<ItemId> {
+    if mode == "Lifo" {
+        queue.last().copied()
     } else {
-        queue.insert(0, id);
+        queue.first().copied()
+    }
+}
+
+/// 按模式从队列取出下一条（会真正移除）。
+fn queue_pop(queue: &mut Vec<ItemId>, mode: &str) -> Option<ItemId> {
+    if queue.is_empty() {
+        return None;
+    }
+    if mode == "Lifo" {
+        queue.pop()
+    } else {
+        Some(queue.remove(0))
     }
 }
 
@@ -8516,10 +8728,11 @@ fn batch_enqueue(
     };
     let id = item.id;
     // 对齐 WPF SchedulePushBatchQueueHeadIfChanged：记下队首，队首不变不写剪贴板。
-    let head_before = state.batch_queue.first().copied();
-    push_batch_queue(&mut state.batch_queue, &state.settings.batch_mode, id);
-    if state.batch_queue.first().copied() != head_before {
-        if let Some(head) = state.batch_queue.first().copied() {
+    let mode = state.settings.batch_mode.clone();
+    let head_before = queue_next(&mode, &state.batch_queue);
+    push_batch_queue(&mut state.batch_queue, &mode, id);
+    if queue_next(&mode, &state.batch_queue) != head_before {
+        if let Some(head) = queue_next(&mode, &state.batch_queue) {
             if batch_head_still(state, head) {
                 if let Some(item) = item_by_id(state, deps, head) {
                     // 入队即预写队首（弹窗还开着，前台=呼出目标）。
@@ -8549,6 +8762,54 @@ fn batch_enqueue(
     }
 }
 
+/// Ctrl+Shift+V：把队列按消费顺序拼成多行，一次写入并粘贴。
+/// 队列**不清空**（用户手动清），方便重复粘贴。
+fn paste_queue_all(
+    state: &mut State,
+    deps: &LogicDeps,
+    weak: &slint::Weak<PopupWindow>,
+    clipboard: Option<&ClipboardContext>,
+) {
+    if state.batch_queue.is_empty() {
+        notify(state, deps, "队列是空的：Alt+点击 先加几条");
+        return;
+    }
+    let mode = state.settings.batch_mode.clone();
+    let mut order: Vec<ItemId> = state.batch_queue.clone();
+    if mode == "Lifo" {
+        order.reverse();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for id in order {
+        if let Some(item) = item_by_id(state, deps, id) {
+            // 文本条目取全文；图片等无可粘文本时退回预览串（至少有名字/尺寸）。
+            let text = deps
+                .store
+                .get_text(item.meta.id)
+                .unwrap_or_else(|| item.meta.preview.clone());
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+    }
+    if parts.is_empty() {
+        notify(state, deps, "队列里的条目都没有可粘贴文本");
+        return;
+    }
+    let joined = parts.join("\n");
+    let Some(ctx) = clipboard else {
+        return;
+    };
+    deps.gate.arm();
+    if paste::write_text(ctx, &joined).is_err() {
+        notify_error(state, deps, "写入剪贴板失败");
+        return;
+    }
+    hide_popup(state, weak);
+    paste::send_paste(&state.settings.paste_mode);
+    notify(state, deps, format!("已按顺序粘贴 {} 条", parts.len()));
+}
+
 fn batch_advance(
     state: &mut State,
     deps: &LogicDeps,
@@ -8558,12 +8819,15 @@ fn batch_advance(
     if state.settings.batch_mode == "Off" || state.batch_queue.is_empty() {
         return;
     }
-    let done = state.batch_queue.remove(0);
+    let mode = state.settings.batch_mode.clone();
+    let Some(done) = queue_pop(&mut state.batch_queue, &mode) else {
+        return;
+    };
     touch_pasted(state, deps, done);
-    // 面板隐藏时 refresh 不跑，队列可能含已删条目：先剪掉失效队首。
-    while let Some(head) = state.batch_queue.first().copied() {
-        if item_by_id(state, deps, head).is_none() {
-            state.batch_queue.remove(0);
+    // 面板隐藏时 refresh 不跑，队列可能含已删条目：先剪掉失效的「下一条」。
+    while let Some(next) = queue_next(&mode, &state.batch_queue) {
+        if item_by_id(state, deps, next).is_none() {
+            queue_pop(&mut state.batch_queue, &mode);
         } else {
             break;
         }
@@ -8580,7 +8844,9 @@ fn batch_advance(
         }
         return;
     }
-    let head = state.batch_queue[0];
+    let Some(head) = queue_next(&mode, &state.batch_queue) else {
+        return;
+    };
     let mut wrote = false;
     if batch_head_still(state, head) {
         if let Some(item) = item_by_id(state, deps, head) {
@@ -8600,7 +8866,12 @@ fn batch_advance(
     }
     if !wrote {
         // 对齐 WPF PasteBatchQueueHeadAsync 失败恢复：下一队首写失败则把刚出队项插回队首。
-        state.batch_queue.insert(0, done);        // 静默回滚是「批量粘贴时好时坏」最难查的地方：用户以为功能坏了，日志里却什么都没有。
+        if mode == "Lifo" {
+            state.batch_queue.push(done);
+        } else {
+            state.batch_queue.insert(0, done);
+        }
+        // 静默回滚是「批量粘贴时好时坏」最难查的地方：用户以为功能坏了，日志里却什么都没有。
         // 留痕（下次再有人报这个问题，先看 Data/batch_paste.log）。
         #[cfg(windows)]
         crate::win_popup::write_data_log(
@@ -8627,10 +8898,11 @@ fn batch_head_still(state: &State, expect: ItemId) -> bool {
 
 /// `batch_head_still` 的纯核心（可单测）。
 fn batch_head_ok(mode: &str, queue: &[ItemId], expect: ItemId) -> bool {
-    mode != "Off" && queue.first().copied() == Some(expect)
+    mode != "Off" && queue_next(mode, queue) == Some(expect)
 }
 
-/// 无搜索/筛选时队列条目置顶（按队列顺序），行内角标见 build_rows 的「队列 n」。
+/// 旧的「队列置顶重排」：已停用（列表位置保持稳定），仅保留给单测。
+#[allow(dead_code)]
 fn reorder_queue_first(state: &State, out: &mut Vec<ListItem>) {
     let filtered = !state.query.trim().is_empty()
         || state.filter.is_some()
@@ -8640,6 +8912,7 @@ fn reorder_queue_first(state: &State, out: &mut Vec<ListItem>) {
 }
 
 /// `reorder_queue_first` 的纯核心：只要模式、队列、是否处于过滤态，不碰 State。
+#[allow(dead_code)]
 fn reorder_queue_first_by(
     mode: &str,
     queue: &[ItemId],
@@ -9258,6 +9531,8 @@ struct RowSource {
     has_thumb: bool,
     idx: i32,
     picked: bool,
+    /// 队列序号（1 起，入队顺序）；0 = 不在队列。
+    queue_pos: i32,
     current: bool,
     pending_delete: bool,
 }
@@ -9292,6 +9567,8 @@ pub(crate) struct PopupRow {
     pub thumb: ImageData,
     pub has_thumb: bool,
     pub picked: bool,
+    /// 队列序号（1 起）；0 = 不在队列。
+    pub queue_pos: i32,
     /// 逻辑侧的选中标记。界面用全局行号和 `selected` 比，避免只改选中时整表重画。
     #[allow(dead_code)]
     pub current: bool,
@@ -9354,6 +9631,10 @@ pub(crate) struct PopupFrame {
     /// 旧底栏胶囊文案；GPUI 改用三段 mode pill 后暂不读，字段先留着以免帧协议再改。
     #[allow(dead_code)]
     pub batch_label: String,
+    /// 队列视图是否开启（底栏胶囊高亮）。
+    pub queue_view: bool,
+    /// 队列条目数。
+    pub queue_count: i32,
     /// 批次模式原值（Off/Fifo/Lifo）。界面按它上色，不能从带计数的文案里猜。
     pub batch_mode: String,
     /// 当前生效的是深色还是浅色（System 已在逻辑层判定完）。GPUI 不再写死深色。
@@ -9437,6 +9718,8 @@ impl PopupFrame {
             list_width: 404.0,
             batch_label: String::new(),
             batch_mode: "Off".into(),
+            queue_view: false,
+            queue_count: 0,
             dark: true,
             ui_theme: "System".into(),
             ui_material: "Acrylic".into(),
@@ -9515,6 +9798,7 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
                 thumb: row.thumb,
                 has_thumb: row.has_thumb,
                 picked: row.picked,
+                queue_pos: row.queue_pos,
                 current: row.current,
                 pending_delete: row.pending_delete,
             })
@@ -9556,6 +9840,8 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         menu_rows: bundle.menu_rows,
         list_width: bundle.list_width,
         batch_label: bundle.batch_label,
+        queue_view: bundle.queue_view,
+        queue_count: bundle.queue_count,
         batch_mode: bundle.batch_mode,
         dark: bundle.dark,
         ui_theme: bundle.ui_theme,
@@ -9625,6 +9911,9 @@ struct UiBundle {
     list_width: f32,
     batch_label: String,
     batch_mode: String,
+    /// 队列视图开关 + 条目数（底栏胶囊用）。
+    queue_view: bool,
+    queue_count: i32,
     dark: bool,
     ui_theme: String,
     ui_material: String,
@@ -9786,6 +10075,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
                 state.pending_delete,
                 state.first_visible,
                 0,
+                state.queue_view,
             )
         },
         total_count: state.items.len() as i32,
@@ -9872,6 +10162,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         menu_position_keyboard: state.menu_keyboard_pending,
         list_width: popup_w(&state.settings).max(260.0),
         batch_label: batch_label(state),
+        queue_view: state.queue_view,
+        queue_count: state.batch_queue.len() as i32,
         batch_mode: state.settings.batch_mode.clone(),
         dark: match state.settings.theme.as_str() {
             "Light" => false,
@@ -10316,6 +10608,8 @@ fn build_rows(
     first_visible: usize,
     // 切片基址：items[j] 的全局行号 = base+j（序号/选中/高亮全按全局算）。
     base: usize,
+    // 队列视图：角标改按「粘贴顺序」，FIFO/LIFO 切换时反显。
+    queue_view: bool,
 ) -> Vec<RowSource> {
     let now = now_ms();
     // 查询小写串每刷新只算一次（split_hit 每行复用）。
@@ -10326,7 +10620,17 @@ fn build_rows(
         .map(|(j, m)| {
             let i = base + j;
             let meta = &m.meta;
-            let qpos = queue.iter().position(|id| *id == m.id);
+            // 角标一律表示「粘贴顺序」：
+            // FIFO = 入队号；LIFO = 反显（最后追加的显示 1，它是下一条要贴的）。
+            // 主列表与队列视图保持一致，避免两个视图数字含义不同。
+            let _ = queue_view;
+            let qpos: Option<usize> = queue.iter().position(|id| *id == m.id).map(|p| {
+                if settings.batch_mode == "Lifo" {
+                    queue.len() - p
+                } else {
+                    p + 1
+                }
+            });
             let index_label = visible_index_label(i, first_visible);
             let mut sub = kind_sub(m, settings);
             let mut preview_src = meta.preview.clone();
@@ -10342,12 +10646,7 @@ fn build_rows(
                     };
                 }
             }
-            if let Some(qpos) = qpos {
-                if !sub.is_empty() {
-                    sub.push_str(" · ");
-                }
-                sub.push_str(&format!("队列 {}", qpos + 1));
-            }
+            // 队列序号改由行内圆形角标展示（见 PopupRow.queue_pos），不再塞进副标题。
             let preview = truncate_preview(&preview_src, settings.preview_max_lines);
             let (hit_pre, hit, hit_post) = split_hit(&preview, &ql);
             // 有查询、这行却一处都高亮不出来 ⇒ 命中的是正文/OCR（DB 侧 pinyin_blob
@@ -10393,6 +10692,7 @@ fn build_rows(
                 has_thumb,
                 idx: i as i32,
                 picked: row_picked(current, sel_set, i),
+                queue_pos: qpos.map(|p| p as i32).unwrap_or(0),
                 current: i == current,
                 pending_delete: pending == Some(m.id),
             }
@@ -12584,13 +12884,30 @@ fn merge_list_items(state: &mut State, deps: &LogicDeps) -> Vec<ListItem> {
         rows,
     };
     // 融合排序的前台加成（§5.3 app 亲和）：查一次前台，两分支共用。
+    // 「只看队列」：只显示队列条目，按粘贴顺序排列（FIFO 正序 / LIFO 倒序）。
+    if state.queue_view && state.batch_queue.is_empty() {
+        // 清空队列 / 队列被消费完：自动退回全部列表，别停在空白页。
+        state.queue_view = false;
+    }
+    if state.queue_view {
+        // 队列视图固定按入队顺序（先进在上）——
+        // LIFO 的「先后」只体现在角标号上，不改行序。
+        let ids: Vec<ItemId> = state.batch_queue.clone();
+        let mut out: Vec<ListItem> = Vec::new();
+        for id in ids {
+            if let Some(it) = hist.iter().chain(phrases.iter()).find(|m| m.id == id) {
+                out.push(it.clone());
+            }
+        }
+        return out;
+    }
     let affinity = history_affinity_exe();
     if state.query.trim().is_empty() {
         // 空查询 = 默认列表：纯时间序（pinned → created_ms，SQL 已排好，对齐 WPF）。
         // 融合排序只用在"有明确意图"处：非空搜索、短语、filejump 跳转。
         let mut out = hist;
         out.extend(phrases);
-        reorder_queue_first(state, &mut out);
+        // 不再把队列条目置顶重排：位置稳定，靠行内角标 + 队列视图看全局。
         // 无前缀融合（D）：空查询 + 前台有匹配信号 → vault 建议行置顶
         //（不需要知道 `bw ` 前缀；触发拉取在函数内，只走 daemon 热路径）。
         vault_suggest_rows(state, deps, &mut out);

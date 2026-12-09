@@ -937,6 +937,16 @@ fn main() -> Result<()> {
         ui.as_weak(),
     )?;
 
+    // CLIPX_DEMO_SHOW=1：启动后自动呼出一次弹窗。
+    // 只给 GPUI 像素自检用（分层透明窗口 BitBlt 抓不到，得先让窗口真的在屏上）。
+    if std::env::var("CLIPX_DEMO_SHOW").is_ok() {
+        let tx = evt_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let _ = tx.send(AppEvt::Toggle);
+        });
+    }
+
     // --uitest：启动即显示弹窗（UI 视觉验收/截图用，绕过全局热键依赖）
     // --snapshot <path>：可与 --uitest 叠加；弹窗渲染稳定后把窗口自身渲染成带 alpha 的
     //   PNG（含卡片外的阴影边距）再退出。分层透明窗口无法用 BitBlt/PrintWindow 抓到阴影，
