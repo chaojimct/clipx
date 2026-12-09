@@ -76,6 +76,32 @@ pub(crate) fn show_float(
 }
 
 #[cfg(windows)]
+pub(crate) fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+    };
+    if raw == 0 {
+        return;
+    }
+    crate::win_popup::resize_hwnd(raw, w, h);
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(raw as *mut std::ffi::c_void),
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn move_float(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
+
+#[cfg(windows)]
 pub(crate) fn hide_float(raw: isize) {
     if raw == 0 {
         return;

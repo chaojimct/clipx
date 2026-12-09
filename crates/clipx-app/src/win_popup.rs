@@ -3382,6 +3382,23 @@ fn inline_popup_rect(
 
 /// 行内小窗落位（`place_in_work` 的行内版：定位规则换成避让输入法）。
 #[cfg(windows)]
+/// 行内补全落点（逻辑尺寸 → 物理 rect），GPUI 侧用。
+#[cfg(windows)]
+pub fn inline_rect(logical_w: f32, logical_h: f32, ax: i32, ay: i32) -> (i32, i32, i32, i32) {
+    let (work, (sx, sy)) = monitor_work_and_dpi(ax, ay);
+    let (x, y, pw, ph, side) = inline_popup_rect(ax, ay, logical_w, logical_h, sx, sy, work);
+    write_data_log(
+        "inline_focus.log",
+        &format!("inline-place side={side} x={x} y={y} pw={pw} ph={ph}"),
+    );
+    (x, y, pw, ph)
+}
+
+#[cfg(not(windows))]
+pub fn inline_rect(_logical_w: f32, _logical_h: f32, _ax: i32, _ay: i32) -> (i32, i32, i32, i32) {
+    (0, 0, 1, 1)
+}
+
 pub fn position_inline(window: &Window, logical_w: f32, logical_h: f32, x: i32, y: i32) {
     let (work, (sx, sy)) = monitor_work_and_dpi(x, y);
     let (x, y, pw, ph, side) = inline_popup_rect(x, y, logical_w, logical_h, sx, sy, work);

@@ -438,7 +438,6 @@ pub struct LogicDeps {
     /// 热键热更新通道（设置保存后重注册）
     pub hotkey_tx: std::sync::mpsc::Sender<crate::HotkeySet>,
     /// 行内补全小窗（常驻实例，显隐复用）
-    pub inline: slint::Weak<crate::InlineWindow>,
     /// Vault 钥匙按钮小窗（常驻实例，显隐复用；UIA 探针定位显隐）
     pub vaultkey: slint::Weak<crate::VaultKeyWindow>,
     /// 账号填充下拉窗（常驻实例，显隐复用；贴输入框下沿，独立于主弹窗）
@@ -13032,6 +13031,7 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
 }
 
 fn hide_inline(state: &mut State, deps: &LogicDeps) {
+    let _ = deps;
     if !state.inline_visible {
         crate::keyboard_hook::set_inline_visible(false);
         return;
@@ -13042,42 +13042,24 @@ fn hide_inline(state: &mut State, deps: &LogicDeps) {
     state.inline_offset = 0;
     crate::keyboard_hook::set_inline_visible(false);
     #[cfg(windows)]
-    let target = state.inline_fg;
-    let weak = deps.inline.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            #[cfg(windows)]
-            let self_h = crate::win_popup::window_hwnd(ui.window());
-            #[cfg(windows)]
-            let pre_fg = crate::win_popup::foreground_hwnd();
-            let _ = ui.window().hide();
-            #[cfg(windows)]
-            {
-                // 曾经在这里做过“焦点还在小窗上就交回 target”，已证伪并回滚：
-                // 切窗口（点击/Alt+Tab）瞬间前台处于中间态，关窗闭包若此时执行，
-                // 会把用户正要切过去的焦点再拽回 stale 的 target——“一切窗口就抢焦点”
-                // 就是这么来的。关窗永远不碰前台，只记录。
-                crate::win_popup::write_data_log(
-                    "inline_focus.log",
-                    &format!(
-                        "hide pre={} post={} target={target} self={self_h}",
-                        crate::win_popup::fg_info_line(pre_fg),
-                        crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
-                    ),
-                );
-            }
-        }
-    });
+    {
+        // 取证：小窗隐藏前后谁是前台（历史上出过「关窗抢焦点」）。
+        let pre = crate::win_popup::foreground_hwnd();
+        crate::win_popup::write_data_log(
+            "inline_focus.log",
+            &format!("hide pre={}", crate::win_popup::fg_info_line(pre)),
+        );
+    }
+    crate::inline::publish_inline(crate::inline::InlineMsg::Hide);
 }
 
-/// newly_shown=true 时才 show + 上主题色 + apply_style；
-/// 存量更新只换内容 + 700ms 节流跟随——show/apply_style/全量探测都会抢资源，
-/// 每键全量曾把 Electron 宿主的 UI 线程卡死。
+/// newly_shown=true 时才 show + 落位；存量更新只换内容 + 700ms 节流跟随。
+/// show/apply_style/全量探测都会抢资源，每键全量曾把 Electron 宿主的
+/// UI 线程卡死。
 fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
-    use crate::InlineRow as SlintInlineRow;
+    let _ = deps;
     // 开窗切片（滚动）：最多显示 INLINE_VIEW 行，选中行永远可见；
     // 切片起点存 state（鼠标点击的相对下标按此换算回绝对下标）。
-    // 比 ScrollView 稳：无 API 行为差，不存在选中滚出可视区。
     const INLINE_VIEW: usize = 8;
     let total = state.inline_items.len();
     let sel = state.inline_selected.min(total.saturating_sub(1));
@@ -13092,7 +13074,7 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
         .take(INLINE_VIEW)
         .map(|it| (it.preview.clone(), it.badge.to_string(), it.pinned))
         .collect();
-    let selected = (sel - start) as i32;
+    let selected = sel - start;
     let hint = if total > rows.len() {
         format!(
             "Tab 补全 · ↑↓ 选择 · 回车/Esc 关闭（{}/{}）",
@@ -13103,15 +13085,10 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
         "Tab 补全 · ↑↓ 选择 · 回车/Esc 关闭".to_string()
     };
     let opacity = state.settings.popup_opacity.clamp(0.4, 1.0) as f32;
-    // 估高：chrome 32 + 行*30 + 底栏 30（Slint 侧 height 表达式自算，
-    // 这里只给定位用一个近似值）。
     let h = 32.0 + rows.len() as f32 * 30.0 + 30.0;
-    let weak = deps.inline.clone();
     #[cfg(windows)]
     {
         // 存量更新节流跟随光标：两次解析至少间隔 700ms，且只走无缓存的新鲜链路。
-        // 无节流的全量探测（注入冷 600ms + UIA 250ms）曾把 Electron 宿主的
-        // UI 线程卡死；无新鲜度的 30s 缓存则会把上次位置钉住「很长一段」。
         if !newly_shown && state.inline_resolved_at.elapsed() >= std::time::Duration::from_millis(700)
         {
             let t0 = std::time::Instant::now();
@@ -13129,96 +13106,21 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
             );
         }
     }
-    #[cfg(windows)]
-    let (state_ax, state_ay) = (state.inline_ax, state.inline_ay);
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else {
-            return;
-        };
-        let model = std::rc::Rc::new(slint::VecModel::<SlintInlineRow>::from(
-            rows.into_iter()
-                .map(|(preview, badge, pinned)| SlintInlineRow {
-                    preview: preview.into(),
-                    badge: badge.into(),
-                    pinned,
-                })
-                .collect::<Vec<_>>(),
-        ));
-        ui.set_rows(model.into());
-        ui.set_selected_index(selected);
-        ui.set_hint_label(hint.into());
-        ui.set_panel_opacity(opacity);
-        #[cfg(windows)]
-        {
-            // 锚点来自 show 时的新鲜解析，存量更新 700ms 节流跟随一次
-            // （见 push 入口）；这里只管落位，不再跑任何探测。
-            let (ax, ay) = (state_ax, state_ay);
-            if newly_shown {
-                // 各 Window 的 Theme global 独立：show 前按当前主题/批次配色重刷，
-                // 否则小窗永远是 theme.slint 的暗色初值。
-                crate::settings_win::paint_theme_handle(ui.global::<crate::Theme>());
-                // 取证：first-show 前后谁是前台（用户报小窗抢焦点，复现一次看日志）。
-                let pre_fg = crate::win_popup::foreground_hwnd();
-                let self_hwnd = crate::win_popup::window_hwnd(ui.window());
-                crate::win_popup::write_data_log(
-                    "inline_focus.log",
-                    &format!(
-                        "pre-show {} self={self_hwnd} vis={}",
-                        crate::win_popup::fg_info_line(pre_fg),
-                        ui.window().is_visible(),
-                    ),
-                );
-                // 与主窗同序：show → position → apply_style → position。
-                // apply_style 必须在 show 之后（winit 的 show 会重置 EXSTYLE，
-                // 先调等于白调，窗口带着可激活样式 show 出来就是抢焦点）。
-                // 隐藏是异步落到 UI 线程的：新 buffer 可能抢在真 hide 之前到达，
-                // 此时窗其实还可见——再 show 一次等于重激活，只换内容跟位置。
-                if !ui.window().is_visible() {
-                    ui.window().show().ok();
-                }
-                crate::win_popup::write_data_log(
-                    "inline_focus.log",
-                    &format!(
-                        "post-show {}",
-                        crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
-                    ),
-                );
-            }
-            crate::win_popup::position_inline(ui.window(), 340.0, h, ax, ay);
-            if newly_shown {
-                crate::win_popup::apply_style(ui.window());
-                crate::win_popup::position_inline(ui.window(), 340.0, h, ax, ay);
-                crate::win_popup::write_data_log(
-                    "inline_focus.log",
-                    &format!(
-                        "post-style {}",
-                        crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
-                    ),
-                );
-                // 延迟复查：show 的激活可能是异步落到消息循环里的，
-                // 同步三连拍看不见，切窗口后必现的抢焦点很可能藏在这里。
-                std::thread::Builder::new()
-                    .name("clipx-inline-fgcheck".into())
-                    .spawn(|| {
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                        crate::win_popup::write_data_log(
-                            "inline_focus.log",
-                            &format!(
-                                "late-check {}",
-                                crate::win_popup::fg_info_line(
-                                    crate::win_popup::foreground_hwnd()
-                                ),
-                            ),
-                        );
-                    })
-                    .ok();
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            ui.window().show().ok();
-        }
-    });
+    let frame = crate::inline::InlineFrame {
+        show: true,
+        dark: theme_dark(&state.settings),
+        glass: theme_glass(&state.settings),
+        rows,
+        selected,
+        hint,
+        opacity,
+        win_w: 340.0,
+        win_h: h,
+        ax: state.inline_ax,
+        ay: state.inline_ay,
+        newly_shown,
+    };
+    crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
 }
 
 fn phrase_entry_id(index: usize) -> i64 {

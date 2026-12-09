@@ -17,6 +17,42 @@ pub struct InlineItem {
     pub badge: &'static str,
 }
 
+/// GPUI 一帧。
+#[derive(Clone, Debug, Default)]
+pub struct InlineFrame {
+    pub show: bool,
+    pub dark: bool,
+    pub glass: bool,
+    pub rows: Vec<(String, String, bool)>,
+    pub selected: usize,
+    pub hint: String,
+    pub opacity: f32,
+    pub win_w: f32,
+    pub win_h: f32,
+    pub ax: i32,
+    pub ay: i32,
+    /// 首次显示：需要 show + 重新落位；存量更新只换内容/移动。
+    pub newly_shown: bool,
+}
+
+pub enum InlineMsg {
+    Frame(Box<InlineFrame>),
+    Hide,
+}
+
+static INLINE_TX: std::sync::OnceLock<std::sync::mpsc::Sender<InlineMsg>> =
+    std::sync::OnceLock::new();
+
+pub fn install_inline_sender(tx: std::sync::mpsc::Sender<InlineMsg>) -> bool {
+    INLINE_TX.set(tx).is_ok()
+}
+
+pub fn publish_inline(msg: InlineMsg) {
+    if let Some(tx) = INLINE_TX.get() {
+        let _ = tx.send(msg);
+    }
+}
+
 /// 行内条目 id 约定（与主列表 `ItemId` 独立，Step 1 迁移 inline 时再统一）：
 /// 短语行为 `-((i)+1)`（见 `phrase_prefix_items`），库行即入库 id。
 pub(crate) fn is_inline_phrase(id: i64) -> bool {

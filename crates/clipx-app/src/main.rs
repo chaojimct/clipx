@@ -40,6 +40,7 @@ mod gpui_popup;
 mod gpui_filejump;
 mod gpui_float;
 mod gpui_quickfind;
+mod gpui_inline;
 mod win_popup;
 #[cfg(windows)]
 mod wic;
@@ -408,27 +409,6 @@ fn main() -> Result<()> {
         let tx = evt_tx.clone();
         toast_ui.on_dismissed(move || {
             let _ = tx.send(AppEvt::ToastDismiss);
-        });
-    }
-
-    let inline_ui = InlineWindow::new().context("创建行内补全窗口失败")?;    win_popup::apply_style(inline_ui.window());
-    inline_ui.window().hide().ok();
-    {
-        let tx = evt_tx.clone();
-        inline_ui.on_row_activated(move |i| {
-            let _ = tx.send(AppEvt::PluginEvt {
-                plugin: crate::plugin::INLINE_ID,
-                payload: crate::plugin::PluginPayload::InlineActivate(i),
-            });
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        inline_ui.on_dismissed(move || {
-            let _ = tx.send(AppEvt::PluginEvt {
-                plugin: crate::plugin::INLINE_ID,
-                payload: crate::plugin::PluginPayload::InlineDismissed,
-            });
         });
     }
 
@@ -902,7 +882,6 @@ fn main() -> Result<()> {
             settings,
             gate,
             evt_tx: evt_tx.clone(),
-                inline: inline_ui.as_weak(),
             vaultkey: vaultkey_ui.as_weak(),
             vaultfill: vaultfill_ui.as_weak(),
             plugin_win: std::cell::RefCell::new(slint::Weak::default()),

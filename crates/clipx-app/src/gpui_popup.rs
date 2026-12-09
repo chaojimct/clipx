@@ -406,12 +406,15 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // 快速查找浮层：独立通道（会话/查询/高度变化不影响主弹窗）。
     let (qtx, qrx) = mpsc::channel();
     let _ = crate::explorer_quickfind::install_qf_sender(qtx);
+    // 行内补全小窗：独立通道。
+    let (itx, irx) = mpsc::channel();
+    let _ = crate::inline::install_inline_sender(itx);
     if !logic::install_popup_sender(tx) {
         anyhow::bail!("弹窗通道已经装过");
     }
     std::thread::Builder::new()
         .name("clipx-gpui".into())
-        .spawn(move || run_loop(rx, trx, frx, qrx, evt_tx))
+        .spawn(move || run_loop(rx, trx, frx, qrx, irx, evt_tx))
         .context("GPUI 线程启动失败")?;
     Ok(())
 }
@@ -421,6 +424,7 @@ fn run_loop(
     trx: mpsc::Receiver<logic::ToastMsg>,
     frx: mpsc::Receiver<crate::filejump::FjMsg>,
     qrx: mpsc::Receiver<crate::explorer_quickfind::QfMsg>,
+    irx: mpsc::Receiver<crate::inline::InlineMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
 ) {
     let incoming = Arc::new(Mutex::new(rx));
@@ -553,6 +557,36 @@ fn run_loop(
                 })
             }) {
                 eprintln!("clipx: GPUI 快速查找打开失败: {err}");
+            }
+            // ---- 行内补全小窗：常驻隐藏，跟随输入光标 ----
+            let inline_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(340.), px(92.)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let inline_rx = Arc::new(Mutex::new(irx));
+            let inline_evt = evt_tx.clone();
+            if let Err(err) = gpui_kit::open_window(inline_options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::gpui_inline::InlineFloat::new(window, cx, inline_rx, inline_evt)
+                })
+            }) {
+                eprintln!("clipx: GPUI 行内补全打开失败: {err}");
             }
             let toast_rx = Arc::new(Mutex::new(trx));
             if let Err(err) = gpui_kit::open_window(toast_options, cx, move |window, cx| {
