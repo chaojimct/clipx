@@ -335,6 +335,11 @@ pub struct Settings {
     pub paste_mode: String,
     #[serde(default = "default_true")]
     pub paste_simulate: bool,
+    /// 用系统通知（WinRT Toast / 通知中心）。
+    /// false = 全部走应用内提示条（跟随剪贴板所在屏）。
+    /// 带进度的提示无论开关都走应用内（系统通知不支持实时进度）。
+    #[serde(default = "default_true")]
+    pub system_notify: bool,
     /// 资源管理器/桌面无输入焦点时，文本图片落成时间戳文件再粘（默认开）：
     /// 无输入焦点的 Explorer 文件视图/桌面 + 文本/图片内容 → `%TEMP%\clipx-paste\`
     /// 下按 `clipx-YYYYMMDD-HHMMSS` 落盘，再走 CF_HDROP 让 Explorer 原生复制
@@ -661,6 +666,7 @@ impl Settings {
             run_as_admin: true,
             check_updates: true,
             auto_update: false,
+            system_notify: true,
             replace_win_v: false,
             batch_merge_text: true,
             batch_auto_off_when_empty: true,

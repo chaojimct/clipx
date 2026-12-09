@@ -10,6 +10,7 @@ mod inline;
 mod keyboard_hook;
 mod legacy_wpf;
 mod link_meta;
+mod sys_notify;
 mod logic;
 mod mouse_hook;
 #[cfg(feature = "ocr-rapid")]
@@ -913,6 +914,13 @@ fn main() -> Result<()> {
     }
 
     gpui_popup::start(evt_tx.clone()).context("GPUI 弹窗启动失败")?;
+    // --gpui-toast-demo：提示条视觉自检（等 GPUI 窗建好后弹一条，带进度）。
+    if std::env::args().any(|a| a == "--gpui-toast-demo") {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            crate::logic::toast_demo_gpui(false, Some(0.42), false);
+        });
+    }
 
     logic::spawn(
         logic::LogicDeps {

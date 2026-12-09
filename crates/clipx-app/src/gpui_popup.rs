@@ -397,17 +397,24 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
 
 pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
+    // 提示条走独立通道：它和主弹窗的显隐完全解耦，互不阻塞。
+    let (ttx, trx) = mpsc::channel();
+    let _ = logic::install_toast_sender(ttx);
     if !logic::install_popup_sender(tx) {
         anyhow::bail!("弹窗通道已经装过");
     }
     std::thread::Builder::new()
         .name("clipx-gpui".into())
-        .spawn(move || run_loop(rx, evt_tx))
+        .spawn(move || run_loop(rx, trx, evt_tx))
         .context("GPUI 线程启动失败")?;
     Ok(())
 }
 
-fn run_loop(rx: mpsc::Receiver<PopupMsg>, evt_tx: mpsc::Sender<AppEvt>) {
+fn run_loop(
+    rx: mpsc::Receiver<PopupMsg>,
+    trx: mpsc::Receiver<logic::ToastMsg>,
+    evt_tx: mpsc::Sender<AppEvt>,
+) {
     let incoming = Arc::new(Mutex::new(rx));
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -457,6 +464,34 @@ fn run_loop(rx: mpsc::Receiver<PopupMsg>, evt_tx: mpsc::Sender<AppEvt>) {
                     return;
                 }
             };
+            // ---- 应用内提示条：独立顶层窗，不抢焦点 ----
+            let toast_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(TOAST_W), px(TOAST_H)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                // 提示条永远是非激活窗，必须解除 30fps 节流，否则进出动画发涩。
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let toast_rx = Arc::new(Mutex::new(trx));
+            if let Err(err) = gpui_kit::open_window(toast_options, cx, move |window, cx| {
+                cx.new(|cx| Toast::new(window, cx, toast_rx))
+            }) {
+                eprintln!("clipx: GPUI 提示条打开失败: {err}");
+            }
             // 创建尺寸必须就是卡片宽高。之前是 380×500，跨 DPI 时系统按这个旧宽度回写窗口，右侧「全部」和行号被裁掉。
             let bounds = WindowBounds::centered(size(px(420.), px(592.)), cx);
             let options = WindowOptions {
@@ -2334,6 +2369,14 @@ impl Popup {
                                     .child("本机"),
                             ),
                     )
+                    .child(pref_group(
+                        "通知",
+                        &[("System", "系统通知"), ("App", "应用内")],
+                        &self.frame.notify_style,
+                        "notify_style",
+                        pal,
+                        entity.clone(),
+                    ))
                     .child(pref_group(
                         "主题",
                         &[("Light", "浅色"), ("Dark", "深色"), ("System", "跟随")],
@@ -6647,3 +6690,379 @@ fn move_hwnd_to(raw: isize, x: i32, y: i32) {
 #[cfg(not(windows))]
 fn move_hwnd_to(_raw: isize, _x: i32, _y: i32) {}
 
+// ===== 应用内提示条（GPUI） =====
+//
+// 对齐 Windows 11 通知卡：右下角、跟随光标所在屏、不抢焦点、进/出带位移 + 淡入。
+// Slint 那份（ui/toast.slint）只留作 --toast-demo 的快照自检，正式路径不走它 ——
+// 软件渲染器 + set_position 那一套在跨屏/高刷下都不如 GPUI 直接合成。
+
+const TOAST_W: f32 = 360.0;
+const TOAST_H: f32 = 96.0;
+const TOAST_ANIM: f32 = 0.16;
+const TOAST_INNER_W: f32 = TOAST_W - 24.0;
+
+struct Toast {
+    title: String,
+    body: String,
+    progress: Option<f32>,
+    is_error: bool,
+    dark: bool,
+    accent: u32,
+    t: f32,
+    started: std::time::Instant,
+    leaving: bool,
+    visible: bool,
+    gen: u64,
+    raw: isize,
+    /// 自己那个窗的句柄：定时收起时拿不到 &Window，只能提前存。
+    wh: AnyWindowHandle,
+}
+
+impl Toast {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        rx: Arc<Mutex<mpsc::Receiver<logic::ToastMsg>>>,
+    ) -> Self {
+        let handle = window.window_handle();
+        // HWND 只在创建时拿一次：定位/藏窗是 Win32 调用，**必须在 GPUI 的
+        // mutable App borrow 之外跑**，否则 SetWindowPos 同步重入 wndproc，
+        // 直接 "RefCell already borrowed" 崩掉（主弹窗踩过同一个坑）。
+        let raw = hwnd_raw(window).unwrap_or(0);
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait_rx = rx.clone();
+                let msg = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let guard = wait_rx.lock().ok()?;
+                        guard.recv().ok()
+                    })
+                    .await;
+                let Some(msg) = msg else { break };
+                let mut ops: Vec<ToastOp> = Vec::new();
+                let _ = cx.update_window(handle, |_, _window, cx| {
+                    this.update(cx, |toast, cx| match msg {
+                        logic::ToastMsg::Show(req) => toast.apply(req, cx, &mut ops),
+                        logic::ToastMsg::Hide => toast.begin_leave(cx),
+                    })
+                });
+                // borrow 已释放：这时才碰 HWND。
+                let mut placed = false;
+                for op in ops {
+                    match op {
+                        ToastOp::Place(dark) => {
+                            place_toast(raw, dark);
+                            placed = true;
+                        }
+                    }
+                }
+                // 先挪到目标屏，GPUI 收到 WM_DPICHANGED 拿到新的 scale，
+                // 再按逻辑尺寸 resize —— 顺序反了会被按旧屏的 2x 放大成 720x192。
+                let _ = placed;
+            }
+        })
+        .detach();
+        Self {
+            title: String::new(),
+            body: String::new(),
+            progress: None,
+            is_error: false,
+            dark: true,
+            accent: 0x139493,
+            t: 0.0,
+            started: std::time::Instant::now(),
+            leaving: false,
+            visible: false,
+            gen: 0,
+            raw,
+            wh: handle,
+        }
+    }
+
+    fn apply(&mut self, req: logic::ToastReq, cx: &mut Context<Self>, ops: &mut Vec<ToastOp>) {
+        self.title = req.title;
+        self.body = req.body;
+        self.progress = req.progress;
+        self.is_error = req.is_error;
+        self.dark = req.dark;
+        self.accent = req.accent;
+        self.gen = self.gen.wrapping_add(1);
+        self.leaving = false;
+        self.visible = true;
+        self.t = 0.0;
+        self.started = std::time::Instant::now();
+        ops.push(ToastOp::Place(self.dark));
+        cx.notify();
+
+        // 普通提示 4.2s 自动收起；带进度的由逻辑层显式 Hide。
+        if self.progress.is_none() {
+            let gen = self.gen;
+            let raw = self.raw;
+            let handle = self.wh;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(4200))
+                    .await;
+                let won = cx
+                    .update_window(handle, |_, _window, cx| {
+                        this.update(cx, |toast, cx| {
+                            if toast.gen != gen {
+                                return false;
+                            }
+                            toast.begin_leave(cx);
+                            true
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if won {
+                    // 逻辑层的 Hide 会立刻藏窗；自动收起没有那一步，这里补。
+                    // 等退场动画走完再藏，避免最后一帧生硬消失。
+                    cx.background_executor()
+                        .timer(Duration::from_millis((TOAST_ANIM * 1000.0) as u64 + 20))
+                        .await;
+                    hide_toast(raw);
+                }
+            })
+            .detach();
+            let _ = handle;
+        }
+    }
+
+    fn begin_leave(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || self.leaving {
+            return;
+        }
+        self.leaving = true;
+        self.t = 1.0;
+        self.started = std::time::Instant::now();
+        cx.notify();
+        // 退场动画结束后由调用方藏窗；Hide 消息这条路径同理。
+        let gen = self.gen;
+        let raw = self.raw;
+        let handle = self.wh;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis((TOAST_ANIM * 1000.0) as u64 + 20))
+                .await;
+            let hide = cx
+                .update_window(handle, |_, _window, cx| {
+                    this.update(cx, |toast, cx| {
+                        if toast.gen == gen && toast.leaving {
+                            toast.visible = false;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if hide {
+                hide_toast(raw);
+            }
+        })
+        .detach();
+    }
+}
+
+enum ToastOp {
+    Place(bool),
+}impl Render for Toast {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            return div().size_full();
+        }
+        {
+            let el = self.started.elapsed().as_secs_f32() / TOAST_ANIM;
+            let p = el.clamp(0.0, 1.0);
+            self.t = if self.leaving { 1.0 - p } else { p };
+            if el < 1.0 {
+                window.request_animation_frame();
+            }
+        }
+        let pal = Pal::new(self.dark, "Off", self.accent, false);
+        let dot = if self.is_error { 0xE11D48 } else { pal.mode };
+        let card = if self.dark { 0x2B2D31 } else { 0xFAFAFA };
+        let edge = if self.dark { 0x3C4046 } else { 0xE2E6EA };
+        // 入场：从下方 10px 升上来 + 淡入；出场反过来。
+        let lift = (1.0 - self.t) * 10.0;
+        let body = self.body.clone();
+        let title = self.title.clone();
+        let progress = self.progress;
+        div()
+            .size_full()
+            .flex()
+            .items_end()
+            .justify_end()
+            .child(
+                div()
+                    .w(px(TOAST_W))
+                    .h(px(TOAST_H))
+                    .mb(px(lift))
+                    .opacity(self.t)
+                    .rounded(px(8.))
+                    .bg(paint(card))
+                    .border_1()
+                    .border_color(paint(edge))
+                    .overflow_hidden()
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .w(px(8.))
+                                    .h(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(paint(dot)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(paint(pal.muted))
+                                    .child("clipx"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(paint(pal.muted))
+                                    .child("现在"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(paint(if self.is_error { 0xE11D48 } else { pal.text }))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(paint(pal.secondary))
+                            .max_h(px(32.))
+                            .overflow_hidden()
+                            .child(body),
+                    )
+                    .when(progress.is_some(), |this| {
+                        let p = progress.unwrap_or(0.0).clamp(0.0, 1.0);
+                        this.child(
+                            div()
+                                .mt(px(8.))
+                                .w_full()
+                                .h(px(3.))
+                                .rounded(px(1.5))
+                                .bg(rgba_hex(dot, 0x33))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(px(TOAST_INNER_W * p))
+                                        .rounded(px(1.5))
+                                        .bg(paint(dot)),
+                                ),
+                        )
+                    }),
+            )
+    }
+}
+
+#[cfg(windows)]
+fn place_toast(raw: isize, dark: bool) {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowLongPtrW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW,
+        SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOSIZE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    // 跟随光标所在屏（= 用户刚呼出剪贴板的那块屏）。
+    let ((l, t, r, b), (sx, sy)) = crate::win_popup::monitor_work_and_dpi(pt.x, pt.y);
+    let pw = (TOAST_W as f64 * sx).round() as i32;
+    let ph = (TOAST_H as f64 * sy).round() as i32;
+    const MARGIN: i32 = 16;
+    let x = (r - pw - MARGIN).max(l);
+    let y = (b - ph - MARGIN).max(t);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let drop = (0x00C0_0000i32) // WS_CAPTION
+            | (0x0004_0000i32) // WS_THICKFRAME
+            | (0x0008_0000i32) // WS_SYSMENU
+            | (0x0002_0000i32) // WS_MINIMIZEBOX
+            | (0x0001_0000i32); // WS_MAXIMIZEBOX
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !drop);
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add = (WS_EX_TOOLWINDOW.0
+            | WS_EX_TOPMOST.0
+            | WS_EX_NOREDIRECTIONBITMAP.0
+            | WS_EX_NOACTIVATE.0) as isize;
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (cur | add) & !(WS_EX_APPWINDOW.0 as isize),
+        );
+        let dark_attr: u32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &dark_attr as *const _ as *const _,
+            std::mem::size_of_val(&dark_attr) as u32,
+        );
+        // 只挪位置：尺寸必须交给 resize_hwnd（它按目标屏 DPI 换算物理尺寸）。
+        // 自己带尺寸调 SetWindowPos 会被 GPUI 的 wndproc 按旧 scale 改掉（实测 360→180）。
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOSIZE,
+        );
+    }
+    crate::win_popup::resize_hwnd(raw, TOAST_W, TOAST_H);
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn hide_toast(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let _ = ShowWindow(HWND(raw as *mut std::ffi::c_void), SW_HIDE);
+    }
+}
+
+#[cfg(not(windows))]
+fn place_toast(_raw: isize, _dark: bool) {}
+
+#[cfg(not(windows))]
+fn hide_toast(_raw: isize) {}

@@ -9635,6 +9635,8 @@ pub(crate) struct PopupFrame {
     pub queue_view: bool,
     /// 队列条目数。
     pub queue_count: i32,
+    /// 通知方式："System"（系统通知）| "App"（应用内提示条）。
+    pub notify_style: String,
     /// 批次模式原值（Off/Fifo/Lifo）。界面按它上色，不能从带计数的文案里猜。
     pub batch_mode: String,
     /// 当前生效的是深色还是浅色（System 已在逻辑层判定完）。GPUI 不再写死深色。
@@ -9720,6 +9722,7 @@ impl PopupFrame {
             batch_mode: "Off".into(),
             queue_view: false,
             queue_count: 0,
+            notify_style: "System".into(),
             dark: true,
             ui_theme: "System".into(),
             ui_material: "Acrylic".into(),
@@ -9761,6 +9764,53 @@ static POPUP_TX: std::sync::OnceLock<std::sync::mpsc::Sender<PopupMsg>> = std::s
 
 pub(crate) fn install_popup_sender(tx: std::sync::mpsc::Sender<PopupMsg>) -> bool {
     POPUP_TX.set(tx).is_ok()
+}
+
+/// 一条应用内提示（GPUI 提示条绘制）。
+pub(crate) struct ToastReq {
+    pub title: String,
+    pub body: String,
+    pub progress: Option<f32>,
+    pub is_error: bool,
+    pub dark: bool,
+    pub accent: u32,
+}
+
+pub(crate) enum ToastMsg {
+    Show(ToastReq),
+    Hide,
+}
+
+static TOAST_TX: std::sync::OnceLock<std::sync::mpsc::Sender<ToastMsg>> = std::sync::OnceLock::new();
+
+pub(crate) fn install_toast_sender(tx: std::sync::mpsc::Sender<ToastMsg>) -> bool {
+    TOAST_TX.set(tx).is_ok()
+}
+
+fn toast_renderer_on() -> bool {
+    TOAST_TX.get().is_some()
+}
+
+/// 自检：不依赖业务动作，直接弹一条 GPUI 提示条。
+pub(crate) fn toast_demo_gpui(error: bool, progress: Option<f32>, dark: bool) {
+    let _ = publish_toast(ToastMsg::Show(ToastReq {
+        title: if error { "操作失败".to_string() } else { "提示条自检".to_string() },
+        body: if error {
+            "写剪贴板失败：目标应用占用中（示例）".to_string()
+        } else {
+            "这是一条应用内通知，跟随光标所在屏".to_string()
+        },
+        progress,
+        is_error: error,
+        dark,
+        accent: 0x139493,
+    }));
+}
+fn publish_toast(msg: ToastMsg) -> bool {
+    match TOAST_TX.get() {
+        Some(tx) => tx.send(msg).is_ok(),
+        None => false,
+    }
 }
 
 pub(crate) fn popup_renderer_on() -> bool {
@@ -9842,6 +9892,7 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         batch_label: bundle.batch_label,
         queue_view: bundle.queue_view,
         queue_count: bundle.queue_count,
+        notify_style: bundle.notify_style,
         batch_mode: bundle.batch_mode,
         dark: bundle.dark,
         ui_theme: bundle.ui_theme,
@@ -9914,6 +9965,8 @@ struct UiBundle {
     /// 队列视图开关 + 条目数（底栏胶囊用）。
     queue_view: bool,
     queue_count: i32,
+    /// 通知方式："System" | "App"。
+    notify_style: String,
     dark: bool,
     ui_theme: String,
     ui_material: String,
@@ -10164,6 +10217,11 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         batch_label: batch_label(state),
         queue_view: state.queue_view,
         queue_count: state.batch_queue.len() as i32,
+        notify_style: if state.settings.system_notify {
+            "System".to_string()
+        } else {
+            "App".to_string()
+        },
         batch_mode: state.settings.batch_mode.clone(),
         dark: match state.settings.theme.as_str() {
             "Light" => false,
@@ -10810,6 +10868,13 @@ fn apply_appearance_pref(s: &mut Settings, key: &str, value: &str) -> bool {
                 return false;
             }
             s.ui_density = value.to_string();
+            true
+        }
+        "notify_style" => {
+            if !["System", "App"].contains(&value) {
+                return false;
+            }
+            s.system_notify = value == "System";
             true
         }
         "accent" => {
@@ -11839,6 +11904,38 @@ fn toast(
     progress: Option<f32>,
     is_error: bool,
 ) {
+    // 普通提示优先走系统通知（进通知中心）；失败或被策略禁用时回退自绘。
+    // 带进度的（更新下载）必须自绘：系统通知不支持实时更新进度条。
+    if progress.is_none() && state.settings.system_notify && crate::sys_notify::show(title, msg) {
+        return;
+    }
+    // 提示条优先 GPUI（高刷、和主界面同一套渲染）；Slint 那份只在自检快照
+    // （--toast-demo）和 GPUI 通道没装时兜底。
+    let demo = std::env::args().any(|a| a == "--toast-demo" || a == "--toast-demo-error");
+    if !demo && toast_renderer_on() {
+        let dark = match state.settings.theme.as_str() {
+            "Light" => false,
+            "Dark" => true,
+            _ => !crate::settings_win::system_uses_light(),
+        };
+        let req = ToastReq {
+            title: title.to_string(),
+            body: msg.to_string(),
+            progress,
+            is_error,
+            dark,
+            accent: crate::settings::parse_accent_hex(&state.settings.ui_accent),
+        };
+        if publish_toast(ToastMsg::Show(req)) {
+            state.toast_visible = true;
+            state.toast_hide_at = if progress.is_some() {
+                None
+            } else {
+                Some(std::time::Instant::now() + Duration::from_millis(4500))
+            };
+            return;
+        }
+    }
     // Slint Weak::upgrade 有创建线程亲和性（1.17.1 api.rs:1145）：跨线程恒返回 None。
     // 逻辑线程禁止直接 upgrade，所有 UI 触碰走事件循环线程；窗口存活由 push 侧的
     // upgrade（事件循环线程内）判定，死了就是空操作，不炸。
@@ -11888,6 +11985,11 @@ const TOAST_LOGICAL_H: f32 = 108.0;
 
 fn hide_toast(state: &mut State, deps: &LogicDeps) {
     if !state.toast_visible {
+        return;
+    }
+    if toast_renderer_on() && publish_toast(ToastMsg::Hide) {
+        state.toast_visible = false;
+        state.toast_hide_at = None;
         return;
     }
     // 同 toast：upgrade 必须在事件循环线程做。
