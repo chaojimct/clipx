@@ -432,7 +432,6 @@ pub struct LogicDeps {
     /// 快速查找浮层
     pub qf: slint::Weak<crate::QuickFindWindow>,
     /// 文件夹跳转浮层（M5d）
-    pub fj: slint::Weak<crate::FileJumpWindow>,
     /// 托盘图标（标签/tooltip 刷新；无托盘时为空）
     pub tray: Option<slint::Weak<crate::TrayIcon>>,
     /// 右下角提示条：托盘动作/更新进度的唯一可见反馈通道（见 `toast()`）
@@ -11089,7 +11088,7 @@ fn fj_show(state: &mut State, deps: &LogicDeps, found: Option<isize>, auto_jump:
     keyboard_hook::set_visible(true);
     crate::keyboard_hook::set_fj_picker(true);
     crate::keyboard_hook::set_fj_dialog(state.fj.dialog);
-    crate::filejump::push_fj_ui(&deps.fj, &state.fj, true, state.fj.dialog);
+    crate::filejump::push_fj(&state.fj, true, state.fj.dialog, theme_dark(&state.settings));
     let req = crate::filejump::CollectReq {
         gen,
         query: String::new(),
@@ -11121,7 +11120,7 @@ fn fj_hide(state: &mut State, deps: &LogicDeps) {
     }
     crate::keyboard_hook::set_fj_picker(false);
     crate::keyboard_hook::set_fj_dialog(0);
-    crate::filejump::hide_fj_ui(&deps.fj);
+    crate::filejump::hide_fj();
 }
 
 fn fj_apply_filter_inner(fj: &mut crate::filejump::FjState) {
@@ -11169,7 +11168,7 @@ fn fj_on_collected(
             return;
         }
     }
-    crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
 }
 
 /// worker 回投：打字查询分阶段结果（Step 3a：原 `AppEvt::FjEvResults` arm 整体搬家）。
@@ -11268,7 +11267,7 @@ fn fj_on_ev_results(
             state.fj.selected = 0;
         }
     }
-    crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
 }
 
 /// worker 回投：后台回读对话框当前目录（Step 3a：原 `AppEvt::FjFolder` arm 整体搬家）。
@@ -11377,10 +11376,10 @@ fn fj_on_navigated(
         } else {
             format!("已跳转：{path}")
         };
-        crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+        crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
     } else {
         state.fj.hint = "跳转失败（注入与键盘回退均未命中），换一条试试".to_string();
-        crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+        crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
     }
 }
 
@@ -11465,14 +11464,9 @@ fn fj_on_row(state: &mut State, deps: &LogicDeps, i: i32) {
 }
 
 /// 行动作：Picker header 手动拖拽（Step 3c：原 `AppEvt::FjDragged` arm 整体搬家）。
-fn fj_on_drag(state: &mut State, deps: &LogicDeps, dx: f32, dy: f32) {
+fn fj_on_drag(state: &mut State, _deps: &LogicDeps, dx: f32, dy: f32) {
     if state.fj.visible {
-        let fj = deps.fj.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = fj.upgrade() {
-                crate::win_popup::drag_picker_by(&ui.window(), dx, dy);
-            }
-        });
+        crate::filejump::drag_by(dx, dy);
     }
 }
 
@@ -11486,7 +11480,7 @@ fn fj_refilter(state: &mut State, deps: &LogicDeps, ev_requery: bool) {
         fj.hint.clear();
         fj.gen
     };
-    crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
     if ev_requery && !state.fj.query.trim().is_empty() {
         crate::filejump::spawn_ev_query(
             deps.evt_tx.clone(),
@@ -11528,7 +11522,7 @@ fn fj_activate(state: &mut State, deps: &LogicDeps) {
     state.fj.navigating = true;
     state.fj.gen += 1;
     let gen = state.fj.gen;
-    crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
     crate::filejump::spawn_navigate(
         deps.evt_tx.clone(),
         state.fj.dialog,
@@ -11564,7 +11558,7 @@ fn fj_toggle_favorite(state: &mut State, deps: &LogicDeps) {
         &state.settings.filejump_recent,
         state.settings.filejump_recent_max,
     );
-    crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
 }
 
 fn fj_remove_selected(state: &mut State, deps: &LogicDeps) {
@@ -11609,7 +11603,7 @@ fn fj_remove_selected(state: &mut State, deps: &LogicDeps) {
             .fj
             .selected
             .min(state.fj.filtered.len().saturating_sub(1));
-        crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+        crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
     }
 }
 
@@ -11624,7 +11618,7 @@ fn fj_scroll_page(state: &mut State, deps: &LogicDeps, direction: i32) {
     let new_first = (state.fj.first_visible as i32 + direction * 8).clamp(0, max_first as i32) as usize;
     state.fj.first_visible = new_first;
     state.fj.selected = (new_first + rel).min(n - 1);
-    crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
 }
 
 fn fj_ensure_visible(fj: &mut crate::filejump::FjState) {
@@ -11661,14 +11655,14 @@ fn fj_key(k: KeyEvt, state: &mut State, deps: &LogicDeps) {
             if n > 0 {
                 state.fj.selected = state.fj.selected.saturating_sub(1);
                 fj_ensure_visible(&mut state.fj);
-                crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+                crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
             }
         }
         KeyEvt::Down => {
             if n > 0 {
                 state.fj.selected = (state.fj.selected + 1).min(n - 1);
                 fj_ensure_visible(&mut state.fj);
-                crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+                crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
             }
         }
         KeyEvt::PgUp | KeyEvt::Left => {
@@ -11690,13 +11684,13 @@ fn fj_key(k: KeyEvt, state: &mut State, deps: &LogicDeps) {
         KeyEvt::Home => {
             state.fj.selected = 0;
             state.fj.first_visible = 0;
-            crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+            crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
         }
         KeyEvt::End => {
             if n > 0 {
                 state.fj.selected = n - 1;
                 fj_ensure_visible(&mut state.fj);
-                crate::filejump::push_fj_ui(&deps.fj, &state.fj, false, state.fj.dialog);
+                crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
             }
         }
         KeyEvt::Backspace => {
@@ -11873,6 +11867,15 @@ fn sync_edit_chrome(state: &State, weak: &slint::Weak<PopupWindow>) {
             crate::win_popup::set_edit_activate(&ui.window(), on);
         }
     });
+}
+
+/// 当前生效的是深色还是浅色（System 在这里就判定完，UI 不再各判一遍）。
+fn theme_dark(s: &crate::settings::Settings) -> bool {
+    match s.theme.as_str() {
+        "Light" => false,
+        "Dark" => true,
+        _ => !crate::settings_win::system_uses_light(),
+    }
 }
 
 fn notify(state: &mut State, deps: &LogicDeps, msg: impl Into<String>) {
@@ -15582,54 +15585,52 @@ mod tests {
     }
 
     #[test]
-    fn batch_enqueue_fifo_appends_and_lifo_prepends() {
+        fn batch_enqueue_fifo_appends_and_lifo_prepends() {
         use ItemId::Db;
+        // 入队一律「追加到尾」：顺序稳定，FIFO/LIFO 的差别只在**消费端**。
         let mut q = Vec::new();
         push_batch_queue(&mut q, "Fifo", Db(1));
         push_batch_queue(&mut q, "Fifo", Db(2));
         push_batch_queue(&mut q, "Fifo", Db(3));
-        // 先来先贴：1 打头。
         assert_eq!(q, vec![Db(1), Db(2), Db(3)]);
+        assert_eq!(queue_next("Fifo", &q), Some(Db(1)), "FIFO 先贴队首");
 
         let mut q = Vec::new();
         push_batch_queue(&mut q, "Lifo", Db(1));
         push_batch_queue(&mut q, "Lifo", Db(2));
         push_batch_queue(&mut q, "Lifo", Db(3));
-        // 后来先贴：3 打头。
-        assert_eq!(q, vec![Db(3), Db(2), Db(1)]);
+        assert_eq!(q, vec![Db(1), Db(2), Db(3)], "LIFO 也按入队顺序存");
+        assert_eq!(queue_next("Lifo", &q), Some(Db(3)), "LIFO 先贴队尾（最后入队）");
     }
-
     #[test]
-    fn batch_enqueue_dedups_by_moving_not_ignoring() {
+        fn batch_enqueue_dedups_by_moving_not_ignoring() {
         use ItemId::Db;
-        // 重复入队 = 移位（Fifo 移到队尾 / Lifo 移到队首），不是忽略。
+        // 重复入队 = 移到队尾（两种模式同一实现），不是忽略。
         let mut q = vec![Db(1), Db(2), Db(3)];
         push_batch_queue(&mut q, "Fifo", Db(1));
-        assert_eq!(q, vec![Db(2), Db(3), Db(1)], "FIFO 重复入队应移到队尾");
+        assert_eq!(q, vec![Db(2), Db(3), Db(1)], "重复入队应移到队尾");
         assert_eq!(q.len(), 3, "去重后长度不变");
 
         let mut q = vec![Db(1), Db(2), Db(3)];
-        push_batch_queue(&mut q, "Lifo", Db(3));
-        assert_eq!(q, vec![Db(3), Db(1), Db(2)], "LIFO 重复入队应移到队首");
+        push_batch_queue(&mut q, "Lifo", Db(2));
+        assert_eq!(q, vec![Db(1), Db(3), Db(2)], "LIFO 同样是移到队尾");
         assert_eq!(q.len(), 3);
     }
-
     #[test]
-    fn batch_enqueue_head_invariant_holds_for_fifo_tail_push() {
+        fn batch_enqueue_head_invariant_holds_for_fifo_tail_push() {
         use ItemId::Db;
-        // 「队首不变不写剪贴板」的判定依赖 head：Fifo 尾插不动队首，Lifo 头插必动。
-        // 这条不变式是防互锁的关键，行为回归时先从这里看出来。
+        // 「下一条要贴的变了才写剪贴板」依赖 queue_next：
+        // FIFO 队首不动；LIFO 队尾就是新条目，必然变。
         let mut q = vec![Db(1)];
-        let head = q.first().copied();
+        let head = queue_next("Fifo", &q);
         push_batch_queue(&mut q, "Fifo", Db(2));
-        assert_eq!(q.first().copied(), head, "Fifo 尾插不得改变队首");
+        assert_eq!(queue_next("Fifo", &q), head, "FIFO 追加不得改变下一条");
 
         let mut q = vec![Db(1)];
-        let head = q.first().copied();
+        let head = queue_next("Lifo", &q);
         push_batch_queue(&mut q, "Lifo", Db(2));
-        assert_ne!(q.first().copied(), head, "Lifo 头插必须改变队首");
+        assert_ne!(queue_next("Lifo", &q), head, "LIFO 追加必须换成新条目");
     }
-
     #[test]
     fn batch_label_shows_mode_and_queue_len() {
         // 底栏胶囊文案：空队只显模式，有队带计数；非批量模式显「普通」。
@@ -15792,33 +15793,30 @@ mod tests {
     }
 
     #[test]
-    fn demo_queue_orders_head_per_mode() {
+        fn demo_queue_orders_head_per_mode() {
         use ItemId::Db;
         let items: Vec<ListItem> = (1..=5).map(item).collect();
 
-        // 按列表正序入队：FIFO 尾插 → 队首 = 列表第 1 条。
+        // 两种模式都按列表正序入队；差别只在「下一条」。
         let q = demo_queue_for("Fifo", &items);
-        assert_eq!(q, vec![Db(1), Db(2), Db(3)], "FIFO 取前 3 条、队首为列表第 1 条");
+        assert_eq!(q, vec![Db(1), Db(2), Db(3)], "取前 3 条、按列表正序");
+        assert_eq!(queue_next("Fifo", &q), Some(Db(1)), "FIFO 先贴第 1 条");
 
-        // LIFO 头插 → 队首 = 列表第 3 条（最后入队者）。
         let q = demo_queue_for("Lifo", &items);
-        assert_eq!(q, vec![Db(3), Db(2), Db(1)], "LIFO 队首为最后入队者");
+        assert_eq!(q, vec![Db(1), Db(2), Db(3)], "LIFO 存储顺序相同");
+        assert_eq!(queue_next("Lifo", &q), Some(Db(3)), "LIFO 先贴第 3 条");
 
-        // 普通模式不灌队列。
         assert!(demo_queue_for("Off", &items).is_empty());
     }
-
     #[test]
-    fn demo_queue_handles_short_and_empty_lists() {
+        fn demo_queue_handles_short_and_empty_lists() {
         use ItemId::Db;
-        // 列表不足 3 条：取到多少算多少，不 panic。
+        // 列表不足 3 条：取到多少算多少，不 panic；两种模式存储顺序一致。
         let items: Vec<ListItem> = (1..=2).map(item).collect();
         assert_eq!(demo_queue_for("Fifo", &items), vec![Db(1), Db(2)]);
-        assert_eq!(demo_queue_for("Lifo", &items), vec![Db(2), Db(1)]);
-        // 空列表：空队列。
+        assert_eq!(demo_queue_for("Lifo", &items), vec![Db(1), Db(2)]);
         assert!(demo_queue_for("Fifo", &[]).is_empty());
     }
-
     /// 把三种模式的托盘图标落盘，供人眼核对配色/字母（GUI 快照需要真实窗口站，
     /// 工具宿主里跑不了；这条走纯计算路径，无 GUI 依赖）。
     ///

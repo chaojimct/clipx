@@ -37,6 +37,7 @@ mod vault_dialog;
 mod vault_fill;
 mod vault_inline;
 mod gpui_popup;
+mod gpui_filejump;
 mod win_popup;
 #[cfg(windows)]
 mod wic;
@@ -400,28 +401,6 @@ fn main() -> Result<()> {
     let qf_ui = QuickFindWindow::new().context("创建快速查找窗口失败")?;
     win_popup::apply_style(qf_ui.window());
     qf_ui.window().hide().ok();
-    // 文件夹跳转浮层（M5d）：同上常驻复用
-    let fj_ui = FileJumpWindow::new().context("创建跳转窗口失败")?;
-    win_popup::apply_style(fj_ui.window());
-    fj_ui.window().hide().ok();
-    {
-        let tx = evt_tx.clone();
-        fj_ui.on_row_activated(move |i| {
-            let _ = tx.send(AppEvt::PluginEvt {
-                plugin: crate::plugin::FILEJUMP_ID,
-                payload: crate::plugin::PluginPayload::FjRowActivated(i),
-            });
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        fj_ui.on_drag_by(move |dx, dy| {
-            let _ = tx.send(AppEvt::PluginEvt {
-                plugin: crate::plugin::FILEJUMP_ID,
-                payload: crate::plugin::PluginPayload::FjDragged(dx, dy),
-            });
-        });
-    }
     {
         let tx = evt_tx.clone();
         qf_ui.on_row_activated(move |i| {
@@ -443,7 +422,6 @@ fn main() -> Result<()> {
         });
     }
 
-    // 行内补全小窗（实验性）：常驻实例 Hide/Show 复用，跟随输入光标。
     let inline_ui = InlineWindow::new().context("创建行内补全窗口失败")?;    win_popup::apply_style(inline_ui.window());
     inline_ui.window().hide().ok();
     {
@@ -915,6 +893,13 @@ fn main() -> Result<()> {
 
     gpui_popup::start(evt_tx.clone()).context("GPUI 弹窗启动失败")?;
     // --gpui-toast-demo：提示条视觉自检（等 GPUI 窗建好后弹一条，带进度）。
+    // --fj-demo：FileJump 浮层视觉自检（不成会话、不注入宿主）。
+    if std::env::args().any(|a| a == "--fj-demo") {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            crate::filejump::demo_show();
+        });
+    }
     if std::env::args().any(|a| a == "--gpui-toast-demo") {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(1200));
@@ -929,7 +914,6 @@ fn main() -> Result<()> {
             gate,
             evt_tx: evt_tx.clone(),
             qf: qf_ui.as_weak(),
-            fj: fj_ui.as_weak(),
             inline: inline_ui.as_weak(),
             vaultkey: vaultkey_ui.as_weak(),
             vaultfill: vaultfill_ui.as_weak(),

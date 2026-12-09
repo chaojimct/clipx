@@ -1213,157 +1213,150 @@ pub fn push_recent(path: &Path, recent: &mut Vec<String>, dir: &str, recent_max:
 // ================= UI 推送 =================
 
 #[allow(clippy::too_many_arguments)]
-pub fn push_fj_ui(
-    weak: &slint::Weak<crate::FileJumpWindow>,
-    st: &FjState,
-    show: bool,
-    anchor_dialog: isize,
-) {
-    // FjRow is plain data (Send); ModelRc is built on the event-loop thread.
-    // 主行永远是路径（管理器标签/收藏别名只进次行），对齐 WPF PathLine 语义。
-    // split_hit 只算可见窗口（first_visible..first_visible+PAGE+1），其余行直接给全文
-    // ——滚动时 push_fj_ui 会重算，不丢高亮。
+/// GPUI 浮层的一行（三段式高亮已经切好）。
+pub struct FjRowVm {
+    pub index_label: String,
+    pub name_pre: String,
+    pub name_hit: String,
+    pub name_post: String,
+    pub sub_pre: String,
+    pub sub_hit: String,
+    pub sub_post: String,
+    #[allow(dead_code)]
+    pub source_kind: i32,
+}
+
+/// 一帧 FileJump 浮层：逻辑线程产出，GPUI 只负责画。
+pub struct FjFrame {
+    pub show: bool,
+    pub dialog: isize,
+    pub dark: bool,
+    pub rows: Vec<FjRowVm>,
+    pub selected: i32,
+    pub first_visible: i32,
+    pub title: String,
+    pub search: String,
+    pub count: String,
+    pub hint: String,
+    pub win_w: f32,
+    pub win_h: f32,
+}
+
+pub enum FjMsg {
+    Frame(Box<FjFrame>),
+    Hide,
+}
+
+static FJ_TX: std::sync::OnceLock<std::sync::mpsc::Sender<FjMsg>> = std::sync::OnceLock::new();
+
+pub fn install_fj_sender(tx: std::sync::mpsc::Sender<FjMsg>) -> bool {
+    FJ_TX.set(tx).is_ok()
+}
+
+fn publish_fj(msg: FjMsg) -> bool {
+    match FJ_TX.get() {
+        Some(tx) => tx.send(msg).is_ok(),
+        None => false,
+    }
+}
+
+pub fn follow_mouse() -> bool {
+    FOLLOW_MOUSE.load(Ordering::SeqCst)
+}
+
+/// 推一帧给 GPUI 浮层。`show=false` 只更新数据（尺寸/内容），不动显隐。
+pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool) {
+    // 只对可视窗口算高亮：滚动时还会重推，不会丢。
     let vis_lo = st.first_visible;
     let vis_hi = st.first_visible + PAGE + 1;
     let ql = st.query.to_lowercase();
-    let rows: Vec<crate::FjRow> = st
+    let rows: Vec<FjRowVm> = st
         .filtered
         .iter()
         .enumerate()
         .map(|(i, &idx)| {
             let c = &st.items[idx];
             let label = source_label(c.source);
-            // 主行放**名称**（文件/文件夹最后一段），次行放父目录：
-            // 全路径放主行时，命中段一长就把后半截顶出可视区（2026-10-23 实测）。
             let (name, parent) = split_display_name(&c.path);
             let sub: String = match c.alias.as_deref() {
                 Some(a) if !a.is_empty() => format!("{parent}  ·  {a}"),
                 _ => format!("{parent}  ·  {label}"),
             };
             let visible = i >= vis_lo && i < vis_hi;
-            let (hit_pre, hit, hit_post) = if visible {
-                let (pre, h, post) = crate::logic::split_hit(&name, &ql);
-                // 命中段必须留在可视宽度内：前后各留少量上下文。
-                (
-                    tail_ellipsis(&pre, 18),
-                    h,
-                    head_ellipsis(&post, 18),
-                )
+            let (name_pre, name_hit, name_post) = if visible {
+                let (pre, hit, post) = crate::logic::split_hit(&name, &ql);
+                (tail_ellipsis(&pre, 18), hit, head_ellipsis(&post, 18))
             } else {
                 (String::new(), String::new(), name.clone())
             };
             let (sub_pre, sub_hit, sub_post) = if visible {
-                let (pre, h, post) = crate::logic::split_hit(&sub, &ql);
-                if h.is_empty() {
+                let (pre, hit, post) = crate::logic::split_hit(&sub, &ql);
+                if hit.is_empty() {
                     (String::new(), String::new(), String::new())
                 } else {
-                    (tail_ellipsis(&pre, 20), h, head_ellipsis(&post, 20))
+                    (tail_ellipsis(&pre, 20), hit, head_ellipsis(&post, 20))
                 }
             } else {
                 (String::new(), String::new(), String::new())
             };
-            crate::FjRow {
-                alias: name.into(),
-                path: sub.into(),
-                source: label.into(),
+            FjRowVm {
                 index_label: {
                     let rel = i as i32 - st.first_visible as i32 + 1;
                     if (1..=9).contains(&rel) {
-                        rel.to_string().into()
+                        rel.to_string()
                     } else {
-                        "".into()
+                        String::new()
                     }
                 },
+                name_pre,
+                name_hit,
+                name_post,
+                sub_pre,
+                sub_hit,
+                sub_post,
                 source_kind: source_kind(c.source),
-                hit_pre: hit_pre.into(),
-                hit: hit.into(),
-                hit_post: hit_post.into(),
-                sub_pre: sub_pre.into(),
-                sub_hit: sub_hit.into(),
-                sub_post: sub_post.into(),
             }
         })
         .collect();
     let n = st.filtered.len();
-    let title: slint::SharedString = if st.global_mode {
-        "跳转到文件夹（全局）".into()
+    let title = if st.global_mode {
+        "跳转到文件夹（全局）"
     } else if matches!(st.intent, DialogIntent::Files) {
-        "跳转 / 定位文件".into()
+        "跳转 / 定位文件"
     } else {
-        "跳转到文件夹".into()
+        "跳转到文件夹"
     };
     let shown = n.min(PAGE).max(1) as f32;
     let h = (FJ_UI_CHROME + shown * FJ_ROW_H).clamp(FJ_MIN_H, FJ_MAX_H);
-    let selected = st.selected as i32;
-    let first_visible = st.first_visible as i32;
-    let search: slint::SharedString = st.query.clone().into();
-    let count: slint::SharedString = format!("{} 个", n).into();
-    let hint: slint::SharedString = if st.navigating {
-        "正在跳转…".into()
+    let hint = if st.navigating {
+        "正在跳转…".to_string()
     } else if st.hint.is_empty() {
-        "↑↓ 选择 · ←→ 翻页 · Ctrl+N 跳转 · Enter 跳转 · Del 移除收藏/最近 · Esc 关闭".into()
+        "↑↓ 选择 · ←→ 翻页 · Ctrl+N 跳转 · Enter 跳转 · Del 移除收藏/最近 · Esc 关闭".to_string()
     } else {
-        st.hint.clone().into()
+        st.hint.clone()
     };
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        use slint::{ModelRc, VecModel};
-        let Some(ui) = weak.upgrade() else { return };
-        if show {
-            crate::settings_win::paint_theme_handle(ui.global::<crate::Theme>());
-        }
-        ui.set_title_label(title);
-        ui.set_rows(ModelRc::new(VecModel::from(rows)));
-        ui.set_selected_index(selected);
-        ui.set_search_text(search);
-        ui.set_count_label(count);
-        ui.set_hint_label(hint);
-        ui.set_first_visible(first_visible);
-        let win_w = FJ_W + FJ_CHROME * 2.0;
-        let win_h = h + FJ_CHROME * 2.0;
-        if show {
-            // 顺序要紧：先在**隐藏态**把高度抖小 1px，再 show（首帧即重建缓冲、全量重绘），
-            // 下一帧再恢复目标高度。详见 win_popup::force_full_repaint_before_show 注释。
-            crate::win_popup::force_full_repaint_before_show(&ui.window(), win_w, win_h);
-        } else {
-            ui.window().set_size(slint::WindowSize::Logical(slint::LogicalSize::new(win_w, win_h)));
-        }
-        if show {
-            #[cfg(windows)]
-            if FOLLOW_MOUSE.load(Ordering::SeqCst) || anchor_dialog == 0 {
-                crate::win_popup::position_near_cursor(&ui.window(), win_w, win_h);
-            } else {
-                crate::win_popup::position_dock_dialog(&ui.window(), anchor_dialog, win_w, win_h);
-            }
-            #[cfg(not(windows))]
-            crate::win_popup::position_near_cursor(&ui.window(), win_w, win_h);
-            let _ = ui.window().show();
-            crate::win_popup::restore_size_after_show(&weak, win_w, win_h);
-            #[cfg(windows)]
-            {
-                // Slint 的 raw_window_handle 在本工程下报 "cannot be represented"
-                // 拿不到 HWND，FJ_HWND 曾一直为 0（dock 跟随/重停靠全失效），
-                // 改枚举按标题取。
-                if let Some(hwnd) = crate::win_popup::find_window_by_title("clipx-filejump") {
-                    crate::mouse_hook::FJ_HWND
-                        .store(hwnd, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
-        }
-    });
+    let frame = FjFrame {
+        show,
+        dialog: anchor_dialog,
+        dark,
+        rows,
+        selected: st.selected as i32,
+        first_visible: st.first_visible as i32,
+        title: title.to_string(),
+        search: st.query.clone(),
+        count: format!("{n} 个"),
+        hint,
+        win_w: FJ_W + FJ_CHROME * 2.0,
+        win_h: h + FJ_CHROME * 2.0,
+    };
+    let _ = publish_fj(FjMsg::Frame(Box::new(frame)));
 }
 
-pub fn hide_fj_ui(weak: &slint::Weak<crate::FileJumpWindow>) {
+pub fn hide_fj() {
     #[cfg(windows)]
     crate::mouse_hook::FJ_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            let _ = ui.window().hide();
-        }
-    });
+    let _ = publish_fj(FjMsg::Hide);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1483,4 +1476,75 @@ mod tests {
         assert!(xlsx[0].path.ends_with("01_题库试题数据.xlsx"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+/// 拖动浮层（header 拖拽）：按 dx/dy 逻辑像素挪当前 HWND，不改尺寸/层级。
+#[cfg(windows)]
+pub fn drag_by(dx: f32, dy: f32) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    let raw = crate::mouse_hook::FJ_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        let (_, (sx, sy)) = crate::win_popup::monitor_work_and_dpi(rc.left, rc.top);
+        let x = rc.left + (dx as f64 * sx).round() as i32;
+        let y = rc.top + (dy as f64 * sy).round() as i32;
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn drag_by(_dx: f32, _dy: f32) {}
+/// 自检：直接推一帧假数据（不依赖资源管理器对话框/热键）。
+pub fn demo_show() {
+    let mk = |label: &str, name: &str, sub: &str, hit: &str, idx: &str| FjRowVm {
+        index_label: idx.to_string(),
+        name_pre: name.replace(hit, ""),
+        name_hit: hit.to_string(),
+        name_post: String::new(),
+        sub_pre: sub.to_string(),
+        sub_hit: String::new(),
+        sub_post: String::new(),
+        source_kind: 1,
+    };
+    let rows = vec![
+        mk("收藏", "dev", "C:\\Users\\chaoj  ·  收藏", "de", "1"),
+        mk("收藏", "tools", "C:\\Users\\chaoj\\dev  ·  收藏", "to", "2"),
+        mk("最近", "Downloads", "C:\\Users\\chaoj  ·  最近", "Do", "3"),
+        mk("管理器", "perfect", "C:\\Users\\chaoj\\OneDrive  ·  管理器", "pe", "4"),
+        mk("最近", "clipboardx-rs", "C:\\Users\\chaoj\\dev\\tools  ·  最近", "cl", "5"),
+        mk("收藏", "Documents", "C:\\Users\\chaoj  ·  收藏", "Do", "6"),
+        mk("最近", "Desktop", "C:\\Users\\chaoj  ·  最近", "De", "7"),
+        mk("管理器", "Pictures", "C:\\Users\\chaoj  ·  管理器", "Pi", "8"),
+    ];
+    let n = rows.len();
+    let frame = FjFrame {
+        show: true,
+        dialog: 0,
+        dark: false,
+        rows,
+        selected: 1,
+        first_visible: 0,
+        title: "跳转到文件夹".to_string(),
+        search: "to".to_string(),
+        count: format!("{n} 个"),
+        hint: "↑↓ 选择 · ←→ 翻页 · Ctrl+N 跳转 · Enter 跳转 · Del 移除收藏/最近 · Esc 关闭"
+            .to_string(),
+        win_w: FJ_W + FJ_CHROME * 2.0,
+        win_h: FJ_UI_CHROME + FJ_ROW_H * n.min(PAGE) as f32 + FJ_CHROME * 2.0,
+    };
+    let _ = publish_fj(FjMsg::Frame(Box::new(frame)));
+}
+
+/// 自检：收起（模拟 Esc / 选中后关闭）。
+pub fn demo_hide() {
+    hide_fj();
 }

@@ -44,24 +44,24 @@ use crate::logic::{self, AppEvt, PopupFrame, PopupMsg, PopupRow};
 /// 「模式主色 × 窗口底色」混出来（浅 5:20 / 10:15，深 7:18 / 12:13）。
 /// 以前这里写死深色，浅色主题下文字会直接隐形，模式色也跟不上。
 #[derive(Clone, Copy)]
-struct Pal {
-    dark: bool,
+pub(crate) struct Pal {
+    pub(crate) dark: bool,
     /// 液态玻璃：更大圆角 + 更强高光。
     glass: bool,
     /// 模式主色：普通用可配置主题色 / FIFO 蓝 / LIFO 琥珀（与托盘图标同源）。
-    mode: u32,
+    pub(crate) mode: u32,
     mode_hover: u32,
     /// 选中条、序号这类落在主色上的亮色。浅色下用主色本身，深色用托盘浅条色。
-    accent_ink: u32,
-    card: u32,
+    pub(crate) accent_ink: u32,
+    pub(crate) card: u32,
     surface: u32,
-    text: u32,
-    secondary: u32,
-    muted: u32,
-    border: u32,
-    separator: u32,
+    pub(crate) text: u32,
+    pub(crate) secondary: u32,
+    pub(crate) muted: u32,
+    pub(crate) border: u32,
+    pub(crate) separator: u32,
     hover: u32,
-    selected: u32,
+    pub(crate) selected: u32,
     highlight: u32,
     highlight_on_fill: u32,
     danger: u32,
@@ -84,7 +84,7 @@ fn darken_hex(hex: u32, pct: u32) -> u32 {
 }
 
 impl Pal {
-    fn new(dark: bool, mode: &str, accent: u32, glass: bool) -> Self {
+    pub(crate) fn new(dark: bool, mode: &str, accent: u32, glass: bool) -> Self {
         // 对齐 OpenDesign：浅色 #14171B/#49525C，深色 #EEF2F6/#B7C1CB；
         // 选中不再整行灌满主色，而是近白/近深卡面 + 左侧 accent 条。
         let accent = accent & 0x00FF_FFFF;
@@ -400,12 +400,15 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // 提示条走独立通道：它和主弹窗的显隐完全解耦，互不阻塞。
     let (ttx, trx) = mpsc::channel();
     let _ = logic::install_toast_sender(ttx);
+    // FileJump 浮层：独立通道（切换/过滤/重排与主弹窗完全解耦）。
+    let (ftx, frx) = mpsc::channel();
+    let _ = crate::filejump::install_fj_sender(ftx);
     if !logic::install_popup_sender(tx) {
         anyhow::bail!("弹窗通道已经装过");
     }
     std::thread::Builder::new()
         .name("clipx-gpui".into())
-        .spawn(move || run_loop(rx, trx, evt_tx))
+        .spawn(move || run_loop(rx, trx, frx, evt_tx))
         .context("GPUI 线程启动失败")?;
     Ok(())
 }
@@ -413,6 +416,7 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
 fn run_loop(
     rx: mpsc::Receiver<PopupMsg>,
     trx: mpsc::Receiver<logic::ToastMsg>,
+    frx: mpsc::Receiver<crate::filejump::FjMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
 ) {
     let incoming = Arc::new(Mutex::new(rx));
@@ -486,6 +490,36 @@ fn run_loop(
                 inactive_frame_interval: None,
                 ..Default::default()
             };
+            // ---- FileJump 浮层：常驻隐藏，跟随光标 / 停靠对话框 ----
+            let fj_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(400.), px(300.)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let fj_rx = Arc::new(Mutex::new(frx));
+            let fj_evt = evt_tx.clone();
+            if let Err(err) = gpui_kit::open_window(fj_options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::gpui_filejump::FileJumpFloat::new(window, cx, fj_rx, fj_evt)
+                })
+            }) {
+                eprintln!("clipx: GPUI FileJump 打开失败: {err}");
+            }
             let toast_rx = Arc::new(Mutex::new(trx));
             if let Err(err) = gpui_kit::open_window(toast_options, cx, move |window, cx| {
                 cx.new(|cx| Toast::new(window, cx, toast_rx))
@@ -5835,26 +5869,26 @@ fn raster(data: &logic::ImageData) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
 }
 
-fn paint(hex: u32) -> Hsla {
+pub(crate) fn paint(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-fn ink(pal: Pal) -> Hsla {
+pub(crate) fn ink(pal: Pal) -> Hsla {
     paint(pal.text)
 }
-fn ink_secondary(pal: Pal) -> Hsla {
+pub(crate) fn ink_secondary(pal: Pal) -> Hsla {
     paint(pal.secondary)
 }
-fn ink_muted(pal: Pal) -> Hsla {
+pub(crate) fn ink_muted(pal: Pal) -> Hsla {
     paint(pal.muted)
 }
 
-fn rgba_hex(hex: u32, a: u8) -> Hsla {
+pub(crate) fn rgba_hex(hex: u32, a: u8) -> Hsla {
     let mixed = (hex << 8) | a as u32;
     rgba(mixed).into()
 }
 
-fn hwnd_raw(window: &Window) -> Option<isize> {
+pub(crate) fn hwnd_raw(window: &Window) -> Option<isize> {
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -6258,7 +6292,7 @@ fn clear_window_fill(cx: &mut gpui_kit::App) {
 /// 提示条专用亚克力：和主弹窗同一条 legacy Accent 链路（ExtendFrame + Accent=4），
 /// 但 tint 更薄 —— 提示条面积小、文字有卡面再兜一层，可以多透一点模糊。
 #[cfg(windows)]
-fn apply_toast_acrylic(raw: isize, dark: bool) {
+pub(crate) fn apply_toast_acrylic(raw: isize, dark: bool) {
     if raw == 0 {
         return;
     }

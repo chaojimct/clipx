@@ -3795,66 +3795,6 @@ pub fn dialog_alive(_anchor: isize) -> bool {
 /// FileJump Picker 停靠定位（对齐 WPF `FileJumpPickerDockPlacement`）：
 /// 右 → 左 → 底部居中 → 工作区夹紧（物理像素，gap=4，y 与框顶对齐）。
 /// 显示器取对话框中心所在屏；anchor 无效时跟光标。
-#[cfg(windows)]
-pub fn position_dock_dialog(window: &Window, anchor: isize, logical_w: f32, logical_h: f32) {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-
-    if let Some((l, t, r, b)) = dialog_rect(anchor) {
-        unsafe {
-            let center = POINT {
-                x: (l + r) / 2,
-                y: (t + b) / 2,
-            };
-            let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(monitor, &mut mi as *mut MONITORINFO).as_bool() {
-                // 尺寸按对话框所在屏 DPI 算（picker 可能还在别的屏，不用它的 scale）。
-                let (mut sx, mut sy) = (
-                    window.scale_factor() as f64,
-                    window.scale_factor() as f64,
-                );
-                {
-                    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-                    let mut dx = 96u32;
-                    let mut dy = 96u32;
-                    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok()
-                        && dx != 0
-                        && dy != 0
-                    {
-                        sx = dx as f64 / 96.0;
-                        sy = dy as f64 / 96.0;
-                    }
-                }
-                let w = (logical_w as f64 * sx).round() as i32;
-                let hgt = (logical_h as f64 * sy).round() as i32;
-                let work = mi.rcWork;
-                let (x, y) = clipx_filejump::dock::dock_position(
-                    (l, t, r, b),
-                    w,
-                    hgt,
-                    (work.left, work.top, work.right, work.bottom),
-                );
-                window.set_position(slint::WindowPosition::Physical(
-                    slint::PhysicalPosition::new(x, y),
-                ));
-                return;
-            }
-        }
-    }
-    position_near_cursor(window, logical_w, logical_h);
-}
-
-#[cfg(not(windows))]
-pub fn position_dock_dialog(window: &Window, _anchor: isize, logical_w: f32, logical_h: f32) {
-    position_near_cursor(window, logical_w, logical_h);
-}
-
 /// Picker 重算停靠（对话框移动/缩放跟随用，对齐 WPF `TryRealtimeDockFollow`）：
 /// 用 Picker 当前物理尺寸重跑 dock 规则，位置不变则跳过；
 /// 对话框已死返回 false（调用方关闭 Picker）。
@@ -5314,4 +5254,79 @@ mod tests {
         let mid = (box_rc.0 + box_rc.2) / 2;
         assert!((x + pw / 2 - mid).abs() < 2, "x={x} mid={mid}");
     }
+}
+/// FileJump 浮层的落点（逻辑尺寸 → 物理 rect）。
+///
+/// 规则与 Slint 版一致：
+/// - 跟随鼠标 / 无对话框锚点 → 光标右下 12px，夹进工作区（`popup_rect`）
+/// - 有对话框 → 停靠在对话框旁（`clipx_filejump::dock::dock_position`）
+#[cfg(windows)]
+pub fn fj_rect(
+    follow_mouse: bool,
+    anchor_dialog: isize,
+    logical_w: f32,
+    logical_h: f32,
+) -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    unsafe {
+        if !follow_mouse && anchor_dialog != 0 {
+            if let Some((l, t, r, b)) = dialog_rect(anchor_dialog) {
+                let center = POINT {
+                    x: (l + r) / 2,
+                    y: (t + b) / 2,
+                };
+                let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut mi as *mut MONITORINFO).as_bool() {
+                    let (mut sx, mut sy) = (1.0_f64, 1.0_f64);
+                    {
+                        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+                        let mut dx = 96u32;
+                        let mut dy = 96u32;
+                        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok()
+                            && dx != 0
+                            && dy != 0
+                        {
+                            sx = dx as f64 / 96.0;
+                            sy = dy as f64 / 96.0;
+                        }
+                    }
+                    let pw = ((logical_w as f64 * sx).round() as i32).max(1);
+                    let ph = ((logical_h as f64 * sy).round() as i32).max(1);
+                    let work = mi.rcWork;
+                    let (x, y) = clipx_filejump::dock::dock_position(
+                        (l, t, r, b),
+                        pw,
+                        ph,
+                        (work.left, work.top, work.right, work.bottom),
+                    );
+                    return (x, y, pw, ph);
+                }
+            }
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let ax = pt.x + 12;
+        let ay = pt.y + 12;
+        let (work, (sx, sy)) = monitor_work_and_dpi(ax, ay);
+        popup_rect(ax, ay, logical_w, logical_h, sx, sy, work)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn fj_rect(
+    _follow_mouse: bool,
+    _anchor_dialog: isize,
+    logical_w: f32,
+    logical_h: f32,
+) -> (i32, i32, i32, i32) {
+    (0, 0, (logical_w.max(1.0)) as i32, (logical_h.max(1.0)) as i32)
 }
