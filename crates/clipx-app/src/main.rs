@@ -42,6 +42,7 @@ mod gpui_float;
 mod gpui_quickfind;
 mod gpui_inline;
 mod gpui_vaultkey;
+mod gpui_vaultfill;
 mod vault_key;
 mod win_popup;
 #[cfg(windows)]
@@ -411,25 +412,6 @@ fn main() -> Result<()> {
         let tx = evt_tx.clone();
         toast_ui.on_dismissed(move || {
             let _ = tx.send(AppEvt::ToastDismiss);
-        });
-    }
-
-    // 账号填充下拉窗（独立于剪贴板主弹窗）：常驻实例 Hide/Show 复用，
-    // 贴输入框下沿展开，对标 Bitwarden 浏览器插件候选下拉。
-    let vaultfill_ui = VaultFillWindow::new().context("创建填充下拉窗口失败")?;
-    win_popup::apply_style(vaultfill_ui.window());
-    vaultfill_ui.window().hide().ok();
-    crate::vault_fill::remember(vaultfill_ui.as_weak());
-    {
-        let tx = evt_tx.clone();
-        vaultfill_ui.on_row_picked(move |i| {
-            let _ = tx.send(AppEvt::VaultFillPick(i));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        vaultfill_ui.on_dismissed(move || {
-            let _ = tx.send(AppEvt::VaultFillHide);
         });
     }
 
@@ -871,7 +853,6 @@ fn main() -> Result<()> {
             settings,
             gate,
             evt_tx: evt_tx.clone(),
-            vaultfill: vaultfill_ui.as_weak(),
             plugin_win: std::cell::RefCell::new(slint::Weak::default()),
             tray: tray.as_ref().map(|t| t.as_weak()),
             toast: toast_ui.as_weak(),
@@ -1153,17 +1134,13 @@ fn main() -> Result<()> {
                 if let Some(kind) = vault_fill_demo {
                     let _ = tx.send(AppEvt::VaultFillDemo(kind));
                     std::thread::sleep(std::time::Duration::from_millis(900));
-                    if let Some(path) = snap_path {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if !crate::vault_fill::snapshot_current_to(&path) {
-                                eprintln!("填充下拉窗未打开，快照跳过");
-                            }
-                            let _ = slint::quit_event_loop();
-                        });
+                    // GPUI 窗：快照用外部 PrintWindow（pshot.py）抓，进程内不阻塞。
+                    if snap_path.is_some() {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let _ = slint::quit_event_loop();
                     }
                     return;
-                }
-                // --batch-demo <off|fifo|lifo>：批次模式三处配色回归自检（拍完即退）。
+                }               // --batch-demo <off|fifo|lifo>：批次模式三处配色回归自检（拍完即退）。
                 //   顺序讲究：先 Toggle 显示弹窗（否则 refresh 不跑、列表是空的），
                 //   等首刷完成再注入模式——注入会自己触发一次 refresh。
                 if let Some(mode) = batch_demo {

@@ -440,7 +440,6 @@ pub struct LogicDeps {
     /// 行内补全小窗（常驻实例，显隐复用）
     /// Vault 钥匙按钮小窗（常驻实例，显隐复用；UIA 探针定位显隐）
     /// 账号填充下拉窗（常驻实例，显隐复用；贴输入框下沿，独立于主弹窗）
-    pub vaultfill: slint::Weak<crate::VaultFillWindow>,
     /// 统一设置窗口（按需重建；实例 weak 经 PluginWindowReady 回传后更新，
     /// 故套 RefCell——LogicDeps 在逻辑线程独占，无跨线程共享）
     pub plugin_win: std::cell::RefCell<slint::Weak<crate::PluginWindow>>,
@@ -2950,9 +2949,7 @@ fn handle(
                 (h as f64 * sy).round() as i32,
                 work,
             );
-            vf::show(
-                &deps.vaultfill,
-                vf::FillSnapshot {
+            vf::show(vf::FillSnapshot {
                     rows,
                     selected: 0,
                     mode,
@@ -2964,8 +2961,9 @@ fn handle(
                     y,
                     w,
                     h,
-                },
-            );
+                    dark: theme_dark(&state.settings),
+                    glass: theme_glass(&state.settings),
+                });
         }
         AppEvt::Hide => {
             // 点外：行内小窗跟随关闭（鼠标点击即换上下文）。
@@ -7107,9 +7105,7 @@ fn fill_push(state: &mut State, deps: &LogicDeps) {
             String::new(),
         ),
     };
-    vf::show(
-        &deps.vaultfill,
-        vf::FillSnapshot {
+    vf::show(vf::FillSnapshot {
             rows,
             selected: state.fill_selected.min(n.saturating_sub(1)),
             mode,
@@ -7121,8 +7117,9 @@ fn fill_push(state: &mut State, deps: &LogicDeps) {
             y,
             w,
             h,
-        },
-    );
+            dark: theme_dark(&state.settings),
+            glass: theme_glass(&state.settings),
+        });
 }
 
 /// 下拉窗显示（开窗 + 钩子吞键策略同步 + 藏钥匙按钮防重叠）。
@@ -7151,7 +7148,7 @@ fn fill_hide(state: &mut State, deps: &LogicDeps) {
     state.fill_pending_at = None;
     state.fill_locked = false;
     crate::keyboard_hook::set_fill_visible(false);
-    crate::vault_fill::hide(&deps.vaultfill);
+    crate::vault_fill::hide();
 }
 
 /// 下拉窗确认填充（鼠标点行 / 回车当前行）：锁态走解锁弹窗，

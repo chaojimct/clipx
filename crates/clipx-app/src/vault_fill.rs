@@ -10,7 +10,6 @@
 //! - 主题：各 Window 的 Theme global 独立，show 前按当前主题重刷。
 //! - 快照：`--vault-fill-demo` 自检入口。
 
-use slint::{ComponentHandle, ModelRc, VecModel};
 
 /// 下拉行数据（Slint 侧只做展示；秘密永不进这里，只有名/用户名）。
 pub struct FillRowData {
@@ -37,6 +36,8 @@ pub struct FillSnapshot {
     pub y: i32,
     pub w: f32,
     pub h: f32,
+    pub dark: bool,
+    pub glass: bool,
 }
 
 /// 首字母块：首个非空字符大写；空名兜底 "•"。
@@ -76,86 +77,31 @@ pub fn fill_width(field_w_logical: i32) -> i32 {
 }
 
 /// 显示/刷新（常驻实例；show 只在不可见时调，免重激活抢焦点）。
-pub fn show(weak: &slint::Weak<crate::VaultFillWindow>, snap: FillSnapshot) {
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else {
-            return;
-        };
-        crate::settings_win::paint_theme_handle(ui.global::<crate::Theme>());
-        // 先定逻辑宽（Slint 布局与原生尺寸同源；否则透明区露馅被当"切断"）。
-        ui.set_win_w(snap.w);
-        #[cfg(windows)]
-        crate::win_popup::force_full_repaint_before_show(ui.window(), snap.w, snap.h);
-        let rows: Vec<crate::VaultFillRow> = snap
-            .rows
-            .iter()
-            .map(|r| crate::VaultFillRow {
-                letter: r.letter.as_str().into(),
-                name: r.name.as_str().into(),
-                user: r.user.as_str().into(),
-            })
-            .collect();
-        ui.set_rows(ModelRc::new(VecModel::from(rows)));
-        ui.set_selected(snap.selected as i32);
-        ui.set_mode(snap.mode.into());
-        ui.set_hint(snap.hint.as_str().into());
-        ui.set_state_text(snap.state_text.as_str().into());
-        ui.set_state_icon(snap.state_icon.as_str().into());
-        ui.set_state_btn(snap.state_btn.as_str().into());
-        if !ui.window().is_visible() {
-            let _ = ui.window().show();
-        }
-        ui.window().set_position(slint::WindowPosition::Physical(
-            slint::PhysicalPosition::new(snap.x, snap.y),
-        ));
-        #[cfg(windows)]
-        {
-            crate::win_popup::commit_hwnd_pos(ui.window(), snap.x, snap.y);
-            crate::win_popup::apply_style(ui.window());
-            crate::win_popup::commit_hwnd_pos(ui.window(), snap.x, snap.y);
-        }
-        #[cfg(windows)]
-        crate::win_popup::restore_size_after_show(&weak, snap.w, snap.h);
-    });
+pub fn show(snap: FillSnapshot) {
+    publish(FillMsg::Frame(Box::new(snap)));
 }
 
 /// 隐藏（常驻实例复用，不销毁）。
-pub fn hide(weak: &slint::Weak<crate::VaultFillWindow>) {
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            let _ = ui.window().hide();
-        }
-    });
+pub fn hide() {
+    publish(FillMsg::Hide);
 }
 
-/// UI 自检用：把当前下拉窗渲染成 PNG（事件循环线程调用；没开返回 false）。
-pub fn snapshot_current_to(path: &str) -> bool {
-    CURRENT.with(|c| {
-        let borrow = c.borrow();
-        let Some(weak) = borrow.as_ref() else {
-            return false;
-        };
-        let Some(ui) = weak.upgrade() else {
-            return false;
-        };
-        crate::save_snapshot(&ui.window(), path);
-        true
-    })
+/// GPUI 帧通道。
+pub enum FillMsg {
+    Frame(Box<FillSnapshot>),
+    Hide,
 }
 
-// 实例 weak 只存放在事件循环线程（Slint 组件的创建与 drop 都须在该线程）。
-thread_local! {
-    static CURRENT: std::cell::RefCell<Option<slint::Weak<crate::VaultFillWindow>>> =
-        const { std::cell::RefCell::new(None) };
+static TX: std::sync::OnceLock<std::sync::mpsc::Sender<FillMsg>> = std::sync::OnceLock::new();
+
+pub fn install_sender(tx: std::sync::mpsc::Sender<FillMsg>) -> bool {
+    TX.set(tx).is_ok()
 }
 
-/// 创建时登记（main.rs 建窗后调一次；show/hide 走 LogicDeps 的 weak）。
-pub fn remember(weak: slint::Weak<crate::VaultFillWindow>) {
-    let _ = slint::invoke_from_event_loop(move || {
-        CURRENT.with(|c| *c.borrow_mut() = Some(weak));
-    });
+fn publish(msg: FillMsg) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(msg);
+    }
 }
 
 #[cfg(test)]
