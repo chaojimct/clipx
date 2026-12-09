@@ -2370,8 +2370,8 @@ impl Popup {
                             ),
                     )
                     .child(pref_group(
-                        "通知",
-                        &[("System", "系统通知"), ("App", "应用内")],
+                        "强制自绘通知",
+                        &[("System", "关"), ("App", "开")],
                         &self.frame.notify_style,
                         "notify_style",
                         pal,

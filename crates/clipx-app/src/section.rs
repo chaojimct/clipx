@@ -258,6 +258,12 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
         pack: None,
         rows: vec![
             tg("开机自启动", "", "startup", s.run_at_startup),
+            tg(
+                "强制自绘通知",
+                "忽略系统通知，始终用应用内提示条（右下角、跟随所在屏）",
+                "force_app",
+                !s.system_notify,
+            ),
             tg("以管理员身份启动", "每次启动弹 UAC", "admin", s.run_as_admin),
             info("导出文件是历史库的完整副本，可在另一台机器上用「导入历史」合并回来（按内容去重）。".to_string()),
             act("导出历史", "", "export", "导出历史…".to_string()),

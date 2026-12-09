@@ -2338,6 +2338,8 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "startup" => s.run_at_startup ^= true,
         "admin" => s.run_as_admin ^= true,
         "updates" => s.check_updates ^= true,
+        // 强制自绘 = 关掉系统通知（同一个字段，两个入口说同一件事）。
+        "force_app" => s.system_notify = !s.system_notify,
         "autoupdate" => s.auto_update ^= true,
         "winv" => s.replace_win_v ^= true,
         "merge" => s.batch_merge_text ^= true,
@@ -15099,6 +15101,7 @@ mod tests {
             ("startup", |s| s.run_at_startup),
             ("admin", |s| s.run_as_admin),
             ("updates", |s| s.check_updates),
+            ("force_app", |s| !s.system_notify),
             ("autoupdate", |s| s.auto_update),
             ("winv", |s| s.replace_win_v),
             ("merge", |s| s.batch_merge_text),
