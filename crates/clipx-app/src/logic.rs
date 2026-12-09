@@ -439,7 +439,6 @@ pub struct LogicDeps {
     pub hotkey_tx: std::sync::mpsc::Sender<crate::HotkeySet>,
     /// 行内补全小窗（常驻实例，显隐复用）
     /// Vault 钥匙按钮小窗（常驻实例，显隐复用；UIA 探针定位显隐）
-    pub vaultkey: slint::Weak<crate::VaultKeyWindow>,
     /// 账号填充下拉窗（常驻实例，显隐复用；贴输入框下沿，独立于主弹窗）
     pub vaultfill: slint::Weak<crate::VaultFillWindow>,
     /// 统一设置窗口（按需重建；实例 weak 经 PluginWindowReady 回传后更新，
@@ -7206,7 +7205,8 @@ fn fill_pick(
     }
 }
 
-fn set_vaultkey_visible(state: &mut State, deps: &LogicDeps, show: bool, x: i32, y: i32) {    // 裸 glyph 36px（随 vaultkey.slint）。
+fn set_vaultkey_visible(state: &mut State, deps: &LogicDeps, show: bool, x: i32, y: i32) {
+    let _ = deps;    // 裸 glyph 36px（随 vaultkey.slint）。
     const KEY_W: f32 = 36.0;
     const KEY_H: f32 = 36.0;
     // 定位走总入口（UIA/点击/钳制三路自裁决，见 resolve_key_anchor）。
@@ -7229,72 +7229,28 @@ fn set_vaultkey_visible(state: &mut State, deps: &LogicDeps, show: bool, x: i32,
         return;
     }
     state.vaultkey_state = (show, x, y);
-    let weak = deps.vaultkey.clone();
     let newly_shown = show && !cur_show;
+    let _ = newly_shown;
     if !show && cur_show {
         // 主动藏（快选打开/焦点离开都走这里）：告诉探针丢弃"已发送"记忆，
         // 否则探针以为按钮还在、永不再发显示事件（双边状态不同步）。
         crate::vault_inline::request_resync();
     }
-    // 诊断：事件到达即记（与探针侧发送日志对账，定位"没发出来"还是"没画出来"）。
+    // 诊断：事件到达即记（与探针侧发送日志对账）。
     crate::win_popup::append_debug_log(
         "vaultkey_watch.log",
         &format!("evt {} {src} {x},{y}", if show { "show" } else { "hide" }),
     );
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else {
-            // 诊断：weak 失效（窗口已销毁）——正常不该发生。
-            crate::win_popup::append_debug_log("vaultkey_watch.log", "show upgrade=None");
-            return;
-        };
-        if !show {
-            ui.window().hide().ok();
-            return;
-        }
-        if newly_shown {
-            // 各 Window 的 Theme global 独立：show 前按当前主题重刷。
-            crate::settings_win::paint_theme_handle(ui.global::<crate::Theme>());
-            #[cfg(windows)]
-            crate::win_popup::force_full_repaint_before_show(ui.window(), KEY_W, KEY_H);
-        }
-        // 与主窗/行内窗同序：show → position → apply_style → position。
-        // apply_style 必须在 show 之后（winit 的 show 会重置 EXSTYLE；
-        // 创建时的那次 HWND 尚不存在，白调了——窗口带着可激活样式出来
-        // 就是抢焦点 + 任务栏多一个 `Slint Window`）。
-        // 已可见时不再 show（show 会重激活抢焦点），只跟位置。
-        if !ui.window().is_visible() {
-            ui.window().show().ok();
-        }
-        ui.window().set_position(slint::WindowPosition::Physical(
-            slint::PhysicalPosition::new(x, y),
-        ));
-        #[cfg(windows)]
-        {
-            // show 期间 winit 常把位置重置到 (0,0)，有 HWND 时再钉一次（只动位置）。
-            crate::win_popup::commit_hwnd_pos(ui.window(), x, y);
-            // show 之后重打无焦点样式（创建时的那次 HWND 尚不存在，白调了）。
-            crate::win_popup::apply_style(ui.window());
-            crate::win_popup::commit_hwnd_pos(ui.window(), x, y);
-        }
-        if newly_shown {
-            crate::win_popup::restore_size_after_show(&weak, KEY_W, KEY_H);
-        }
-        // 诊断：show 执行结果（定位"事件到了但窗没出来"）。
-        // winrect 为窗口真实矩形（锚点对不上 = winit 覆盖了位置）；
-        // nohwnd = commit/样式全跳过（HWND 拿不到）。
-        #[cfg(windows)]
-        let winrect = {
-            let h = crate::win_popup::window_hwnd(ui.window());
-            crate::win_popup::window_rect_of(h)
-                .map(|(l, t, r, b)| format!("{l},{t},{r}x{b}"))
-                .unwrap_or_else(|| "nohwnd".to_string())
-        };
-        #[cfg(not(windows))]
-        let winrect = "n/a".to_string();
-        crate::win_popup::append_debug_log(
-            "vaultkey_watch.log",
-            &format!("shown vis={} at={x},{y} winrect={winrect}", ui.window().is_visible()),
-        );
+    crate::vault_key::publish(if show {
+        crate::vault_key::VaultKeyMsg::Frame(Box::new(crate::vault_key::VaultKeyFrame {
+            show: true,
+            dark: theme_dark(&state.settings),
+            glass: theme_glass(&state.settings),
+            x,
+            y,
+        }))
+    } else {
+        crate::vault_key::VaultKeyMsg::Hide
     });
 }
 

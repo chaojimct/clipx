@@ -41,6 +41,8 @@ mod gpui_filejump;
 mod gpui_float;
 mod gpui_quickfind;
 mod gpui_inline;
+mod gpui_vaultkey;
+mod vault_key;
 mod win_popup;
 #[cfg(windows)]
 mod wic;
@@ -409,19 +411,6 @@ fn main() -> Result<()> {
         let tx = evt_tx.clone();
         toast_ui.on_dismissed(move || {
             let _ = tx.send(AppEvt::ToastDismiss);
-        });
-    }
-
-    // Vault 行内钥匙按钮（M2）：常驻实例 Hide/Show 复用，UIA 探针定位显隐。
-    let vaultkey_ui = VaultKeyWindow::new().context("创建钥匙按钮窗口失败")?;
-    win_popup::apply_style(vaultkey_ui.window());
-    vaultkey_ui.window().hide().ok();
-    {
-        let tx = evt_tx.clone();
-        vaultkey_ui.on_clicked(move || {
-            // 钥匙点击直达填充下拉窗（独立于主弹窗；无锚点/daemon 不热时
-            // 逻辑层回落大窗快选，不丢功能）。
-            let _ = tx.send(AppEvt::VaultFillOpen);
         });
     }
 
@@ -882,7 +871,6 @@ fn main() -> Result<()> {
             settings,
             gate,
             evt_tx: evt_tx.clone(),
-            vaultkey: vaultkey_ui.as_weak(),
             vaultfill: vaultfill_ui.as_weak(),
             plugin_win: std::cell::RefCell::new(slint::Weak::default()),
             tray: tray.as_ref().map(|t| t.as_weak()),
