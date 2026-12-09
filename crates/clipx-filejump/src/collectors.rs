@@ -125,6 +125,7 @@ pub mod win {
             alias: Some(label.to_string()),
             source: CandidateSource::Manager,
             is_file: false,
+            name_hl: Vec::new(),
         }
     }
 
@@ -768,6 +769,7 @@ pub fn favorites(paths: &[String]) -> Vec<Candidate> {
             alias: None,
             source: CandidateSource::Favorite,
             is_file: false,
+            name_hl: Vec::new(),
         })
         .collect()
 }

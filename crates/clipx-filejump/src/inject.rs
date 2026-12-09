@@ -193,6 +193,70 @@ pub fn set_filename_in_dialog(dialog_hwnd: isize, file_name: &str) -> bool {
     }
 }
 
+/// 从「保存类型 / 文件类型」下拉解析扩展名（如 `*.htm;*.html` → [htm, html]）。
+/// 读不到或「*.*」时返回空 = 不过滤。
+pub fn parse_filter_exts(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut out = Vec::new();
+    let mut rest = lower.as_str();
+    while let Some(i) = rest.find("*.") {
+        rest = &rest[i + 2..];
+        let ext: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if ext.is_empty() {
+            continue; // *.* 或残缺
+        }
+        if !out.iter().any(|e| e == &ext) {
+            out.push(ext);
+        }
+    }
+    out
+}
+
+/// 读当前对话框选中的文件类型过滤扩展名。失败/无控件 → 空。
+pub fn read_file_type_filter(dialog_hwnd: isize) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let text = win::read_file_type_combo_text(dialog_hwnd).unwrap_or_default();
+        let exts = parse_filter_exts(&text);
+        flog(&format!("file_type_exts: {exts:?} (raw={text:?})"));
+        exts
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dialog_hwnd;
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod filter_ext_tests {
+    use super::parse_filter_exts;
+
+    #[test]
+    fn parse_filter_exts_htm() {
+        assert_eq!(
+            parse_filter_exts("网页 (*.htm;*.html)"),
+            vec!["htm".to_string(), "html".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_filter_exts_star_all() {
+        assert!(parse_filter_exts("所有文件 (*.*)").is_empty());
+    }
+
+    #[test]
+    fn parse_filter_exts_chinese_combo() {
+        assert_eq!(
+            parse_filter_exts("网页，全部 (*.htm;*.html)"),
+            vec!["htm".to_string(), "html".to_string()]
+        );
+    }
+}
+
 /// 宽松路径相等（大小写不敏感 + 末尾分隔符归一，WPF `PathsLooselyEqual`）。
 pub fn paths_equal(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_lowercase();
@@ -208,7 +272,7 @@ pub mod win {
     //!  → 取导出函数 → 传 payload → WM_USER+7 取 IShellBrowser → BrowseObject`。
     //! native 侧单次调用不 Sleep；busy(0x800700AA)/E_FAIL(0x80004005) 由本模块
     //! 按 [`super::RETRY_DELAYS_MS`] 在后台线程重试（宿主 UI 线程绝不 Sleep）。
-    use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM};
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, WPARAM};
     use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
@@ -228,8 +292,10 @@ pub mod win {
         VK_CONTROL, VK_LMENU,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgItem, GetParent, IsWindow,
-        IsWindowVisible, SetForegroundWindow, SetWindowTextW,
+        EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetDlgItem, GetParent,
+        IsWindow, IsWindowVisible,
+        SendMessageW, SetForegroundWindow, SetWindowTextW, CB_GETCURSEL,
+        CB_GETLBTEXT, WM_GETTEXT, WM_GETTEXTLENGTH,
     };
     use windows::core::{w, HSTRING, PCSTR, PCWSTR};
 
@@ -1037,6 +1103,116 @@ pub mod win {
         }
     }
 
+    /// 读「文件类型」下拉当前文案。标准通用对话框 cmb1=0x0470。
+    /// 跨进程读控件文字：GetWindowText 对别的进程的控件只返回「窗口标题」，
+    /// ComboBox/Edit 没有标题 → 永远空。必须 SendMessage(WM_GETTEXT)，
+    /// ComboBox 再退回 CB_GETCURSEL + CB_GETLBTEXT（这两个消息系统会跨进程封送）。
+    fn ctrl_text_cross(ctrl: HWND) -> Option<String> {
+        unsafe {
+            let n = SendMessageW(ctrl, WM_GETTEXTLENGTH, Some(WPARAM(0)), Some(LPARAM(0))).0 as i32;
+            if n > 0 {
+                let mut buf = vec![0u16; n as usize + 1];
+                let r = SendMessageW(
+                    ctrl,
+                    WM_GETTEXT,
+                    Some(WPARAM(buf.len())),
+                    Some(LPARAM(buf.as_mut_ptr() as isize)),
+                )
+                .0 as i32;
+                if r > 0 {
+                    let t = String::from_utf16_lossy(&buf[..r as usize]);
+                    if !t.trim().is_empty() {
+                        return Some(t);
+                    }
+                }
+            }
+            let idx = SendMessageW(ctrl, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as i32;
+            if idx >= 0 {
+                let mut buf = [0u16; 512];
+                let r = SendMessageW(
+                    ctrl,
+                    CB_GETLBTEXT,
+                    Some(WPARAM(idx as usize)),
+                    Some(LPARAM(buf.as_mut_ptr() as isize)),
+                )
+                .0 as i32;
+                if r > 0 {
+                    return Some(String::from_utf16_lossy(&buf[..r as usize]));
+                }
+            }
+            None
+        }
+    }
+
+    /// 枚举后代里所有 ComboBox / ComboBoxEx32（EnumChildWindows 会递归所有后代）。
+    fn descendant_combos(dialog: HWND) -> Vec<HWND> {
+        struct Acc {
+            hits: Vec<isize>,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let acc = &mut *(lparam.0 as *mut Acc);
+            let mut cls = [0u16; 64];
+            let n = GetClassNameW(hwnd, &mut cls);
+            if n > 0 {
+                let c = String::from_utf16_lossy(&cls[..n as usize]);
+                if c.contains("ComboBox") {
+                    acc.hits.push(hwnd.0 as isize);
+                }
+            }
+            BOOL(1)
+        }
+        let mut acc = Acc { hits: Vec::new() };
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(dialog),
+                Some(cb),
+                LPARAM(&mut acc as *mut _ as isize),
+            );
+        }
+        acc.hits.into_iter().map(|h| HWND(h as *mut _)).collect()
+    }
+
+    /// 过滤串形如「网页，全部 (*.htm;*.html)」；文件名（新标签页.html）不匹配。
+    fn looks_like_filter(text: &str) -> bool {
+        let t = text.trim();
+        t.contains("(*") || t.contains("*. ") || t.contains("*. ")
+    }
+    pub fn read_file_type_combo_text(dialog_isize: isize) -> Option<String> {
+        let dialog = HWND(dialog_isize as *mut _);
+        unsafe {
+            if !IsWindow(Some(dialog)).as_bool() {
+                return None;
+            }
+            let mut cands: Vec<HWND> = Vec::new();
+            // cmb1=0x0470 文件类型；个别壳会挂到邻近 ID。
+            for id in [0x0470i32, 0x0471, 0x046F] {
+                if let Ok(ctrl) = GetDlgItem(Some(dialog), id) {
+                    if !ctrl.0.is_null() {
+                        cands.push(ctrl);
+                    }
+                }
+            }
+            // 关键：不能拿「第一个 ComboBox」当文件类型——Vista 对话框里
+            // 文件名框也是 ComboBox（cmb13），之前把「新标签页.html」当过滤串读回来了。
+            cands.extend(descendant_combos(dialog));
+            for ctrl in cands {
+                if let Some(text) = ctrl_text_cross(ctrl) {
+                    if looks_like_filter(&text) {
+                        let mut cls = [0u16; 64];
+                        let n = GetClassNameW(ctrl, &mut cls);
+                        let cls = String::from_utf16_lossy(&cls[..n as usize]);
+                        let id = GetDlgCtrlID(ctrl);
+                        super::flog(&format!(
+                            "file_type_filter: cls={cls} id=0x{id:04X} text={text}"
+                        ));
+                        return Some(text);
+                    }
+                }
+            }
+            super::flog("file_type_filter: no combo text");
+            None
+        }
+    }
     /// 控件设文本：ComboBox 取其 Edit 子控件，其余直接 SetWindowTextW。
     fn set_text_deep(ctrl: HWND, text: &str) -> bool {
         unsafe {

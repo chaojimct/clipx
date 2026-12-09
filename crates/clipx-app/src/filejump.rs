@@ -24,14 +24,25 @@ use slint::ComponentHandle;
 use crate::logic::AppEvt;
 use crate::settings::{self, Settings};
 
-/// 内卡片宽；窗口总宽 = 此值 + 两侧阴影 16×2 = 400，比 WPF 500 / 剪贴板 452 更窄。
+/// 卡片/窗口宽（GPUI 卡片铺满窗口，阴影在 DWM 外面；不再预留 Slint 那圈 16px 假阴影边）。
 pub const FJ_W: f32 = 368.0;
-const FJ_CHROME: f32 = 16.0;
-const FJ_ROW_H: f32 = 36.0;
-const FJ_UI_CHROME: f32 = 108.0; // header 40 + search 36 + footer 32
-const FJ_MIN_H: f32 = 168.0;
+const FJ_ROW_H: f32 = 44.0;
+const FJ_HEADER_H: f32 = 40.0;
+pub(crate) const FJ_SEARCH_H: f32 = 40.0;
+const FJ_FOOTER_H: f32 = 32.0;
+/// 空查询不画搜索条时的窗框高度；有字时再加 FJ_SEARCH_H。
+const FJ_UI_CHROME_BASE: f32 = FJ_HEADER_H + FJ_FOOTER_H;
+const FJ_MIN_H: f32 = 140.0;
 const FJ_MAX_H: f32 = 500.0;
-const PAGE: usize = 8;
+pub(crate) const PAGE: usize = 8;
+
+fn fj_chrome(query: &str) -> f32 {
+    if query.trim().is_empty() {
+        FJ_UI_CHROME_BASE
+    } else {
+        FJ_UI_CHROME_BASE + FJ_SEARCH_H
+    }
+}
 
 #[derive(Default)]
 pub struct FjState {
@@ -43,12 +54,20 @@ pub struct FjState {
     /// 无对话框时的全局模式：Enter 在资源管理器打开而非导航。
     pub global_mode: bool,
     pub query: String,
+    /// 行右键菜单是否打开、作用行（filtered 下标）。
+    pub menu_open: bool,
+    pub menu_index: usize,
+    pub menu_is_fav: bool,
     pub items: Vec<Candidate>,
+    /// 初始采集结果（未混入全盘索引），清空查询时恢复。
+    pub base_items: Vec<Candidate>,
     pub filtered: Vec<usize>,
     pub selected: usize,
     pub first_visible: usize,
     pub gen: u64,
     pub pending_auto_jump: bool,
+    /// 本次导航由「打开即自动跳」发起（不写 recent/收藏/上次保存目录）。
+    pub nav_auto: bool,
     pub navigating: bool,
     pub hint: String,
     pub shown_at: Option<Instant>,
@@ -71,6 +90,8 @@ pub struct FjState {
     pub last_manual_at: Option<Instant>,
     /// 对话框当前文件夹（采集线程回读，查询时把子文件夹插到其后面）。
     pub current_folder: Option<String>,
+    /// 打开后用户是否已经在对话框里移动过（首次读数视为「上次记忆」）。
+    pub folder_settled: bool,
     /// 上次回读对话框当前目录的时刻。打字不再每键注入探测——注入要
     /// CreateRemoteThread 到宿主进程里（会打断它），改由 poll tick 低频刷新。
     pub folder_read_at: Option<Instant>,
@@ -82,7 +103,7 @@ pub fn source_label(s: CandidateSource) -> &'static str {
         CandidateSource::Favorite => "收藏",
         CandidateSource::Recent => "常用",
         CandidateSource::Last => "上次",
-        CandidateSource::Everything => "everything",
+        CandidateSource::Everything => "findx",
         CandidateSource::Local => "本地",
         CandidateSource::Current => "当前",
     }
@@ -113,12 +134,18 @@ pub fn filter_items(items: &[Candidate], query: &str) -> Vec<usize> {
         if out.len() >= MAX_FILTERED {
             break;
         }
-        let matched = q.split_whitespace().all(|tok| {
-            clipx_core::pinyin::text_matches_query(&c.path, tok)
-                || c.alias
-                    .as_deref()
-                    .is_some_and(|a| clipx_core::pinyin::text_matches_query(a, tok))
-        });
+        // Everything/FindX 已按当前 query 召回（FindX IPC 带 pinyin:true，
+        // 支持 mact→马春天 这种全拼+首字母混输）。本地 blob 子串盖不住，
+        // 再筛一遍会把索引命中误杀。
+        let matched = match c.source {
+            CandidateSource::Everything => true,
+            _ => q.split_whitespace().all(|tok| {
+                clipx_core::pinyin::text_matches_query(&c.path, tok)
+                    || c.alias
+                        .as_deref()
+                        .is_some_and(|a| clipx_core::pinyin::text_matches_query(a, tok))
+            }),
+        };
         if matched {
             out.push(i);
         }
@@ -138,7 +165,7 @@ fn fav_candidates(favs: &[crate::settings::FolderFavorite]) -> Vec<Candidate> {
             } else {
                 Some(f.phrase().to_string())
             };
-            Some(Candidate { path: norm, alias, source: CandidateSource::Favorite, is_file: false })
+            Some(Candidate { path: norm, alias, source: CandidateSource::Favorite, is_file: false, name_hl: Vec::new() })
         })
         .collect()
 }
@@ -150,7 +177,7 @@ fn recent_candidates(recent: &[String]) -> Vec<Candidate> {
             if !std::path::Path::new(&norm).is_dir() {
                 return None;
             }
-            Some(Candidate { path: norm, alias: None, source: CandidateSource::Recent, is_file: false })
+            Some(Candidate { path: norm, alias: None, source: CandidateSource::Recent, is_file: false, name_hl: Vec::new() })
         })
         .collect()
 }
@@ -213,6 +240,116 @@ fn head_ellipsis(s: &str, keep: usize) -> String {
     out.push('…');
     out
 }
+/// 中间压缩：头尾保留，中间用 …（路径副行用）。
+fn middle_ellipsis(s: &str, max_chars: usize) -> String {
+    let n = s.chars().count();
+    if n <= max_chars || max_chars < 8 {
+        return s.to_string();
+    }
+    // 偏尾：末段（文件名/末级目录）更有辨识度。
+    let keep_tail = (max_chars * 3 / 5).max(10);
+    let keep_head = max_chars.saturating_sub(keep_tail + 1);
+    if keep_head < 3 {
+        return head_ellipsis(s, max_chars);
+    }
+    let head: String = s.chars().take(keep_head).collect();
+    let tail: String = s.chars().skip(n - keep_tail).collect();
+    format!("{head}…{tail}")
+}
+
+/// 近似显示宽度：CJK/全角按 13px，ASCII 按 7.2px（13px 字号下的经验值）。
+fn display_w(s: &str) -> f32 {
+    s.chars()
+        .map(|c| if (c as u32) > 0x2E80 { 13.0 } else { 7.2 })
+        .sum()
+}
+
+/// 按可用像素裁剪名称：优先保留命中段，尾部省略；实在放不下再从头部收。
+fn name_fit(pre: &str, hit: &str, post: &str, budget: f32) -> (String, String, String) {
+    if display_w(pre) + display_w(hit) + display_w(post) <= budget {
+        return (pre.to_string(), hit.to_string(), post.to_string());
+    }
+    const ELL: f32 = 7.2;
+    // 1) 先收尾部，给命中段 + 头留空间。
+    let mut room = budget - display_w(pre) - display_w(hit) - ELL;
+    let mut post2 = String::new();
+    for c in post.chars() {
+        let w = if (c as u32) > 0x2E80 { 13.0 } else { 7.2 };
+        if w > room {
+            break;
+        }
+        room -= w;
+        post2.push(c);
+    }
+    let post_out = if post2.chars().count() < post.chars().count() {
+        format!("{post2}…")
+    } else {
+        post2
+    };
+    // 2) 头仍然超出 → 从头部收（保留尾，命中段继续保留）。
+    let mut pre2 = pre.to_string();
+    if display_w(&pre2) + display_w(hit) + display_w(&post_out) > budget {
+        let room_head = (budget - display_w(hit) - display_w(&post_out)).max(0.0);
+        pre2 = tail_ellipsis_fit(pre, room_head);
+    }
+    (pre2, hit.to_string(), post_out)
+}
+
+fn tail_ellipsis_fit(s: &str, room: f32) -> String {
+    let budget = (room - 7.2).max(0.0);
+    let mut acc = 0.0;
+    let mut out: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        let w = if (c as u32) > 0x2E80 { 13.0 } else { 7.2 };
+        if acc + w > budget {
+            break;
+        }
+        acc += w;
+        out.push(c);
+    }
+    out.reverse();
+    if out.len() < s.chars().count() {
+        format!("…{}", out.into_iter().collect::<String>())
+    } else {
+        out.into_iter().collect()
+    }
+}
+
+fn covering_name_hl(hl: &[(u32, u32)], text: &str) -> Option<(usize, usize)> {
+    let n = text.chars().count();
+    let mut start = u32::MAX;
+    let mut end = 0u32;
+    let mut any = false;
+    for &(a, b) in hl {
+        if b > a && (a as usize) < n {
+            any = true;
+            start = start.min(a);
+            end = end.max(b);
+        }
+    }
+    if any {
+        Some((start as usize, (end as usize).min(n)))
+    } else {
+        None
+    }
+}
+
+fn chars_split_name(text: &str, start: usize, end: usize) -> (String, String, String) {
+    let mut pre = String::new();
+    let mut hit = String::new();
+    let mut post = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i < start {
+            pre.push(ch);
+        } else if i < end {
+            hit.push(ch);
+        } else {
+            post.push(ch);
+        }
+    }
+    (pre, hit, post)
+}
+
 
 fn current_folder_candidate(dialog: isize) -> Option<Candidate> {
     if dialog == 0 {
@@ -239,13 +376,47 @@ fn current_folder_candidate(dialog: isize) -> Option<Candidate> {
         alias: None,
         source: CandidateSource::Current,
         is_file: false,
+    name_hl: Vec::new(),
     })
+}
+
+/// 对话框刚弹出的瞬间，地址栏可能仍是「上次保存目录」；短延迟复读一次，取稳定的那个。
+fn current_folder_candidate_settled(dialog: isize) -> Option<Candidate> {
+    let first = current_folder_candidate(dialog);
+    std::thread::sleep(Duration::from_millis(90));
+    let second = current_folder_candidate(dialog);
+    let same = match (&first, &second) {
+        (Some(a), Some(b)) => clipx_filejump::inject::paths_equal(&a.path, &b.path),
+        _ => false,
+    };
+    if same {
+        first
+    } else {
+        second.or(first)
+    }
 }
 
 /// 当前文件夹下一层子项（查询时插在「当前」后面、全盘 everything 前面）。
 ///
 /// `include_files`：对话框意图是**选文件**时连文件一起搜；选文件夹时只搜子目录。
-fn list_child_items(folder: &str, query: &str, max: usize, include_files: bool) -> Vec<Candidate> {
+fn ext_allowed(path: &str, is_file: bool, file_exts: &[String]) -> bool {
+    if !is_file || file_exts.is_empty() {
+        return true;
+    }
+    let Some(ext) = std::path::Path::new(path).extension() else {
+        return false;
+    };
+    let ext = ext.to_string_lossy().to_ascii_lowercase();
+    file_exts.iter().any(|e| e == &ext)
+}
+
+fn list_child_items(
+    folder: &str,
+    query: &str,
+    max: usize,
+    include_files: bool,
+    file_exts: &[String],
+) -> Vec<Candidate> {
     let q = query.trim();
     if q.is_empty() || max == 0 {
         return Vec::new();
@@ -264,11 +435,18 @@ fn list_child_items(folder: &str, query: &str, max: usize, include_files: bool) 
             continue;
         }
         let path = ent.path().to_string_lossy().replace('/', "\\");
+        if !ext_allowed(&path, !is_dir, file_exts) {
+            continue;
+        }
+        if out.len() >= max {
+            break;
+        }
         out.push(Candidate {
             path,
             alias: None,
             source: CandidateSource::Current,
             is_file: !is_dir,
+        name_hl: Vec::new(),
         });
     }
     // 文件夹优先，再按路径字典序（对齐原 list_child_folders 排序习惯）。
@@ -334,6 +512,7 @@ fn index_items(
     query: &str,
     max: usize,
     include_files: bool,
+    file_exts: &[String],
     engine: clipx_everything::Engine,
 ) -> (Vec<Candidate>, bool) {
     let q = query.trim();
@@ -357,6 +536,9 @@ fn index_items(
             if !include_files && !is_dir {
                 continue;
             }
+            if !ext_allowed(&it.full_path, !is_dir, file_exts) {
+                continue;
+            }
             // 注意：这里**禁止**做 Path::is_dir()/is_file() 文件系统校验——
             // Everything 结果含网络盘/已断开映射盘路径时，is_dir() 会阻塞到
             // SMB 超时（单条数秒），几十条 = 打字卡几十秒（2026-10-23 实证）。
@@ -369,6 +551,7 @@ fn index_items(
                 alias: None,
                 source: CandidateSource::Everything,
                 is_file: !is_dir,
+            name_hl: it.name_hl,
             });
             if out.len() >= max {
                 break;
@@ -429,6 +612,7 @@ fn deep_local_items(
     query: &str,
     max: usize,
     include_files: bool,
+    file_exts: &[String],
 ) -> Vec<Candidate> {
     use std::time::Instant;
     const MAX_DEPTH: usize = 3;
@@ -482,11 +666,16 @@ fn deep_local_items(
             if !clipx_core::pinyin::text_matches_query(&name, q) {
                 continue;
             }
+            let path = ent.path().to_string_lossy().replace('/', "\\");
+            if !ext_allowed(&path, !is_dir, file_exts) {
+                continue;
+            }
             out.push(Candidate {
-                path: ent.path().to_string_lossy().replace('/', "\\"),
+                path,
                 alias: None,
                 source: CandidateSource::Local,
                 is_file: !is_dir,
+            name_hl: Vec::new(),
             });
             if out.len() >= max {
                 break 'walk;
@@ -509,6 +698,12 @@ pub struct CollectReq {
     pub dialog: isize,
     /// 选文件对话框 → true（子项/Everything 连文件一起收）。
     pub include_files: bool,
+    /// 上次对话框目录（settings.filejump_last）：与之相同的读数降级为「上次」，不冒充「当前」。
+    pub last_folder: String,
+    /// 用户是否已在对话框内移动过（false = 首次读数，视为记忆目录）。
+    pub folder_settled: bool,
+    /// 对话框「文件类型」下拉解析出的扩展名（小写、无点）。空 = 不过滤。
+    pub file_exts: Vec<String>,
 }
 
 pub fn spawn_collect(
@@ -520,11 +715,20 @@ pub fn spawn_collect(
         .name("clipx-fj-collect".into())
         .spawn(move || {
             let t0 = std::time::Instant::now();
-            let current = current_folder_candidate(req.dialog);
+            // 规则（最终版）：
+            //   未手动跳转前：对话框读数 = 宿主记忆目录 → 只算「上次」；
+            //                 「当前」用唯一那台资源管理器的目录（管理器）。
+            //   手动跳转后：读数就是「当前」。
+            // 读数原样保留（source=Current），「当前/上次」的判定放到 merge 之后：
+            // 读数 == 资源管理器目录，或用户手动移动过，才认「当前」。
+            let read = current_folder_candidate_settled(req.dialog);
+            let current = read;
+            let last_ok = !req.last_folder.is_empty()
+                && std::path::Path::new(&req.last_folder).is_dir();
             let t_dir = t0.elapsed();
             let children = current
                 .as_ref()
-                .map(|c| list_child_items(&c.path, &req.query, 20, req.include_files))
+                .map(|c| list_child_items(&c.path, &req.query, 20, req.include_files, &req.file_exts))
                 .unwrap_or_default();
             let t_children = t0.elapsed();
             let collected = clipx_filejump::collectors::collect(Some(&gate));
@@ -538,12 +742,12 @@ pub fn spawn_collect(
                 recent_candidates(&req.recent),
             ];
             if req.everything_enabled && !req.query.trim().is_empty() {
-                let (ev, engine_ok) = index_items(&req.query, 20, req.include_files, req.engine);
+                let (ev, engine_ok) = index_items(&req.query, 20, req.include_files, &req.file_exts, req.engine);
                 groups.push(ev);
                 // 索引服务不可用 → 内置递归兜底（否则「都没装」时全盘一片空白）。
                 if !engine_ok {
                     if let Some(f) = cur_path.as_deref() {
-                        let deep = deep_local_items(f, &req.query, 20, req.include_files);
+                        let deep = deep_local_items(f, &req.query, 20, req.include_files, &req.file_exts);
                         fj_log(&format!(
                             "collect: engine={} unavailable → local deep n={}",
                             req.engine.as_setting(),
@@ -554,7 +758,78 @@ pub fn spawn_collect(
                 }
             }
             let n_children = groups.get(1).map(|g| g.len()).unwrap_or(0);
-            let items = clipx_filejump::collectors::merge_candidates(groups);
+            // 管理器（资源管理器）候选：合并去重会挤掉同路径的，先记下来。
+            let manager_paths: Vec<String> = groups
+                .get(2)
+                .map(|g| {
+                    g.iter()
+                        .filter(|c| c.source == CandidateSource::Manager)
+                        .map(|c| c.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut items = clipx_filejump::collectors::merge_candidates(groups);
+            // 读数可信 = 用户手动移动过，或读数就是某台资源管理器目录；
+            // 否则（首次打开、宿主记忆目录）只算「上次」。
+            let read_path = items
+                .iter()
+                .find(|c| c.source == CandidateSource::Current)
+                .map(|c| c.path.clone());
+            let read_trusted = req.folder_settled
+                || read_path
+                    .as_ref()
+                    .map(|p| {
+                        // 就是资源管理器目录，或就是我们记录的「上次保存目录」：可信。
+                        manager_paths
+                            .iter()
+                            .any(|m| clipx_filejump::inject::paths_equal(m, p))
+                            || (last_ok
+                                && clipx_filejump::inject::paths_equal(&req.last_folder, p))
+                    })
+                    .unwrap_or(false);
+            if !read_trusted {
+                for c in items.iter_mut() {
+                    if c.source == CandidateSource::Current {
+                        c.source = CandidateSource::Last;
+                    }
+                }
+            }
+            if items
+                .iter()
+                .any(|c| c.source == CandidateSource::Current)
+            {
+                // 「当前」已定：同路径的管理器行去重（否则一行当前 + 一行管理器）。
+                let cur_path = items
+                    .iter()
+                    .find(|c| c.source == CandidateSource::Current)
+                    .map(|c| c.path.clone())
+                    .unwrap_or_default();
+                items.retain(|c| {
+                    c.source != CandidateSource::Manager
+                        || !clipx_filejump::inject::paths_equal(&c.path, &cur_path)
+                });
+            } else if let Some(mpos) = items
+                .iter()
+                .position(|c| c.source == CandidateSource::Manager)
+            {
+                // 没有可信「当前」：管理器目录顶上，置顶。
+                let mut m = items.remove(mpos);
+                m.source = CandidateSource::Current;
+                items.insert(0, m);
+            } else if last_ok
+                && !items
+                    .iter()
+                    .any(|c| clipx_filejump::inject::paths_equal(&c.path, &req.last_folder))
+            {
+                // 既没有读数也没有管理器：上次保存目录兜底当「当前」（用户认可的目录）。
+                items.push(Candidate {
+                    path: req.last_folder.clone(),
+                    alias: None,
+                    source: CandidateSource::Current,
+                    is_file: false,
+                    name_hl: Vec::new(),
+                });
+            }
             fj_log(&format!(
                 "collect: dir={:?} children={:?}({}) collectors={:?} total={:?} n={}",
                 t_dir,
@@ -583,6 +858,7 @@ struct PendingEv {
     dialog: isize,
     everything_enabled: bool,
     include_files: bool,
+    file_exts: Vec<String>,
     engine: clipx_everything::Engine,
     folder: Option<String>,
 }
@@ -632,6 +908,7 @@ fn run_ev_query(req: PendingEv) {
         dialog,
         everything_enabled,
         include_files,
+        file_exts,
         engine,
         folder,
     } = req;
@@ -649,7 +926,7 @@ fn run_ev_query(req: PendingEv) {
     };
     let items = current_folder
         .as_deref()
-        .map(|f| list_child_items(f, &query, 20, include_files))
+        .map(|f| list_child_items(f, &query, 20, include_files, &file_exts))
         .unwrap_or_default();
     fj_log(&format!(
         "ev: q={query:?} local={:?} n_local={} folder={:?}",
@@ -666,7 +943,7 @@ fn run_ev_query(req: PendingEv) {
         return;
     }
     // ② 全盘索引是补充，慢/挂都不该拖住本地结果。
-    let ev = index_items(&query, 20, include_files, engine);
+    let ev = index_items(&query, 20, include_files, &file_exts, engine);
     fj_log(&format!(
         "ev: engine={} avail={} n_ev={} total={:?}",
         engine.as_setting(),
@@ -687,7 +964,7 @@ fn run_ev_query(req: PendingEv) {
     // ②b 没有索引服务（Everything/FindX 都没跑）→ 内置递归兜底。
     if !ev.1 {
         if let Some(f) = current_folder.as_deref() {
-            let deep = deep_local_items(f, &query, 20, include_files);
+            let deep = deep_local_items(f, &query, 20, include_files, &file_exts);
             fj_log(&format!("ev: local-deep n={} total={:?}", deep.len(), t0.elapsed()));
             if !deep.is_empty() && !stale() {
                 let _ = tx.send(AppEvt::PluginEvt {
@@ -711,6 +988,7 @@ pub fn spawn_ev_query(
     dialog: isize,
     everything_enabled: bool,
     include_files: bool,
+    file_exts: Vec<String>,
     engine: clipx_everything::Engine,
     // 已知的对话框当前目录（poll tick 维护）。`None` 时才现读一次。
     // 为什么不在查询线程里每键都读：读目录要往宿主进程 CreateRemoteThread
@@ -737,6 +1015,7 @@ pub fn spawn_ev_query(
         dialog,
         everything_enabled,
         include_files,
+        file_exts,
         engine,
         folder,
     });
@@ -1219,6 +1498,8 @@ pub struct FjRowVm {
     pub name_pre: String,
     pub name_hit: String,
     pub name_post: String,
+    /// 来源标签（右端两端对齐）。
+    pub label: String,
     pub sub_pre: String,
     pub sub_hit: String,
     pub sub_post: String,
@@ -1226,16 +1507,21 @@ pub struct FjRowVm {
     pub source_kind: i32,
 }
 
-/// 一帧 FileJump 浮层：逻辑线程产出，GPUI 只负责画。
 pub struct FjFrame {
     pub show: bool,
     pub dialog: isize,
     pub dark: bool,
+    /// 与主弹窗同一套全局材质（settings.ui_material == Glass）。
+    pub glass: bool,
     pub rows: Vec<FjRowVm>,
     pub selected: i32,
     pub first_visible: i32,
     pub title: String,
     pub search: String,
+    /// 行右键菜单。
+    pub menu_open: bool,
+    pub menu_index: i32,
+    pub menu_is_fav: bool,
     pub count: String,
     pub hint: String,
     pub win_w: f32,
@@ -1265,7 +1551,7 @@ pub fn follow_mouse() -> bool {
 }
 
 /// 推一帧给 GPUI 浮层。`show=false` 只更新数据（尺寸/内容），不动显隐。
-pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool) {
+pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool, glass: bool) {
     // 只对可视窗口算高亮：滚动时还会重推，不会丢。
     let vis_lo = st.first_visible;
     let vis_hi = st.first_visible + PAGE + 1;
@@ -1276,36 +1562,39 @@ pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool) {
         .enumerate()
         .map(|(i, &idx)| {
             let c = &st.items[idx];
-            let label = source_label(c.source);
             let (name, parent) = split_display_name(&c.path);
-            let sub: String = match c.alias.as_deref() {
-                Some(a) if !a.is_empty() => format!("{parent}  ·  {a}"),
-                _ => format!("{parent}  ·  {label}"),
-            };
+            let label = source_label(c.source);
             let visible = i >= vis_lo && i < vis_hi;
-            // split_hit 在「查询为空 / 没命中」时返回三段全空 —— 直接照抄会
-            // 画出空行（实测：空查询下只剩序号）。没命中就把整段放 post。
+            // 文件名高亮：FindX 带回的 name_highlight 优先（混拼 mctian 本地算不出），
+            // 否则回退 split_hit（字面 / 本地拼音 blob）。
             let (mut name_pre, name_hit, mut name_post) = if visible {
-                let (pre, hit, post) = crate::logic::split_hit(&name, &ql);
-                (tail_ellipsis(&pre, 18), hit, head_ellipsis(&post, 18))
+                let (pre, hit, post) = if let Some((s, e)) =
+                    covering_name_hl(&c.name_hl, &name)
+                {
+                    chars_split_name(&name, s, e)
+                } else {
+                    crate::logic::split_hit(&name, &ql)
+                };
+                // 可用宽度：窗宽 - 列表内边距 - 行内边距 - 序号 - gap。
+                name_fit(&pre, &hit, &post, 282.0)
             } else {
                 (String::new(), String::new(), name.clone())
             };
             if name_pre.is_empty() && name_hit.is_empty() && name_post.is_empty() {
                 name_post = name.clone();
             }
-            let (mut sub_pre, sub_hit, mut sub_post) = if visible {
-                let (pre, hit, post) = crate::logic::split_hit(&sub, &ql);
-                (tail_ellipsis(&pre, 20), hit, head_ellipsis(&post, 20))
+            // 路径副行：中间压缩 + 来源标签；高亮留给文件名，路径不再二次切。
+            let path_shown = if parent.is_empty() {
+                middle_ellipsis(&c.path, 40)
             } else {
-                (String::new(), String::new(), String::new())
+                middle_ellipsis(&parent, 40)
             };
-            if sub_pre.is_empty() && sub_hit.is_empty() && sub_post.is_empty() {
-                sub_post = sub.clone();
-            }
-            if sub_hit.is_empty() && !sub_post.is_empty() {
-                sub_pre.clear();
-            }
+            // 副行：路径（左）+ 标签（右），UI 两端对齐。
+            let (sub_pre, sub_hit, sub_post) = if visible {
+                (path_shown, String::new(), String::new())
+            } else {
+                (String::new(), String::new(), path_shown)
+            };
             FjRowVm {
                 index_label: {
                     let rel = i as i32 - st.first_visible as i32 + 1;
@@ -1318,6 +1607,7 @@ pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool) {
                 name_pre,
                 name_hit,
                 name_post,
+                label: label.to_string(),
                 sub_pre,
                 sub_hit,
                 sub_post,
@@ -1325,6 +1615,39 @@ pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool) {
             }
         })
         .collect();
+    #[cfg(debug_assertions)]
+    if st.query.trim().is_empty() {
+        let dump: Vec<String> = rows
+            .iter()
+            .take(9)
+            .enumerate()
+            .map(|(i, r)| {
+                format!(
+                    "{}[{}]{}{}{} | {}",
+                    i + 1,
+                    r.label,
+                    r.name_pre,
+                    r.name_hit,
+                    r.name_post,
+                    r.sub_pre
+                )
+            })
+            .collect();
+        let line = format!("frame: q={:?} {}", st.query, dump.join(" ; "));
+        static LAST_FRAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let changed = {
+            let mut g = LAST_FRAME.lock().unwrap_or_else(|p| p.into_inner());
+            if g.as_deref() == Some(line.as_str()) {
+                false
+            } else {
+                *g = Some(line.clone());
+                true
+            }
+        };
+        if changed {
+            fj_log(&line);
+        }
+    }
     let n = st.filtered.len();
     let title = if st.global_mode {
         "跳转到文件夹（全局）"
@@ -1334,11 +1657,12 @@ pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool) {
         "跳转到文件夹"
     };
     let shown = n.min(PAGE).max(1) as f32;
-    let h = (FJ_UI_CHROME + shown * FJ_ROW_H).clamp(FJ_MIN_H, FJ_MAX_H);
+    let h = (fj_chrome(&st.query) + shown * FJ_ROW_H).clamp(FJ_MIN_H, FJ_MAX_H);
     let hint = if st.navigating {
         "正在跳转…".to_string()
     } else if st.hint.is_empty() {
-        "↑↓ 选择 · ←→ 翻页 · Ctrl+N 跳转 · Enter 跳转 · Del 移除收藏/最近 · Esc 关闭".to_string()
+        "↑↓ 选择 · ←→ 翻页 · Enter 跳转 · Ctrl+P 收藏 · Del 移除 · Esc 关闭"
+            .to_string()
     } else {
         st.hint.clone()
     };
@@ -1346,15 +1670,19 @@ pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool) {
         show,
         dialog: anchor_dialog,
         dark,
+        glass,
         rows,
         selected: st.selected as i32,
         first_visible: st.first_visible as i32,
         title: title.to_string(),
         search: st.query.clone(),
+        menu_open: st.menu_open,
+        menu_index: st.menu_index as i32,
+        menu_is_fav: st.menu_is_fav,
         count: format!("{n} 个"),
         hint,
-        win_w: FJ_W + FJ_CHROME * 2.0,
-        win_h: h + FJ_CHROME * 2.0,
+        win_w: FJ_W,
+        win_h: h,
     };
     let _ = publish_fj(FjMsg::Frame(Box::new(frame)));
 }
@@ -1406,7 +1734,7 @@ mod tests {
         std::fs::create_dir_all(&lvl4).unwrap();
         std::fs::write(lvl4.join("too-deep-target.txt"), b"x").unwrap();
 
-        let hits = deep_local_items(dir.to_str().unwrap(), "deep-target", 20, true);
+        let hits = deep_local_items(dir.to_str().unwrap(), "deep-target", 20, true, &[]);
         assert!(
             hits.iter().any(|c| c.path.ends_with("deep-target.txt")),
             "第 3 层应命中，got {:?}",
@@ -1427,7 +1755,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(dir.join("目标文件.txt"), b"x").unwrap();
 
-        let hits = deep_local_items(dir.to_str().unwrap(), "目标", 20, false);
+        let hits = deep_local_items(dir.to_str().unwrap(), "目标", 20, false, &[]);
         assert!(hits.iter().all(|c| !c.is_file), "不应出现文件");
         assert!(
             hits.iter().any(|c| c.path.ends_with("目标目录")),
@@ -1452,6 +1780,23 @@ mod tests {
     }
 
     #[test]
+    fn middle_ellipsis_keeps_ends() {
+        let p = "C:/users/chaoj/documents/xwechat_files/machuntian001/msg/a.pdf";
+        let out = middle_ellipsis(p, 36);
+        assert!(out.contains('…'), "{out}");
+        assert!(out.starts_with("C:/users"), "{out}");
+        assert!(out.ends_with("a.pdf"), "{out}");
+        assert!(out.chars().count() <= 36, "{out}");
+    }
+
+    #[test]
+    fn covering_name_hl_union() {
+        let hl = vec![(3u32, 6u32)];
+        assert_eq!(covering_name_hl(&hl, "xxx马春天yy"), Some((3, 6)));
+        assert_eq!(covering_name_hl(&[], "abc"), None);
+    }
+
+    #[test]
     fn ellipsis_keeps_hit_context() {
         assert_eq!(tail_ellipsis("abcdefghij", 3), "…hij");
         assert_eq!(head_ellipsis("abcdefghij", 3), "abc…");
@@ -1461,7 +1806,7 @@ mod tests {
     #[test]
     fn folders_intent_skips_files_and_matches_name() {
         let dir = scratch_dir("folders");
-        let hits = list_child_items(&dir.to_string_lossy(), "dept", 10, false);
+        let hits = list_child_items(&dir.to_string_lossy(), "dept", 10, false, &[]);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].path.to_lowercase().replace('/', "\\").ends_with("dept-data"));
         assert_eq!(hits[0].source, CandidateSource::Current);
@@ -1472,12 +1817,12 @@ mod tests {
     #[test]
     fn files_intent_includes_files() {
         let dir = scratch_dir("files");
-        let hits = list_child_items(&dir.to_string_lossy(), "dept", 10, true);
+        let hits = list_child_items(&dir.to_string_lossy(), "dept", 10, true, &[]);
         // dept-data（目录）+ dept-notes.txt（文件）。
         assert_eq!(hits.len(), 2);
         assert!(hits[0].is_folder()); // 目录排前面
         assert!(hits[1].is_file);
-        let xlsx = list_child_items(&dir.to_string_lossy(), "01", 10, true);
+        let xlsx = list_child_items(&dir.to_string_lossy(), "01", 10, true, &[]);
         assert_eq!(xlsx.len(), 1);
         assert!(xlsx[0].is_file);
         assert!(xlsx[0].path.ends_with("01_题库试题数据.xlsx"));
@@ -1512,41 +1857,56 @@ pub fn drag_by(dx: f32, dy: f32) {
 pub fn drag_by(_dx: f32, _dy: f32) {}
 /// 自检：直接推一帧假数据（不依赖资源管理器对话框/热键）。
 pub fn demo_show() {
-    let mk = |label: &str, name: &str, sub: &str, hit: &str, idx: &str| FjRowVm {
-        index_label: idx.to_string(),
-        name_pre: name.replace(hit, ""),
-        name_hit: hit.to_string(),
-        name_post: String::new(),
-        sub_pre: sub.to_string(),
-        sub_hit: String::new(),
-        sub_post: String::new(),
-        source_kind: 1,
+    let mk = |label: &str, name: &str, sub: &str, hit: &str, idx: &str| {
+        let (pre, h, post) = match name.find(hit) {
+            Some(b) => (
+                name[..b].to_string(),
+                hit.to_string(),
+                name[b + hit.len()..].to_string(),
+            ),
+            None => (String::new(), name.to_string(), String::new()),
+        };
+        FjRowVm {
+            index_label: idx.to_string(),
+            name_pre: pre,
+            name_hit: h,
+            name_post: post,
+            label: label.to_string(),
+            sub_pre: sub.to_string(),
+            sub_hit: String::new(),
+            sub_post: String::new(),
+            source_kind: 1,
+        }
     };
     let rows = vec![
-        mk("收藏", "dev", "C:\\Users\\chaoj  ·  收藏", "de", "1"),
-        mk("收藏", "tools", "C:\\Users\\chaoj\\dev  ·  收藏", "to", "2"),
-        mk("最近", "Downloads", "C:\\Users\\chaoj  ·  最近", "Do", "3"),
-        mk("管理器", "perfect", "C:\\Users\\chaoj\\OneDrive  ·  管理器", "pe", "4"),
-        mk("最近", "clipboardx-rs", "C:\\Users\\chaoj\\dev\\tools  ·  最近", "cl", "5"),
-        mk("收藏", "Documents", "C:\\Users\\chaoj  ·  收藏", "Do", "6"),
-        mk("最近", "Desktop", "C:\\Users\\chaoj  ·  最近", "De", "7"),
-        mk("管理器", "Pictures", "C:\\Users\\chaoj  ·  管理器", "Pi", "8"),
+        mk("收藏", "dev", "C:\\Users\\chaoj", "de", "1"),
+        mk("收藏", "tools", "C:\\Users\\chaoj\\dev", "to", "2"),
+        mk("最近", "Downloads", "C:\\Users\\chaoj", "Do", "3"),
+        mk("管理器", "perfect", "C:\\Users\\chaoj\\OneDrive", "pe", "4"),
+        mk("最近", "clipboardx-rs", "C:\\Users\\chaoj\\dev\\tools", "cl", "5"),
+        mk("收藏", "Documents", "C:\\Users\\chaoj", "Do", "6"),
+        mk("最近", "Desktop", "C:\\Users\\chaoj", "De", "7"),
+        mk("管理器", "Pictures", "C:\\Users\\chaoj", "Pi", "8"),
     ];
     let n = rows.len();
     let frame = FjFrame {
         show: true,
         dialog: 0,
         dark: false,
+        glass: false,
         rows,
         selected: 1,
         first_visible: 0,
         title: "跳转到文件夹".to_string(),
         search: "to".to_string(),
+        menu_open: false,
+        menu_index: 0,
+        menu_is_fav: false,
         count: format!("{n} 个"),
-        hint: "↑↓ 选择 · ←→ 翻页 · Ctrl+N 跳转 · Enter 跳转 · Del 移除收藏/最近 · Esc 关闭"
+        hint: "↑↓ 选择 · ←→ 翻页 · Enter 跳转 · Ctrl+P 收藏 · Del 移除 · Esc 关闭"
             .to_string(),
-        win_w: FJ_W + FJ_CHROME * 2.0,
-        win_h: FJ_UI_CHROME + FJ_ROW_H * n.min(PAGE) as f32 + FJ_CHROME * 2.0,
+        win_w: FJ_W,
+        win_h: fj_chrome("to") + FJ_ROW_H * n.min(PAGE) as f32,
     };
     let _ = publish_fj(FjMsg::Frame(Box::new(frame)));
 }

@@ -58,6 +58,15 @@ pub enum PluginPayload {
     FjToggle,
     /// Picker 列表点击（行回调经包络）。
     FjRowActivated(i32),
+    /// 鼠标滚轮：正数向下滚若干行。
+    FjWheel(i32),
+    /// 行右键菜单：请求/关闭/动作。
+    FjMenuOpen(i32),
+    FjMenuClose,
+    FjToggleFav,
+    FjCopyPath,
+    /// 点击搜索框 × ：清空查询。
+    FjClearQuery,
     /// Picker header 手动拖拽（逻辑像素位移，经包络）。
     FjDragged(f32, f32),
     // ===== 行内补全（Step 1：键事件 + 行动，经包络；状态暂留主 State，
@@ -88,6 +97,12 @@ pub fn payload_name(p: &PluginPayload) -> &'static str {
         PluginPayload::FjDialogGone => "FjDialogGone",
         PluginPayload::FjToggle => "FjToggle",
         PluginPayload::FjRowActivated(_) => "FjRowActivated",
+        PluginPayload::FjWheel(_) => "FjWheel",
+        PluginPayload::FjMenuOpen(_) => "FjMenuOpen",
+        PluginPayload::FjMenuClose => "FjMenuClose",
+        PluginPayload::FjToggleFav => "FjToggleFav",
+        PluginPayload::FjCopyPath => "FjCopyPath",
+        PluginPayload::FjClearQuery => "FjClearQuery",
         PluginPayload::FjDragged(..) => "FjDragged",
         PluginPayload::InlineKey(_) => "InlineKey",
         PluginPayload::InlineActivate(_) => "InlineActivate",

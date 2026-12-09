@@ -4467,6 +4467,12 @@ fn handle(
                     P::FjDialogGone => fj_on_dialog_gone(state, deps),
                     P::FjToggle => fj_on_toggle(state, deps, weak),
                     P::FjRowActivated(i) => fj_on_row(state, deps, i),
+                    P::FjWheel(delta) => fj_on_wheel(state, deps, delta),
+            P::FjClearQuery => fj_on_clear_query(state, deps),
+            P::FjMenuOpen(i) => fj_on_menu_open(state, deps, i),
+            P::FjMenuClose => fj_on_menu_close(state, deps),
+            P::FjToggleFav => fj_on_menu_toggle_fav(state, deps),
+            P::FjCopyPath => fj_on_copy_path(state, deps, clipboard),
                     P::FjDragged(dx, dy) => fj_on_drag(state, deps, dx, dy),
                     other => {
                         crate::win_popup::write_data_log(
@@ -9465,7 +9471,8 @@ fn fj_follow_tick(state: &mut State, deps: &LogicDeps) {
                 crate::filejump::fj_log(&format!(
                     "sync: return-from={from} via={via} path={path} same={same}"
                 ));
-                if !same {
+                if false && !same {
+                    // 2026-12：关闭「回到对话框自动同步管理器目录」——会自己挪对话框。
                     let kind = state.fj.kind.unwrap_or(clipx_filejump::DialogKind::System);
                     state.fj.gen += 1;
                     let gen = state.fj.gen;
@@ -9482,6 +9489,12 @@ fn fj_follow_tick(state: &mut State, deps: &LogicDeps) {
                 }
             }
             // 切回已开对话框：刷新候选
+            let include_files = matches!(state.fj.intent, clipx_filejump::DialogIntent::Files);
+            let file_exts = if include_files {
+                clipx_filejump::inject::read_file_type_filter(state.fj.dialog)
+            } else {
+                Vec::new()
+            };
             let req = crate::filejump::CollectReq {
                 gen: {
                     state.fj.gen += 1;
@@ -9493,7 +9506,10 @@ fn fj_follow_tick(state: &mut State, deps: &LogicDeps) {
                 everything_enabled: state.settings.filejump_everything_search,
                 engine: clipx_everything::Engine::parse(&state.settings.filejump_search_engine),
                 dialog: state.fj.dialog,
-                include_files: matches!(state.fj.intent, clipx_filejump::DialogIntent::Files),
+                include_files,
+                last_folder: state.settings.filejump_last.clone(),
+                folder_settled: state.fj.folder_settled,
+                file_exts,
             };
             crate::filejump::spawn_collect(deps.evt_tx.clone(), deps.gate.clone(), req);
         }
@@ -9774,6 +9790,8 @@ pub(crate) struct ToastReq {
     pub progress: Option<f32>,
     pub is_error: bool,
     pub dark: bool,
+    /// 与主弹窗同一套全局材质（Acrylic / Glass）。
+    pub glass: bool,
     pub accent: u32,
 }
 
@@ -9804,6 +9822,7 @@ pub(crate) fn toast_demo_gpui(error: bool, progress: Option<f32>, dark: bool) {
         progress,
         is_error: error,
         dark,
+        glass: false,
         accent: 0x139493,
     }));
 }
@@ -11038,6 +11057,9 @@ fn footer_hint(state: &State) -> String {
 // ================= FileJump Picker (M5d) =================
 
 fn fj_show(state: &mut State, deps: &LogicDeps, found: Option<isize>, auto_jump: bool) {
+    // 新一次打开：首次读数视为对话框记忆目录，需等用户移动后才算「当前」。
+    state.fj.folder_settled = false;
+    state.fj.current_folder = None;
     let gen = {
         let fj = &mut state.fj;
         fj.gen += 1;
@@ -11050,6 +11072,7 @@ fn fj_show(state: &mut State, deps: &LogicDeps, found: Option<isize>, auto_jump:
     fj.current_folder = None;
     fj.selected = 0;
     fj.pending_auto_jump = auto_jump && !fj.global_mode;
+    fj.nav_auto = false;
     fj.navigating = false;
     fj.hint = "正在采集路径…".to_string();
     fj.shown_at = Some(std::time::Instant::now());
@@ -11088,7 +11111,19 @@ fn fj_show(state: &mut State, deps: &LogicDeps, found: Option<isize>, auto_jump:
     keyboard_hook::set_visible(true);
     crate::keyboard_hook::set_fj_picker(true);
     crate::keyboard_hook::set_fj_dialog(state.fj.dialog);
-    crate::filejump::push_fj(&state.fj, true, state.fj.dialog, theme_dark(&state.settings));
+    crate::filejump::push_fj(
+        &state.fj,
+        true,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
+    let include_files = matches!(state.fj.intent, clipx_filejump::DialogIntent::Files);
+    let file_exts = if include_files {
+        clipx_filejump::inject::read_file_type_filter(state.fj.dialog)
+    } else {
+        Vec::new()
+    };
     let req = crate::filejump::CollectReq {
         gen,
         query: String::new(),
@@ -11097,7 +11132,10 @@ fn fj_show(state: &mut State, deps: &LogicDeps, found: Option<isize>, auto_jump:
         everything_enabled: false, // empty query: no Everything supplement yet
         engine: clipx_everything::Engine::parse(&state.settings.filejump_search_engine),
         dialog: state.fj.dialog,
-        include_files: matches!(state.fj.intent, clipx_filejump::DialogIntent::Files),
+        include_files,
+        last_folder: state.settings.filejump_last.clone(),
+        folder_settled: state.fj.folder_settled,
+        file_exts,
     };
     crate::filejump::spawn_collect(deps.evt_tx.clone(), deps.gate.clone(), req);
     // 刚采集过目录，别让 poll tick 立刻再来一发注入。
@@ -11109,6 +11147,7 @@ fn fj_hide(state: &mut State, deps: &LogicDeps) {
     state.fj.gen += 1; // drop in-flight background results
     state.fj.navigating = false;
     state.fj.pending_auto_jump = false;
+    state.fj.nav_auto = false;
     state.fj.last_dlg_rect = None;
     #[cfg(windows)]
     {
@@ -11152,23 +11191,63 @@ fn fj_on_collected(
     if !state.fj.visible || state.fj.gen != gen {
         return;
     }
+    // 目录跟踪用对话框读数（Last 候选）；「当前」可能被提升成了管理器目录。
     state.fj.current_folder = items
         .iter()
-        .find(|c| c.source == clipx_filejump::CandidateSource::Current)
-        .map(|c| c.path.clone());
+        .find(|c| c.source == clipx_filejump::CandidateSource::Last)
+        .map(|c| c.path.clone())
+        .or_else(|| {
+            items
+                .iter()
+                .find(|c| c.source == clipx_filejump::CandidateSource::Current)
+                .map(|c| c.path.clone())
+        });
+    state.fj.base_items = items.clone();
     state.fj.items = items;
     fj_apply_filter(state);
     state.fj.selected = 0;
     state.fj.hint.clear();
-    // 自动跳转：首个候选直接跳（WPF FileJumpAutoOnFirstClick）。
+    // 自动跳转：只跳「当前」这一行（管理器/用户明确目录），且不记为手动选择。
     if state.fj.pending_auto_jump {
         state.fj.pending_auto_jump = false;
-        if !state.fj.filtered.is_empty() && !state.fj.global_mode {
-            fj_activate(state, deps);
-            return;
+        let target = state
+            .fj
+            .filtered
+            .first()
+            .and_then(|&i| state.fj.items.get(i))
+            .filter(|c| c.source == clipx_filejump::CandidateSource::Current)
+            .cloned();
+        if target.is_none() {
+            crate::filejump::fj_log("auto_jump: 首行不是「当前」，跳过");
+        }
+        if let Some(c) = target {
+            if !state.fj.global_mode && state.fj.dialog != 0 {
+                crate::filejump::fj_log(&format!("auto_jump: → {}", c.path));
+                let kind = state.fj.kind.unwrap_or(clipx_filejump::DialogKind::System);
+                state.fj.nav_auto = true;
+                state.fj.navigating = true;
+                state.fj.gen += 1;
+                let gen = state.fj.gen;
+                crate::filejump::spawn_navigate(
+                    deps.evt_tx.clone(),
+                    state.fj.dialog,
+                    kind,
+                    c.path,
+                    state.settings.filejump_shell_inject,
+                    gen,
+                    c.is_file,
+                );
+                return;
+            }
         }
     }
-    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
 }
 
 /// worker 回投：打字查询分阶段结果（Step 3a：原 `AppEvt::FjEvResults` arm 整体搬家）。
@@ -11267,7 +11346,13 @@ fn fj_on_ev_results(
             state.fj.selected = 0;
         }
     }
-    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
 }
 
 /// worker 回投：后台回读对话框当前目录（Step 3a：原 `AppEvt::FjFolder` arm 整体搬家）。
@@ -11281,6 +11366,7 @@ fn fj_on_folder(
         return;
     }
     state.fj.folder_read_at = Some(std::time::Instant::now());
+    let old_folder = state.fj.current_folder.clone();
     let changed = match (&folder, &state.fj.current_folder) {
         (Some(a), Some(b)) => !clipx_filejump::inject::paths_equal(a, b),
         (Some(_), None) => true,
@@ -11294,6 +11380,45 @@ fn fj_on_folder(
         ));
     }
     state.fj.current_folder = folder.clone();
+    // 目录变了：只有用户手动移动过（settled）才把「当前」改到新目录；
+    // 首次打开阶段的读数抖动不得改写「当前」（否则 .ai_completion 会被改成 perfect）。
+    if changed && state.fj.folder_settled {
+        if let Some(newp) = folder.as_deref() {
+            let old_l = old_folder.as_deref().map(|s| s.to_lowercase());
+            let mut fix = |v: &mut Vec<clipx_filejump::Candidate>| {
+                if let Some(o) = &old_l {
+                    v.retain(|c| {
+                        c.source != clipx_filejump::CandidateSource::Current
+                            || c.path.eq_ignore_ascii_case(o)
+                    });
+                }
+                if let Some(c) = v
+                    .iter_mut()
+                    .find(|c| c.source == clipx_filejump::CandidateSource::Current)
+                {
+                    c.path = newp.to_string();
+                } else if !newp.is_empty() {
+                    v.push(clipx_filejump::Candidate {
+                        path: newp.to_string(),
+                        alias: None,
+                        source: clipx_filejump::CandidateSource::Current,
+                        is_file: false,
+                        name_hl: Vec::new(),
+                    });
+                }
+            };
+            fix(&mut state.fj.items);
+            fix(&mut state.fj.base_items);
+            fj_apply_filter(state);
+            crate::filejump::push_fj(
+                &state.fj,
+                false,
+                state.fj.dialog,
+                theme_dark(&state.settings),
+                theme_glass(&state.settings),
+            );
+        }
+    }
     // 目录变了：如果已经在打字，立刻用新目录重跑一次补充查询；
     // 没在打字就只更新缓存（下次输入自然用新目录）。
     if changed && !state.fj.query.trim().is_empty() {
@@ -11306,6 +11431,15 @@ fn fj_on_folder(
             state.fj.dialog,
             state.settings.filejump_everything_search,
             matches!(state.fj.intent, clipx_filejump::DialogIntent::Files),
+            {
+                let include_files =
+                    matches!(state.fj.intent, clipx_filejump::DialogIntent::Files);
+                if include_files {
+                    clipx_filejump::inject::read_file_type_filter(state.fj.dialog)
+                } else {
+                    Vec::new()
+                }
+            },
             clipx_everything::Engine::parse(&state.settings.filejump_search_engine),
             folder,
         );
@@ -11324,6 +11458,8 @@ fn fj_on_navigated(
     // 无条件复位 navigating：即使 gen 已过期（用户已继续打字），
     // 导航线程确实结束了，不能把「正在跳转…」卡在 UI 上。
     state.fj.navigating = false;
+    let was_auto = state.fj.nav_auto;
+    state.fj.nav_auto = false;
     if !state.fj.visible || state.fj.gen != gen {
         return;
     }
@@ -11338,6 +11474,7 @@ fn fj_on_navigated(
         } else {
             path.clone()
         };
+        if !was_auto {
         let mut recent: Vec<String> = state.settings.filejump_recent.clone();
         crate::filejump::push_recent(
             &deps.settings_path,
@@ -11366,6 +11503,7 @@ fn fj_on_navigated(
             }
         }
         let _ = crate::settings::save(&deps.settings_path, &state.settings);
+        }
         state.fj.hint = if is_file {
             // 只报文件名：全路径在窄底栏里必被截断，反而看不清定位到了什么。
             let name = std::path::Path::new(&path)
@@ -11376,10 +11514,51 @@ fn fj_on_navigated(
         } else {
             format!("已跳转：{path}")
         };
-        crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+        crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
+        if was_auto {
+            // 自动跳转后列表还停在旧目录：重采集一次，让列表跟着对话框走。
+            state.fj.gen += 1;
+            let gen = state.fj.gen;
+            let include_files =
+                matches!(state.fj.intent, clipx_filejump::DialogIntent::Files);
+            let file_exts = if include_files {
+                clipx_filejump::inject::read_file_type_filter(state.fj.dialog)
+            } else {
+                Vec::new()
+            };
+            let req = crate::filejump::CollectReq {
+                gen,
+                query: String::new(),
+                favorites: state.settings.filejump_favorites.clone(),
+                recent: state.settings.filejump_recent.clone(),
+                everything_enabled: false,
+                engine: clipx_everything::Engine::parse(
+                    &state.settings.filejump_search_engine,
+                ),
+                dialog: state.fj.dialog,
+                include_files,
+                last_folder: state.settings.filejump_last.clone(),
+                folder_settled: state.fj.folder_settled,
+                file_exts,
+            };
+            crate::filejump::spawn_collect(deps.evt_tx.clone(), deps.gate.clone(), req);
+            state.fj.folder_read_at = Some(std::time::Instant::now());
+        }
     } else {
         state.fj.hint = "跳转失败（注入与键盘回退均未命中），换一条试试".to_string();
-        crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+        crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
     }
 }
 
@@ -11389,7 +11568,8 @@ fn fj_on_auto(state: &mut State, deps: &LogicDeps, d: isize) {
         return;
     }
     state.qf.end_if_active(&deps.qf);
-    fj_show(state, deps, Some(d), state.settings.filejump_auto_jump);
+    // 自动弹出也自动跳「当前」（用户要求：打开就跳到资源管理器目录）。
+    fj_show(state, deps, Some(d), true);
 }
 
 /// follow 回投：WinEvent 实时跟随重算 dock（Step 3b：原 `AppEvt::FjDialogMoved` arm 整体搬家）。
@@ -11448,7 +11628,8 @@ fn fj_on_toggle(
     let found = clipx_filejump::dialog::win::resolve_from_foreground();
     #[cfg(not(windows))]
     let found: Option<isize> = None;
-    fj_show(state, deps, found, false);
+    // 打开即跳「当前」（资源管理器目录）；只跳 Current，上次/收藏不动。
+    fj_show(state, deps, found, true);
     state.fj.last_hotkey_at = Some(std::time::Instant::now());
 }
 
@@ -11463,6 +11644,113 @@ fn fj_on_row(state: &mut State, deps: &LogicDeps, i: i32) {
     }
 }
 
+/// 行动作：搜索框 × → 清空查询并隐藏搜索行。
+/// 行右键：记录作用行并打开菜单。
+fn fj_on_menu_open(state: &mut State, deps: &LogicDeps, i: i32) {
+    let idx = i.max(0) as usize;
+    if idx >= state.fj.filtered.len() {
+        return;
+    }
+    state.fj.menu_open = true;
+    state.fj.menu_index = idx;
+    state.fj.selected = idx;
+    state.fj.menu_is_fav = state
+        .fj
+        .filtered
+        .get(idx)
+        .and_then(|&k| state.fj.items.get(k))
+        .map(|c| c.source == clipx_filejump::CandidateSource::Favorite)
+        .unwrap_or(false);
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
+}
+
+fn fj_on_menu_close(state: &mut State, deps: &LogicDeps) {
+    if !state.fj.menu_open {
+        return;
+    }
+    state.fj.menu_open = false;
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
+}
+
+fn fj_on_menu_toggle_fav(state: &mut State, deps: &LogicDeps) {
+    state.fj.menu_open = false;
+    fj_toggle_favorite(state, deps);
+}
+
+fn fj_on_copy_path(
+    state: &mut State,
+    deps: &LogicDeps,
+    clipboard: Option<&ClipboardContext>,
+) {
+    state.fj.menu_open = false;
+    let Some(&idx) = state.fj.filtered.get(state.fj.menu_index) else {
+        return;
+    };
+    let Some(path) = state.fj.items.get(idx).map(|c| c.path.clone()) else {
+        return;
+    };
+    let Some(ctx) = clipboard else {
+        notify_error(state, deps, "剪贴板不可用");
+        return;
+    };
+    deps.gate.arm();
+    if paste::write_text(ctx, &path).is_ok() {
+        notify(state, deps, "已复制路径");
+    } else {
+        notify_error(state, deps, "复制失败");
+    }
+}
+
+fn fj_on_clear_query(state: &mut State, deps: &LogicDeps) {
+    if state.fj.query.is_empty() {
+        return;
+    }
+    state.fj.query.clear();
+    fj_refilter(state, deps, false);
+}
+
+fn fj_on_wheel(state: &mut State, deps: &LogicDeps, delta: i32) {
+    if !state.fj.visible || delta == 0 {
+        return;
+    }
+    let n = state.fj.filtered.len();
+    if n == 0 {
+        return;
+    }
+    let vis = n.min(crate::filejump::PAGE).max(1);
+    let max_first = n.saturating_sub(vis);
+    let new_first = (state.fj.first_visible as i32 + delta).clamp(0, max_first as i32) as usize;
+    if new_first == state.fj.first_visible {
+        return;
+    }
+    state.fj.first_visible = new_first;
+    if state.fj.selected < new_first {
+        state.fj.selected = new_first;
+    } else if state.fj.selected >= new_first + vis {
+        state.fj.selected = new_first + vis - 1;
+    }
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
+    let _ = deps;
+}
+
 /// 行动作：Picker header 手动拖拽（Step 3c：原 `AppEvt::FjDragged` arm 整体搬家）。
 fn fj_on_drag(state: &mut State, _deps: &LogicDeps, dx: f32, dy: f32) {
     if state.fj.visible {
@@ -11474,13 +11762,23 @@ fn fj_refilter(state: &mut State, deps: &LogicDeps, ev_requery: bool) {
     let gen = {
         let fj = &mut state.fj;
         fj.gen += 1;
+        // 清空查询 → 回到最初采集的列表（否则会残留上一次全盘搜索结果）。
+        if fj.query.trim().is_empty() && !fj.base_items.is_empty() {
+            fj.items = fj.base_items.clone();
+        }
         fj_apply_filter_inner(fj);
         fj.selected = 0;
         fj.first_visible = 0;
         fj.hint.clear();
         fj.gen
     };
-    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
     if ev_requery && !state.fj.query.trim().is_empty() {
         crate::filejump::spawn_ev_query(
             deps.evt_tx.clone(),
@@ -11489,6 +11787,15 @@ fn fj_refilter(state: &mut State, deps: &LogicDeps, ev_requery: bool) {
             state.fj.dialog,
             state.settings.filejump_everything_search,
             matches!(state.fj.intent, clipx_filejump::DialogIntent::Files),
+            {
+                let include_files =
+                    matches!(state.fj.intent, clipx_filejump::DialogIntent::Files);
+                if include_files {
+                    clipx_filejump::inject::read_file_type_filter(state.fj.dialog)
+                } else {
+                    Vec::new()
+                }
+            },
             clipx_everything::Engine::parse(&state.settings.filejump_search_engine),
             state.fj.current_folder.clone(),
         );
@@ -11518,11 +11825,32 @@ fn fj_activate(state: &mut State, deps: &LogicDeps) {
         fj_hide(state, deps);
         return;
     }
+    // 手动跳转：此后读数才算「当前」。
+    state.fj.folder_settled = true;
+    // 手动选择才算「上次保存目录」（自动同步/自动跳不写）。
+    {
+        let mut recent = state.settings.filejump_recent.clone();
+        crate::filejump::push_recent(
+            &deps.settings_path,
+            &mut recent,
+            &c.path,
+            state.settings.filejump_recent_max,
+        );
+        state.settings.filejump_recent = recent.clone();
+        state.settings.filejump_last = c.path.clone();
+    }
     let kind = state.fj.kind.unwrap_or(clipx_filejump::DialogKind::System);
+    state.fj.nav_auto = false;
     state.fj.navigating = true;
     state.fj.gen += 1;
     let gen = state.fj.gen;
-    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
     crate::filejump::spawn_navigate(
         deps.evt_tx.clone(),
         state.fj.dialog,
@@ -11535,6 +11863,7 @@ fn fj_activate(state: &mut State, deps: &LogicDeps) {
 }
 
 fn fj_toggle_favorite(state: &mut State, deps: &LogicDeps) {
+    use clipx_filejump::CandidateSource;
     let Some(&idx) = state.fj.filtered.get(state.fj.selected) else {
         return;
     };
@@ -11542,23 +11871,72 @@ fn fj_toggle_favorite(state: &mut State, deps: &LogicDeps) {
         return;
     };
     let mut favs = state.settings.filejump_favorites.clone();
-    if favs
+    let removed = favs
         .iter()
-        .any(|f| f.path().to_lowercase() == path.to_lowercase())
-    {
+        .any(|f| f.path().to_lowercase() == path.to_lowercase());
+    if removed {
         favs.retain(|f| f.path().to_lowercase() != path.to_lowercase());
         state.fj.hint = "已从收藏移除".to_string();
     } else {
-        favs.push(crate::settings::FolderFavorite::full(String::new(), path));
+        favs.push(crate::settings::FolderFavorite::full(String::new(), path.clone()));
         state.fj.hint = "已加入收藏".to_string();
     }
+    // 关键：内存里的 settings 也要更新，否则下次采集又把旧列表读回来。
+    state.settings.filejump_favorites = favs.clone();
     crate::filejump::persist_lists(
         &deps.settings_path,
         &favs,
         &state.settings.filejump_recent,
         state.settings.filejump_recent_max,
     );
-    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+    // 就地更新候选，让标签/顺序立刻反映（不等下次重新采集）。
+    let same = |c: &clipx_filejump::Candidate| c.path.eq_ignore_ascii_case(&path);
+    if removed {
+        state
+            .fj
+            .items
+            .retain(|c| !(c.source == CandidateSource::Favorite && same(c)));
+        state
+            .fj
+            .base_items
+            .retain(|c| !(c.source == CandidateSource::Favorite && same(c)));
+    } else if !state
+        .fj
+        .items
+        .iter()
+        .any(|c| c.source == CandidateSource::Favorite && same(c))
+    {
+        let mut c = clipx_filejump::Candidate {
+            path: path.clone(),
+            alias: None,
+            source: CandidateSource::Favorite,
+            is_file: false,
+            name_hl: Vec::new(),
+        };
+        // 已有同路径候选（当前目录子项/最近）→ 只改来源；否则插到最前。
+        if let Some(existing) = state.fj.items.iter_mut().find(|c| same(c)) {
+            existing.source = CandidateSource::Favorite;
+        } else {
+            state.fj.items.insert(0, c.clone());
+        }
+        if let Some(existing) = state.fj.base_items.iter_mut().find(|c| same(c)) {
+            existing.source = CandidateSource::Favorite;
+        } else {
+            state.fj.base_items.insert(0, c);
+        }
+    }
+    let f = crate::filejump::filter_items(&state.fj.items, &state.fj.query);
+    state.fj.filtered = f;
+    if state.fj.selected >= state.fj.filtered.len() {
+        state.fj.selected = state.fj.filtered.len().saturating_sub(1);
+    }
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
 }
 
 fn fj_remove_selected(state: &mut State, deps: &LogicDeps) {
@@ -11598,12 +11976,19 @@ fn fj_remove_selected(state: &mut State, deps: &LogicDeps) {
     };
     if removed {
         state.fj.items.remove(idx);
+        state.fj.base_items.retain(|b| !b.path.eq_ignore_ascii_case(&c.path));
         state.fj.filtered = crate::filejump::filter_items(&state.fj.items, &state.fj.query);
         state.fj.selected = state
             .fj
             .selected
             .min(state.fj.filtered.len().saturating_sub(1));
-        crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+        crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
     }
 }
 
@@ -11618,7 +12003,13 @@ fn fj_scroll_page(state: &mut State, deps: &LogicDeps, direction: i32) {
     let new_first = (state.fj.first_visible as i32 + direction * 8).clamp(0, max_first as i32) as usize;
     state.fj.first_visible = new_first;
     state.fj.selected = (new_first + rel).min(n - 1);
-    crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+    crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
 }
 
 fn fj_ensure_visible(fj: &mut crate::filejump::FjState) {
@@ -11643,6 +12034,17 @@ fn fj_key(k: KeyEvt, state: &mut State, deps: &LogicDeps) {
     let n = state.fj.filtered.len();
     match k {
         KeyEvt::Esc => {
+            if state.fj.menu_open {
+                state.fj.menu_open = false;
+                crate::filejump::push_fj(
+                    &state.fj,
+                    false,
+                    state.fj.dialog,
+                    theme_dark(&state.settings),
+                    theme_glass(&state.settings),
+                );
+                return;
+            }
             if !state.fj.query.is_empty() {
                 state.fj.query.clear();
                 fj_refilter(state, deps, false);
@@ -11655,14 +12057,26 @@ fn fj_key(k: KeyEvt, state: &mut State, deps: &LogicDeps) {
             if n > 0 {
                 state.fj.selected = state.fj.selected.saturating_sub(1);
                 fj_ensure_visible(&mut state.fj);
-                crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+                crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
             }
         }
         KeyEvt::Down => {
             if n > 0 {
                 state.fj.selected = (state.fj.selected + 1).min(n - 1);
                 fj_ensure_visible(&mut state.fj);
-                crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+                crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
             }
         }
         KeyEvt::PgUp | KeyEvt::Left => {
@@ -11684,13 +12098,25 @@ fn fj_key(k: KeyEvt, state: &mut State, deps: &LogicDeps) {
         KeyEvt::Home => {
             state.fj.selected = 0;
             state.fj.first_visible = 0;
-            crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+            crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
         }
         KeyEvt::End => {
             if n > 0 {
                 state.fj.selected = n - 1;
                 fj_ensure_visible(&mut state.fj);
-                crate::filejump::push_fj(&state.fj, false, state.fj.dialog, theme_dark(&state.settings));
+                crate::filejump::push_fj(
+        &state.fj,
+        false,
+        state.fj.dialog,
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+    );
             }
         }
         KeyEvt::Backspace => {
@@ -11878,6 +12304,10 @@ fn theme_dark(s: &crate::settings::Settings) -> bool {
     }
 }
 
+fn theme_glass(s: &crate::settings::Settings) -> bool {
+    s.ui_material.eq_ignore_ascii_case("Glass")
+}
+
 fn notify(state: &mut State, deps: &LogicDeps, msg: impl Into<String>) {
     let msg = msg.into();
     state.notice = msg.clone();
@@ -11929,6 +12359,7 @@ fn toast(
             progress,
             is_error,
             dark,
+            glass: theme_glass(&state.settings),
             accent: crate::settings::parse_accent_hex(&state.settings.ui_accent),
         };
         if publish_toast(ToastMsg::Show(req)) {

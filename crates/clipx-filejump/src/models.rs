@@ -26,6 +26,9 @@ pub struct Candidate {
     pub source: CandidateSource,
     /// true = 文件（选文件对话框检索项）；false = 文件夹（跳转项）。
     pub is_file: bool,
+    /// FindX `name_highlight`：文件名 Unicode 标量下标 [start, end)。
+    /// 空 = 无引擎高亮，UI 回退本地 split_hit / 拼音区间。
+    pub name_hl: Vec<(u32, u32)>,
 }
 
 impl Candidate {
@@ -35,6 +38,7 @@ impl Candidate {
             alias: None,
             source: CandidateSource::Manager,
             is_file: false,
+            name_hl: Vec::new(),
         }
     }
 

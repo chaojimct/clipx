@@ -46,15 +46,15 @@ use crate::logic::{self, AppEvt, PopupFrame, PopupMsg, PopupRow};
 #[derive(Clone, Copy)]
 pub(crate) struct Pal {
     pub(crate) dark: bool,
-    /// 液态玻璃：更大圆角 + 更强高光。
-    glass: bool,
+    /// 液态玻璃：更大圆角 + 更强高光。全局材质轴，各浮层共用。
+    pub(crate) glass: bool,
     /// 模式主色：普通用可配置主题色 / FIFO 蓝 / LIFO 琥珀（与托盘图标同源）。
     pub(crate) mode: u32,
     mode_hover: u32,
     /// 选中条、序号这类落在主色上的亮色。浅色下用主色本身，深色用托盘浅条色。
     pub(crate) accent_ink: u32,
     pub(crate) card: u32,
-    surface: u32,
+    pub(crate) surface: u32,
     pub(crate) text: u32,
     pub(crate) secondary: u32,
     pub(crate) muted: u32,
@@ -6289,57 +6289,21 @@ fn clear_window_fill(cx: &mut gpui_kit::App) {
     });
 }
 
-/// 提示条专用亚克力：和主弹窗同一条 legacy Accent 链路（ExtendFrame + Accent=4），
-/// 但 tint 更薄 —— 提示条面积小、文字有卡面再兜一层，可以多透一点模糊。
+/// 浮层窗口统一亚克力入口（剪贴板 / 跳转 / 提示条共用）。
+/// dark + glass 来自全局设置：Acrylic / Glass 是材质轴，不是某个窗的私货。
+/// 密度以后若要可调，也加在全局设置上，禁止再给单个窗开特例 tint。
 #[cfg(windows)]
-pub(crate) fn apply_toast_acrylic(raw: isize, dark: bool) {
+pub(crate) fn apply_window_acrylic(raw: isize, dark: bool, glass: bool) {
     if raw == 0 {
         return;
     }
-    unsafe {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::Graphics::Dwm::{
-            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
-        };
-        use windows::Win32::UI::Controls::MARGINS;
-        let hwnd = HWND(raw as *mut std::ffi::c_void);
-        // DWM 圆角交给系统（8px 量级，抗锯齿由 DWM 出）。
-        let round: u32 = 2;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(33),
-            &round as *const _ as *const _,
-            std::mem::size_of_val(&round) as u32,
-        );
-        let border: u32 = 0xFFFF_FFFE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(34),
-            &border as *const _ as *const _,
-            std::mem::size_of_val(&border) as u32,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let backdrop: u32 = 1; // DWMSBT_NONE
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(38),
-            &backdrop as *const _ as *const _,
-            std::mem::size_of_val(&backdrop) as u32,
-        );
-        // 0xAABBGGRR：AA 越小越透。提示条比主窗薄一档（主窗 0xA8/0xC4）。
-        let tint: u32 = if dark { 0x501E_1E1E } else { 0x40F2_F2F2 };
-        let _ = set_accent(hwnd, 4, tint);
-    }
+    ACRYLIC_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
+    ACRYLIC_GLASS.store(glass, std::sync::atomic::Ordering::Relaxed);
+    apply_acrylic_hwnd(raw, false);
 }
 
 #[cfg(not(windows))]
-fn apply_toast_acrylic(_raw: isize, _dark: bool) {}
+pub(crate) fn apply_window_acrylic(_raw: isize, _dark: bool, _glass: bool) {}
 
 /// 诊断用：关掉 SYSTEMBACKDROP，只留透明清屏。
 #[cfg(windows)]
@@ -6794,6 +6758,7 @@ struct Toast {
     progress: Option<f32>,
     is_error: bool,
     dark: bool,
+    glass: bool,
     accent: u32,
     t: f32,
     started: std::time::Instant,
@@ -6837,7 +6802,7 @@ impl Toast {
                 // borrow 已释放：这时才碰 HWND。
                 for op in ops {
                     match op {
-                        ToastOp::Place(dark) => place_toast(raw, dark),
+                        ToastOp::Place { dark, glass } => place_toast(raw, dark, glass),
                     }
                 }
             }
@@ -6849,6 +6814,7 @@ impl Toast {
             progress: None,
             is_error: false,
             dark: true,
+            glass: false,
             accent: 0x139493,
             t: 0.0,
             started: std::time::Instant::now(),
@@ -6866,13 +6832,17 @@ impl Toast {
         self.progress = req.progress;
         self.is_error = req.is_error;
         self.dark = req.dark;
+        self.glass = req.glass;
         self.accent = req.accent;
         self.gen = self.gen.wrapping_add(1);
         self.leaving = false;
         self.visible = true;
         self.t = 0.0;
         self.started = std::time::Instant::now();
-        ops.push(ToastOp::Place(self.dark));
+        ops.push(ToastOp::Place {
+            dark: self.dark,
+            glass: self.glass,
+        });
         cx.notify();
 
         // 普通提示 4.2s 自动收起；带进度的由逻辑层显式 Hide。
@@ -6949,7 +6919,7 @@ impl Toast {
 }
 
 enum ToastOp {
-    Place(bool),
+    Place { dark: bool, glass: bool },
 }impl Render for Toast {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
@@ -6965,11 +6935,17 @@ enum ToastOp {
                 window.request_animation_frame();
             }
         }
-        let pal = Pal::new(self.dark, "Off", self.accent, false);
+        let pal = Pal::new(self.dark, "Off", self.accent, self.glass);
         let dot = if self.is_error { 0xE11D48 } else { pal.mode };
-        // 半透明卡面：底下是 DWM 的模糊桌面（亚克力），全不透明就把它闷死了。
-        let card_a: u8 = if self.dark { 0xB4 } else { 0xC4 };
-        let card = if self.dark { 0x2B2D31 } else { 0xFAFAFA };
+        // 半透明卡面跟主弹窗同一套密度：底下是统一窗口亚克力，别再给提示条加厚罩一层。
+        let card_a: u8 = if pal.glass {
+            if pal.dark { 0x5A } else { 0x48 }
+        } else if pal.dark {
+            0x78
+        } else {
+            0x62
+        };
+        let card = if self.dark { 0x1A1D22 } else { 0xFCFDFE };
         let edge = if self.dark { 0x3C4046 } else { 0xE2E6EA };
         // 入场：从下方 10px 升上来 + 淡入；出场反过来。
         let lift = (1.0 - self.t) * 16.0;
@@ -7069,7 +7045,7 @@ enum ToastOp {
 }
 
 #[cfg(windows)]
-fn place_toast(raw: isize, dark: bool) {
+fn place_toast(raw: isize, dark: bool, glass: bool) {
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -7131,9 +7107,8 @@ fn place_toast(raw: isize, dark: bool) {
         );
     }
     crate::win_popup::resize_hwnd(raw, TOAST_W, TOAST_H);
-    // 亚克力：和主弹窗同一条链路（legacy Accent）。隐藏/Show 会冲掉合成属性，
-    // 所以每次弹出都重铺一次；颜色跟主题走。
-    apply_toast_acrylic(raw, dark);
+    // 亚克力：全局统一入口。隐藏/Show 会冲掉合成属性，每次弹出都重铺。
+    apply_window_acrylic(raw, dark, glass);
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
             hwnd,
@@ -7155,7 +7130,7 @@ fn hide_toast(raw: isize) {
 }
 
 #[cfg(not(windows))]
-fn place_toast(_raw: isize, _dark: bool) {}
+fn place_toast(_raw: isize, _dark: bool, _glass: bool) {}
 
 #[cfg(not(windows))]
 fn hide_toast(_raw: isize) {}
