@@ -12,11 +12,8 @@ use std::time::Duration;
 use clipx_core::pinyin::{pinyin_hit_span, text_matches_query};
 use clipx_everything::ResultItem;
 use clipx_everything::search::{build_parent_scoped_search, build_path_subtree_scoped_search};
-use slint::{ComponentHandle, ModelRc, VecModel};
-
 use crate::keyboard_hook::{self, KeyEvt};
 use crate::win_popup;
-use crate::{QfRow, QuickFindWindow};
 
 pub const DEFAULT_HINT: &str = "↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭";
 /// 查询 debounce（对齐 WPF：Everything 单查 <5ms，30ms 合并连按足够且无感知延迟）。
@@ -58,6 +55,43 @@ pub struct QfView {
     pub hint_label: String,
 }
 
+/// GPUI 一帧（纯数据、可跨线程）。
+#[derive(Clone, Debug, Default)]
+pub struct QfFrame {
+    pub show: bool,
+    pub dark: bool,
+    pub glass: bool,
+    pub rows: Vec<QfRowSrc>,
+    pub selected: usize,
+    pub typing: String,
+    pub folder_label: String,
+    pub count_label: String,
+    pub hint_label: String,
+    pub win_w: f32,
+    pub win_h: f32,
+    /// Explorer 窗口句柄（follow_mode=Explorer 时贴它）。
+    pub frame: isize,
+    pub follow_mouse: bool,
+}
+
+pub enum QfMsg {
+    Frame(Box<QfFrame>),
+    Hide,
+}
+
+static QF_TX: std::sync::OnceLock<std::sync::mpsc::Sender<QfMsg>> =
+    std::sync::OnceLock::new();
+
+pub fn install_qf_sender(tx: std::sync::mpsc::Sender<QfMsg>) -> bool {
+    QF_TX.set(tx).is_ok()
+}
+
+fn publish_qf(msg: QfMsg) {
+    if let Some(tx) = QF_TX.get() {
+        let _ = tx.send(msg);
+    }
+}
+
 pub struct QfState {
     /// 会话活动（对应 WPF _sessionActive；hook 侧已置位，事件到达本线程）。
     active: bool,
@@ -75,8 +109,11 @@ pub struct QfState {
     hint_label: String,
     /// DirectOpen：对话框前台则导航对话框，否则 ShellExecute
     direct_open: bool,
-    /// 跟随鼠标（默认 true；设为 Explorer 则贴资源管理器窗口，见 push_ui）。
+    /// 跟随鼠标（默认 true；设为 Explorer 则贴资源管理器窗口）。
     pub follow_mouse: bool,
+    /// 主题（GPUI 帧用）：每次插件事件由 settings 同步。
+    dark: bool,
+    glass: bool,
 }
 
 impl Default for QfState {
@@ -95,6 +132,8 @@ impl Default for QfState {
             hint_label: DEFAULT_HINT.to_string(),
             direct_open: false,
             follow_mouse: true,
+            dark: true,
+            glass: false,
         }
     }
 }
@@ -130,6 +169,10 @@ impl crate::plugin::AppPlugin for QfPlugin {
         ctx: &crate::plugin::PluginCtx,
     ) {
         use crate::plugin::PluginPayload as P;
+        self.set_theme(
+            crate::logic::theme_dark(ctx.settings),
+            crate::logic::theme_glass(ctx.settings),
+        );
         match payload {
             P::QfKey(k) => {
                 // 主弹窗可见期间钩子不会产生 Qf 事件，此处防御性忽略
@@ -139,7 +182,6 @@ impl crate::plugin::AppPlugin for QfPlugin {
                         k,
                         max,
                         ctx.evt_tx,
-                        ctx.qf,
                         &ctx.settings.explorer_quickfind_open_mode,
                         &ctx.settings.explorer_quickfind_follow_mode,
                     );
@@ -148,16 +190,15 @@ impl crate::plugin::AppPlugin for QfPlugin {
             P::QfRowActivated(i) => {
                 self.activate_index(
                     i.max(0) as usize,
-                    ctx.qf,
                     &ctx.settings.explorer_quickfind_open_mode,
                 );
             }
             P::QfFolderResolved { gen, folder } => {
                 let max = ctx.settings.explorer_everything_quickfind_max_results;
-                self.apply_folder(gen, folder, max, ctx.evt_tx, ctx.qf);
+                self.apply_folder(gen, folder, max, ctx.evt_tx);
             }
             P::QfResults { gen, view } => {
-                self.apply_results(gen, view, ctx.qf);
+                self.apply_results(gen, view);
             }
             // 非 QF 载荷：路由保证不到达（分发按 id 先行匹配），防御性忽略。
             _ => {
@@ -174,12 +215,17 @@ impl QfPlugin {
     /// 插件路由键（生产点与分发点共用，改名只改这一处）。
     pub const ID: &'static str = "quickfind";
 
+    /// 每次事件前同步主题（GPUI 帧着色用）。
+    pub fn set_theme(&mut self, dark: bool, glass: bool) {
+        self.state.dark = dark;
+        self.state.glass = glass;
+    }
+
     pub fn handle_key(
         &mut self,
         k: KeyEvt,
         max_results: u32,
         tx: &std::sync::mpsc::Sender<crate::logic::AppEvt>,
-        weak: &slint::Weak<QuickFindWindow>,
         open_mode: &str,
         follow_mode: &str,
     ) {
@@ -188,10 +234,9 @@ impl QfPlugin {
             &mut self.state,
             max_results,
             tx,
-            weak,
             open_mode,
             follow_mode,
-        )
+        );
     }
 
     pub fn apply_folder(
@@ -200,31 +245,20 @@ impl QfPlugin {
         folder: Option<String>,
         max_results: u32,
         tx: &std::sync::mpsc::Sender<crate::logic::AppEvt>,
-        weak: &slint::Weak<QuickFindWindow>,
     ) {
-        apply_folder(gen, folder, &mut self.state, max_results, tx, weak)
+        apply_folder(gen, folder, &mut self.state, max_results, tx);
     }
 
-    pub fn apply_results(
-        &mut self,
-        gen: u64,
-        view: QfView,
-        weak: &slint::Weak<QuickFindWindow>,
-    ) {
-        apply_results(gen, view, &mut self.state, weak)
+    pub fn apply_results(&mut self, gen: u64, view: QfView) {
+        apply_results(gen, view, &mut self.state);
     }
 
-    pub fn activate_index(
-        &mut self,
-        idx: usize,
-        weak: &slint::Weak<QuickFindWindow>,
-        open_mode: &str,
-    ) {
-        activate_index(idx, &mut self.state, weak, open_mode)
+    pub fn activate_index(&mut self, idx: usize, open_mode: &str) {
+        activate_index(idx, &mut self.state, open_mode);
     }
 
-    pub fn end_if_active(&mut self, weak: &slint::Weak<QuickFindWindow>) {
-        end_if_active(&mut self.state, weak)
+    pub fn end_if_active(&mut self) {
+        end_if_active(&mut self.state);
     }
 }
 
@@ -235,7 +269,6 @@ pub fn handle_key(
     state: &mut QfState,
     max_results: u32,
     tx: &std::sync::mpsc::Sender<crate::logic::AppEvt>,
-    weak: &slint::Weak<QuickFindWindow>,
     open_mode: &str,
     follow_mode: &str,
 ) {
@@ -243,14 +276,14 @@ pub fn handle_key(
     state.follow_mouse = follow_mode != "Explorer";
     match k {
         KeyEvt::QfStart { frame, desktop, ch } => {
-            start(state, frame, desktop, ch, max_results, tx, weak)
+            start(state, frame, desktop, ch, max_results, tx);
         }
-        KeyEvt::QfEnd | KeyEvt::QfEsc => end(state, weak),
+        KeyEvt::QfEnd | KeyEvt::QfEsc => end(state),
         _ if !state.active => {}
         KeyEvt::QfChar(c) => {
             state.typing.push(c);
             state.hint_label = DEFAULT_HINT.to_string();
-            push_ui(state, weak, false);
+            push_ui(state, false);
             if state.started {
                 schedule_query(state, max_results, tx);
             }
@@ -259,27 +292,27 @@ pub fn handle_key(
             let had = state.typing.pop().is_some();
             if !had || state.typing.is_empty() {
                 // 退格清空检索词 → 结束会话（对齐 WPF）
-                end(state, weak);
+                end(state);
             } else {
-                push_ui(state, weak, false);
+                push_ui(state, false);
                 if state.started {
                     schedule_query(state, max_results, tx);
                 }
             }
         }
-        KeyEvt::QfEnter => activate(state, state.selected, weak),
-        KeyEvt::QfUp => move_sel(state, weak, -1),
-        KeyEvt::QfDown => move_sel(state, weak, 1),
-        KeyEvt::QfPage(d) => move_sel(state, weak, d.saturating_mul(PAGE_SIZE)),
+        KeyEvt::QfEnter => activate(state, state.selected),
+        KeyEvt::QfUp => move_sel(state, -1),
+        KeyEvt::QfDown => move_sel(state, 1),
+        KeyEvt::QfPage(d) => move_sel(state, d.saturating_mul(PAGE_SIZE)),
         KeyEvt::QfHome => {
             state.selected = 0;
-            push_ui(state, weak, false);
+            push_ui(state, false);
         }
         KeyEvt::QfEndKey => {
             state.selected = state.items.len().saturating_sub(1);
-            push_ui(state, weak, false);
+            push_ui(state, false);
         }
-        KeyEvt::QfQuickSelect(n) => activate(state, n as usize, weak),
+        KeyEvt::QfQuickSelect(n) => activate(state, n as usize),
         _ => {}
     }
 }
@@ -292,7 +325,6 @@ fn start(
     ch: char,
     max_results: u32,
     tx: &std::sync::mpsc::Sender<crate::logic::AppEvt>,
-    weak: &slint::Weak<QuickFindWindow>,
 ) {
     if state.active {
         return;
@@ -309,11 +341,11 @@ fn start(
     state.count_label.clear();
     state.hint_label = "正在定位当前文件夹…".to_string();
     let gen = bump_gen(state);
-    push_ui(state, weak, true);
+    push_ui(state, true);
 
     if desktop {
         // 桌面目录解析无 COM 开销，内联完成（对齐 WPF）
-        apply_folder(gen, shell_desktop_dir(), state, max_results, tx, weak);
+        apply_folder(gen, shell_desktop_dir(), state, max_results, tx);
     } else {
         let tx = tx.clone();
         let _ = std::thread::Builder::new()
@@ -335,7 +367,6 @@ pub fn apply_folder(
     state: &mut QfState,
     max_results: u32,
     tx: &std::sync::mpsc::Sender<crate::logic::AppEvt>,
-    weak: &slint::Weak<QuickFindWindow>,
 ) {
     if !state.active || state.gen.load(Ordering::SeqCst) != gen {
         return;
@@ -352,17 +383,12 @@ pub fn apply_folder(
             state.folder_display = "全盘".to_string();
         }
     }
-    push_ui(state, weak, false);
+    push_ui(state, false);
     schedule_query(state, max_results, tx);
 }
 
 /// 查询结果回显（gen 校验丢弃过期阶段结果；每次回显选中归零，对齐 WPF）。
-pub fn apply_results(
-    gen: u64,
-    view: QfView,
-    state: &mut QfState,
-    weak: &slint::Weak<QuickFindWindow>,
-) {
+pub fn apply_results(gen: u64, view: QfView, state: &mut QfState) {
     if !state.active || state.gen.load(Ordering::SeqCst) != gen {
         return;
     }
@@ -370,43 +396,38 @@ pub fn apply_results(
     state.selected = 0;
     state.count_label = view.count_label;
     state.hint_label = view.hint_label;
-    push_ui(state, weak, false);
+    push_ui(state, false);
 }
 
 /// 列表点击（row-activated）：定位并选中该路径。
-pub fn activate_index(
-    idx: usize,
-    state: &mut QfState,
-    weak: &slint::Weak<QuickFindWindow>,
-    open_mode: &str,
-) {
+pub fn activate_index(idx: usize, state: &mut QfState, open_mode: &str) {
     state.direct_open = open_mode == "DirectOpen";
     if state.active {
-        activate(state, idx, weak);
+        activate(state, idx);
     }
 }
 
-pub fn end_if_active(state: &mut QfState, weak: &slint::Weak<QuickFindWindow>) {
+pub fn end_if_active(state: &mut QfState) {
     if state.active {
-        end(state, weak);
+        end(state);
     }
 }
 
-fn move_sel(state: &mut QfState, weak: &slint::Weak<QuickFindWindow>, delta: i32) {
+fn move_sel(state: &mut QfState, delta: i32) {
     let len = state.items.len();
     if len == 0 {
         return;
     }
     let next = (state.selected as i64 + delta as i64).clamp(0, len as i64 - 1);
     state.selected = next as usize;
-    push_ui(state, weak, false);
+    push_ui(state, false);
 }
 
 /// Enter/快选/点击：结束会话 → 后台线程导航选中（M4-c）。
 /// 导航含 Navigate 轮询等待（最长 ~500ms），不得占用逻辑线程。
 /// 分流：当前路径段（`is_global == false`）就地复用当前窗口导航+选中；
 /// 全盘段则新开/复用目标窗口（`SHOpenFolderAndSelectItems`），不动当前窗口。
-fn activate(state: &mut QfState, idx: usize, weak: &slint::Weak<QuickFindWindow>) {
+fn activate(state: &mut QfState, idx: usize) {
     let Some(row) = state.items.get(idx) else {
         return;
     };
@@ -415,7 +436,7 @@ fn activate(state: &mut QfState, idx: usize, weak: &slint::Weak<QuickFindWindow>
     let folder = state.folder.clone();
     let frame = state.frame;
     let direct = state.direct_open;
-    end(state, weak);
+    end(state);
     let _ = std::thread::Builder::new()
         .name("clipx-qf-nav".into())
         .spawn(move || {
@@ -462,7 +483,7 @@ fn activate(state: &mut QfState, idx: usize, weak: &slint::Weak<QuickFindWindow>
         });
 }
 
-fn end(state: &mut QfState, weak: &slint::Weak<QuickFindWindow>) {
+fn end(state: &mut QfState) {
     state.active = false;
     state.started = false;
     state.frame = 0;
@@ -475,12 +496,7 @@ fn end(state: &mut QfState, weak: &slint::Weak<QuickFindWindow>) {
     state.hint_label = DEFAULT_HINT.to_string();
     state.gen.fetch_add(1, Ordering::SeqCst);
     keyboard_hook::qf_clear_session();
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            let _ = ui.window().hide();
-        }
-    });
+    publish_qf(QfMsg::Hide);
 }
 
 fn bump_gen(state: &mut QfState) -> u64 {
@@ -1118,94 +1134,26 @@ fn split_hit_literal(text: &str, n: &str) -> Option<(String, String, String)> {
 
 // ===================== UI 推送 =====================
 
-struct QfUiBundle {
-    rows: Vec<QfRowSrc>,
-    selected: i32,
-    folder_label: String,
-    typing_text: String,
-    count_label: String,
-    hint_label: String,
-    show: bool,
-    frame: isize,
-    win_h: f32,
-    follow_mouse: bool,
-}
-
-fn push_ui(state: &QfState, weak: &slint::Weak<QuickFindWindow>, show: bool) {
+fn push_ui(state: &QfState, show: bool) {
     let n = (state.items.len().clamp(1, 10)) as f32;
     let win_h = (QF_UI + n * QF_ROW + QF_CHROME * 2.0).clamp(QF_MIN_H, QF_MAX_H);
-    let bundle = QfUiBundle {
+    let frame = QfFrame {
+        show,
+        dark: state.dark,
+        glass: state.glass,
         rows: state.items.clone(),
-        selected: state.selected as i32,
+        selected: state.selected,
+        typing: state.typing.clone(),
         folder_label: state.folder_display.clone(),
-        typing_text: if state.typing.is_empty() {
-            " ".to_string()
-        } else {
-            state.typing.clone()
-        },
         count_label: state.count_label.clone(),
         hint_label: state.hint_label.clone(),
-        show,
-        frame: state.frame,
+        win_w: WIN_W,
         win_h,
+        frame: state.frame,
         follow_mouse: state.follow_mouse,
     };
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        if bundle.show {
-            crate::settings_win::paint_theme_handle(ui.global::<crate::Theme>());
-        }
-        // 定位二选一用的标量先拷出来：下面 rows 会把 bundle 部分移动，
-        // 闭包再借整个 bundle 会撞「部分移动后借用」。
-        let follow_mouse = bundle.follow_mouse;
-        let frame = bundle.frame;
-        let place_h = bundle.win_h;
-        let rows: Vec<QfRow> = bundle.rows
-            .into_iter()
-            .map(|r| QfRow {
-                full_path: r.full_path.into(),
-                name_pre: r.name_pre.into(),
-                name_hit: r.name_hit.into(),
-                name_post: r.name_post.into(),
-                rel: r.rel.into(),
-                is_folder: r.is_folder,
-                is_global: r.is_global,
-                index_label: r.index_label.into(),
-            })
-            .collect();
-        ui.set_rows(ModelRc::new(VecModel::from(rows)));
-        ui.set_selected_index(bundle.selected);
-        ui.set_folder_label(bundle.folder_label.into());
-        ui.set_typing_text(bundle.typing_text.into());
-        ui.set_count_label(bundle.count_label.into());
-        ui.set_hint_label(bundle.hint_label.into());
-        let win = ui.window();
-        // 定位二选一：跟鼠标（默认）或贴资源管理器（旧行为，可配）。
-        // position_near_explorer 自带 frame==0 回退到鼠标，Mouse 分支直接走鼠标。
-        let place = |w: &slint::Window| {
-            if follow_mouse {
-                win_popup::position_near_cursor(w, WIN_W, place_h);
-            } else {
-                win_popup::position_near_explorer(w, frame, WIN_W, place_h);
-            }
-        };
-        if bundle.show {
-            // 顺序要紧：先在**隐藏态**把高度抖小 1px，再 show（首帧即重建缓冲、全量重绘），
-            // 下一帧再恢复目标高度。详见 win_popup::force_full_repaint_before_show 注释。
-            win_popup::force_full_repaint_before_show(win, WIN_W, bundle.win_h);
-            let _ = win.show();
-            place(win);
-            win_popup::apply_style(win);
-            win_popup::sync_logical_size(win, WIN_W, bundle.win_h);
-            win_popup::restore_size_after_show(&weak, WIN_W, bundle.win_h);
-            place(win);
-        } else {
-            win_popup::sync_logical_size(win, WIN_W, bundle.win_h);
-        }
-    });
+    publish_qf(QfMsg::Frame(Box::new(frame)));
 }
-
 // ===================== Shell 平台垫片（非 Windows 编译完整性） =====================
 
 #[cfg(windows)]
@@ -1553,9 +1501,6 @@ mod plugin_shell_tests {
     use crate::plugin::AppPlugin;
     use std::sync::atomic::Ordering;
 
-    fn dead_weak() -> slint::Weak<QuickFindWindow> {
-        slint::Weak::default()
-    }
 
     fn row(path: &str) -> QfRowSrc {
         QfRowSrc {
@@ -1582,7 +1527,7 @@ mod plugin_shell_tests {
         let mut p = QfPlugin::default();
         p.state.active = true;
         p.state.gen.store(5, Ordering::SeqCst);
-        p.apply_results(4, view(&[r"C:\f\a.txt"]), &dead_weak());
+        p.apply_results(4, view(&[r"C:\f\a.txt"]));
         assert!(p.state.items.is_empty(), "过期代际必须丢弃");
     }
 
@@ -1592,7 +1537,7 @@ mod plugin_shell_tests {
         p.state.active = true;
         p.state.gen.store(5, Ordering::SeqCst);
         p.state.selected = 3;
-        p.apply_results(5, view(&[r"C:\f\a.txt", r"C:\f\b.txt"]), &dead_weak());
+        p.apply_results(5, view(&[r"C:\f\a.txt", r"C:\f\b.txt"]));
         assert_eq!(p.state.items.len(), 2);
         assert_eq!(p.state.selected, 0, "每次回显选中归零（对齐 WPF）");
         assert_eq!(p.state.count_label, "2 项");
@@ -1604,7 +1549,7 @@ mod plugin_shell_tests {
         let mut p = QfPlugin::default();
         p.state.active = true;
         p.state.gen.store(5, Ordering::SeqCst);
-        p.apply_folder(4, Some(r"C:\f".to_string()), 10, &tx, &dead_weak());
+        p.apply_folder(4, Some(r"C:\f".to_string()), 10, &tx);
         assert!(!p.state.started, "过期代际不得启动会话");
         assert!(p.state.folder.is_empty());
     }
@@ -1619,7 +1564,7 @@ mod plugin_shell_tests {
         // Everything 查询；测试只断言同步部分，线程 cit 发送失败即静默丢弃）。
         // 为避免 flaky，这里用空 typing + 全盘 folder("")：run_query 在无 typing
         // 时直接 post 空结果，不碰 Everything。
-        p.apply_folder(5, Some(String::new()), 10, &tx, &dead_weak());
+        p.apply_folder(5, Some(String::new()), 10, &tx);
         assert!(p.state.started);
         assert_eq!(p.state.folder_display, "全盘");
     }
@@ -1632,7 +1577,7 @@ mod plugin_shell_tests {
         p.state.typing = "de".to_string();
         p.state.items = vec![row(r"C:\f\a.txt")];
         let g0 = p.state.gen.load(Ordering::SeqCst);
-        p.end_if_active(&dead_weak());
+        p.end_if_active();
         assert!(!p.state.active);
         assert!(!p.state.started);
         assert!(p.state.typing.is_empty());
@@ -1641,20 +1586,18 @@ mod plugin_shell_tests {
         assert!(p.state.gen.load(Ordering::SeqCst) > g0, "end 必须推高代际");
         // 非活动时再调是空操作（不重复 bump）。
         let g1 = p.state.gen.load(Ordering::SeqCst);
-        p.end_if_active(&dead_weak());
+        p.end_if_active();
         assert_eq!(p.state.gen.load(Ordering::SeqCst), g1);
     }
 
     fn test_ctx<'a>(
         tx: &'a std::sync::mpsc::Sender<crate::logic::AppEvt>,
-        weak: &'a slint::Weak<QuickFindWindow>,
         settings: &'a crate::settings::Settings,
         main_visible: bool,
     ) -> crate::plugin::PluginCtx<'a> {
         crate::plugin::PluginCtx {
             settings,
-            evt_tx: tx,
-            qf: weak,
+            evt_tx: tx,
             main_visible,
         }
     }
@@ -1664,19 +1607,18 @@ mod plugin_shell_tests {
         use crate::plugin::PluginPayload as P;
         let settings = crate::settings::Settings::default();
         let (tx, _rx) = std::sync::mpsc::channel::<crate::logic::AppEvt>();
-        let weak = dead_weak();
         let mut p = QfPlugin::default();
         p.state.active = true;
         // 主窗可见 → 防御性忽略，typing 不动。
         p.on_plugin_event(
             P::QfKey(KeyEvt::QfChar('a')),
-            &test_ctx(&tx, &weak, &settings, true),
+            &test_ctx(&tx, &settings, true),
         );
         assert!(p.state.typing.is_empty());
         // 主窗隐藏 → 正常累积（未 started，不调度查询线程，确定性）。
         p.on_plugin_event(
             P::QfKey(KeyEvt::QfChar('a')),
-            &test_ctx(&tx, &weak, &settings, false),
+            &test_ctx(&tx, &settings, false),
         );
         assert_eq!(p.state.typing, "a");
     }
@@ -1686,9 +1628,8 @@ mod plugin_shell_tests {
         use crate::plugin::PluginPayload as P;
         let settings = crate::settings::Settings::default();
         let (tx, _rx) = std::sync::mpsc::channel::<crate::logic::AppEvt>();
-        let weak = dead_weak();
         let mut p = QfPlugin::default();
-        p.on_plugin_event(P::QfRowActivated(0), &test_ctx(&tx, &weak, &settings, false));
+        p.on_plugin_event(P::QfRowActivated(0), &test_ctx(&tx, &settings, false));
         assert!(!p.state.active);
     }
 }

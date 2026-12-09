@@ -430,7 +430,6 @@ pub struct LogicDeps {
     /// 事件回投通道（快速查找/文件跳转的后台线程经此发回结果）
     pub evt_tx: std::sync::mpsc::Sender<AppEvt>,
     /// 快速查找浮层
-    pub qf: slint::Weak<crate::QuickFindWindow>,
     /// 文件夹跳转浮层（M5d）
     /// 托盘图标（标签/tooltip 刷新；无托盘时为空）
     pub tray: Option<slint::Weak<crate::TrayIcon>>,
@@ -2796,7 +2795,7 @@ fn handle(
                 hide_popup(state, weak);
             } else {
                 // 主弹窗弹出时终结快速查找会话（钩子键路由切回弹窗优先）
-                state.qf.end_if_active(&deps.qf);
+                state.qf.end_if_active();
                 state.vault_autotype = false;
                 // 必须在 show_popup 清掉记账位之前快照。否则呼出修饰键还按着也会被看成已松开，
                 // 键盘自动重复的下一下就变成 Toggle，刚打开的窗口立刻关掉。
@@ -3248,7 +3247,7 @@ fn handle(
                 if state.visible {
                     hide_popup(state, weak);
                 } else {
-                    state.qf.end_if_active(&deps.qf);
+                    state.qf.end_if_active();
                     state.vault_autotype = false;
                     show_popup(state, deps, weak);
                 }
@@ -4447,7 +4446,6 @@ fn handle(
                 let ctx = crate::plugin::PluginCtx {
                     settings: &state.settings,
                     evt_tx: &deps.evt_tx,
-                    qf: &deps.qf,
                     main_visible: state.visible,
                 };
                 state.qf.on_plugin_event(payload, &ctx);
@@ -6829,7 +6827,7 @@ fn open_vault_quickpick(
         hide_popup(state, weak);
         state.vault_autotype = false;
     } else {
-        state.qf.end_if_active(&deps.qf);
+        state.qf.end_if_active();
         state.vault_autotype = true;
         // 钥匙按钮让路：快选打开期间不挡输入框（探针 500ms 内也会自己藏，
         // 这里立即藏一次，省半秒穿帮）。
@@ -11567,7 +11565,7 @@ fn fj_on_auto(state: &mut State, deps: &LogicDeps, d: isize) {
     if !state.settings.filejump_enabled || state.fj.visible || state.visible {
         return;
     }
-    state.qf.end_if_active(&deps.qf);
+    state.qf.end_if_active();
     // 自动弹出也自动跳「当前」（用户要求：打开就跳到资源管理器目录）。
     fj_show(state, deps, Some(d), true);
 }
@@ -11623,7 +11621,7 @@ fn fj_on_toggle(
     if state.visible {
         hide_popup(state, weak);
     }
-    state.qf.end_if_active(&deps.qf);
+    state.qf.end_if_active();
     #[cfg(windows)]
     let found = clipx_filejump::dialog::win::resolve_from_foreground();
     #[cfg(not(windows))]
@@ -12296,7 +12294,7 @@ fn sync_edit_chrome(state: &State, weak: &slint::Weak<PopupWindow>) {
 }
 
 /// 当前生效的是深色还是浅色（System 在这里就判定完，UI 不再各判一遍）。
-fn theme_dark(s: &crate::settings::Settings) -> bool {
+pub(crate) fn theme_dark(s: &crate::settings::Settings) -> bool {
     match s.theme.as_str() {
         "Light" => false,
         "Dark" => true,
@@ -12304,7 +12302,7 @@ fn theme_dark(s: &crate::settings::Settings) -> bool {
     }
 }
 
-fn theme_glass(s: &crate::settings::Settings) -> bool {
+pub(crate) fn theme_glass(s: &crate::settings::Settings) -> bool {
     s.ui_material.eq_ignore_ascii_case("Glass")
 }
 

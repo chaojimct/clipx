@@ -38,6 +38,8 @@ mod vault_fill;
 mod vault_inline;
 mod gpui_popup;
 mod gpui_filejump;
+mod gpui_float;
+mod gpui_quickfind;
 mod win_popup;
 #[cfg(windows)]
 mod wic;
@@ -397,19 +399,6 @@ fn main() -> Result<()> {
     win_popup::ensure_resize_hook(ui.window());
     ui.window().hide().ok();
 
-    // 快速查找浮层（M4）：常驻实例 Hide/Show 复用（对齐 WPF EnsureWindow）
-    let qf_ui = QuickFindWindow::new().context("创建快速查找窗口失败")?;
-    win_popup::apply_style(qf_ui.window());
-    qf_ui.window().hide().ok();
-    {
-        let tx = evt_tx.clone();
-        qf_ui.on_row_activated(move |i| {
-            let _ = tx.send(AppEvt::PluginEvt {
-                plugin: crate::explorer_quickfind::QfPlugin::ID,
-                payload: crate::plugin::PluginPayload::QfRowActivated(i),
-            });
-        });
-    }
     // 右下角提示条：托盘动作 / 更新进度唯一的可见反馈落点（见 logic::toast）。
     // 常驻单实例，每次弹出前 logic 侧会按当前主题重新上色。
     let toast_ui = ToastWindow::new().context("创建提示条窗口失败")?;
@@ -913,8 +902,7 @@ fn main() -> Result<()> {
             settings,
             gate,
             evt_tx: evt_tx.clone(),
-            qf: qf_ui.as_weak(),
-            inline: inline_ui.as_weak(),
+                inline: inline_ui.as_weak(),
             vaultkey: vaultkey_ui.as_weak(),
             vaultfill: vaultfill_ui.as_weak(),
             plugin_win: std::cell::RefCell::new(slint::Weak::default()),
@@ -1048,7 +1036,6 @@ fn main() -> Result<()> {
         let tx = evt_tx.clone();
         let popup_weak = ui.as_weak();
         let toast_weak = toast_ui.as_weak();
-        let qf_weak = qf_ui.as_weak();
         std::thread::Builder::new()
             .name("clipx-uitest".into())
             .spawn(move || {
@@ -1117,36 +1104,10 @@ fn main() -> Result<()> {
                             std::thread::sleep(std::time::Duration::from_millis(60));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(700));
-                        if let Some(path) = snap_path.as_ref() {
-                            let p = if round == 0 {
-                                path.clone()
-                            } else {
-                                path.replace(".png", "-r2.png")
-                            };
-                            let qw = qf_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(q) = qw.upgrade() {
-                                    save_snapshot(q.window(), &p);
-                                }
-                            });
-                        }
                         // 再等一拍：Everything 查询返回后结果行填入、窗口高度随之变化
                         // （240 → 更高的尺寸）。这一帧才是「非 240 高度 + 有结果行」的
                         // 真实形态，用来确认修复在该路径下同样成立。
                         std::thread::sleep(std::time::Duration::from_millis(1500));
-                        if let Some(path) = snap_path.as_ref() {
-                            let p = if round == 0 {
-                                path.replace(".png", "-late.png")
-                            } else {
-                                path.replace(".png", "-r2-late.png")
-                            };
-                            let qw = qf_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(q) = qw.upgrade() {
-                                    save_snapshot(q.window(), &p);
-                                }
-                            });
-                        }
                         // 关闭会话（Esc），制造下一次 hide→show
                         let _ = tx.send(AppEvt::PluginEvt {
                             plugin: crate::explorer_quickfind::QfPlugin::ID,

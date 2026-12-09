@@ -1,0 +1,91 @@
+//! 无边框浮层的 Win32 显示/隐藏（主弹窗、FileJump、快速查找共用）。
+//!
+//! GPUI 建窗后是普通顶层窗；这里统一去掉标题栏样式、加 TOOLWINDOW/NOACTIVATE/
+//! NOREDIRECTIONBITMAP，套亚克力并按逻辑尺寸落位。
+
+#![cfg_attr(not(windows), allow(unused))]
+
+use crate::gpui_popup::apply_window_acrylic;
+
+#[cfg(windows)]
+pub(crate) fn show_float(raw: isize, dark: bool, glass: bool, x: i32, y: i32, w: f32, h: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+        ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOSIZE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let drop = (0x00C0_0000i32)
+            | (0x0004_0000i32)
+            | (0x0008_0000i32)
+            | (0x0002_0000i32)
+            | (0x0001_0000i32);
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !drop);
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add = (WS_EX_TOOLWINDOW.0
+            | WS_EX_TOPMOST.0
+            | WS_EX_NOREDIRECTIONBITMAP.0
+            | WS_EX_NOACTIVATE.0) as isize;
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (cur | add) & !(WS_EX_APPWINDOW.0 as isize),
+        );
+        let dark_attr: u32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &dark_attr as *const _ as *const _,
+            std::mem::size_of_val(&dark_attr) as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+    }
+    apply_window_acrylic(raw, dark, glass);
+    crate::win_popup::resize_hwnd(raw, w, h);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn show_float(
+    _raw: isize,
+    _dark: bool,
+    _glass: bool,
+    _x: i32,
+    _y: i32,
+    _w: f32,
+    _h: f32,
+) {
+}
+
+#[cfg(windows)]
+pub(crate) fn hide_float(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let _ = ShowWindow(HWND(raw as *mut std::ffi::c_void), SW_HIDE);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_float(_raw: isize) {}

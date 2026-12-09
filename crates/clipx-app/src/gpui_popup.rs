@@ -403,12 +403,15 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // FileJump 浮层：独立通道（切换/过滤/重排与主弹窗完全解耦）。
     let (ftx, frx) = mpsc::channel();
     let _ = crate::filejump::install_fj_sender(ftx);
+    // 快速查找浮层：独立通道（会话/查询/高度变化不影响主弹窗）。
+    let (qtx, qrx) = mpsc::channel();
+    let _ = crate::explorer_quickfind::install_qf_sender(qtx);
     if !logic::install_popup_sender(tx) {
         anyhow::bail!("弹窗通道已经装过");
     }
     std::thread::Builder::new()
         .name("clipx-gpui".into())
-        .spawn(move || run_loop(rx, trx, frx, evt_tx))
+        .spawn(move || run_loop(rx, trx, frx, qrx, evt_tx))
         .context("GPUI 线程启动失败")?;
     Ok(())
 }
@@ -417,6 +420,7 @@ fn run_loop(
     rx: mpsc::Receiver<PopupMsg>,
     trx: mpsc::Receiver<logic::ToastMsg>,
     frx: mpsc::Receiver<crate::filejump::FjMsg>,
+    qrx: mpsc::Receiver<crate::explorer_quickfind::QfMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
 ) {
     let incoming = Arc::new(Mutex::new(rx));
@@ -519,6 +523,36 @@ fn run_loop(
                 })
             }) {
                 eprintln!("clipx: GPUI FileJump 打开失败: {err}");
+            }
+            // ---- 快速查找浮层：常驻隐藏，跟光标 / 贴 Explorer ----
+            let qf_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(440.), px(240.)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let qf_rx = Arc::new(Mutex::new(qrx));
+            let qf_evt = evt_tx.clone();
+            if let Err(err) = gpui_kit::open_window(qf_options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::gpui_quickfind::QuickFindFloat::new(window, cx, qf_rx, qf_evt)
+                })
+            }) {
+                eprintln!("clipx: GPUI 快速查找打开失败: {err}");
             }
             let toast_rx = Arc::new(Mutex::new(trx));
             if let Err(err) = gpui_kit::open_window(toast_options, cx, move |window, cx| {

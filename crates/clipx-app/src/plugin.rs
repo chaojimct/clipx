@@ -253,7 +253,6 @@ fn bw_pack_info(settings_path: &std::path::Path) -> PackInfo {
 pub struct PluginCtx<'a> {
     pub settings: &'a crate::settings::Settings,
     pub evt_tx: &'a std::sync::mpsc::Sender<crate::logic::AppEvt>,
-    pub qf: &'a slint::Weak<crate::QuickFindWindow>,
     pub main_visible: bool,
 }
 

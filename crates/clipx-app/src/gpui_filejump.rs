@@ -594,67 +594,9 @@ impl Render for FileJumpFloat {
 
 #[cfg(windows)]
 fn show_floating(raw: isize, dark: bool, glass: bool, x: i32, y: i32, w: f32, h: f32) {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-        ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOSIZE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    };
-    if raw == 0 {
-        return;
-    }
-    let hwnd = HWND(raw as *mut std::ffi::c_void);
-    unsafe {
-        let style = GetWindowLongW(hwnd, GWL_STYLE);
-        let drop = (0x00C0_0000i32)
-            | (0x0004_0000i32)
-            | (0x0008_0000i32)
-            | (0x0002_0000i32)
-            | (0x0001_0000i32);
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !drop);
-        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let add = (WS_EX_TOOLWINDOW.0
-            | WS_EX_TOPMOST.0
-            | WS_EX_NOREDIRECTIONBITMAP.0
-            | WS_EX_NOACTIVATE.0) as isize;
-        let _ = SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            (cur | add) & !(WS_EX_APPWINDOW.0 as isize),
-        );
-        let dark_attr: u32 = if dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(20),
-            &dark_attr as *const _ as *const _,
-            std::mem::size_of_val(&dark_attr) as u32,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOSIZE | SWP_FRAMECHANGED,
-        );
-    }
-    apply_window_acrylic(raw, dark, glass);
-    crate::win_popup::resize_hwnd(raw, w, h);
+    crate::gpui_float::show_float(raw, dark, glass, x, y, w, h);
     // hide 时清过 0：每次显示都恢复，停靠跟随/拖动才知道往哪挪。
     crate::mouse_hook::FJ_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
-    // 停靠跟随用物理矩形自检一次（部分宿主改窗口后 DWM 延迟刷新）。
-    #[cfg(windows)]
-    {
-        let mut rc = RECT::default();
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc) };
-        let _ = (rc.left, rc.top);
-    }
 }
 
 #[cfg(not(windows))]
@@ -669,17 +611,6 @@ fn show_floating(
 ) {
 }
 
-#[cfg(windows)]
 fn hide_floating(raw: isize) {
-    if raw == 0 {
-        return;
-    }
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    unsafe {
-        let _ = ShowWindow(HWND(raw as *mut std::ffi::c_void), SW_HIDE);
-    }
+    crate::gpui_float::hide_float(raw);
 }
-
-#[cfg(not(windows))]
-fn hide_floating(_raw: isize) {}
