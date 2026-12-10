@@ -121,9 +121,10 @@ impl SettingsWindow {
                     this.update(cx, |ui, cx| match msg {
                         SettingsMsg::Open(snap, sel, anchor) => {
                             ui.anchor = anchor;
-                            ui.apply(*snap, sel, &mut ops, window, cx)
+                            ui.apply(*snap, sel, true, &mut ops, window, cx)
                         }
-                        SettingsMsg::Patch(snap, sel) => ui.apply(*snap, sel, &mut ops, window, cx),
+                        // 存量刷新绝不负责开窗：窗关着时 push 只更新数据，不能把设置窗弹出来。
+                        SettingsMsg::Patch(snap, sel) => ui.apply(*snap, sel, false, &mut ops, window, cx),
                         SettingsMsg::Hide => ui.apply_hide(&mut ops, cx),
                     })
                 });
@@ -190,11 +191,12 @@ impl SettingsWindow {
         &mut self,
         snap: PluginSnapshot,
         selected: usize,
+        show: bool,
         ops: &mut Vec<Op>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let show = !self.visible;
+        let show = show && !self.visible;
         self.dark = snap.dark;
         self.glass = snap.glass;
         self.selected = clamp_selected(&snap, selected);

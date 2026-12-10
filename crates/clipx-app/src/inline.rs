@@ -23,7 +23,8 @@ pub struct InlineFrame {
     pub show: bool,
     pub dark: bool,
     pub glass: bool,
-    pub rows: Vec<(String, String, bool)>,
+    /// (preview, badge, pinned, 命中区间[字符下标])
+    pub rows: Vec<(String, String, bool, Option<(usize, usize)>)>,
     pub selected: usize,
     pub hint: String,
     pub opacity: f32,

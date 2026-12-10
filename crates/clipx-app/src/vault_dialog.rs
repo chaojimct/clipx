@@ -19,6 +19,8 @@ pub struct DialogInit {
     pub server: String,
     pub show_server: bool,
     pub hello_available: bool,
+    /// 落点锚点（剪贴板弹窗中心）：None = 用本窗所在屏。
+    pub anchor: Option<(i32, i32)>,
 }
 
 /// 状态重推（忙位/步骤/状态行/方式切换；不含字段值）。

@@ -966,6 +966,13 @@ pub fn placement_debug(logical_w: f32, logical_h: f32, x: i32, y: i32) -> String
 
 
 /// GPUI 主弹窗用同一套锚点矩形。调用方已经拿到 HWND。
+/// 最后一次弹窗中心（物理像素）：弹窗收起后，设置/密码库窗仍要落在它那块屏上。
+static LAST_POPUP_CENTER: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+pub fn last_popup_center() -> Option<(i32, i32)> {
+    LAST_POPUP_CENTER.lock().ok().and_then(|g| *g)
+}
+
 #[cfg(windows)]
 pub fn place_hwnd(raw: isize, logical_w: f32, logical_h: f32, x: i32, y: i32) {
     if raw == 0 {
@@ -988,6 +995,9 @@ pub fn place_hwnd(raw: isize, logical_w: f32, logical_h: f32, x: i32, y: i32) {
         );
     }
     crate::mouse_hook::POPUP_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut g) = LAST_POPUP_CENTER.lock() {
+        *g = Some((x + pw / 2, y + ph / 2));
+    }
 }
 
 /// 只改尺寸，不动已拖过的位置。预览展开这种刷新走这里。

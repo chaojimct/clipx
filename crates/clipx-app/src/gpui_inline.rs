@@ -122,6 +122,31 @@ impl InlineFloat {
     }
 }
 
+/// 按字符下标把 preview 切成 前/命中/后 三段（命中为空则只有前段）。
+fn split_hit(preview: &str, hi: Option<(usize, usize)>) -> (String, Option<String>, String) {
+    let Some((s, e)) = hi else {
+        return (preview.to_string(), None, String::new());
+    };
+    let bs = preview
+        .char_indices()
+        .nth(s)
+        .map(|(i, _)| i)
+        .unwrap_or(preview.len());
+    let be = preview
+        .char_indices()
+        .nth(e)
+        .map(|(i, _)| i)
+        .unwrap_or(preview.len());
+    if be <= bs {
+        return (preview.to_string(), None, String::new());
+    }
+    (
+        preview[..bs].to_string(),
+        Some(preview[bs..be].to_string()),
+        preview[be..].to_string(),
+    )
+}
+
 impl Render for InlineFloat {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
@@ -136,7 +161,7 @@ impl Render for InlineFloat {
             .rows
             .iter()
             .enumerate()
-            .map(|(i, (preview, badge, _pinned))| {
+            .map(|(i, (preview, badge, _pinned, hi))| {
                 let is_sel = i == selected;
                 let tx = self.evt_tx.clone();
                 let idx = i as i32;
@@ -178,19 +203,38 @@ impl Render for InlineFloat {
                             .text_color(badge_c)
                             .child(badge.clone()),
                     )
-                    .child(
+                    .child({
+                        // 命中段单独上色加粗（与主弹窗同一套 pinyin_hit_span 结果）。
+                        let (before, hit, after) = split_hit(preview, *hi);
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .h(px(20.))
+                            .flex()
+                            .items_center()
                             .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
                             .line_height(px(20.))
                             .text_size(px(12.5))
-                            .text_color(text_c)
-                            .child(preview.clone()),
-                    )
+                            .child(
+                                div().whitespace_nowrap().text_color(text_c).child(before),
+                            )
+                            .when_some(hit, |this, h| {
+                                this.child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_sel {
+                                            paint(pal.accent_ink)
+                                        } else {
+                                            paint(pal.mode)
+                                        })
+                                        .child(h),
+                                )
+                            })
+                            .child(
+                                div().whitespace_nowrap().text_color(text_c).child(after),
+                            )
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = tx.send(AppEvt::PluginEvt {
                             plugin: crate::plugin::INLINE_ID,

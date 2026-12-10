@@ -824,6 +824,8 @@ fn main() -> Result<()> {
                 }
                 // --vault-dialog-demo：登录/解锁弹窗视觉自检（打开→等渲染→拍完即退）。
                 if let Some(kind) = vault_dialog_demo {
+                    // 等 GPUI 窗与 sender 就绪（冷启动建 10 个窗可能 >400ms）。
+                    std::thread::sleep(std::time::Duration::from_millis(900));
                     // 自检直接开 GPUI 窗（不依赖 vault_enabled 门控）。
                     let dark = !crate::settings_win::system_uses_light();
                     let (mode, hello) = if kind == "unlock" {
@@ -839,6 +841,7 @@ fn main() -> Result<()> {
                             server: String::new(),
                             show_server: false,
                             hello_available: hello,
+                            anchor: None,
                         },
                         dark,
                         false,
@@ -859,7 +862,7 @@ fn main() -> Result<()> {
                         });
                         std::thread::sleep(std::time::Duration::from_millis(500));
                     }
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::thread::sleep(std::time::Duration::from_millis(6000));
                 crate::quit();
                     return;
                 }

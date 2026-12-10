@@ -10,10 +10,10 @@ use crate::gpui_popup::{card_bg, hwnd_raw, paint, rgba_hex, Pal};
 use crate::logic::AppEvt;
 use crate::vault_dialog::{DialogInit, DialogMsg, DialogSnapshot};
 
-const W: f32 = 430.0;
+const W: f32 = 460.0;
 
 enum Op {
-    Show { dark: bool, glass: bool, h: f32, focus: Focus, scale: f32 },
+    Show { dark: bool, glass: bool, h: f32, focus: Focus, scale: f32, anchor: Option<(i32, i32)> },
     Resize { h: f32 },
     Hide,
 }
@@ -29,19 +29,19 @@ enum Focus {
 
 fn height(init: &DialogInit) -> f32 {
     match (init.mode, init.step) {
-        ("unlock", _) => 310.0,
-        ("login", 2) => 420.0,
-        ("login", _) if init.show_server => 460.0,
-        _ => 400.0,
+        ("unlock", _) => 216.0,
+        ("login", 2) => 300.0,
+        ("login", _) if init.show_server => 364.0,
+        _ => 300.0,
     }
 }
 
 fn snap_height(mode: &str, step: u8, show_server: bool) -> f32 {
     match (mode, step) {
-        ("unlock", _) => 310.0,
-        ("login", 2) => 420.0,
-        ("login", _) if show_server => 460.0,
-        _ => 400.0,
+        ("unlock", _) => 216.0,
+        ("login", 2) => 300.0,
+        ("login", _) if show_server => 364.0,
+        _ => 300.0,
     }
 }
 
@@ -127,8 +127,8 @@ impl VaultDialogFloat {
                 let mut focus_after: Option<Focus> = None;
                 for op in ops {
                     match op {
-                        Op::Show { dark, glass, h, focus, scale } => {
-                            crate::gpui_float::show_document(raw, W, h, dark, glass, scale, None);
+                        Op::Show { dark, glass, h, focus, scale, anchor } => {
+                            crate::gpui_float::show_document(raw, W, h, dark, glass, scale, anchor);
                             focus_after = Some(focus);
                         }
                         Op::Resize { h } => {
@@ -236,7 +236,8 @@ impl VaultDialogFloat {
             h,
             focus,
             scale: window.scale_factor(),
-        });
+            anchor: init.anchor,
+                });
         cx.notify();
     }
 
@@ -319,24 +320,22 @@ impl Render for VaultDialogFloat {
 
         let mut body = div().w_full().flex().flex_col().gap(px(8.));
         // 字段行 helper 由闭包不好写，逐段展开。
-        let field_row = |label: &str, input: Entity<InputState>, width: f32| {
-            let mut row = div().w_full().flex().items_center().gap(px(10.))
-                .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child(label.to_string()))
-                .child(field_box(&input, pal, width));
-            row = row.child(div().flex_1());
-            row
+        let field_row = |label: &str, input: Entity<InputState>| {
+            div().w_full().flex().items_center().gap(px(10.))
+                .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child(label.to_string()))
+                .child(field_box(&input, pal))
         };
 
         if login && self.step == 1 {
             body = body
                 .child(section("账号", muted))
-                .child(field_row("邮箱", self.email.clone(), 240.))
-                .child(field_row("主密码", self.pw.clone(), 240.));
+                .child(field_row("邮箱", self.email.clone()))
+                .child(field_row("主密码", self.pw.clone()));
             let tx = self.evt_tx.clone();
             let open = self.show_server;
             body = body.child(
                 div().w_full().flex().items_center().gap(px(10.))
-                    .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child("自建服务器"))
+                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child("自建服务器"))
                     .child(
                         div().h(px(26.)).px(px(12.)).rounded(px(6.)).border_1()
                             .border_color(if open { accent } else { border })
@@ -351,7 +350,7 @@ impl Render for VaultDialogFloat {
                     ),
             );
             if self.show_server {
-                body = body.child(field_row("服务器地址", self.server.clone(), 260.));
+                body = body.child(field_row("服务器地址", self.server.clone()));
             }
         }
 
@@ -372,8 +371,8 @@ impl Render for VaultDialogFloat {
                 let tx = self.evt_tx.clone();
                 let email_method = self.method == 1;
                 div().w_full().flex().items_center().gap(px(10.))
-                    .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child("验证码"))
-                    .child(field_box(&self.code, pal, 160.))
+                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child("验证码"))
+                    .child(field_box(&self.code, pal))
                     .when(email_method, |this| this.child(
                         div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
                             .border_color(border).bg(paint(pal.surface)).flex().items_center()
@@ -391,8 +390,8 @@ impl Render for VaultDialogFloat {
                 let tx = self.evt_tx.clone();
                 let hello = self.hello_available;
                 div().w_full().flex().items_center().gap(px(10.))
-                    .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child("主密码"))
-                    .child(field_box(&self.pw, pal, 240.))
+                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child("主密码"))
+                    .child(field_box(&self.pw, pal))
                     .when(hello, |this| this.child(
                         div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
                             .border_color(border).bg(paint(pal.surface)).flex().items_center()
@@ -588,9 +587,10 @@ fn small_btn(
 }
 
 
-fn field_box(input: &Entity<InputState>, pal: Pal, width: f32) -> Div {
+fn field_box(input: &Entity<InputState>, pal: Pal) -> Div {
     div()
-        .w(px(width))
+        .flex_1()
+        .min_w(px(0.))
         .h(px(30.))
         .rounded(px(6.))
         .bg(paint(pal.surface))

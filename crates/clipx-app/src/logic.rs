@@ -1445,6 +1445,8 @@ impl Default for VaultDialogState {
 /// 打开登录/解锁弹窗（统一窗密码库组动作行入口）。
 /// 首开按设置预填邮箱/服务器；2FA 重试后重开保留已填字段（少打一遍字）。
 fn open_vault_dialog(state: &mut State, deps: &LogicDeps, mode: VaultDialogMode) {
+    // 落点：剪贴板所在屏（弹窗可能已被调用方收起，靠 last_popup_center 兜底）。
+    let anchor = popup_anchor();
     let hello_available = mode == VaultDialogMode::Unlock
         && crate::hello::hello_usable(&data_dir_of(deps));
     let first_open = !state.vault_dialog.open;
@@ -1486,6 +1488,7 @@ fn open_vault_dialog(state: &mut State, deps: &LogicDeps, mode: VaultDialogMode)
             server: state.vault_dialog.server.clone(),
             show_server: state.vault_dialog.show_server,
             hello_available,
+            anchor,
         },
         theme_dark(&state.settings),
         theme_glass(&state.settings),
@@ -2599,7 +2602,10 @@ fn popup_anchor() -> Option<(i32, i32)> {
     if raw == 0 {
         return None;
     }
-    crate::win_popup::window_rect_of(raw).map(|(l, t, w, h)| (l + w / 2, t + h / 2))
+    if let Some((l, t, w, h)) = crate::win_popup::window_rect_of(raw) {
+        return Some((l + w / 2, t + h / 2));
+    }
+    crate::win_popup::last_popup_center()
 }
 
 #[cfg(not(windows))]
@@ -12491,12 +12497,18 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
     let mut start = sel.saturating_sub(INLINE_VIEW - 1);
     start = start.min(total.saturating_sub(INLINE_VIEW.min(total).max(1)));
     state.inline_offset = start;
-    let rows: Vec<(String, String, bool)> = state
+    // 高亮与检索同构：pinyin_hit_span 与 store 的 LIKE 判定共用一套规则
+    //（原文子串 / 拼音 blob 子串），否则会出现「搜得到、行内一个字都不亮」。
+    let q = state.inline_buffer.clone();
+    let rows: Vec<(String, String, bool, Option<(usize, usize)>)> = state
         .inline_items
         .iter()
         .skip(start)
         .take(INLINE_VIEW)
-        .map(|it| (it.preview.clone(), it.badge.to_string(), it.pinned))
+        .map(|it| {
+            let hi = clipx_core::pinyin::pinyin_hit_span(&it.preview, &q);
+            (it.preview.clone(), it.badge.to_string(), it.pinned, hi)
+        })
         .collect();
     let selected = sel - start;
     let hint = if total > rows.len() {
