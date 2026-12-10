@@ -56,7 +56,7 @@ const PREVIEW_CACHE_CAP: usize = 6;
 /// 多图文件预览：按路径缓存当前+左右邻居（同样只存 520）。
 const FILE_PREVIEW_CACHE_CAP: usize = 4;
 
-/// 跨线程像素载荷：slint::Image 非 Send，逻辑线程只产原始 RGBA，
+/// 跨线程像素载荷：UI 图像类型非 Send，逻辑线程只产原始 RGBA，
 /// SharedPixelBuffer/Image 在事件循环线程上组装。
 #[derive(Clone, Debug)]
 pub struct ImageData {
@@ -347,7 +347,7 @@ pub enum AppEvt {
     /// 进程拾取选中（统一窗口排除区）。
     PluginProcSel(i32),
     /// 统一窗口重建完成：回传新实例 weak
-    /// （`slint::Weak` 未实现 Debug，包一层手写，见 PluginWinReady）。
+    /// （窗口弱引用未实现 Debug，包一层手写，见 PluginWinReady）。
     /// 后台 vault 状态探活完成（开窗冷启动不同步等 `bw status`，见代际号注释）。
     /// `probe` 结构化：`Missing` 驱动阶段门控（没装 CLI 只显示下载），
     /// `Info` 三段给状态行。过代（开窗后又有同步刷新）直接丢，不覆盖新状态。
@@ -422,7 +422,7 @@ pub struct LogicDeps {
     /// 快速查找浮层
     /// 文件夹跳转浮层（M5d）
     /// 托盘图标（标签/tooltip 刷新；无托盘时为空）
-    pub tray: Option<slint::Weak<crate::TrayIcon>>,
+    pub tray: Option<crate::tray::TrayHandle>,
     /// 右下角提示条：托盘动作/更新进度的唯一可见反馈通道（见 `toast()`）
     /// 热键热更新通道（设置保存后重注册）
     pub hotkey_tx: std::sync::mpsc::Sender<crate::HotkeySet>,
@@ -6526,7 +6526,7 @@ fn decode_image_limited_path(path: &str, max_dim: u32) -> ImageData {
         .unwrap_or_default()
 }
 
-/// 事件循环线程上调用：RGBA → slint::Image。
+/// 事件循环线程上调用：RGBA → UI 图像。
 
 /// 呼出时同步解开当前窗缩略图，避免第一屏空白。
 fn ensure_window_thumbs(state: &mut State, deps: &LogicDeps) {
@@ -9360,7 +9360,7 @@ fn fj_follow_tick(state: &mut State, deps: &LogicDeps) {
 // 注意：弹窗是 WS_EX_NOACTIVATE，本来就不抢前台；不用前台变化关窗，
 // 否则 show() 引起的任务栏/IME 抢焦会被当成失焦。外部点击由 mouse_hook 关，Esc 由键盘钩子关。
 
-/// 逻辑线程产出的行数据（纯数据，Send）；RowData（含 slint::Image）
+/// 逻辑线程产出的行数据（纯数据，Send）；RowData（含 UI 图像）
 /// 在事件循环线程上组装。
 struct RowSource {
     id: i32,
@@ -11835,10 +11835,6 @@ fn toast(
         };
     }
 }
-/// 提示条逻辑尺寸（与 ui/toast.slint 的 Window 尺寸一致）。
-const TOAST_LOGICAL_W: f32 = 400.0;
-const TOAST_LOGICAL_H: f32 = 108.0;
-
 fn hide_toast(state: &mut State, deps: &LogicDeps) {
     let _ = deps;
     if !state.toast_visible {
@@ -11854,45 +11850,41 @@ fn refresh_tray(state: &State, deps: &LogicDeps) {
         return;
     };
     let paused = crate::policy::is_capture_paused();
-    let pause_label: slint::SharedString = if paused {
-        "继续采集".into()
-    } else {
-        "暂停采集".into()
-    };
+    let pause_label = if paused { "继续采集" } else { "暂停采集" };
     let armed = state
         .clear_armed_at
         .map(|t| t.elapsed() < Duration::from_secs(5))
         .unwrap_or(false);
-    let clear_label: slint::SharedString = if armed {
-        "再点一次确认清空".into()
+    let clear_label = if armed {
+        "再点一次确认清空"
     } else {
-        "清空历史".into()
+        "清空历史"
     };
-    let tip: slint::SharedString = {
+    let tip = {
         let batch = match state.settings.batch_mode.as_str() {
             "Fifo" => " · FIFO",
             "Lifo" => " · LIFO",
             _ => "",
         };
         if !state.notice.is_empty() {
-            format!("clipx{batch} · {}", state.notice).into()
+            format!("clipx{batch} · {}", state.notice)
         } else if paused {
-            format!("clipx · 已暂停采集{batch} ({})", state.settings.hotkey.display()).into()
+            format!("clipx · 已暂停采集{batch} ({})", state.settings.hotkey.display())
         } else if let Some(tag) = state.settings.last_update_tag.as_ref() {
-            format!("clipx{batch} · 新版本 {tag} ({})", state.settings.hotkey.display()).into()
+            format!("clipx{batch} · 新版本 {tag} ({})", state.settings.hotkey.display())
         } else {
-            format!("clipx{batch} ({})", state.settings.hotkey.display()).into()
+            format!("clipx{batch} ({})", state.settings.hotkey.display())
         }
     };
-    let batch_mode = state.settings.batch_mode.clone();
-    let tray = tray.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(t) = tray.upgrade() {
-            t.set_pause_label(pause_label);
-            t.set_clear_label(clear_label);
-            t.set_tip_text(tip);
-            t.set_glyph(tray_glyph_for_mode(&batch_mode));
-        }
+    let (icon, icon_w, icon_h) = tray_icon_rgba(&state.settings.batch_mode);
+    tray.set_state(crate::tray::TrayState {
+        tip,
+        pause_label: pause_label.into(),
+        clear_label: clear_label.into(),
+        about_label: "关于 clipx".into(),
+        icon,
+        icon_w,
+        icon_h,
     });
 }
 
@@ -11910,14 +11902,13 @@ fn tray_mode_palette(mode: &str) -> ((u8, u8, u8), (u8, u8, u8), Option<char>) {
 }
 
 /// 托盘图标：按模式重上色 + 叠 F/L 字母。
-fn tray_glyph_for_mode(mode: &str) -> slint::Image {
+fn tray_icon_rgba(mode: &str) -> (Vec<u8>, u32, u32) {
     let bytes = include_bytes!("../assets/tray.png");
     let img = image::load_from_memory(bytes)
         .unwrap_or_else(|_| image::DynamicImage::new_rgba8(TRAY_ICON_SIZE, TRAY_ICON_SIZE));
     let rgba = colorize_tray(img.to_rgba8(), mode);
     let (w, h) = rgba.dimensions();
-    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(rgba.as_raw(), w, h);
-    slint::Image::from_rgba8(buf)
+    (rgba.into_raw(), w, h)
 }
 
 /// 图标上色 + 叠字（纯计算，无 Slint 依赖；生产与落盘自检共用同一条路径，
@@ -15474,11 +15465,12 @@ mod tests {
 
     #[test]
     fn tray_glyph_renders_with_letter_pixels() {
-        // 生成三种模式的图标不 panic；Slint 图像尺寸与资产一致。
+        // 生成三种模式的图标不 panic；RGBA 尺寸与资产一致。
         for mode in ["Off", "Fifo", "Lifo"] {
-            let img = tray_glyph_for_mode(mode);
-            assert_eq!(img.size().width, TRAY_ICON_SIZE, "{mode} 宽度");
-            assert_eq!(img.size().height, TRAY_ICON_SIZE, "{mode} 高度");
+            let (rgba, w, h) = tray_icon_rgba(mode);
+            assert_eq!(w, TRAY_ICON_SIZE, "{mode} 宽度");
+            assert_eq!(h, TRAY_ICON_SIZE, "{mode} 高度");
+            assert_eq!(rgba.len(), (w * h * 4) as usize, "{mode} 像素数");
         }
     }
 

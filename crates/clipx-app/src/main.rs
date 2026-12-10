@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod tray;
 mod autostart;
 mod bw_pack;
 mod explorer_quickfind;
@@ -51,6 +52,17 @@ mod win_popup;
 mod wic;
 mod wpf_import;
 
+static QUIT_TX: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+static QUIT_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 请求退出进程（托盘「退出」/ 自检 demo 共用）。
+pub(crate) fn quit() {
+    QUIT_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(tx) = QUIT_TX.get() {
+        let _ = tx.send(());
+    }
+}
+
 use std::sync::mpsc;
 
 use anyhow::{Context, Result};
@@ -60,10 +72,9 @@ use clipx_core::{ClipboardGate, EntryKind, NewEntry};
 use clipx_ocr::OcrQueue;
 use clipx_store::{InsertOutcome, Store, StoreLimits};
 
-use logic::{AppEvt, MenuAction};
+use logic::AppEvt;
 use settings::{Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 
-slint::include_modules!();
 
 /// 热键目标（WPF 三组全局热键 + 可选 Win+V 替换 + 批量切换 + Vault 自动填充）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,35 +394,12 @@ fn main() -> Result<()> {
         // 事后补 TOOLWINDOW 永远慢一帧，见 win_popup::ensure_owner_window）。
         // renderer 显式 pin 软件渲染（与默认后端选择一致，见 slint features）。
         let owner = win_popup::ensure_owner_window();
-        let backend = i_slint_backend_winit::Backend::builder()
-            .with_renderer_name("renderer-software")
-            .with_window_attributes_hook(move |attrs| {
-                use i_slint_backend_winit::winit::platform::windows::WindowAttributesExtWindows;
-                if owner == 0 {
-                    attrs
-                } else {
-                    attrs.with_owner_window(owner)
-                }
-            })
-            .build()
-            .context("初始化 Slint 后端失败")?;
-        slint::platform::set_platform(Box::new(backend))?;
     }
 
     let (evt_tx, evt_rx) = mpsc::channel::<AppEvt>();
 
-    let ui = PopupWindow::new().context("创建窗口失败")?;
-    win_popup::apply_style(ui.window());
-    win_popup::ensure_resize_hook(ui.window());
-    ui.window().hide().ok();
 
-    let tray = match TrayIcon::new() {
-        Ok(tray) => Some(tray),
-        Err(e) => {
-            eprintln!("系统托盘不可用: {e}");
-            None
-        }
-    };
+    let tray = crate::tray::spawn(evt_tx.clone());
 
     // OCR 队列：启动回填（迁移图片补做）由 worker 自驱批量拉取；
     // 新图片实时入队，完成/失败一个条目即通知刷新
@@ -488,7 +476,6 @@ fn main() -> Result<()> {
     );
     // 批次模式主色参与列表 hover/selected 取色，先登记再上色。
     settings_win::set_last_mode(&settings.batch_mode);
-    settings_win::apply_theme(&settings.theme, &ui.as_weak());
     win_popup::warmup_caret_uia();
     // 预热按用户选的引擎走：把 Everything 布局协商（可能要一次全库探测）
     // 在启动时做掉，别让第一个字符去等协商。
@@ -602,215 +589,7 @@ fn main() -> Result<()> {
     }
 
     // UI 回调 → 逻辑线程
-    {
-        let tx = evt_tx.clone();
-        ui.on_row_clicked(move |i| {
-            let _ = tx.send(AppEvt::RowClicked(i));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_row_double_clicked(move |i| {
-            let _ = tx.send(AppEvt::RowDoubleClicked(i));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_filter_clicked(move || {
-            let _ = tx.send(AppEvt::FilterCycle);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_batch_clicked(move || {
-            let _ = tx.send(AppEvt::BatchCycle);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_batch_menu(move || {
-            let _ = tx.send(AppEvt::BatchMenu);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_menu_requested(move |i| {
-            let _ = tx.send(AppEvt::MenuRequest(i));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_menu_action(move |action| {
-            let a = match action.as_str() {
-                "paste" => MenuAction::Paste,
-                "copy" => MenuAction::Copy,
-                "pin" => MenuAction::Pin,
-                "phrase" => MenuAction::Phrase,
-                "edit" => MenuAction::Edit,
-                "ocr" => MenuAction::OcrPaste,
-                "ocrcopy" => MenuAction::OcrCopy,
-                "file" => MenuAction::PasteAsFile,
-                "json" => MenuAction::PasteAsJson,
-                "saveimg" => MenuAction::SaveImage,
-                "copypath" => MenuAction::CopyPath,
-                "openfile" => MenuAction::OpenFile,
-                "revealfile" => MenuAction::RevealFile,
-                "source" => MenuAction::FilterSource,
-                "batchall" => MenuAction::BatchAll,
-                "delete" => MenuAction::Delete,
-                _ => return,
-            };
-            let _ = tx.send(AppEvt::MenuAction(a));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_menu_close(move || {
-            let _ = tx.send(AppEvt::MenuClose);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_open_settings(move || {
-            let _ = tx.send(AppEvt::OpenPlugin);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_pin_window(move || {
-            let _ = tx.send(AppEvt::PinWindow);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_vault_action(move || {
-            let _ = tx.send(AppEvt::VaultPopupBtn);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_title_drag(move |dx, dy| {
-            let _ = tx.send(AppEvt::PopupDragged(dx as f32, dy as f32));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_middle_preview(move |i| {
-            let _ = tx.send(AppEvt::MiddlePreview(i));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_preview_zoomed(move |z| {
-            let _ = tx.send(AppEvt::PreviewZoom(z));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_preview_double_clicked(move || {
-            let _ = tx.send(AppEvt::PreviewDoubleClick);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_preview_select_ocr_rect(move |x0, y0, x1, y1| {
-            let _ = tx.send(AppEvt::PreviewSelectOcrRect(x0, y0, x1, y1));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_preview_select_ocr_point(move |x, y| {
-            let _ = tx.send(AppEvt::PreviewSelectOcrPoint(x, y));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_preview_copy_selection(move || {
-            let _ = tx.send(AppEvt::PreviewCopySelection);
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_preview_text_focus(move |f| {
-            let _ = tx.send(AppEvt::PreviewTextFocus(f));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_list_scrolled(move |i| {
-            let _ = tx.send(AppEvt::ListScrolled(i));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_text_edit_changed(move |s| {
-            let _ = tx.send(AppEvt::TextEditChanged(s.to_string()));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_text_edit_save(move || {
-            let _ = tx.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::CtrlEnter));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_text_edit_cancel(move || {
-            let _ = tx.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::Esc));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_phrase_edit_changed(move |s| {
-            let _ = tx.send(AppEvt::PhraseEditChanged(s.to_string()));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_phrase_edit_save(move || {
-            let _ = tx.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::Enter));
-        });
-    }
-    {
-        let tx = evt_tx.clone();
-        ui.on_phrase_edit_cancel(move || {
-            let _ = tx.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::Esc));
-        });
-    }
-    if let Some(tray) = tray.as_ref() {
-        let tx = evt_tx.clone();
-        tray.on_tray_toggle(move || {
-            let _ = tx.send(AppEvt::Toggle);
-        });
-        {
-            let tx = evt_tx.clone();
-            tray.on_tray_pause(move || {
-                let _ = tx.send(AppEvt::TrayPause);
-            });
-        }
-        {
-            let tx = evt_tx.clone();
-            tray.on_tray_clear(move || {
-                let _ = tx.send(AppEvt::TrayClear);
-            });
-        }
-        {
-            let tx = evt_tx.clone();
-            tray.on_tray_settings(move || {
-                let _ = tx.send(AppEvt::OpenPlugin);
-            });
-        }
-        {
-            let tx = evt_tx.clone();
-            tray.on_tray_about(move || {
-                let _ = tx.send(AppEvt::OpenPluginAt("about".to_string()));
-            });
-        }
-        tray.on_tray_quit(move || {
-            let _ = slint::quit_event_loop();
-        });
-    }
-
+                                                                                                            
     // 文件夹跳转自动弹出 watcher（M5d，对话框前台轮询；配置走 watch_set 热更新）
     filejump::spawn_watcher(evt_tx.clone());
     // 前台事件主链（事件驱动代替轮询；轮询保留作兜底）
@@ -843,7 +622,7 @@ fn main() -> Result<()> {
             settings,
             gate,
             evt_tx: evt_tx.clone(),
-            tray: tray.as_ref().map(|t| t.as_weak()),
+            tray: tray.clone(),
             hotkey_tx,
             settings_path: settings_path.clone(),
             rendition: rendition_queue,
@@ -877,13 +656,6 @@ fn main() -> Result<()> {
             .cloned()
     };
     let uitest = std::env::args().any(|a| a == "--uitest");
-    let snap_path: Option<String> = {
-        let args: Vec<String> = std::env::args().collect();
-        args.iter()
-            .position(|a| a == "--snapshot")
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
     let toast_demo = std::env::args().any(|a| a == "--toast-demo");
     // --toast-demo-error：同上去拍「失败」那一版（托盘动作失败都走这条外观）
     let toast_demo_error = std::env::args().any(|a| a == "--toast-demo-error");
@@ -957,7 +729,6 @@ fn main() -> Result<()> {
         })
     };
     if uitest
-        || snap_path.is_some()
         || toast_demo
         || toast_demo_error
         || update_demo.is_some()
@@ -969,7 +740,6 @@ fn main() -> Result<()> {
         || vault_fill_demo.is_some()
     {
         let tx = evt_tx.clone();
-        let popup_weak = ui.as_weak();
         std::thread::Builder::new()
             .name("clipx-uitest".into())
             .spawn(move || {
@@ -979,9 +749,7 @@ fn main() -> Result<()> {
                 if toast_demo || toast_demo_error {
                     crate::logic::toast_demo_gpui(toast_demo_error, if toast_demo_error { None } else { Some(0.33) }, false);
                     std::thread::sleep(std::time::Duration::from_millis(1200));
-                    if snap_path.is_some() {
-                        let _ = slint::quit_event_loop();
-                    }
+                let _ = crate::quit();
                     return;
                 }
                 // --qf-demo：快速查找浮层 hide→show 首帧残缺回归自检（拍完即退）
@@ -1026,7 +794,7 @@ fn main() -> Result<()> {
                         std::thread::sleep(std::time::Duration::from_millis(300));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(300));
-                    let _ = slint::quit_event_loop();
+                    crate::quit();
                     return;
                 }
                 // --plugin-demo：统一设置窗口视觉自检（打开→等渲染→拍完即退）。
@@ -1050,11 +818,8 @@ fn main() -> Result<()> {
                         std::thread::sleep(std::time::Duration::from_millis(2500));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1200));
-                    if let Some(path) = snap_path {
-                        // GPUI 窗：快照用外部 PrintWindow（pshot.py）抓，进程内不阻塞。
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                        let _ = slint::quit_event_loop();
-                    }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::quit();
                     return;
                 }
                 // --vault-dialog-demo：登录/解锁弹窗视觉自检（打开→等渲染→拍完即退）。
@@ -1094,22 +859,16 @@ fn main() -> Result<()> {
                         });
                         std::thread::sleep(std::time::Duration::from_millis(500));
                     }
-                    if let Some(path) = snap_path {
-                        // GPUI 窗：快照用外部 PrintWindow（pshot.py）抓，进程内不阻塞。
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                        let _ = slint::quit_event_loop();
-                    }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::quit();
                     return;
                 }
                 // --vault-fill-demo：填充下拉窗视觉自检（fixture 形态注入→等渲染→拍完即退）。
                 if let Some(kind) = vault_fill_demo {
                     let _ = tx.send(AppEvt::VaultFillDemo(kind));
                     std::thread::sleep(std::time::Duration::from_millis(900));
-                    // GPUI 窗：快照用外部 PrintWindow（pshot.py）抓，进程内不阻塞。
-                    if snap_path.is_some() {
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                        let _ = slint::quit_event_loop();
-                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    crate::quit();
                     return;
                 }               // --batch-demo <off|fifo|lifo>：批次模式三处配色回归自检（拍完即退）。
                 //   顺序讲究：先 Toggle 显示弹窗（否则 refresh 不跑、列表是空的），
@@ -1119,14 +878,8 @@ fn main() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     let _ = tx.send(AppEvt::BatchDemo(mode));
                     std::thread::sleep(std::time::Duration::from_millis(600));
-                    if let Some(path) = snap_path {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(u) = popup_weak.upgrade() {
-                                save_snapshot(u.window(), &path);
-                            }
-                            let _ = slint::quit_event_loop();
-                        });
-                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    crate::quit();
                     return;
                 }
                 // --shell-demo：注入「Shell 前台」形态，让 resolve_popup_anchor 走
@@ -1152,15 +905,7 @@ fn main() -> Result<()> {
                         std::thread::sleep(std::time::Duration::from_millis(60));
                     }
                 }
-                if let Some(path) = snap_path {
-                    std::thread::sleep(std::time::Duration::from_millis(900));
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(u) = popup_weak.upgrade() {
-                            save_snapshot(u.window(), &path);
-                        }
-                        let _ = slint::quit_event_loop();
-                    });
-                }
+                std::thread::sleep(std::time::Duration::from_millis(900));
             })?;
     }
 
@@ -1169,22 +914,23 @@ fn main() -> Result<()> {
     // 循环，回调微秒级，摘钩概率趋零。看门狗保留为兜底，降频到 30s。
     // heal_stuck_modifiers：reinstall 的毫秒级无钩间隙若吞了一次修饰键 keyup，
     // 会导致「弹窗可见期间所有普通键被当成修饰组合放行」—— 30s 内自愈。
-    let _hook_watchdog = {
-        let timer = slint::Timer::default();
-        timer.start(
-            slint::TimerMode::Repeated,
-            std::time::Duration::from_secs(30),
-            || {
-                crate::keyboard_hook::reinstall();
-                crate::mouse_hook::reinstall();
-                crate::keyboard_hook::heal_stuck_modifiers();
-            },
-        );
-        timer
-    };
+    let (quit_tx, quit_rx) = mpsc::channel::<()>();
+    let _ = QUIT_TX.set(quit_tx);
+    std::thread::Builder::new()
+        .name("clipx-hook-watchdog".into())
+        .spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if QUIT_FLAG.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            crate::keyboard_hook::reinstall();
+            crate::mouse_hook::reinstall();
+            crate::keyboard_hook::heal_stuck_modifiers();
+        })
+        .ok();
 
     // 等价 WPF 版 ShutdownMode="OnExplicitShutdown"：窗口全部隐藏也不退出
-    slint::run_event_loop_until_quit().map_err(|e| anyhow::anyhow!("事件循环异常退出: {e}"))?;
+    let _ = quit_rx.recv();
 
     keyboard_hook::uninstall();
     policy::restore_win_v_history();
@@ -1201,21 +947,6 @@ fn main() -> Result<()> {
 /// 把窗口自身渲染成带 alpha 的 PNG（视觉回归自检用）。
 /// 分层透明窗口抓不到阴影/圆角（BitBlt/PrintWindow 只出内容），
 /// `take_snapshot` 是唯一能验证这类视觉的手段。
-pub(crate) fn save_snapshot(window: &slint::Window, path: &str) {
-    match window.take_snapshot() {
-        Ok(buf) => {
-            let (w, h) = (buf.width(), buf.height());
-            match image::RgbaImage::from_raw(w, h, buf.as_bytes().to_vec()) {
-                Some(img) => match img.save(path) {
-                    Ok(()) => eprintln!("snapshot: {path} ({w}x{h})"),
-                    Err(e) => eprintln!("snapshot 保存失败: {e}"),
-                },
-                None => eprintln!("snapshot 缓冲尺寸异常"),
-            }
-        }
-        Err(e) => eprintln!("snapshot 失败: {e}"),
-    }
-}
 
 fn spawn_hook_forwarder<T: Send + 'static>(
     name: &str,

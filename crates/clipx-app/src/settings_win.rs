@@ -8,7 +8,6 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use slint::ComponentHandle;
 use crate::settings::{Hotkey, PassthroughRule, Settings, MOD_ALT, MOD_CONTROL, MOD_SHIFT};
 
 /// 录制槽位：0 呼出 / 1 批量 / 2 跳转 / 3 上翻 / 4 下翻 / 5 Vault 自动填充 / 100 新穿透规则。
@@ -621,21 +620,6 @@ pub fn system_uses_light() -> bool {
     false
 }
 
-fn hex_color(s: &str) -> slint::Color {
-    let h = s.trim_start_matches('#');
-    let v = u32::from_str_radix(h, 16).unwrap_or(0xFF1E1E1E);
-    let (a, r, g, b) = if h.len() > 6 {
-        (
-            (v >> 24) as u8,
-            (v >> 16) as u8,
-            (v >> 8) as u8,
-            v as u8,
-        )
-    } else {
-        (0xFF, (v >> 16) as u8, (v >> 8) as u8, v as u8)
-    };
-    slint::Color::from_argb_u8(a, r, g, b)
-}
 
 static LAST_THEME: Mutex<String> = Mutex::new(String::new());
 static LAST_MODE: Mutex<String> = Mutex::new(String::new());
@@ -647,11 +631,6 @@ fn last_theme_name() -> String {
         .unwrap_or_else(|_| "System".into())
 }
 
-/// 给独立 Window 的 Theme 副本上色（设置 / FileJump / QuickFind 各一份）。
-pub fn paint_theme_handle(t: crate::Theme) {
-    let p = palette(&last_theme_name(), &last_mode_name());
-    paint_theme(t, &p);
-}
 
 /// 批次模式主色（对齐 WPF `TrayIconSvg.GetModeMainHex`）。
 fn mode_rgb(mode: &str) -> (u8, u8, u8) {
@@ -662,108 +641,11 @@ fn mode_rgb(mode: &str) -> (u8, u8, u8) {
     }
 }
 
-/// 按整数权重混合两色（对齐 WPF `MixRgbOnSolid`：截断除法，非四舍五入）。
-fn mix_rgb(fg: (u8, u8, u8), bg: (u8, u8, u8), w_fg: u32, w_bg: u32) -> slint::Color {
-    let d = w_fg + w_bg;
-    let m = |f: u8, b: u8| ((f as u32 * w_fg + b as u32 * w_bg) / d) as u8;
-    slint::Color::from_rgb_u8(m(fg.0, bg.0), m(fg.1, bg.1), m(fg.2, bg.2))
-}
 
 const LIGHT_WINDOW_BG: (u8, u8, u8) = (0xEF, 0xF1, 0xF5);
 const DARK_EDITOR_BG: (u8, u8, u8) = (0x1E, 0x1E, 0x1E);
 
-/// 19 项基色 + 第 20 项 separator。
-///
-/// `hover` / `selected` / `btn-hover` **不是静态色**：WPF 在
-/// `PopupWindow.ApplyListSelectionBrushesForMode` 里按「当前批次模式主色 × 窗口底色」
-/// 重算（浅色 5:20 / 10:15，深色 7:18 / 12:13）。此前这里直接抄了 ThemeManager 的
-/// 静态初值（浅色 #E0F0EE / #CEE8E6），而 WPF 运行时早把它们覆盖掉了 —— 这就是选中行
-/// 明显偏淡的原因。普通模式浅色下正确值 = 0.4×#139493 + 0.6×#EFF1F5 = #97CBCD。
-fn palette(name: &str, batch_mode: &str) -> [slint::Color; 20] {
-    let light = match name {
-        "Light" => true,
-        "Dark" => false,
-        _ => system_uses_light(),
-    };
-    let mc = mode_rgb(batch_mode);
-    let (hover, selected) = if light {
-        (
-            mix_rgb(mc, LIGHT_WINDOW_BG, 5, 20),
-            mix_rgb(mc, LIGHT_WINDOW_BG, 10, 15),
-        )
-    } else {
-        (
-            mix_rgb(mc, DARK_EDITOR_BG, 7, 18),
-            mix_rgb(mc, DARK_EDITOR_BG, 12, 13),
-        )
-    };
-    let base: [&str; 19] = if light {
-        [
-            "#EFF1F5", "#E6E9EF", "#E0F0EE", "#CEE8E6", "#4C4F69", "#8C8FA1", "#9CA0B0",
-            "#139493", "#BCC0CC", "#EFF1F5", "#E6E9EF", "#E0F0EE", "#FFFFFF", "#FFFFFF",
-            "#D20F39", "#E0E3EB", "#EFF1F5", "#CCD0DA", "#C5C9D4",
-        ]
-    } else {
-        [
-            "#1E1E1E", "#252526", "#1B3F3F", "#245756", "#CCCCCC", "#9D9D9D", "#858585",
-            "#139493", "#3E3E42", "#1E1E1E", "#252526", "#1B3F3F", "#252526", "#FFFFFF",
-            "#F48771", "#1E1E1E", "#1E1E1E", "#252526", "#0C0C0C",
-        ]
-    };
-    let mut p = [slint::Color::from_rgb_u8(0, 0, 0); 20];
-    for (i, s) in base.iter().enumerate() {
-        p[i] = hex_color(s);
-    }
-    p[2] = hover; // 列表悬停
-    p[3] = selected; // 列表选中
-    p[11] = hover; // btn-hover 与列表悬停同源（WPF 共用 HoverBrush）
-    p[19] = hex_color(if light { "#CCD0DA" } else { "#3E3E42" });
-    p
-}
 
-fn paint_theme(t: crate::Theme, p: &[slint::Color; 20]) {
-    t.set_window_bg(p[0]);    t.set_surface(p[1]);
-    t.set_hover(p[2]);
-    t.set_selected(p[3]);
-    t.set_primary_text(p[4]);
-    t.set_secondary_text(p[5]);
-    t.set_muted_text(p[6]);
-    t.set_accent(p[7]);
-    t.set_border(p[8]);
-    t.set_popup_bg(p[9]);
-    t.set_btn_bg(p[10]);
-    t.set_btn_hover(p[11]);
-    t.set_input_bg(p[12]);
-    t.set_on_accent(p[13]);
-    t.set_danger(p[14]);
-    t.set_track(p[15]);
-    t.set_header_bg(p[16]);
-    t.set_footer_bg(p[17]);
-    t.set_frame_bg(p[18]);
-    t.set_separator(p[19]);
-    // 卡片顶部内高光：亮底需要更实的一道白，暗底只需一丝，否则会糊成灰边。
-    // 直接按窗口底色亮度判明暗——palette() 的签名不必为了这一个色位扩成 21 项。
-    let light = p[0].red() > 128;
-    let sheen_alpha = if light { 0x59 } else { 0x0F };
-    t.set_card_sheen(slint::Color::from_argb_u8(sheen_alpha, 0xFF, 0xFF, 0xFF));
-    // 搜索命中高亮：跳出色系用琥珀（Nord aurora 黄）。选中/悬停行的底是主色混出的青，
-    // 青系高亮会整段融进去；黄在青底与灰底上都跳得出来，也和"匹配项"的通用语义一致。
-    //   透明底(暗 #1E1E1E / 浅 #EFF1F5) → 12.2:1 / 5.3:1
-    //   有底色(暗 selected #185656)      →  6.7:1 / 5.7:1
-    let (hl, hl_fill) = if light {
-        (hex_color("#8A5A00"), hex_color("#5C3A00"))
-    } else {
-        (hex_color("#FFD866"), hex_color("#FFE9A8"))
-    };
-    t.set_highlight(hl);
-    t.set_highlight_on_fill(hl_fill);
-    // 批量胶囊底色：跟批次模式主色（与托盘图标同源）。hover 压暗一档，
-    // 否则 filled 胶囊 hover 时完全看不出反馈（原先 hover 与常态同色）。
-    let mc = mode_rgb(&last_mode_name());
-    t.set_batch_accent(slint::Color::from_rgb_u8(mc.0, mc.1, mc.2));
-    let (hr, hg, hb) = darken_rgb(mc, 82);
-    t.set_batch_accent_hover(slint::Color::from_rgb_u8(hr, hg, hb));
-}
 
 /// 按百分比压暗（对齐 WPF 主色 hover 的手感：约 0.82 倍）。
 fn darken_rgb(c: (u8, u8, u8), pct: u32) -> (u8, u8, u8) {
@@ -771,18 +653,6 @@ fn darken_rgb(c: (u8, u8, u8), pct: u32) -> (u8, u8, u8) {
     (f(c.0), f(c.1), f(c.2))
 }
 
-/// 即时应用主题（设置窗口循环/保存/取消回滚共用）。
-pub fn apply_theme(name: &str, main_weak: &slint::Weak<crate::PopupWindow>) {
-    if let Ok(mut g) = LAST_THEME.lock() {
-        *g = name.to_string();
-    }
-    let p = palette(name, &last_mode_name());
-    let weak = main_weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        paint_theme(ui.global::<crate::Theme>(), &p);
-    });
-}
 
 /// 记下当前批次模式：hover/selected 跟着模式主色走，独立 Window 也要取到同一份。
 pub fn set_last_mode(mode: &str) {
@@ -798,15 +668,6 @@ fn last_mode_name() -> String {
         .unwrap_or_else(|_| "Off".into())
 }
 
-/// 批次模式切换后重刷列表配色（对齐 WPF `ApplyBatchModeChromeResources`）。
-pub fn refresh_palette(main_weak: &slint::Weak<crate::PopupWindow>) {
-    let p = palette(&last_theme_name(), &last_mode_name());
-    let weak = main_weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        paint_theme(ui.global::<crate::Theme>(), &p);
-    });
-}
 
 #[cfg(test)]
 mod tests {

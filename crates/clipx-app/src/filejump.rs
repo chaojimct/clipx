@@ -19,7 +19,6 @@ pub fn set_follow_mouse(v: bool) {
 }
 
 use clipx_filejump::{Candidate, CandidateSource, DialogIntent, DialogKind};
-use slint::ComponentHandle;
 
 use crate::logic::AppEvt;
 use crate::settings::{self, Settings};

@@ -1,4 +1,3 @@
-use slint::Window;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// WorkBuddy 等追不到真 caret 时：锚点是输入大框左上，禁止再翻到屏幕顶。
@@ -87,190 +86,14 @@ pub fn ensure_owner_window() -> isize {
     })
 }
 
-/// 必须在 `Window::show` 之后调用：winit 的 show 会重置 EXSTYLE，
-/// 不跟 SetWindowPos(SWP_FRAMECHANGED) 的话 TOOLWINDOW/TOPMOST 不会生效，
-/// 任务栏就会留下一个「Slint Window」，窗口本身却看不见。
-#[cfg(windows)]
-pub fn apply_style(window: &Window) {    let Some(hwnd) = hwnd_of(window) else {
-        return;
-    };
-    unsafe {
-        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let add = (WS_EX_NOACTIVATE.0
-            | WS_EX_TOOLWINDOW.0
-            | WS_EX_TOPMOST.0
-            | WS_EX_LAYERED.0) as isize;
-        let remove = WS_EX_APPWINDOW.0 as isize;
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current | add) & !remove);
-        resize_hook::begin_our_pos();
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        );
-        resize_hook::end_our_pos();
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
-}
 
-/// 右下角提示条（toast）显示：定位到光标所在显示器工作区右下角（边距 12px，
-/// 天然避开任务栏），再以「不抢焦点」显示。
-///
-/// 窗口扩展样式已由 `apply_style` 打好（NOACTIVATE | TOOLWINDOW | TOPMOST | LAYERED），
-/// 这里只管几何与显隐；DPI 按锚点屏取（`monitor_work_and_dpi`），混 DPI 副屏也算得准。
-#[cfg(windows)]
-pub fn show_toast(window: &Window, logical_w: f32, logical_h: f32) {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt) }.is_err() {
-        return;
-    }
-    let (work, (sx, sy)) = monitor_work_and_dpi(pt.x, pt.y);
-    let (l, t, r, b) = work;
-    const MARGIN: i32 = 12;
-    // 只算位置：尺寸必须留给 Slint/winit（它把 `width: 400px` 这类**逻辑**尺寸
-    // 按 scale 换算成物理）。这里若也用 SetWindowPos 钉物理尺寸，在 200% 缩放下
-    // 会把 400x108 逻辑的窗口压成 400x108 物理 = 200x54 逻辑，内容只剩左上四分之一。
-    let pw = (logical_w as f64 * sx).round() as i32;
-    let ph = (logical_h as f64 * sy).round() as i32;
-    let x = (r - pw - MARGIN).max(l);
-    let y = (b - ph - MARGIN).max(t);
-    window.show().ok();
-    window.set_position(slint::WindowPosition::Physical(slint::PhysicalPosition::new(
-        x, y,
-    )));
-    // show 期间 winit 常把位置重置到 (0,0)，有 HWND 时再钉一次（只动位置）。
-    commit_hwnd_pos(window, x, y);
-}
 
-/// 只钉位置、不动尺寸（`SWP_NOSIZE`），用于尺寸由 Slint 逻辑值决定的窗口。
-/// 带 `SWP_SHOWWINDOW` 但不激活：外部藏起来的窗（如 DWM 状态错乱）跟随移动时
-/// 顺手重显，没有 `show()` 的重激活抢焦点风险。
-#[cfg(windows)]
-pub fn commit_hwnd_pos(window: &Window, x: i32, y: i32) {
-    let Some(hwnd) = hwnd_of(window) else {
-        return;
-    };
-    resize_hook::begin_our_pos();
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
-    resize_hook::end_our_pos();
-}
 
-#[cfg(not(windows))]
-pub fn show_toast(window: &Window, logical_w: f32, logical_h: f32) {
-    let _ = (logical_w, logical_h);
-    window.show().ok();
-}
 
-#[allow(dead_code)]
-/// 0.4~1.0；依赖 `WS_EX_LAYERED`（`apply_style` 已加上）。
-/// 弹窗透明度改走 Slint `panel-opacity`，避免 LWA_ALPHA 毁掉圆角外的 per-pixel 透明。
-#[cfg(windows)]
-pub fn apply_opacity(window: &Window, opacity: f64) {
-    use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
-    let Some(hwnd) = hwnd_of(window) else {
-        return;
-    };
-    let alpha = (opacity.clamp(0.4, 1.0) * 255.0).round() as u8;
-    unsafe {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-    }
-}
 
-#[cfg(not(windows))]
-pub fn apply_opacity(_window: &Window, _opacity: f64) {}
 
-/// 按当前显示器 DPI 把逻辑尺寸写成物理像素。
-/// 快查窗口启动时在主屏创建、弹出时挪到资源管理器屏幕：若仍按旧 scale 设 Logical，
-/// 内容会按新 DPI 绘制而 HWND 还是旧大小，表现为放大后上方/右方被裁。
-pub fn sync_logical_size(window: &Window, logical_w: f32, logical_h: f32) {
-    let scale = window.scale_factor().max(1.0);
-    window.set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
-        (logical_w * scale).round() as u32,
-        (logical_h * scale).round() as u32,
-    )));
-}
 
-/// 常驻浮窗 hide→show 后「首帧残缺」的修复：强制下一次渲染整窗重绘。
-///
-/// ## 根因（Slint 1.17 软件渲染器 + softbuffer Win32 后端）
-///
-/// `i-slint-backend-winit/renderer/sw.rs:111` 按 softbuffer 的 `buffer.age()` 选重绘策略：
-/// 窗口重新显示时 surface 被复用 → `age()==1` → `RepaintBufferType::ReusedBuffer`，
-/// 此时 Slint **只重绘脏区**（`i-slint-core/partial_renderer.rs::apply_dirty_region`）。
-/// 而常驻浮窗是 `hide()` 后再 `show()`，新映射的 surface 内容未定义，
-/// 卡片背景 / 表头 / 分隔线 / 底栏这些「本次属性没变化」的元素不在脏区里，
-/// 于是整块保持空白 —— 现象正是「表头和底栏凭空消失，只剩输入框」，
-/// 等结果行到达把脏区撑大后才「自己好起来」。
-///
-/// 为什么 `hide()` 之后 `age()` 仍是 1：softbuffer 的 `Win32Impl` 只在 `resize()`
-/// 真正换尺寸时重建缓冲（`softbuffer-0.4.8/src/backends/win32.rs:253` 同尺寸直接
-/// `return Ok(())`），且 `age()`（同文件 :308）只判断 `buffer.presented` ——
-/// 它根本不知道窗口被隐藏过。
-///
-/// ## 采用的方案：先按「高度 -1」显示一帧，再恢复目标尺寸
-///
-/// 关键约束：`sw.rs::render()` 每帧都用**当前窗口尺寸**调 `surface.resize()`，
-/// 只有与上次 present 的尺寸不同时才会重建缓冲并让 `age()` 归 0。
-/// 因此「抖动」必须**真的被某一帧看到**，不能在同一次事件循环里抖动后立刻改回
-/// （那样首帧看到的仍是原尺寸，缓冲不重建，等于没做）。
-///
-/// 本函数做前半段：显示前把高度写小 1px。调用方随后 `show()`，
-/// 首帧即以小 1px 的尺寸渲染 → 缓冲重建 → `age()==0` → `NewBuffer` 全量重绘。
-/// 恢复目标尺寸由 [`restore_size_after_show`] 在下一帧完成（同样是重建缓冲 + 全量重绘，
-/// 所以不会有半帧撕裂，1px 差异肉眼不可见）。
-///
-/// 必须在 `show()` **之前**调用。
-pub fn force_full_repaint_before_show(window: &Window, logical_w: f32, logical_h: f32) {
-    let scale = window.scale_factor().max(1.0);
-    let pw = (logical_w * scale).round().max(1.0) as u32;
-    let ph = (logical_h * scale).round().max(1.0) as u32;
-    let jiggle = if ph > 1 { ph - 1 } else { ph + 1 };
-    window.set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
-        pw, jiggle,
-    )));
-}
-
-/// [`force_full_repaint_before_show`] 的后半段：`show()` 之后延迟恢复目标尺寸。
-///
-/// 延迟必须是大几帧（64ms，约 4 帧），不能是 0：
-/// `Timer::single_shot(0)` 的回调可能抢在首帧 present 之前执行，两次 `set_size`
-/// 落在同一帧等于没抖动——小概率复现的"首帧静态区留白"（toast 偶发只剩一行字）
-/// 就是这么来的。1px 差异肉眼不可见，多等 60ms 无体感。
-/// 传组件 weak 而非 `&Window`：`slint::Window` 不是 `Clone`，持不到定时器闭包里。
-pub fn restore_size_after_show<C: slint::ComponentHandle + 'static>(
-    ui: &slint::Weak<C>,
-    logical_w: f32,
-    logical_h: f32,
-) {
-    let weak = ui.clone();
-    slint::Timer::single_shot(std::time::Duration::from_millis(64), move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let win = ui.window();
-        let scale = win.scale_factor().max(1.0);
-        win.set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
-            (logical_w * scale).round().max(1.0) as u32,
-            (logical_h * scale).round().max(1.0) as u32,
-        )));
-    });
-}
 
 /// 弹窗矩形（纯函数，跨平台可测）。
 ///
@@ -771,30 +594,6 @@ pub fn clamp_to_work(x: i32, y: i32, logical_w: f32, logical_h: f32) -> (i32, i3
     )
 }
 
-/// 弹窗定位：光标所在显示器工作区，右下偏移 12px，越界回缩（WPF 版 M1 简化：鼠标锚点）。
-#[cfg(windows)]
-pub fn position_near_cursor(window: &Window, logical_w: f32, logical_h: f32) {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-
-    unsafe {
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() {
-            return;
-        }
-        let ax = pt.x + 12;
-        let ay = pt.y + 12;
-        let (work, (sx, sy)) = monitor_work_and_dpi(ax, ay);
-        let (x, y, pw, ph) = popup_rect(ax, ay, logical_w, logical_h, sx, sy, work);
-        window.set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
-            pw as u32,
-            ph as u32,
-        )));
-        window.set_position(slint::WindowPosition::Physical(
-            slint::PhysicalPosition::new(x, y),
-        ));
-    }
-}
 
 /// 在逻辑线程解析锚点（物理像素，已含偏移）。UIA 在独立线程，超时不挡 UI。
 /// 返回锚点 + 命中分支（错位现场抓取用，见 `append_pos_log`）。
@@ -1163,24 +962,8 @@ pub fn placement_debug(logical_w: f32, logical_h: f32, x: i32, y: i32) -> String
     )
 }
 
-/// 窗口当前 scale（show 前后对比：混 DPI 下首秀前是主屏的）。
-#[cfg(windows)]
-pub fn scale_now(window: &Window) -> f32 {
-    window.scale_factor()
-}
 
-/// 把已解析的物理锚点放到所在屏工作区内。
-/// show 前后各调一次（对齐 WPF `ShowPopup` 双定位）：show 前定好初始位置，
-/// 首帧即正确、不闪主屏左上；show 后 winit 可能重置样式/尺寸，再确认一次。
-#[cfg(windows)]
-pub fn position_at(window: &Window, logical_w: f32, logical_h: f32, x: i32, y: i32) {
-    place_in_work(window, logical_w, logical_h, x, y);
-}
 
-#[cfg(not(windows))]
-pub fn position_at(window: &Window, logical_w: f32, logical_h: f32, _x: i32, _y: i32) {
-    position_near_cursor(window, logical_w, logical_h);
-}
 
 /// GPUI 主弹窗用同一套锚点矩形。调用方已经拿到 HWND。
 #[cfg(windows)]
@@ -3259,58 +3042,7 @@ fn imm_caret_point() -> Option<(i32, i32)> {
     }
 }
 
-#[cfg(windows)]
-fn place_in_work(window: &Window, logical_w: f32, logical_h: f32, x: i32, y: i32) {
-    // 尺寸按锚点屏 DPI 算（对齐 WPF `GetDpiForMonitor`）：window.scale_factor 是窗口
-    // 当前所在屏的，show 前窗口还在主屏，混 DPI 副屏会算错物理尺寸。
-    let (work, (sx, sy)) = monitor_work_and_dpi(x, y);
-    let (x, y, pw, ph) = popup_rect(x, y, logical_w, logical_h, sx, sy, work);
-    window.set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
-        pw as u32,
-        ph as u32,
-    )));
-    window.set_position(slint::WindowPosition::Physical(
-        slint::PhysicalPosition::new(x, y),
-    ));
-    // slint/winit 的 set_position 在 show / WM_DPICHANGED 期间经常被冲掉，落到 (0,0)。
-    // 有 HWND 时再用 SetWindowPos 钉物理坐标（对齐 WPF ApplyPendingPositionSetWindowPos）。
-    commit_hwnd_placement(window, x, y, pw, ph);
-}
 
-#[cfg(windows)]
-fn commit_hwnd_placement(window: &Window, x: i32, y: i32, pw: i32, ph: i32) {
-    let Some(hwnd) = hwnd_of(window) else {
-        return;
-    };
-    resize_hook::begin_our_pos();
-    unsafe {
-        // Shell（开始/搜索）前台时：Win11 把 Shell 放在更高 Z 带，单纯 HWND_TOPMOST
-        // 也会被盖。先置 TOPMOST，再把本窗插到 Shell 根窗口之上
-        // （对齐 WPF `ApplyShellForegroundZOrderFix`），尽最大努力露出来。
-        let insert_after = shell_insert_after(hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            pw.max(1),
-            ph.max(1),
-            SWP_NOACTIVATE,
-        );
-        if let Some(after) = insert_after {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(after),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-    resize_hook::end_our_pos();
-}
 
 /// 输入法候选窗预留高度：绝大多数输入法优先贴光标下方展示，
 /// 放不下才翻到上方。行内小窗默认站光标上方；只有和候选窗撞到同一侧时，
@@ -3459,25 +3191,7 @@ pub fn inline_rect(_logical_w: f32, _logical_h: f32, _ax: i32, _ay: i32) -> (i32
     (0, 0, 1, 1)
 }
 
-pub fn position_inline(window: &Window, logical_w: f32, logical_h: f32, x: i32, y: i32) {
-    let (work, (sx, sy)) = monitor_work_and_dpi(x, y);
-    let (x, y, pw, ph, side) = inline_popup_rect(x, y, logical_w, logical_h, sx, sy, work);
-    window.set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
-        pw as u32,
-        ph as u32,
-    )));
-    window.set_position(slint::WindowPosition::Physical(
-        slint::PhysicalPosition::new(x, y),
-    ));
-    commit_hwnd_placement(window, x, y, pw, ph);
-    write_data_log(
-        "inline_focus.log",
-        &format!("inline-place side={side} x={x} y={y} pw={pw} ph={ph}"),
-    );
-}
 
-#[cfg(not(windows))]
-pub fn position_inline(_window: &Window, _logical_w: f32, _logical_h: f32, _x: i32, _y: i32) {}
 
 /// Shell 前台时返回其**根窗口**句柄（用于把弹窗插到它之上）；
 /// 非 Shell 前台或取不到时返回 None。对齐 WPF `GetAncestor(fg, GA_ROOT)`。
@@ -3502,140 +3216,9 @@ fn shell_insert_after(me: windows::Win32::Foundation::HWND) -> Option<windows::W
     }
 }
 
-/// 预览加宽后把窗口拉回当前显示器工作区，不改锚点到光标。
-#[cfg(windows)]
-pub fn clamp_to_work_area(window: &Window, logical_w: f32, logical_h: f32) {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-    let Some(hwnd) = hwnd_of(window) else {
-        return;
-    };
-    unsafe {
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_err() {
-            return;
-        }
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut mi as *mut MONITORINFO).as_bool() {
-            return;
-        }
-        let scale = window.scale_factor();
-        let w = (logical_w * scale) as i32;
-        let h = (logical_h * scale) as i32;
-        let work = mi.rcWork;
-        let mut x = rc.left;
-        let mut y = rc.top;
-        if x + w > work.right {
-            x = work.right - w;
-        }
-        if y + h > work.bottom {
-            y = work.bottom - h;
-        }
-        if x < work.left {
-            x = work.left;
-        }
-        if y < work.top {
-            y = work.top;
-        }
-        if x != rc.left || y != rc.top {
-            window.set_position(slint::WindowPosition::Physical(
-                slint::PhysicalPosition::new(x, y),
-            ));
-        }
-    }
-}
 
-#[cfg(not(windows))]
-pub fn clamp_to_work_area(_window: &Window, _logical_w: f32, _logical_h: f32) {}
 
-/// 快速查找浮层定位：资源管理器右侧优先，放不下换左侧，再不行贴工作区右缘；
-/// 垂直顶部对齐资源管理器（垂直居中偏移，对齐 WPF PositionNearExplorer）。
-#[cfg(windows)]
-pub fn position_near_explorer(window: &Window, frame: isize, logical_w: f32, logical_h: f32) {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
-
-    unsafe {
-        let h = HWND(frame as *mut _);
-        if frame == 0 || !IsWindow(Some(h)).as_bool() {
-            position_near_cursor(window, logical_w, logical_h);
-            return;
-        }
-        let mut rc = RECT::default();
-        if GetWindowRect(h, &mut rc).is_err() {
-            position_near_cursor(window, logical_w, logical_h);
-            return;
-        }
-        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut mi as *mut MONITORINFO).as_bool() {
-            position_near_cursor(window, logical_w, logical_h);
-            return;
-        }
-        // 尺寸按资源管理器所在屏 DPI 算（同 place_in_work，不用窗口当前屏 scale）。
-        let (mut sx, mut sy) = (window.scale_factor() as f64, window.scale_factor() as f64);
-        {
-            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-            let mut dx = 96u32;
-            let mut dy = 96u32;
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok()
-                && dx != 0
-                && dy != 0
-            {
-                sx = dx as f64 / 96.0;
-                sy = dy as f64 / 96.0;
-            }
-        }
-        let w = (logical_w as f64 * sx).round() as i32;
-        let hgt = (logical_h as f64 * sy).round() as i32;
-        let work = mi.rcWork;
-        let mut x = if rc.right + w + 8 <= work.right {
-            rc.right + 4
-        } else if rc.left - w - 8 >= work.left {
-            rc.left - w - 4
-        } else {
-            work.right - w - 16
-        };
-        let cy = (rc.top + rc.bottom) / 2;
-        let mut y = rc.top.max(cy - hgt / 2);
-        if x < work.left {
-            x = work.left;
-        }
-        if y + hgt > work.bottom {
-            y = work.bottom - hgt;
-        }
-        if y < work.top {
-            y = work.top;
-        }
-        window.set_position(slint::WindowPosition::Physical(
-            slint::PhysicalPosition::new(x, y),
-        ));
-    }
-}
-
-#[cfg(not(windows))]
-pub fn position_near_hwnd_or_cursor(
-    window: &Window,
-    _anchor: isize,
-    logical_w: f32,
-    logical_h: f32,
-) {
-    position_near_cursor(window, logical_w, logical_h);
-}
 
 /// UIA 回退读对话框当前文件夹：遍历子树找 ValuePattern 的目录路径
 /// （地址栏 ComboBox 的 Value 即使面包屑显示「桌面」也常是全路径）。
@@ -3944,44 +3527,8 @@ pub fn redock_picker(_anchor: isize) -> bool {
     true
 }
 
-/// Picker 手动拖拽：逻辑位移（逻辑像素，内部乘 scale）。
-#[cfg(windows)]
-pub fn drag_picker_by(window: &Window, dx_logical: f32, dy_logical: f32) {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
-    };
 
-    let Some(hwnd) = hwnd_of(window) else {
-        return;
-    };
-    unsafe {
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_err() {
-            return;
-        }
-        let scale = window.scale_factor();
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            rc.left + (dx_logical * scale) as i32,
-            rc.top + (dy_logical * scale) as i32,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-}
 
-#[cfg(not(windows))]
-pub fn drag_picker_by(_window: &Window, _dx: f32, _dy: f32) {}
-
-#[cfg(windows)]
-pub fn store_hwnd(window: &Window) {
-    if let Some(h) = hwnd_isize(window) {
-        crate::mouse_hook::POPUP_HWND.store(h, std::sync::atomic::Ordering::SeqCst);
-    }
-}
 
 #[cfg(windows)]
 pub fn foreground_hwnd() -> isize {
@@ -4024,9 +3571,6 @@ pub fn foreground_is_file_dialog() -> bool {
     false
 }
 
-/// 快速查找浮层定位（非 Windows 无资源管理器停靠语义，no-op）。
-#[cfg(not(windows))]
-pub fn position_near_explorer(_window: &Window, _frame: isize, _logical_w: f32, _logical_h: f32) {}
 
 /// 粘贴前把前台抢回呼出时的目标窗（对齐 WPF SetForegroundWindowAggressive）。
 #[cfg(windows)]
@@ -4226,29 +3770,7 @@ fn unown_once(hwnd: HWND, tag: &str) {
     }
 }
 
-/// 文档型窗口落点：光标所在显示器工作区居中（托盘呼出跟着鼠标走，
-/// 副屏呼出落副屏；对齐 WPF 设置窗的人工位置直觉）。
-/// **只设位置不钉尺寸**——尺寸留给 Slint/winit 按 scale 换算，钉物理尺寸
-/// 在 200% 缩放下会把逻辑窗口砍半（CLAUDE.md UI 陷阱 #8）。
-#[cfg(windows)]
-pub fn center_on_cursor_monitor(window: &Window, logical_w: f32, logical_h: f32) {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt) }.is_err() {
-        return;
-    }
-    let ((l, t, r, b), (sx, sy)) = monitor_work_and_dpi(pt.x, pt.y);
-    let w_phys = (logical_w as f64 * sx).round() as i32;
-    let h_phys = (logical_h as f64 * sy).round() as i32;
-    let x = l + ((r - l) - w_phys).max(0) / 2;
-    let y = t + ((b - t) - h_phys).max(0) / 2;
-    window.set_position(slint::PhysicalPosition::new(x, y));
-}
-
-#[cfg(not(windows))]
-pub fn center_on_cursor_monitor(_window: &Window, _logical_w: f32, _logical_h: f32) {}
 
 /// 枚举本进程可见顶层窗口，按标题子串找 HWND（FindWindowW 在本工程环境
 /// 实测报 error 0x800700CB，不可用；Slint 的 raw_window_handle 也拿不到）。
@@ -4417,16 +3939,7 @@ pub fn double_click_interval_ms() -> u64 {
     500
 }
 
-#[cfg(windows)]
-fn hwnd_isize(window: &Window) -> Option<isize> {
-    hwnd_of(window).map(|h| h.0 as isize)
-}
 
-/// 行内小窗取证用：取任意 Slint 窗口的 HWND（只读，不存全局）。
-#[cfg(windows)]
-pub fn window_hwnd(window: &Window) -> isize {
-    hwnd_isize(window).unwrap_or(0)
-}
 
 /// 行内取证：一行说清前台是谁（exe 类名 句柄），复现一次即可定位抢焦点。
 #[cfg(windows)]
@@ -4474,10 +3987,6 @@ pub fn fg_info_line(hwnd: isize) -> String {
     format!("exe={exe} class={class} hwnd={hwnd} own={}", window_is_own_process(hwnd))
 }
 
-#[cfg(not(windows))]
-pub fn window_hwnd(_window: &Window) -> isize {
-    0
-}
 
 /// 窗口屏幕矩形（诊断用：验证 set_position/commit 是否真落位）。
 /// 失败（无 HWND/取不到）返回 None，调用方记 `nohwnd`。
@@ -4599,26 +4108,9 @@ pub fn uia_composing() -> bool {
     false
 }
 
-#[cfg(windows)]
-fn hwnd_of(window: &Window) -> Option<HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match window.window_handle().window_handle() {
-        Ok(handle) => match handle.as_raw() {
-            RawWindowHandle::Win32(win32) => Some(HWND(win32.hwnd.get() as *mut _)),
-            _ => None,
-        },
-        Err(_) => None,
-    }
-}
 
-#[cfg(not(windows))]
-pub fn apply_style(_window: &Window) {}
 
-#[cfg(not(windows))]
-pub fn position_near_cursor(_window: &Window, _logical_w: f32, _logical_h: f32) {}
 
-#[cfg(not(windows))]
-pub fn store_hwnd(_window: &Window) {}
 
 #[cfg(not(windows))]
 pub fn foreground_hwnd() -> isize {
@@ -4715,238 +4207,25 @@ pub fn foreground_title() -> String {
 }
 
 /// 边缘拖拽改尺寸（对齐 WPF `WindowResizeHelper`）。
-#[cfg(windows)]
-mod resize_hook {
-    use super::hwnd_of;
-    use slint::Window;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use std::sync::Mutex;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, GWLP_WNDPROC,
-        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-        MA_ACTIVATE, MA_NOACTIVATE, SWP_NOMOVE, WINDOWPOS, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-        WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SIZING, WM_WINDOWPOSCHANGING,
-    };
-
-    const BORDER: f32 = 8.0;
-    const MARGIN: f32 = 16.0;
-    static ORIG: AtomicIsize = AtomicIsize::new(0);
-    static HOOKED: AtomicIsize = AtomicIsize::new(0);
-    static RESIZING: AtomicBool = AtomicBool::new(false);
-    static EDIT_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static POS_LOCK: AtomicBool = AtomicBool::new(false);
-    static OUR_POS: AtomicBool = AtomicBool::new(false);
-    static HANDLER: Mutex<Option<Box<dyn Fn(f32, f32) + Send>>> = Mutex::new(None);
-
-    pub fn set_handler(f: impl Fn(f32, f32) + Send + 'static) {
-        *HANDLER.lock().unwrap() = Some(Box::new(f));
-    }
-
-    pub fn is_resizing() -> bool {
-        RESIZING.load(Ordering::SeqCst)
-    }
-
-    pub fn set_edit_active(v: bool) {
-        EDIT_ACTIVE.store(v, Ordering::SeqCst);
-    }
-
-    pub fn set_placement_lock(v: bool) {
-        POS_LOCK.store(v, Ordering::SeqCst);
-    }
-
-    pub fn begin_our_pos() {
-        OUR_POS.store(true, Ordering::SeqCst);
-    }
-
-    pub fn end_our_pos() {
-        OUR_POS.store(false, Ordering::SeqCst);
-    }
-
-    pub fn install(window: &Window) {
-        let Some(hwnd) = hwnd_of(window) else {
-            return;
-        };
-        let h = hwnd.0 as isize;
-        unsafe {
-            let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-            if orig == wndproc as *const () as usize as isize {
-                HOOKED.store(h, Ordering::SeqCst);
-                return;
-            }
-            ORIG.store(orig, Ordering::SeqCst);
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as *const () as usize as isize);
-            HOOKED.store(h, Ordering::SeqCst);
-        }
-    }
-
-    unsafe extern "system" fn wndproc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match msg {
-            WM_NCHITTEST => {
-                if let Some(ht) = hit_test(hwnd, lparam) {
-                    return LRESULT(ht);
-                }
-            }
-            WM_SIZING => {
-                clamp_sizing(hwnd, wparam, lparam);
-                RESIZING.store(true, Ordering::SeqCst);
-            }
-            WM_ENTERSIZEMOVE => {
-                RESIZING.store(true, Ordering::SeqCst);
-            }
-            WM_EXITSIZEMOVE => {
-                RESIZING.store(false, Ordering::SeqCst);
-                emit_size(hwnd);
-            }
-            WM_MOUSEACTIVATE => {
-                let code = if EDIT_ACTIVE.load(Ordering::SeqCst) {
-                    MA_ACTIVATE
-                } else {
-                    MA_NOACTIVATE
-                };
-                return LRESULT(code as isize);
-            }
-            WM_WINDOWPOSCHANGING => {
-                // 对齐 WPF `_lockPopupWindowNomove`：show / DPI 切换期间禁止壳把窗口拽回 (0,0)。
-                // 我们自己的 SetWindowPos（OUR_POS）以及拖尺寸必须放行。
-                if POS_LOCK.load(Ordering::SeqCst)
-                    && !OUR_POS.load(Ordering::SeqCst)
-                    && !RESIZING.load(Ordering::SeqCst)
-                    && lparam.0 != 0
-                {
-                    let pos = lparam.0 as *mut WINDOWPOS;
-                    (*pos).flags |= SWP_NOMOVE;
-                }
-            }
-            _ => {}
-        }
-        let orig = ORIG.load(Ordering::SeqCst);
-        CallWindowProcW(Some(std::mem::transmute(orig)), hwnd, msg, wparam, lparam)
-    }
-
-    unsafe fn hit_test(hwnd: HWND, lparam: LPARAM) -> Option<isize> {
-        let packed = lparam.0 as u32;
-        let sx = (packed & 0xFFFF) as i16 as i32;
-        let sy = ((packed >> 16) & 0xFFFF) as i16 as i32;
-        let mut rc = RECT::default();
-        GetWindowRect(hwnd, &mut rc).ok()?;
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let rel_x = (sx - rc.left) as f32 / dpi;
-        let rel_y = (sy - rc.top) as f32 / dpi;
-        let win_w = (rc.right - rc.left) as f32 / dpi;
-        let win_h = (rc.bottom - rc.top) as f32 / dpi;
-        if rel_x >= MARGIN && rel_x < win_w - MARGIN && rel_y >= MARGIN && rel_y < win_h - MARGIN {
-            return None;
-        }
-        let left = rel_x < BORDER;
-        let right = rel_x >= win_w - BORDER;
-        let top = rel_y < BORDER;
-        let bottom = rel_y >= win_h - BORDER;
-        let ht = match (left, right, top, bottom) {
-            (true, _, true, _) => HTTOPLEFT,
-            (_, true, true, _) => HTTOPRIGHT,
-            (true, _, _, true) => HTBOTTOMLEFT,
-            (_, true, _, true) => HTBOTTOMRIGHT,
-            (true, _, _, _) => HTLEFT,
-            (_, true, _, _) => HTRIGHT,
-            (_, _, true, _) => HTTOP,
-            (_, _, _, true) => HTBOTTOM,
-            _ => return None,
-        };
-        Some(ht as isize)
-    }
-
-    unsafe fn clamp_sizing(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
-        if lparam.0 == 0 {
-            return;
-        }
-        let rc = lparam.0 as *mut RECT;
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let mut r = *rc;
-        let w = ((r.right - r.left) as f32 / dpi).clamp(312.0, 1232.0);
-        let h = ((r.bottom - r.top) as f32 / dpi).clamp(232.0, 932.0);
-        let pw = (w * dpi).round() as i32;
-        let ph = (h * dpi).round() as i32;
-        let edge = wparam.0 as i32;
-        const WMSZ_LEFT: i32 = 1;
-        const WMSZ_RIGHT: i32 = 2;
-        const WMSZ_TOP: i32 = 3;
-        const WMSZ_TOPLEFT: i32 = 4;
-        const WMSZ_TOPRIGHT: i32 = 5;
-        const WMSZ_BOTTOM: i32 = 6;
-        const WMSZ_BOTTOMLEFT: i32 = 7;
-        const WMSZ_BOTTOMRIGHT: i32 = 8;
-        match edge {
-            WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT => r.right = r.left + pw,
-            WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT => r.left = r.right - pw,
-            _ => {}
-        }
-        match edge {
-            WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => r.bottom = r.top + ph,
-            WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => r.top = r.bottom - ph,
-            _ => {}
-        }
-        *rc = r;
-    }
-
-    unsafe fn emit_size(hwnd: HWND) {
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_err() {
-            return;
-        }
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let w = (rc.right - rc.left) as f32 / dpi;
-        let h = (rc.bottom - rc.top) as f32 / dpi;
-        if let Some(cb) = HANDLER.lock().unwrap().as_ref() {
-            cb(w, h);
-        }
-    }
-}
 
 #[cfg(windows)]
 pub fn set_resize_handler(on_size: impl Fn(f32, f32) + Send + 'static) {
-    resize_hook::set_handler(on_size);
+    // 主弹窗已迁 GPUI（固定尺寸、无边缘拖拽），这里只保留旧调用点的空实现。
+    let _ = on_size;
 }
 
 #[cfg(not(windows))]
 pub fn set_resize_handler(_on_size: impl Fn(f32, f32) + Send + 'static) {}
 
-#[cfg(windows)]
-#[allow(dead_code)]
-pub fn install_resize_hook(window: &Window, on_size: impl Fn(f32, f32) + Send + 'static) {
-    resize_hook::set_handler(on_size);
-    resize_hook::install(window);
-}
 
-#[cfg(not(windows))]
-pub fn install_resize_hook(_window: &Window, _on_size: impl Fn(f32, f32) + Send + 'static) {}
 
-#[cfg(windows)]
-pub fn ensure_resize_hook(window: &Window) {
-    resize_hook::install(window);
-}
 
-#[cfg(not(windows))]
-pub fn ensure_resize_hook(_window: &Window) {}
 
-/// show 前后锁位置：拦截壳/winit 在 WM_WINDOWPOSCHANGING 里把窗口拽回主屏左上。
-#[cfg(windows)]
-pub fn lock_placement(on: bool) {
-    resize_hook::set_placement_lock(on);
-}
 
-#[cfg(not(windows))]
-pub fn lock_placement(_on: bool) {}
 
 #[cfg(windows)]
 pub fn is_resizing() -> bool {
-    resize_hook::is_resizing()
+    false
 }
 
 #[cfg(not(windows))]
@@ -4954,37 +4233,7 @@ pub fn is_resizing() -> bool {
     false
 }
 
-/// 编辑文本时去掉 WS_EX_NOACTIVATE 并激活窗口，便于 IME / TextInput。
-#[cfg(windows)]
-pub fn set_edit_activate(window: &Window, on: bool) {
-    resize_hook::set_edit_active(on);
-    let Some(hwnd) = hwnd_of(window) else {
-        return;
-    };
-    unsafe {
-        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_ex = if on {
-            current & !(WS_EX_NOACTIVATE.0 as isize)
-        } else {
-            current | (WS_EX_NOACTIVATE.0 as isize)
-        };
-        if new_ex != current {
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
-            let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
-            if !on {
-                flags |= SWP_NOACTIVATE;
-            }
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-        }
-        if on {
-            use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
-}
 
-#[cfg(not(windows))]
-pub fn set_edit_activate(_window: &Window, _on: bool) {}
 
 #[cfg(test)]
 mod tests {

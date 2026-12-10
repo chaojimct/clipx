@@ -13,7 +13,6 @@ use clipx_core::pinyin::{pinyin_hit_span, text_matches_query};
 use clipx_everything::ResultItem;
 use clipx_everything::search::{build_parent_scoped_search, build_path_subtree_scoped_search};
 use crate::keyboard_hook::{self, KeyEvt};
-use crate::win_popup;
 
 pub const DEFAULT_HINT: &str = "↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭";
 /// 查询 debounce（对齐 WPF：Everything 单查 <5ms，30ms 合并连按足够且无感知延迟）。
