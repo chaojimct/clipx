@@ -274,17 +274,35 @@ pub fn foreground_pid() -> u32 {
 ///
 /// 做法：拿前台窗口的 client→screen 偏移量加上。若结果明显不在前台窗口范围内，
 /// 说明信标给的是屏幕坐标，直接用。
+/// 前台窗口**客户区**的屏幕矩形（比窗口矩形严格：排除标题栏）。
+fn client_rect_screen() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow};
+    let (ox, oy) = client_origin()?;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        GetClientRect(fg, &mut rc).ok()?;
+        Some((ox, oy, ox + rc.right, oy + rc.bottom))
+    }
+}
+
 /// 整条光标矩形做同一套「屏幕坐标 / 客户区偏移」判定。
 pub fn to_screen_rect(rect: &proto::CaretRect) -> Option<(i32, i32, i32, i32)> {
     let (l, t, r, b) = rect.rect;
     let (cx, cy) = rect.center();
-    if let Some((wl, wt, wr, wb)) = foreground_window_rect() {
-        if wl <= cx && cx <= wr && wt <= cy && cy <= wb {
+    if let Some((cl, ct, cr, cb)) = client_rect_screen() {
+        // 客户区矩形更严格：窗口贴左上角时，客户区坐标也落在窗口矩形内，
+        // 用窗口矩形会把「客户区坐标」误判成「屏幕坐标」，整体偏移一个标题栏。
+        if cl <= cx && cx <= cr && ct <= cy && cy <= cb {
             return Some((l, t, r, b));
         }
         if let Some((ox, oy)) = client_origin() {
             let s = (l + ox, t + oy, r + ox, b + oy);
-            if wl <= s.0 && s.0 <= wr && wt <= s.1 && s.1 <= wb {
+            if cl <= s.0 && s.0 <= cr && ct <= s.1 && s.1 <= cb {
                 return Some(s);
             }
         }
@@ -296,16 +314,16 @@ pub fn to_screen_point(rect: &proto::CaretRect) -> Option<(i32, i32)> {
     let (_l, t, r, b) = rect.rect;
     let (cx, cy) = rect.center();
 
-    // 先按屏幕坐标试：落在前台窗口矩形内就认为是屏幕坐标。
-    if let Some((wl, wt, wr, wb)) = foreground_window_rect() {
-        if wl <= cx && cx <= wr && wt <= cy && cy <= wb {
+    // 先按屏幕坐标试：落在**客户区**内就认为是屏幕坐标（窗口矩形会误判）。
+    if let Some((cl, ct, cr, cb)) = client_rect_screen() {
+        if cl <= cx && cx <= cr && ct <= cy && cy <= cb {
             return Some((cx, cy));
         }
         // 否则按客户区偏移换算。
         if let Some((ox, oy)) = client_origin() {
             let sx = cx + ox;
             let sy = cy + oy;
-            if wl <= sx && sx <= wr && wt <= sy && sy <= wb {
+            if cl <= sx && sx <= cr && ct <= sy && sy <= cb {
                 return Some((sx, sy));
             }
         }

@@ -12467,10 +12467,33 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
             return;
         }
         let t0 = std::time::Instant::now();
+        // 输入法组字期间不画：预编辑串还没上屏，ghost 会贴在候选/拼音中间。
+        // UIA 判定偏贵，120ms 内复用上次结果。
+        let composing = {
+            use std::sync::Mutex;
+            use std::time::{Duration, Instant};
+            static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+            let mut g = LAST.lock().unwrap();
+            match *g {
+                Some((t, v)) if t.elapsed() < Duration::from_millis(120) => v,
+                _ => {
+                    let v = crate::win_popup::uia_composing();
+                    *g = Some((Instant::now(), v));
+                    v
+                }
+            }
+        };
+        if composing {
+            crate::inline_ghost::hide();
+            crate::keyboard_hook::set_inline_ghost(false);
+            return;
+        }
         // 位置优先用光标**矩形**：底边对齐行底、字号跟行高。
         // 矩形退化（整框/0 高）就退回中心点；再拿不到就不画（宁缺毋滥）。
         let mut placed: Option<(i32, i32, i32, i32, String)> = None;
+        let mut rect_dbg = String::new();
         if let Some(((l, top, r, b), tag)) = crate::tsf_caret::caret_screen_rect() {
+            rect_dbg = format!("rect={l},{top},{r},{b}");
             let hgt = b - top;
             if (8..=120).contains(&hgt) && r - l <= 80 {
                 let scale = crate::win_popup::dpi_scale_at(r, b);
@@ -12513,7 +12536,7 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
         crate::win_popup::write_data_log(
             "inline_focus.log",
             &format!(
-                "ghost x={x} y={y} font={font} suf={} n={} cost={}ms branch={branch}",
+                "ghost x={x} y={y} font={font} suf={} n={} cost={}ms {rect_dbg} branch={branch}",
                 suffix.chars().count(),
                 state.inline_items.len(),
                 t0.elapsed().as_millis()
