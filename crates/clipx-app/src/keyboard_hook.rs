@@ -759,6 +759,11 @@ pub fn qf_clear_session() {
     QF_FRAME.store(0, Ordering::SeqCst);
 }
 
+/// 钩子侧是否仍认为 QF 会话在进行（逻辑线程用来对账，见 logic 的 200ms 看门狗）。
+pub fn qf_active() -> bool {
+    QF_ACTIVE.load(Ordering::SeqCst)
+}
+
 type EvtSender = std::sync::mpsc::Sender<KeyEvt>;
 static SENDER: Mutex<Option<EvtSender>> = Mutex::new(None);
 

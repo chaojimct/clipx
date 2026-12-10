@@ -175,17 +175,18 @@ impl crate::plugin::AppPlugin for QfPlugin {
         );
         match payload {
             P::QfKey(k) => {
-                // 主弹窗可见期间钩子不会产生 Qf 事件，此处防御性忽略
-                if !ctx.main_visible {
-                    let max = ctx.settings.explorer_everything_quickfind_max_results;
-                    self.handle_key(
-                        k,
-                        max,
-                        ctx.evt_tx,
-                        &ctx.settings.explorer_quickfind_open_mode,
-                        &ctx.settings.explorer_quickfind_follow_mode,
-                    );
-                }
+                // 不按 main_visible 丢弃：钩子在「主弹窗可见 + 焦点已回到 Explorer」
+                // 时也会开 QF 会话（clicked_outside_after_show），此时 QF 才是前台语义。
+                // 早先在这里丢弃，钩子的 QF_ACTIVE 位就再也没人清 —— 之后所有按键
+                // 都被会话路径吞掉、窗口永不出现，表现就是「快速查找触发不了」。
+                let max = ctx.settings.explorer_everything_quickfind_max_results;
+                self.handle_key(
+                    k,
+                    max,
+                    ctx.evt_tx,
+                    &ctx.settings.explorer_quickfind_open_mode,
+                    &ctx.settings.explorer_quickfind_follow_mode,
+                );
             }
             P::QfRowActivated(i) => {
                 self.activate_index(
@@ -212,6 +213,11 @@ impl crate::plugin::AppPlugin for QfPlugin {
 }
 
 impl QfPlugin {
+    /// 逻辑侧会话是否在进行（钩子侧对账用）。
+    pub fn is_active(&self) -> bool {
+        self.state.active
+    }
+
     /// 插件路由键（生产点与分发点共用，改名只改这一处）。
     pub const ID: &'static str = "quickfind";
 
@@ -326,9 +332,6 @@ fn start(
     max_results: u32,
     tx: &std::sync::mpsc::Sender<crate::logic::AppEvt>,
 ) {
-    if state.active {
-        return;
-    }
     state.active = true;
     state.started = false;
     state.frame = frame;
@@ -1602,25 +1605,40 @@ mod plugin_shell_tests {
         }
     }
 
+    /// 主窗可见不是丢弃 QfKey 的理由。
+    ///
+    /// 钩子侧只有两种情况会产生 Qf 事件：自己处于 QF 会话（QF_ACTIVE），或
+    /// 「弹窗可见 + 焦点已点回 Explorer」时新开一次会话。两种情况下钩子都已经
+    /// 把键吞了（返回 LRESULT(1)），逻辑侧再按 main_visible 丢弃，钩子的
+    /// QF_ACTIVE 就没人清 —— 之后所有按键都走会话路径被吞、窗口永不出现。
+    /// 2026-12 报障「快速查找触发不了」就是这条：一次丢弃 = 键盘死到重启。
     #[test]
-    fn dispatch_qfkey_guarded_by_main_visible() {
+    fn qfkey_not_dropped_when_main_visible() {
         use crate::plugin::PluginPayload as P;
         let settings = crate::settings::Settings::default();
         let (tx, _rx) = std::sync::mpsc::channel::<crate::logic::AppEvt>();
+
+        // 会话中：主窗可见也照常累积。
         let mut p = QfPlugin::default();
         p.state.active = true;
-        // 主窗可见 → 防御性忽略，typing 不动。
         p.on_plugin_event(
             P::QfKey(KeyEvt::QfChar('a')),
             &test_ctx(&tx, &settings, true),
         );
-        assert!(p.state.typing.is_empty());
-        // 主窗隐藏 → 正常累积（未 started，不调度查询线程，确定性）。
-        p.on_plugin_event(
-            P::QfKey(KeyEvt::QfChar('a')),
-            &test_ctx(&tx, &settings, false),
-        );
         assert_eq!(p.state.typing, "a");
+
+        // 新会话：QfStart 更不能丢，否则钩子卡在 QF_ACTIVE。
+        let mut p = QfPlugin::default();
+        p.on_plugin_event(
+            P::QfKey(KeyEvt::QfStart {
+                frame: 0,
+                desktop: true,
+                ch: 'x',
+            }),
+            &test_ctx(&tx, &settings, true),
+        );
+        assert!(p.state.active, "QfStart 被 main_visible 丢弃 → 钩子卡死");
+        assert_eq!(p.state.typing, "x");
     }
 
     #[test]

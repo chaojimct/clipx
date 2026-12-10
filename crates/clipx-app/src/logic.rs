@@ -2280,6 +2280,11 @@ pub fn spawn(
                     Err(RecvTimeoutError::Timeout) => {
                         flush_query_dirty_aged(&mut state, &deps);
                         check_foreground(&mut state, &deps);
+                        // QF 会话位对账：钩子认为在会话中、逻辑侧却已结束（事件被
+                        // 丢弃/线程重启），钩子会一直吞键且窗口不出现 —— 自愈。
+                        if !state.qf.is_active() && crate::keyboard_hook::qf_active() {
+                            crate::keyboard_hook::qf_clear_session();
+                        }
                         // 提示条自动收起（200ms 粒度，肉眼无感）
                         if state
                             .toast_hide_at
