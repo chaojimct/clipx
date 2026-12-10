@@ -12158,6 +12158,12 @@ fn handle_inline_key(
         return;
     }
     match k {
+        // ↓ 展开列表（ghost 状态下的「更多」入口）。
+        KeyEvt::InlineExpand => {
+            if !state.inline_visible && !state.inline_items.is_empty() {
+                show_inline(state, deps);
+            }
+        }
         KeyEvt::InlineReset => {
             if state.inline_visible || !state.inline_buffer.is_empty() {
                 hide_inline(state, deps);
@@ -12317,10 +12323,11 @@ fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
             .min(state.inline_items.len().saturating_sub(1));
     }
     if state.inline_visible {
-        // 已可见：只换内容 + 跟位置，绝不再 show（show 会抢焦点）。
+        // 列表已展开：只换内容 + 跟位置。
         push_inline_ui(state, deps, false);
     } else {
-        show_inline(state, deps);
+        // 默认只画 ghost，列表等 ↓ 展开。
+        show_inline_ghost(state, deps);
     }
 }
 
@@ -12342,6 +12349,21 @@ fn inline_activate(
             .unwrap_or(item.preview.clone())
     } else {
         deps.store.get_text(item.id).unwrap_or(item.preview.clone())
+    };
+    // 只在「单行、不算太长、原文确以前缀开头」时补后缀；其余维持整段替换。
+    let suffix_only = !text.contains('\n')
+        && text.chars().count() <= 220
+        && crate::inline::starts_with_ci(&text, &state.inline_buffer);
+    if text.is_empty() {
+        hide_inline(state, deps);
+        state.inline_buffer.clear();
+        return;
+    }
+    let backspaces = if suffix_only { 0 } else { nchars };
+    let text: String = if suffix_only {
+        text.chars().skip(nchars).collect()
+    } else {
+        text
     };
     if text.is_empty() {
         hide_inline(state, deps);
@@ -12391,7 +12413,7 @@ fn inline_activate(
                 crate::win_popup::restore_foreground(target);
                 // 高 IL 目标吞合成键：退格也不发（发了也到不了），只写剪贴板。
                 if !synthetic_blocked {
-                    crate::paste::send_backspaces(nchars);
+                    crate::paste::send_backspaces(backspaces);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -12434,7 +12456,55 @@ fn inline_activate(
         .ok();
 }
 
+/// 只画 ghost：光标后一行灰后缀 + ↓N（不展开列表）。
+fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
+    let _ = deps;
+    #[cfg(windows)]
+    {
+        if state.inline_items.is_empty() {
+            crate::inline_ghost::hide();
+            crate::keyboard_hook::set_inline_ghost(false);
+            return;
+        }
+        let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
+        state.inline_ax = ax;
+        state.inline_ay = ay;
+        state.inline_resolved_at = std::time::Instant::now();
+        let n = state.inline_buffer.chars().count();
+        let top = &state.inline_items[0];
+        let suffix = if top.is_prefix {
+            let s: String = top.preview.chars().skip(n).collect();
+            s.chars().take(40).collect::<String>()
+        } else {
+            String::new()
+        };
+        let scale = crate::win_popup::dpi_scale_at(ax, ay);
+        let font = (15.0 * scale).round() as i32;
+        let h = (20.0 * scale).round() as i32;
+        crate::inline_ghost::show(
+            ax,
+            ay,
+            font,
+            h,
+            &suffix,
+            state.inline_items.len(),
+            theme_dark(&state.settings),
+        );
+        crate::keyboard_hook::set_inline_ghost(true);
+        crate::win_popup::write_data_log(
+            "inline_focus.log",
+            &format!(
+                "ghost x={ax} y={ay} suf={} n={} branch={branch}",
+                suffix.chars().count(),
+                state.inline_items.len()
+            ),
+        );
+    }
+}
+
 fn show_inline(state: &mut State, deps: &LogicDeps) {
+    crate::inline_ghost::hide();
+    crate::keyboard_hook::set_inline_ghost(false);
     state.inline_visible = true;
     crate::keyboard_hook::set_inline_visible(true);
     #[cfg(windows)]
@@ -12462,6 +12532,8 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
 
 fn hide_inline(state: &mut State, deps: &LogicDeps) {
     let _ = deps;
+    crate::inline_ghost::hide();
+    crate::keyboard_hook::set_inline_ghost(false);
     if !state.inline_visible {
         crate::keyboard_hook::set_inline_visible(false);
         return;
@@ -12513,15 +12585,16 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
     let selected = sel - start;
     let hint = if total > rows.len() {
         format!(
-            "Tab 补全 · ↑↓ 选择 · 回车/Esc 关闭（{}/{}）",
+            "Tab 补全 · ↓ 更多 · Esc（{}/{}）",
             sel + 1,
             total
         )
     } else {
-        "Tab 补全 · ↑↓ 选择 · 回车/Esc 关闭".to_string()
+        "Tab 补全 · ↓ 更多 · Esc".to_string()
     };
     let opacity = state.settings.popup_opacity.clamp(0.4, 1.0) as f32;
-    let h = 32.0 + rows.len() as f32 * 30.0 + 30.0;
+    // 行内窗只有 row + footer，32 是旧表头/搜索框的残留（底部会多出一条空白）。
+    let h = rows.len() as f32 * 30.0 + 30.0 + 2.0;
     #[cfg(windows)]
     {
         // 存量更新节流跟随光标：两次解析至少间隔 700ms，且只走无缓存的新鲜链路。

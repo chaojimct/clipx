@@ -969,6 +969,12 @@ pub fn placement_debug(logical_w: f32, logical_h: f32, x: i32, y: i32) -> String
 /// 最后一次弹窗中心（物理像素）：弹窗收起后，设置/密码库窗仍要落在它那块屏上。
 static LAST_POPUP_CENTER: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 
+/// 某点所在显示器的缩放（ghost 字号/行高按它换算）。
+pub fn dpi_scale_at(x: i32, y: i32) -> f32 {
+    let (_, (sx, _)) = monitor_work_and_dpi(x, y);
+    sx as f32
+}
+
 pub fn last_popup_center() -> Option<(i32, i32)> {
     LAST_POPUP_CENTER.lock().ok().and_then(|g| *g)
 }

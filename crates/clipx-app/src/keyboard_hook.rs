@@ -117,6 +117,8 @@ pub enum KeyEvt {
     InlineDismiss,
     /// 焦点/应用切换、鼠标点击、修饰组合：清空 buffer 关窗
     InlineReset,
+    /// ghost 状态下按 ↓：展开候选列表
+    InlineExpand,
     // ===== 账号填充下拉窗（独立于主弹窗）=====
     /// 上/下导航（仅下拉窗可见时吞键）
     FillNav(i32),
@@ -163,6 +165,7 @@ impl KeyEvt {
                 | Self::InlineEsc
                 | Self::InlineDismiss
                 | Self::InlineReset
+                | Self::InlineExpand
         )
     }
 
@@ -194,6 +197,8 @@ fn epoch_ms() -> u64 {
 }
 /// 行内小窗可见（导航/补全键需吞；普通字符只观察不吞）
 static INLINE_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// ghost 浮层是否可见（逻辑线程写，钩子读：↓ 展开列表用）。
+static INLINE_GHOST: AtomicBool = AtomicBool::new(false);
 /// 账号填充下拉窗可见（导航/回车/Esc 需吞；普通字符只观察不吞——键照常进
 /// 输入框，逻辑层只镜像一份做过滤）
 static FILL_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -456,6 +461,10 @@ pub fn set_inline_enabled(v: bool) {
 /// 行内补全是否在终端/控制台里也生效（默认开；TUI 全屏程序里觉得捣乱就关）。
 pub fn set_inline_in_terminal(v: bool) {
     INLINE_IN_TERMINAL.store(v, Ordering::SeqCst);
+}
+
+pub fn set_inline_ghost(v: bool) {
+    INLINE_GHOST.store(v, Ordering::SeqCst);
 }
 
 pub fn set_inline_visible(v: bool) {
@@ -783,6 +792,7 @@ fn send(evt: KeyEvt) {
 mod platform {
     use super::{
         is_visible, qf_set_session, send, KeyEvt, ALT_HELD, QF_ACTIVE, QF_ENABLED, QF_FRAME,
+        INLINE_GHOST,
         FJ_PICKER, FJ_TYPE_PASSTHROUGH, REPLACE_WIN_V, WIN_HELD, WIN_V_INTERCEPTED,
     };
 
@@ -1631,6 +1641,11 @@ mod platform {
             0x28 => {
                 if visible {
                     send(KeyEvt::InlineNav(1));
+                    return true;
+                }
+                // ghost 在：这一下 ↓ 当作「展开列表」，吞掉。
+                if INLINE_GHOST.load(Ordering::SeqCst) {
+                    send(KeyEvt::InlineExpand);
                     return true;
                 }
                 send(KeyEvt::InlineReset);

@@ -15,6 +15,8 @@ pub struct InlineItem {
     pub preview: String,
     pub pinned: bool,
     pub badge: &'static str,
+    /// 原文前缀命中（ghost 只给这一档画后缀；排序也靠它排前面）。
+    pub is_prefix: bool,
 }
 
 /// GPUI 一帧。
@@ -73,6 +75,18 @@ pub fn is_allowed(settings: &Settings) -> bool {
     settings.inline_enabled
 }
 
+/// 忽略大小写的前缀判定（按字符，不按字节）。
+pub fn starts_with_ci(hay: &str, needle: &str) -> bool {
+    let mut h = hay.chars();
+    for n in needle.chars() {
+        match h.next() {
+            Some(c) if c.eq_ignore_ascii_case(&n) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub fn normalize_query(buf: &str) -> String {
     buf.trim().to_string()
 }
@@ -110,7 +124,9 @@ fn phrase_prefix_items(settings: &Settings, q: &str) -> Vec<InlineItem> {
                 preview.truncate(end);
                 preview.push('…');
             }
+            let is_prefix = starts_with_ci(&preview, &ql);
             out.push(InlineItem {
+                is_prefix,
                 id: -((i as i64) + 1),
                 preview,
                 pinned: true,
@@ -154,12 +170,19 @@ pub fn query_items(store: &Store, settings: &Settings, query: &str) -> Vec<Inlin
         }
         let badge = if m.pinned { "★" } else { "🕘" };
         out.push(InlineItem {
+            is_prefix: starts_with_ci(&preview, &q) && !preview.contains('\n') && preview.chars().count() <= 60,
             id: m.id,
             preview,
             pinned: m.pinned,
             badge,
         });
     }
+    // 前缀命中排前面（ghost/Tab 补后缀只认这一档）；同档里越短越前。
+    out.sort_by(|a, b| {
+        b.is_prefix
+            .cmp(&a.is_prefix)
+            .then(a.preview.chars().count().cmp(&b.preview.chars().count()))
+    });
     out
 }
 
