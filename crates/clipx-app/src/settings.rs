@@ -493,7 +493,9 @@ pub struct Settings {
     pub inline_min_len: i64,
     /// ghost 浮层的手动微调（物理像素）。TSF 光标矩形不可靠的宿主（如部分
     /// WebView/Electron 自绘输入框）靠它对齐；Ctrl+Alt+方向键调，0 复位。
+    #[serde(default)]
     pub inline_ghost_dx: i32,
+    #[serde(default)]
     pub inline_ghost_dy: i32,
     #[serde(default = "default_inline_max")]
     pub inline_max_items: i64,
