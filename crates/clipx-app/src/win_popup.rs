@@ -3405,6 +3405,43 @@ pub fn document_rect(_logical_w: f32, _logical_h: f32) -> (i32, i32, i32, i32) {
     (0, 0, 780, 620)
 }
 
+/// 文档窗落点：窗口所在屏居中；尺寸用 **GPUI 自己的 scale**，
+/// 避免跨 DPI 显示器时 GPUI 按另一套 scale 把窗口再缩一半。
+#[cfg(windows)]
+pub fn document_rect_for(raw: isize, logical_w: f32, logical_h: f32, scale: f32) -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let pw = (logical_w * scale.max(0.5)).round() as i32;
+    let ph = (logical_h * scale.max(0.5)).round() as i32;
+    unsafe {
+        let hwnd = HWND(raw as *mut _);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi as *mut MONITORINFO).as_bool() {
+            let (wl, wt, wr, wb) = (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom);
+            let x = wl + ((wr - wl - pw) / 2).max(0);
+            let y = wt + ((wb - wt - ph) / 2).max(0);
+            return (x, y, pw, ph);
+        }
+    }
+    (0, 0, pw, ph)
+}
+
+#[cfg(not(windows))]
+pub fn document_rect_for(
+    _raw: isize,
+    logical_w: f32,
+    logical_h: f32,
+    _scale: f32,
+) -> (i32, i32, i32, i32) {
+    (0, 0, logical_w as i32, logical_h as i32)
+}
+
 /// 行内补全落点（逻辑尺寸 → 物理 rect），GPUI 侧用。
 #[cfg(windows)]
 pub fn inline_rect(logical_w: f32, logical_h: f32, ax: i32, ay: i32) -> (i32, i32, i32, i32) {

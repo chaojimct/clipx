@@ -101,8 +101,68 @@ pub(crate) fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
 #[cfg(not(windows))]
 pub(crate) fn move_float(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
+/// 文档窗（设置/密码库）外观：去标题栏 + DWM 圆角 + 亚克力。
 #[cfg(windows)]
-pub(crate) fn show_document(raw: isize, logical_w: f32, logical_h: f32) {
+pub(crate) fn style_document(raw: isize, dark: bool, glass: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    };
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let drop = (WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0) as i32;
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !drop);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+        // 圆角（Win11）+ 深色边框，和主弹窗同一观感。
+        let round: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(33),
+            &round as *const _ as *const _,
+            std::mem::size_of_val(&round) as u32,
+        );
+        let dark_attr: u32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &dark_attr as *const _ as *const _,
+            std::mem::size_of_val(&dark_attr) as u32,
+        );
+    }
+    apply_window_acrylic(raw, dark, glass);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn style_document(_raw: isize, _dark: bool, _glass: bool) {}
+
+#[cfg(windows)]
+pub(crate) fn show_document(
+    raw: isize,
+    logical_w: f32,
+    logical_h: f32,
+    dark: bool,
+    glass: bool,
+    scale: f32,
+) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER,
@@ -111,7 +171,8 @@ pub(crate) fn show_document(raw: isize, logical_w: f32, logical_h: f32) {
     if raw == 0 {
         return;
     }
-    let (x, y, pw, ph) = crate::win_popup::document_rect(logical_w, logical_h);
+    style_document(raw, dark, glass);
+    let (x, y, pw, ph) = crate::win_popup::document_rect_for(raw, logical_w, logical_h, scale);
     let hwnd = HWND(raw as *mut std::ffi::c_void);
     unsafe {
         let _ = SetWindowPos(
@@ -126,7 +187,6 @@ pub(crate) fn show_document(raw: isize, logical_w: f32, logical_h: f32) {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
-    // 首次显示常被系统忽略前台请求：后台再抢一次。
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(60));
         unsafe {
@@ -136,7 +196,15 @@ pub(crate) fn show_document(raw: isize, logical_w: f32, logical_h: f32) {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn show_document(_raw: isize, _logical_w: f32, _logical_h: f32) {}
+pub(crate) fn show_document(
+    _raw: isize,
+    _logical_w: f32,
+    _logical_h: f32,
+    _dark: bool,
+    _glass: bool,
+    _scale: f32,
+) {
+}
 
 #[cfg(windows)]
 pub(crate) fn resize_document(raw: isize, logical_w: f32, logical_h: f32) {

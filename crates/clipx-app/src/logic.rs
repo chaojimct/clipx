@@ -16,14 +16,13 @@ use clipx_vault::{Vault, VaultItem};
 use zeroize::Zeroizing;
 use clipx_core::{now_ms, time::time_ago, ClipboardGate, EntryKind, EntryMeta, NewEntry};
 use clipx_store::{InsertOutcome, Store};
-use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel, WindowSize};
 
 use crate::keyboard_hook::{self, KeyEvt};
 use crate::plugin::AppPlugin;
 use crate::settings::{QuickPaste, Settings};
 #[cfg(windows)]
 use crate::mouse_hook;
-use crate::{paste, win_popup, MenuRow, OcrLine, OcrWord, PopupWindow, RowData};
+use crate::{paste, win_popup};
 
 /// 旧内嵌预览宽度；现已改为独立浮层 PREVIEW_FLOAT_W，保留常量以免外部脚本/注释失联。
 #[allow(dead_code)]
@@ -919,7 +918,6 @@ fn data_dir_of(deps: &LogicDeps) -> std::path::PathBuf {
 fn begin_vault_op(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     op: VaultOp,
 ) -> bool {
     // 开窗检查已删：弹窗也能发起解锁/登录（toast 照常是反馈通道，push 关窗即空操作）。
@@ -933,7 +931,7 @@ fn begin_vault_op(
     state.vault_busy_label = op.short_label().to_string();
     push_vault(state, deps);
     // 弹窗开着：页脚按钮立刻转"解锁中…"，用户不用猜点没点上。
-    push_ui(state, weak);
+    push_ui(state);
     true
 }
 
@@ -1369,10 +1367,9 @@ fn run_vault_job(op: VaultOp, job: VaultJob) -> VaultOpResult {
 fn vault_unlock_with_pw(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     pw: Zeroizing<String>,
 ) {
-    if !begin_vault_op(state, deps, weak, VaultOp::Unlock) {
+    if !begin_vault_op(state, deps, VaultOp::Unlock) {
         // 忙位兜底：弹窗路径前置查忙，正常到不了这里。
         push_vault_dialog(state, deps);
         return;
@@ -1544,7 +1541,6 @@ fn dialog_status(state: &mut State, deps: &LogicDeps, msg: impl Into<String>, wa
 fn dialog_login_step1(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     if state.vault_busy {
         dialog_status(state, deps, "vault 操作进行中，稍候再试", true);
@@ -1597,7 +1593,7 @@ fn dialog_login_step1(
         // 预填保存失败不拦登录（内存值照用），只提示。
         dialog_status(state, deps, "设置保存失败（不影响本次登录）", true);
     }
-    let _ = begin_vault_op(state, deps, weak, VaultOp::Login);
+    let _ = begin_vault_op(state, deps, VaultOp::Login);
     spawn_vault_op(
         deps,
         VaultOp::Login,
@@ -1620,7 +1616,6 @@ fn dialog_login_step1(
 fn dialog_login_step2(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     if state.vault_busy {
         dialog_status(state, deps, "vault 操作进行中，稍候再试", true);
@@ -1638,7 +1633,7 @@ fn dialog_login_step2(
         dialog_status(state, deps, "会话已失效：重新输入主密码", true);
         return;
     }
-    let _ = begin_vault_op(state, deps, weak, VaultOp::Login);
+    let _ = begin_vault_op(state, deps, VaultOp::Login);
     spawn_vault_op(
         deps,
         VaultOp::Login,
@@ -1661,7 +1656,6 @@ fn dialog_login_step2(
 fn dialog_send_email_code(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     if state.vault_busy {
         dialog_status(state, deps, "vault 操作进行中，稍候再试", true);
@@ -1673,7 +1667,7 @@ fn dialog_send_email_code(
         dialog_status(state, deps, "会话已失效：重新输入主密码", true);
         return;
     }
-    let _ = begin_vault_op(state, deps, weak, VaultOp::Login);
+    let _ = begin_vault_op(state, deps, VaultOp::Login);
     spawn_vault_op(
         deps,
         VaultOp::Login,
@@ -1692,7 +1686,7 @@ fn dialog_send_email_code(
 }
 
 /// 解锁弹窗提交：主密码（内存态克隆提交，失败重试无需重输）。
-fn dialog_unlock(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindow>) {
+fn dialog_unlock(state: &mut State, deps: &LogicDeps) {
     if state.vault_busy {
         dialog_status(state, deps, "vault 操作进行中，稍候再试", true);
         return;
@@ -1701,16 +1695,15 @@ fn dialog_unlock(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWi
         dialog_status(state, deps, "先输入主密码（只进内存，不保存）", true);
         return;
     }
-    vault_unlock_with_pw(state, deps, weak, Zeroizing::new(state.vault_dialog.pw.clone()));
+    vault_unlock_with_pw(state, deps, Zeroizing::new(state.vault_dialog.pw.clone()));
     push_vault_dialog(state, deps);
 }
 
 /// Windows Hello 快速解锁（记住设备后可用；主密码不参与）。
 /// 系统确认框是阻塞等的，后台线程里跑，逻辑线程不冻。
 fn hello_unlock_flow(state: &mut State, deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     ) {
-    if !begin_vault_op(state, deps, weak, VaultOp::HelloUnlock) {
+    if !begin_vault_op(state, deps, VaultOp::HelloUnlock) {
         return;
     }
     // 完成后顺手刷弹窗（和密码解锁同一待遇）。
@@ -1729,9 +1722,8 @@ fn hello_unlock_flow(state: &mut State, deps: &LogicDeps,
 
 /// 「登出」：内存会话/缓存/密码框启动即清（旧语义：无论成败），服务端登出后台跑。
 fn vault_logout_flow(state: &mut State, deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     ) {
-    if !begin_vault_op(state, deps, weak, VaultOp::Logout) {
+    if !begin_vault_op(state, deps, VaultOp::Logout) {
         return;
     }
     let exe = state.vault.exe().to_path_buf();
@@ -1759,14 +1751,13 @@ fn vault_logout_flow(state: &mut State, deps: &LogicDeps,
 
 /// 「同步」：无会话直接说；有会话后台跑（单发，跑完前按钮置灰）。
 fn vault_sync_flow(state: &mut State, deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     ) {
     let session = state.vault.clone_session();
     if session.is_none() {
         notify_error(state, deps, "先解锁再同步");
         return;
     }
-    if !begin_vault_op(state, deps, weak, VaultOp::Sync) {
+    if !begin_vault_op(state, deps, VaultOp::Sync) {
         return;
     }
     spawn_vault_op(
@@ -1786,9 +1777,8 @@ fn vault_sync_flow(state: &mut State, deps: &LogicDeps,
 /// 「锁定」：内存会话/缓存/密码框启动即清（旧语义：无论成败），`bw lock` 后台跑。
 /// 弹窗左下角按钮的已解锁态也走这里（一键锁库）。
 fn vault_lock_flow(state: &mut State, deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     ) {
-    if !begin_vault_op(state, deps, weak, VaultOp::Lock) {
+    if !begin_vault_op(state, deps, VaultOp::Lock) {
         return;
     }
     let exe = state.vault.exe().to_path_buf();
@@ -2250,7 +2240,6 @@ struct TextEdit {
 pub fn spawn(
     deps: LogicDeps,
     evt_rx: Receiver<AppEvt>,
-    weak: slint::Weak<PopupWindow>,
 ) -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("clipx-logic".into())
@@ -2287,10 +2276,10 @@ pub fn spawn(
             }
             loop {
                 match evt_rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(evt) => handle(evt, &mut state, &deps, &weak, clipboard.as_ref()),
+                    Ok(evt) => handle(evt, &mut state, &deps, clipboard.as_ref()),
                     Err(RecvTimeoutError::Timeout) => {
-                        flush_query_dirty_aged(&mut state, &deps, &weak);
-                        check_foreground(&mut state, &deps, &weak);
+                        flush_query_dirty_aged(&mut state, &deps);
+                        check_foreground(&mut state, &deps);
                         // 提示条自动收起（200ms 粒度，肉眼无感）
                         if state
                             .toast_hide_at
@@ -2700,7 +2689,6 @@ fn plugin_win_snapshot(
 fn handle_row_click(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     i: i32,
     shift: bool,
@@ -2741,12 +2729,12 @@ fn handle_row_click(
         state.last_click_at = Some(std::time::Instant::now());
         if shift || ctrl {
             reload_preview_if_open(state, deps);
-            push_ui(state, weak);
+            push_ui(state);
         } else if !state.settings.paste_double_click || is_double {
-            activate_item(state, deps, weak, clipboard, idx);
+            activate_item(state, deps, clipboard, idx);
         } else {
             reload_preview_if_open(state, deps);
-            push_ui(state, weak);
+            push_ui(state);
         }
     }
 }
@@ -2754,7 +2742,6 @@ fn handle(
     evt: AppEvt,
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {
     match evt {
@@ -2773,7 +2760,7 @@ fn handle(
                 fj_hide(state, deps);
             }
             if state.visible {
-                hide_popup(state, weak);
+                hide_popup(state);
             } else {
                 // 主弹窗弹出时终结快速查找会话（钩子键路由切回弹窗优先）
                 state.qf.end_if_active();
@@ -2781,7 +2768,7 @@ fn handle(
                 // 必须在 show_popup 清掉记账位之前快照。否则呼出修饰键还按着也会被看成已松开，
                 // 键盘自动重复的下一下就变成 Toggle，刚打开的窗口立刻关掉。
                 let summon_held = keyboard_hook::clip_mod_satisfied();
-                show_popup(state, deps, weak);
+                show_popup(state, deps);
                 // 连打轮选会话起点（issue #5）：呼出瞬间修饰键按着 = 按住不放，
                 // 后续重复热键走轮选；tray/鼠标呼出（没按着）保持正常 Toggle 语义。
                 keyboard_hook::note_cycle_shown(summon_held);
@@ -2807,17 +2794,17 @@ fn handle(
                 fj_hide(state, deps);
             }
             if state.visible {
-                hide_popup(state, weak);
+                hide_popup(state);
                 state.vault_autotype = false;
             } else if field_ctx_fresh() {
                 // 输入框上下文：热键直达填充下拉窗（独立于主弹窗）。
                 // 探针 3s 内见过密码上下文且前台没换，才算数；否则走大窗。
                 if !fill_open_request(state, deps, false) {
                     // 无锚点/daemon 不热：回落大窗快选（旧行为，不丢功能）。
-                    open_vault_quickpick(state, deps, weak);
+                    open_vault_quickpick(state, deps);
                 }
             } else if state.settings.vault_search {
-                open_vault_quickpick(state, deps, weak);
+                open_vault_quickpick(state, deps);
             } else {
                 // 主窗检索通道关着：非输入框里按热键不再开大窗（免空窗），
                 // 输入框内仍可贴框填充（填充窗通道独立）。
@@ -2869,7 +2856,7 @@ fn handle(
             }
             state.vault_show_at = Some(now);
             if !fill_open_request(state, deps, false) {
-                open_vault_quickpick(state, deps, weak);
+                open_vault_quickpick(state, deps);
             }
         }
         AppEvt::VaultFillHide => {
@@ -2879,9 +2866,9 @@ fn handle(
             // 鼠标点行：按点击行填充；-1 = 点了锁态/空态行或回车语义，
             // 走当前选中行（锁态行回车开解锁弹窗，空态行回车回落大窗搜索）。
             if i >= 0 {
-                fill_pick(state, deps, weak, clipboard, i as usize);
+                fill_pick(state, deps, clipboard, i as usize);
             } else if state.fill_visible {
-                fill_pick(state, deps, weak, clipboard, state.fill_selected);
+                fill_pick(state, deps, clipboard, state.fill_selected);
             }
         }
         AppEvt::VaultFillDemo(kind) => {
@@ -2960,7 +2947,7 @@ fn handle(
                 fill_hide(state, deps);
             }
             if state.visible && state.settings.hide_on_click_outside && !state.window_pinned {
-                hide_popup(state, weak);
+                hide_popup(state);
             }
             if state.fj.visible {
                 // 停靠模式粘性：点对话框/外部不关闭（对齐 WPF sticky：
@@ -2979,7 +2966,7 @@ fn handle(
             }
             if state.visible {
                 ensure_window_thumbs(state, deps);
-                refresh(state, deps, weak, false);
+                refresh(state, deps, false);
             }
         }
         AppEvt::OcrDone => {
@@ -2987,7 +2974,7 @@ fn handle(
             state.preview_cache.clear();
             if state.visible {
                 reload_preview_if_open(state, deps);
-                refresh(state, deps, weak, false);
+                refresh(state, deps, false);
             }
         }
         AppEvt::PreviewReady {
@@ -3065,7 +3052,7 @@ fn handle(
             state.preview_loading = false;
             maybe_request_link_meta(state, deps);
             // 只换图，不再 set selected-index（避免和大图上传挤在同一帧）。
-            push_preview_image(state, weak, !state.preview_hires_requested && tier < 4);
+            push_preview_image(state, !state.preview_hires_requested && tier < 4);
         }
         AppEvt::FileThumbsReady(thumbs) => {
             let mut patches = Vec::new();
@@ -3082,9 +3069,9 @@ fn handle(
             prune_thumb_cache(state);
             if state.visible && !patches.is_empty() {
                 if popup_renderer_on() {
-                    push_ui(state, weak);
+                    push_ui(state);
                 } else {
-                    patch_row_thumbs(weak, patches);
+                    patch_row_thumbs(patches);
                 }
             }
         }
@@ -3094,8 +3081,8 @@ fn handle(
                 return;
             }
             state.queue_view = !state.queue_view;
-            refresh(state, deps, weak, false);
-            push_ui(state, weak);
+            refresh(state, deps, false);
+            push_ui(state);
         }
         AppEvt::QueueClear => {
             let n = state.batch_queue.len();
@@ -3103,8 +3090,8 @@ fn handle(
             state.queue_view = false;
             sync_batch_watch(state);
             refresh_tray(state, deps);
-            refresh(state, deps, weak, false);
-            push_ui(state, weak);
+            refresh(state, deps, false);
+            push_ui(state);
             notify(state, deps, format!("已清空队列（{n} 项）"));
         }
         AppEvt::RowAltToggle(i) => {
@@ -3137,17 +3124,16 @@ fn handle(
                 select_single(state, pos);
                 ensure_selection_visible(state);
             }
-            refresh(state, deps, weak, false);
-            push_ui(state, weak);
+            refresh(state, deps, false);
+            push_ui(state);
         }
         AppEvt::RowClickMod { idx, shift, ctrl } => {
-            handle_row_click(state, deps, weak, clipboard, idx, shift, ctrl);
+            handle_row_click(state, deps, clipboard, idx, shift, ctrl);
         }
         AppEvt::RowClicked(i) => {
             handle_row_click(
                 state,
                 deps,
-                weak,
                 clipboard,
                 i,
                 keyboard_hook::click_shift(),
@@ -3163,7 +3149,7 @@ fn handle(
             if state.visible {
                 let idx = (state.row_base + i.max(0) as usize)
                     .min(state.items.len().saturating_sub(1));
-                activate_item(state, deps, weak, clipboard, idx);
+                activate_item(state, deps, clipboard, idx);
             }
         }
         AppEvt::FilterCycle => {
@@ -3171,17 +3157,17 @@ fn handle(
                 state.phrase_only = false;
                 state.soft_filter = None;
                 if state.source_filter.take().is_some() {
-                    refresh(state, deps, weak, true);
+                    refresh(state, deps, true);
                 } else {
                     state.filter = cycle_filter(state.filter);
-                    refresh(state, deps, weak, true);
+                    refresh(state, deps, true);
                 }
             }
         }
         AppEvt::FilterSet(kind) => {
             if state.visible {
                 apply_filter_set(state, &kind);
-                refresh(state, deps, weak, true);
+                refresh(state, deps, true);
             }
         }
         AppEvt::SearchSet(s) => {
@@ -3189,7 +3175,7 @@ fn handle(
                 let s: String = s.chars().take(QUERY_MAX_CHARS).collect();
                 if s != state.query {
                     state.query = s;
-                    refresh_input(state, deps, weak);
+                    refresh_input(state, deps);
                 }
             }
         }
@@ -3200,13 +3186,13 @@ fn handle(
                 select_single(state, idx);
                 open_menu(state, deps, idx, false, false);
                 reload_preview_if_open(state, deps);
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
         AppEvt::MenuClose => {
             if state.menu_open {
                 state.menu_open = false;
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
         AppEvt::MenuAction(action) => {
@@ -3216,7 +3202,7 @@ fn handle(
                 if state.menu_index < 0 {
                     state.menu_index = state.selected as i32;
                 }
-                menu_action(action, state, deps, weak, clipboard);
+                menu_action(action, state, deps, clipboard);
             }
         }
         AppEvt::Key(k) => {
@@ -3225,34 +3211,34 @@ fn handle(
                     fj_hide(state, deps);
                 }
                 if state.visible {
-                    hide_popup(state, weak);
+                    hide_popup(state);
                 } else {
                     state.qf.end_if_active();
                     state.vault_autotype = false;
-                    show_popup(state, deps, weak);
+                    show_popup(state, deps);
                 }
                 return;
             }
             if matches!(k, KeyEvt::BatchAdvance) {
-                batch_advance(state, deps, weak, clipboard);
+                batch_advance(state, deps, clipboard);
                 return;
             }
             // Ctrl+Shift+V：队列一次性合并粘贴（弹窗可见时才处理）。
             if matches!(k, KeyEvt::PasteQueueAll) {
                 if state.visible {
-                    paste_queue_all(state, deps, weak, clipboard);
+                    paste_queue_all(state, deps, clipboard);
                 }
                 return;
             }
             // 面板可见时呼出热键由钩子翻成 KeyEvt，勿再当搜索字符。
             if matches!(k, KeyEvt::Toggle) {
-                handle(AppEvt::Toggle, state, deps, weak, clipboard);
+                handle(AppEvt::Toggle, state, deps, clipboard);
                 return;
             }
             // 面板可见时按 Vault 热键 = 关窗（隐藏时由全局热键走 VaultShow）。
             if matches!(k, KeyEvt::VaultHotkey) {
                 if state.visible {
-                    hide_popup(state, weak);
+                    hide_popup(state);
                     state.vault_autotype = false;
                 }
                 return;
@@ -3265,13 +3251,12 @@ fn handle(
                     },
                     state,
                     deps,
-                    weak,
                     clipboard,
                 );
                 return;
             }
             if matches!(k, KeyEvt::BatchHotkey) {
-                handle(AppEvt::BatchCycle, state, deps, weak, clipboard);
+                handle(AppEvt::BatchCycle, state, deps, clipboard);
                 return;
             }
             // 快捷键录制（统一窗口；主弹窗此时必隐藏）。F 键等无文本键走钩子兜底。
@@ -3291,7 +3276,7 @@ fn handle(
                                 .clone();
                             let _ = crate::settings::save(&deps.settings_path, &state.settings);
                         }
-                        if let Some(err) = apply_live_settings(state, deps, weak) {
+                        if let Some(err) = apply_live_settings(state, deps) {
                             notify_error(state, deps, err);
                         }
                     }
@@ -3309,14 +3294,14 @@ fn handle(
                 if state.inline_visible {
                     hide_inline(state, deps);
                 }
-                handle_key(k, state, deps, weak, clipboard);
+                handle_key(k, state, deps, clipboard);
                 return;
             }
             // 主弹窗隐藏时：填充下拉窗键 + 行内补全键在此消费，其余键忽略。
             // 填充窗独立于主弹窗（handle_key 内按 fill_visible 守卫，可直接复用）。
             // 之前只转发行内键，填充键全被丢掉——窗看得见、上下/回车全没反应就是这么来的。
             if k.is_fill() {
-                handle_key(k, state, deps, weak, clipboard);
+                handle_key(k, state, deps, clipboard);
                 return;
             }
             // 行内键转包络（与显式 handle(AppEvt::Toggle, …) 同 pattern，见上）。
@@ -3328,7 +3313,6 @@ fn handle(
                     },
                     state,
                     deps,
-                    weak,
                     clipboard,
                 );
             }
@@ -3349,7 +3333,7 @@ fn handle(
             );
         }
         AppEvt::TrayClear => {
-            tray_clear_flow(state, deps, weak);
+            tray_clear_flow(state, deps);
         }
         AppEvt::SettingProcs(names) => {
             // 统一窗口排除区进程拾取（旧窗分支已随旧窗删除）。
@@ -3394,12 +3378,12 @@ fn handle(
             }
             if vault_is_unlocked(state) {
                 state.vault_refresh_popup = true;
-                vault_lock_flow(state, deps, weak);
+                vault_lock_flow(state, deps);
                 return;
             }
             if crate::hello::hello_usable(&data_dir_of(deps)) {
                 state.vault_refresh_popup = true;
-                hello_unlock_flow(state, deps, weak);
+                hello_unlock_flow(state, deps);
                 return;
             }
             // 统一解锁入口：弹窗也走登录/解锁小窗（主密码框 + Hello 按钮），
@@ -3441,14 +3425,14 @@ fn handle(
             // 主按钮按 mode/step 分流（UI 只发动作名，状态在 logic 侧）。
             "submit" => {
                 if state.vault_dialog.mode == VaultDialogMode::Unlock {
-                    dialog_unlock(state, deps, weak)
+                    dialog_unlock(state, deps)
                 } else if state.vault_dialog.step == 2 {
-                    dialog_login_step2(state, deps, weak)
+                    dialog_login_step2(state, deps)
                 } else {
-                    dialog_login_step1(state, deps, weak)
+                    dialog_login_step1(state, deps)
                 }
             }
-            "send-email" => dialog_send_email_code(state, deps, weak),
+            "send-email" => dialog_send_email_code(state, deps),
             "back" => {
                 // 步骤 2 → 1：验证码清掉，密码保留（回步骤 1 可改邮箱/服务器）。
                 let d = &mut state.vault_dialog;
@@ -3464,7 +3448,7 @@ fn handle(
                     return;
                 }
                 state.vault_refresh_popup = state.visible;
-                hello_unlock_flow(state, deps, weak);
+                hello_unlock_flow(state, deps);
             }
             "switch" => {
                 // 解锁报「还没登录」后的一键改向：字段保留（邮箱/密码可复用）。
@@ -3495,7 +3479,7 @@ fn handle(
                 return;
             }
             if state.visible {
-                refresh(state, deps, weak, false);
+                refresh(state, deps, false);
             }
         }
         // vault 后台操作完成：落会话/清缓存 → 常驻结果行 → 异步刷新状态 → push + toast。
@@ -3589,7 +3573,7 @@ fn handle(
             // 弹窗发起的操作（左下角按钮/主密码态回车）：弹窗还开着就地刷一次，
             // 搜 `bw xxx` 即见结果不用来回切窗口；其它来源的操作只软刷按钮态不断行。
             if state.visible {
-                refresh(state, deps, weak, state.vault_refresh_popup);
+                refresh(state, deps, state.vault_refresh_popup);
             }
             state.vault_refresh_popup = false;
         }
@@ -3654,7 +3638,7 @@ fn handle(
                             false,
                         );
                     }
-                    if let Some(err) = apply_live_settings(state, deps, weak) {
+                    if let Some(err) = apply_live_settings(state, deps) {
                         notify_error(state, deps, err);
                     }
                     // 记住设备关掉=忘掉设备：删 DPAPI 会话文件（开只管开，存等下次解锁成功）。
@@ -3678,7 +3662,7 @@ fn handle(
                 } else {
                     // trim/case 归一可能改写显示（如多余空格），失败才需要回推；
                     // 成功不 push（光标会跳）。
-                    if let Some(err) = apply_live_settings(state, deps, weak) {
+                    if let Some(err) = apply_live_settings(state, deps) {
                         notify_error(state, deps, err);
                     }
                 }
@@ -3689,7 +3673,7 @@ fn handle(
                 if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
                     notify_error(state, deps, "设置保存失败");
                 } else {
-                    if let Some(err) = apply_live_settings(state, deps, weak) {
+                    if let Some(err) = apply_live_settings(state, deps) {
                         notify_error(state, deps, err);
                     }
                     crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
@@ -3701,19 +3685,11 @@ fn handle(
                 state.settings.popup_opacity = (v as f64).clamp(0.4, 1.0);
                 if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
                     notify_error(state, deps, "设置保存失败");
-                } else if let Some(err) = apply_live_settings(state, deps, weak) {
+                } else if let Some(err) = apply_live_settings(state, deps) {
                     notify_error(state, deps, err);
                 } else {
-                    if let Some(ui) = weak.upgrade() {
-                        // 滑杆拖动实时预览：只推 opacity，不重建列表（issue #3）。
-                        ui.set_panel_opacity(state.settings.popup_opacity.clamp(0.4, 1.0) as f32);
-                    }
-                    // GPUI 路径：推一帧，tint 立刻跟 opacity 走。
-                    if state.visible && crate::logic::popup_renderer_on() {
-                        // popup_renderer_on 可能不在此可见；直接 push_ui 即可。
-                    }
                     if state.visible {
-                        push_ui(state, weak);
+                        push_ui(state);
                     }
                 }
             }
@@ -3721,7 +3697,7 @@ fn handle(
         }
         AppEvt::CfgAction(key) => match key.as_str() {
             "export" => export_history(state, deps),
-            "import" => import_history(state, deps, weak),
+            "import" => import_history(state, deps),
             "opendata" => {
                 let dir = deps
                     .settings_path
@@ -3764,10 +3740,10 @@ fn handle(
                 if !state.settings.vault_enabled {
                     return;
                 }
-                vault_lock_flow(state, deps, weak)
+                vault_lock_flow(state, deps)
             }
-            "vault-logout" => vault_logout_flow(state, deps, weak),
-            "vault-sync" => vault_sync_flow(state, deps, weak),
+            "vault-logout" => vault_logout_flow(state, deps),
+            "vault-sync" => vault_sync_flow(state, deps),
             // 高级配置折叠（会话态不落盘）。
             "vault-adv" => {
                 let v = !state.settings_win.vault_adv_open();
@@ -3810,7 +3786,7 @@ fn handle(
                         state.settings_win.draft_settings().passthrough_rules.clone();
                     let _ = crate::settings::save(&deps.settings_path, &state.settings);
                 }
-                if let Some(err) = apply_live_settings(state, deps, weak) {
+                if let Some(err) = apply_live_settings(state, deps) {
                     notify_error(state, deps, err);
                 }
             }
@@ -3938,7 +3914,7 @@ fn handle(
                     state.settings.exclusion_apps.sort();
                     if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
                         notify_error(state, deps, "设置保存失败");
-                    } else if let Some(err) = apply_live_settings(state, deps, weak) {
+                    } else if let Some(err) = apply_live_settings(state, deps) {
                         notify_error(state, deps, err);
                     }
                     push_plugin(state, deps);
@@ -3957,7 +3933,7 @@ fn handle(
                 state.settings.exclusion_apps.remove(idx);
                 if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
                     notify_error(state, deps, "设置保存失败");
-                } else if let Some(err) = apply_live_settings(state, deps, weak) {
+                } else if let Some(err) = apply_live_settings(state, deps) {
                     notify_error(state, deps, err);
                 }
             }
@@ -3969,7 +3945,7 @@ fn handle(
                 state.settings.passthrough_rules.remove(idx);
                 if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
                     notify_error(state, deps, "设置保存失败");
-                } else if let Some(err) = apply_live_settings(state, deps, weak) {
+                } else if let Some(err) = apply_live_settings(state, deps) {
                     notify_error(state, deps, err);
                 }
             }
@@ -3982,10 +3958,10 @@ fn handle(
             push_plugin(state, deps);
         }
         AppEvt::BatchCycle => {
-            cycle_batch_mode(state, deps, weak);
+            cycle_batch_mode(state, deps);
         }
         AppEvt::BatchSet(mode) => {
-            apply_batch_set(state, deps, weak, &mode);
+            apply_batch_set(state, deps, &mode);
         }
         AppEvt::BatchMenu => {
             if state.visible {
@@ -3995,13 +3971,13 @@ fn handle(
                     state.selected.min(state.items.len() - 1)
                 };
                 open_menu(state, deps, idx, false, true);
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
         AppEvt::PinWindow => {
             state.window_pinned = !state.window_pinned;
             if state.visible {
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
         AppEvt::AppearancePref { key, value } => {
@@ -4009,25 +3985,17 @@ fn handle(
                 if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
                     notify_error(state, deps, "设置保存失败");
                 } else {
-                    if key == "theme" {
-                        crate::settings_win::apply_theme(&state.settings.theme, weak);
-                    }
-                    if let Some(err) = apply_live_settings(state, deps, weak) {
+                    if let Some(err) = apply_live_settings(state, deps) {
                         notify_error(state, deps, err);
                     }
                     if state.visible {
-                        push_ui(state, weak);
+                        push_ui(state);
                     }
                 }
             }
         }
-        AppEvt::PopupDragged(dx, dy) => {
-            let weak_ui = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak_ui.upgrade() {
-                    crate::win_popup::drag_picker_by(&ui.window(), dx, dy);
-                }
-            });
+        AppEvt::PopupDragged(_dx, _dy) => {
+            // GPUI 弹窗自己处理标题栏拖动。
         }
         AppEvt::PopupResized { width, height } => {
             let chrome = POPUP_CHROME * 2.0;
@@ -4085,7 +4053,7 @@ fn handle(
                     state.preview_sel_text = None;
                 }
             }
-            push_ui(state, weak);
+            push_ui(state);
         }
         AppEvt::PreviewSelectOcrRect(x0, y0, x1, y1) => {
             if !state.visible || !state.preview_open {
@@ -4115,7 +4083,7 @@ fn handle(
                     Some(text)
                 };
             }
-            push_ui(state, weak);
+            push_ui(state);
         }
         AppEvt::PreviewSelectOcrWords { from, to } => {
             if !state.visible || !state.preview_open {
@@ -4128,7 +4096,7 @@ fn handle(
             if words.is_empty() {
                 state.preview_sel = None;
                 state.preview_sel_text = None;
-                push_ui(state, weak);
+                push_ui(state);
                 return;
             }
             let last = words.len() - 1;
@@ -4151,13 +4119,13 @@ fn handle(
             } else {
                 Some(text)
             };
-            push_ui(state, weak);
+            push_ui(state);
         }
         AppEvt::PreviewCopySelection => {
             if !state.visible || !state.preview_open {
                 return;
             }
-            copy_preview_sel(state, deps, weak, clipboard);
+            copy_preview_sel(state, deps, clipboard);
         }
         AppEvt::PreviewSearchSelection => {
             if !state.visible || !state.preview_open {
@@ -4182,7 +4150,7 @@ fn handle(
             }
             state.link_meta_url = url;
             state.link_meta_loading = true;
-            push_ui(state, weak);
+            push_ui(state);
         }
         AppEvt::LinkMetaReady { url, meta } => {
             if !state.preview_open {
@@ -4202,13 +4170,13 @@ fn handle(
             state.link_meta_url = url;
             state.link_meta_loading = false;
             state.link_meta = Some(meta);
-            push_ui(state, weak);
+            push_ui(state);
         }
         AppEvt::PreviewStepImage(delta) => {
             if !state.visible || !state.preview_open {
                 return;
             }
-            let _ = preview_step_image(state, deps, weak, delta);
+            let _ = preview_step_image(state, deps, delta);
         }
         AppEvt::PreviewSelectImage(idx) => {
             if !state.visible || !state.preview_open {
@@ -4220,7 +4188,7 @@ fn handle(
             let target = idx.min(p.file_images.len() - 1) as i32;
             let delta = target - cur;
             if delta != 0 {
-                let _ = preview_step_image(state, deps, weak, delta);
+                let _ = preview_step_image(state, deps, delta);
             }
         }
         AppEvt::CopyPlain(text) => {
@@ -4241,10 +4209,10 @@ fn handle(
                 let idx = (state.row_base + i as usize).min(state.items.len().saturating_sub(1));
                 select_single(state, idx);
                 if !state.preview_open {
-                    toggle_preview(state, deps, weak);
+                    toggle_preview(state, deps);
                 } else {
                     reload_preview_if_open(state, deps);
-                    push_ui(state, weak);
+                    push_ui(state);
                 }
             }
         }
@@ -4303,10 +4271,9 @@ fn handle(
             state.settings.batch_mode = mode.to_string();
             state.batch_queue = demo_queue_for(mode, &state.items);
             crate::settings_win::set_last_mode(mode);
-            crate::settings_win::refresh_palette(weak);
             sync_batch_watch(state);
             refresh_tray(state, deps);
-            refresh(state, deps, weak, true);
+            refresh(state, deps, true);
         }
         AppEvt::UpdateProgress {
             text,
@@ -4423,7 +4390,7 @@ fn handle(
                     P::FjAuto(d) => fj_on_auto(state, deps, d),
                     P::FjDialogMoved => fj_on_dialog_moved(state, deps),
                     P::FjDialogGone => fj_on_dialog_gone(state, deps),
-                    P::FjToggle => fj_on_toggle(state, deps, weak),
+                    P::FjToggle => fj_on_toggle(state, deps),
                     P::FjRowActivated(i) => fj_on_row(state, deps, i),
                     P::FjWheel(delta) => fj_on_wheel(state, deps, delta),
             P::FjClearQuery => fj_on_clear_query(state, deps),
@@ -4561,7 +4528,7 @@ fn handle(
                 notify(state, deps, msg);
             }
             if state.visible {
-                refresh(state, deps, weak, true);
+                refresh(state, deps, true);
             }
         }
         AppEvt::WpfImportFailed(e) => {
@@ -4579,7 +4546,7 @@ fn handle(
                 notify(state, deps, format!("已从系统剪贴板历史补回 {inserted} 条"));
             }
             if state.visible {
-                refresh(state, deps, weak, true);
+                refresh(state, deps, true);
             }
         }
         // 检测到老版还活着（开机自启 / 进程在跑）——提示 + 让「关于」页能一键停用。
@@ -4712,14 +4679,13 @@ fn handle_key(
     k: KeyEvt,
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {    if state.text_edit.is_some() {
-        handle_text_edit_key(k, state, deps, weak);
+        handle_text_edit_key(k, state, deps);
         return;
     }
     if state.phrase_edit.is_some() {
-        handle_phrase_edit_key(k, state, deps, weak);
+        handle_phrase_edit_key(k, state, deps);
         return;
     }
     // 菜单打开期间：↑↓ 高亮、Enter 执行、Esc/Alt 关闭（对齐 WPF 右键/批量菜单键盘）。
@@ -4727,29 +4693,29 @@ fn handle_key(
         match k {
             KeyEvt::Esc | KeyEvt::AltTap => {
                 state.menu_open = false;
-                push_ui(state, weak);
+                push_ui(state);
             }
             KeyEvt::Up => {
                 let n = state.menu_rows_cache.len();
                 if n > 0 {
                     state.menu_hl = (state.menu_hl + n - 1) % n;
                 }
-                push_ui(state, weak);
+                push_ui(state);
             }
             KeyEvt::Down => {
                 let n = state.menu_rows_cache.len();
                 if n > 0 {
                     state.menu_hl = (state.menu_hl + 1) % n;
                 }
-                push_ui(state, weak);
+                push_ui(state);
             }
             KeyEvt::Enter => {
                 if let Some(action) = menu_action_at(state, state.menu_hl) {
                     state.menu_open = false;
-                    menu_action(action, state, deps, weak, clipboard);
+                    menu_action(action, state, deps, clipboard);
                 } else {
                     state.menu_open = false;
-                    push_ui(state, weak);
+                    push_ui(state);
                 }
             }
             _ => {}
@@ -4764,7 +4730,7 @@ fn handle_key(
     // 非输入键先把挂起的查询刷了，保证导航/粘贴看到最新列表。
     // 输入键（Char/Backspace/Digit 经 Char）走去抖，不在这里刷。
     if !matches!(k, KeyEvt::Char(_) | KeyEvt::Backspace | KeyEvt::Digit(_)) {
-        flush_query_dirty(state, deps, weak);
+        flush_query_dirty(state, deps);
     }
     // 预览正文聚焦中：选区/复制/光标走 Slint 原生，钩子只留 Esc（关预览）
     // 与 Enter（粘贴；只读框内回车无动作，不冲突）。
@@ -4776,27 +4742,27 @@ fn handle_key(
             // 队列视图优先退出：第一次 Esc 只回到全部列表。
             if state.queue_view {
                 state.queue_view = false;
-                refresh(state, deps, weak, false);
-                push_ui(state, weak);
+                refresh(state, deps, false);
+                push_ui(state);
                 return;
             }
             if state.preview_open {
                 state.preview_open = false;
                 state.preview = None;
-                push_ui(state, weak);
+                push_ui(state);
             } else if state.pending_delete.is_some() {
                 state.pending_delete = None;
-                push_ui(state, weak);
+                push_ui(state);
             } else if !state.query.is_empty() {
                 state.query.clear();
-                refresh(state, deps, weak, true);
+                refresh(state, deps, true);
             } else {
-                hide_popup(state, weak);
+                hide_popup(state);
             }
         }
-        KeyEvt::Enter => paste_selection(state, deps, weak, clipboard, false),
-        KeyEvt::CtrlEnter => paste_selection(state, deps, weak, clipboard, true),
-        KeyEvt::ShiftEnter => paste_ocr(state, deps, weak, clipboard, state.selected),
+        KeyEvt::Enter => paste_selection(state, deps, clipboard, false),
+        KeyEvt::CtrlEnter => paste_selection(state, deps, clipboard, true),
+        KeyEvt::ShiftEnter => paste_ocr(state, deps, clipboard, state.selected),
         KeyEvt::AltTap => {
             // Alt 用来点选入队了：这一次松开 Alt 不该再弹上下文菜单。
             if state.alt_click_used {
@@ -4811,26 +4777,26 @@ fn handle_key(
                     true,
                     prefer_batch_menu(state),
                 );
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
-        KeyEvt::BatchAdvance => batch_advance(state, deps, weak, clipboard),
+        KeyEvt::BatchAdvance => batch_advance(state, deps, clipboard),
         // Space：**检索态**把空格当分词符（WPF 版没有这个能力，是超越项），
         // 空查询时保持 WPF 语义（切换预览）——否则预览快捷键就没别处可放了。
         // 检索中还想预览：Ctrl+Space（见 KeyEvt::PreviewToggle）。
         KeyEvt::Space => {
             if state.query.is_empty() {
-                toggle_preview(state, deps, weak);
+                toggle_preview(state, deps);
             } else if !state.query.ends_with(' ')
                 && state.query.chars().count() < QUERY_MAX_CHARS
             {
                 state.query.push(' ');
-                refresh_input(state, deps, weak);
+                refresh_input(state, deps);
             }
         }
         // Ctrl+Space：切换预览，**不受搜索态限制**（搜索中 Space 被当分词符）。
         KeyEvt::PreviewToggle => {
-            toggle_preview(state, deps, weak);
+            toggle_preview(state, deps);
         }
         KeyEvt::PinToggle => {
             if let Some(item) = state.items.get(state.selected).cloned() {
@@ -4841,7 +4807,7 @@ fn handle_key(
                     }
                 }
                 // 置顶条目浮动到顶部：选中跟随原条目而非原索引
-                refresh(state, deps, weak, false);
+                refresh(state, deps, false);
                 select_single(
                     state,
                     state
@@ -4852,19 +4818,19 @@ fn handle_key(
                 );
                 ensure_selection_visible(state);
                 reload_preview_if_open(state, deps);
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
         KeyEvt::Menu => {
             if !state.items.is_empty() {
                 open_menu(state, deps, state.selected, true, false);
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
         KeyEvt::Char(c) => {
             if state.query.chars().count() < QUERY_MAX_CHARS {
                 state.query.push(c);
-                refresh_input(state, deps, weak);
+                refresh_input(state, deps);
             }
         }
         KeyEvt::Digit(n) => {
@@ -4873,14 +4839,13 @@ fn handle_key(
                 KeyEvt::Char((b'0' + n) as char),
                 state,
                 deps,
-                weak,
                 clipboard,
             );
         }
         // 面板主键+数字：按当前可见窗口的显示序号快贴（WPF PasteByIndex）
         KeyEvt::QuickNum(n) => {
             if let Some(idx) = index_of_display(n, state.first_visible, state.items.len()) {
-                activate_item(state, deps, weak, clipboard, idx);
+                activate_item(state, deps, clipboard, idx);
             }
         }
         // Alt+1/2/3：vault 行分字段填充（用户名/密码/TOTP）；选中行非 vault
@@ -4897,7 +4862,7 @@ fn handle_key(
                 .map(|it| matches!(it.id, ItemId::Ext("vault", _)))
                 .unwrap_or(false);
             if is_vault {
-                vault_fill_field(state, deps, weak, clipboard, idx, n);
+                vault_fill_field(state, deps, clipboard, idx, n);
             }
         }
         // Alt+回车：vault 行显式全填——与快捷呼出的武装走同一条序列通道。
@@ -4915,7 +4880,7 @@ fn handle_key(
                 .unwrap_or(false);
             if is_vault {
                 state.vault_autotype = true;
-                do_paste(state, deps, weak, clipboard, idx);
+                do_paste(state, deps, clipboard, idx);
             }
         }
         // ===== 账号填充下拉窗按键（钩子只在下拉窗可见时上报）=====
@@ -4969,7 +4934,7 @@ fn handle_key(
                 "vaultkey_watch.log",
                 &format!("fill: pick sel={}", state.fill_selected),
             );
-            fill_pick(state, deps, weak, clipboard, state.fill_selected);
+            fill_pick(state, deps, clipboard, state.fill_selected);
         }
         KeyEvt::FillEsc | KeyEvt::FillReset => {
             if state.fill_visible {
@@ -4984,21 +4949,21 @@ fn handle_key(
             if state.phrase_only {
                 state.filter = None;
             }
-            refresh(state, deps, weak, true);
+            refresh(state, deps, true);
         }
         KeyEvt::Tab => {
             state.phrase_only = false;
             state.soft_filter = None;
             if state.source_filter.take().is_some() {
-                refresh(state, deps, weak, true);
+                refresh(state, deps, true);
             } else {
                 state.filter = cycle_filter(state.filter);
-                refresh(state, deps, weak, true);
+                refresh(state, deps, true);
             }
         }
         KeyEvt::Backspace => {
             if state.query.pop().is_some() {
-                refresh_input(state, deps, weak);
+                refresh_input(state, deps);
             }
         }
         KeyEvt::Delete => {
@@ -5006,29 +4971,29 @@ fn handle_key(
                 if state.pending_delete == Some(item.id) {
                     delete_item(state, deps, item.id);
                     state.pending_delete = None;
-                    refresh(state, deps, weak, false);
+                    refresh(state, deps, false);
                     reload_preview_if_open(state, deps);
                 } else {
                     state.pending_delete = Some(item.id);
-                    push_ui(state, weak);
+                    push_ui(state);
                 }
             }
         }
-        KeyEvt::Up => move_selection(state, deps, weak, -1, false, false),
-        KeyEvt::Down => move_selection(state, deps, weak, 1, false, false),
-        KeyEvt::ShiftUp => move_selection(state, deps, weak, -1, true, false),
-        KeyEvt::ShiftDown => move_selection(state, deps, weak, 1, true, false),
+        KeyEvt::Up => move_selection(state, deps, -1, false, false),
+        KeyEvt::Down => move_selection(state, deps, 1, false, false),
+        KeyEvt::ShiftUp => move_selection(state, deps, -1, true, false),
+        KeyEvt::ShiftDown => move_selection(state, deps, 1, true, false),
         // 连打轮选（issue #5）：按住修饰键重复热键 = 下一条（循环），松手粘贴
-        KeyEvt::CycleNext => cycle_advance(state, deps, weak),
-        KeyEvt::CycleRelease => cycle_release(state, deps, weak, clipboard),
+        KeyEvt::CycleNext => cycle_advance(state, deps),
+        KeyEvt::CycleRelease => cycle_release(state, deps, clipboard),
         KeyEvt::PgUp | KeyEvt::Left => {
-            if !preview_step_image(state, deps, weak, -1) {
-                scroll_page(state, deps, weak, -1);
+            if !preview_step_image(state, deps, -1) {
+                scroll_page(state, deps, -1);
             }
         }
         KeyEvt::PgDn | KeyEvt::Right => {
-            if !preview_step_image(state, deps, weak, 1) {
-                scroll_page(state, deps, weak, 1);
+            if !preview_step_image(state, deps, 1) {
+                scroll_page(state, deps, 1);
             }
         }
         KeyEvt::Home => {
@@ -5036,14 +5001,14 @@ fn handle_key(
             state.first_visible = 0;
             state.pending_delete = None;
             reload_preview_if_open(state, deps);
-            push_ui(state, weak);
+            push_ui(state);
         }
         KeyEvt::End => {
             select_single(state, state.items.len().saturating_sub(1));
             ensure_selection_visible(state);
             state.pending_delete = None;
             reload_preview_if_open(state, deps);
-            push_ui(state, weak);
+            push_ui(state);
         }
         // Qf 事件经 AppEvt::PluginEvt 独立路由（见 main.rs 转发器），不会进入此分支
         _ => {}
@@ -5053,7 +5018,6 @@ fn handle_key(
 fn move_selection(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     delta: i32,
     expand: bool,
     wrap: bool,
@@ -5080,10 +5044,10 @@ fn move_selection(
     if state.preview_open {
         if let Some(item) = state.items.get(state.selected).cloned() {
             begin_preview_nav(state, &item);
-            push_selection_only(state, weak);
+            push_selection_only(state);
             dispatch_preview_load(state, deps, &item);
             if item.meta.kind != EntryKind::Image && item.meta.kind != EntryKind::Files {
-                push_preview_image(state, weak, true);
+                push_preview_image(state, true);
             }
         }
     }
@@ -5091,10 +5055,10 @@ fn move_selection(
     // 多选 / 翻页必须重建 rows.picked。
     if !expand && !was_multi && state.first_visible == old_first {
         if !state.preview_open {
-            push_preview_ui(state, weak);
+            push_preview_ui(state);
         }
     } else {
-        push_ui(state, weak);
+        push_ui(state);
     }
 }
 
@@ -5105,7 +5069,6 @@ fn move_selection(
 fn cycle_advance(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     if !state.visible || state.items.is_empty() {
         return;
@@ -5119,7 +5082,7 @@ fn cycle_advance(
         return;
     }
     state.last_cycle_at = Some(now);
-    move_selection(state, deps, weak, 1, false, true);
+    move_selection(state, deps, 1, false, true);
     state.cycle_active = true;
 }
 
@@ -5128,7 +5091,6 @@ fn cycle_advance(
 fn cycle_release(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {
     if !state.visible || !state.cycle_active {
@@ -5136,15 +5098,15 @@ fn cycle_release(
     }
     state.cycle_active = false;
     if state.items.is_empty() {
-        hide_popup(state, weak);
+        hide_popup(state);
         return;
     }
-    paste_selection(state, deps, weak, clipboard, false);
+    paste_selection(state, deps, clipboard, false);
 }
 
 /// Space 切换预览（WPF 版行为）：打开时加载当前选中项，
 /// 切换选中项后预览内容跟随。
-fn toggle_preview(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindow>) {
+fn toggle_preview(state: &mut State, deps: &LogicDeps) {
     if state.preview_open {
         state.preview_open = false;
         state.preview = None;
@@ -5162,7 +5124,7 @@ fn toggle_preview(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupW
         state.preview_open = true;
         reload_preview_if_open(state, deps);
     }
-    push_ui(state, weak);
+    push_ui(state);
 }
 
 fn reload_preview_if_open(state: &mut State, deps: &LogicDeps) {
@@ -6443,7 +6405,6 @@ fn send_preview_ready(
 fn preview_step_image(
     state: &mut State,
     _deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     delta: i32,
 ) -> bool {
     if !state.preview_open {
@@ -6479,14 +6440,14 @@ fn preview_step_image(
     }
     if cached.is_some() {
         state.preview_loading = false;
-        push_preview_image(state, weak, false);
+        push_preview_image(state, false);
         if decode_width <= PREVIEW_DECODE_WIDTH {
             return true;
         }
         // 已放大：520 缓存先顶上，再补当前图高清。
     } else {
         state.preview_loading = true;
-        push_preview_loading_shell(state, weak);
+        push_preview_loading_shell(state);
     }
     if let Some(item) = state.items.get(state.selected).cloned() {
         state.preview_loader.request(PreviewReq {
@@ -6561,21 +6522,6 @@ fn decode_image_limited_path(path: &str, max_dim: u32) -> ImageData {
 }
 
 /// 事件循环线程上调用：RGBA → slint::Image。
-fn to_slint_image(d: ImageData) -> slint::Image {
-    if d.w == 0 || d.h == 0 {
-        return slint::Image::default();
-    }
-    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(d.w, d.h);
-    let dst = buf.make_mut_slice();
-    let nbytes = dst.len() * 4;
-    if d.rgba.len() != nbytes {
-        return slint::Image::default();
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(d.rgba.as_ptr(), dst.as_mut_ptr().cast::<u8>(), nbytes);
-    }
-    slint::Image::from_rgba8(buf)
-}
 
 /// 呼出时同步解开当前窗缩略图，避免第一屏空白。
 fn ensure_window_thumbs(state: &mut State, deps: &LogicDeps) {
@@ -6658,7 +6604,7 @@ fn request_window_thumbs(state: &mut State, deps: &LogicDeps) {
         });
 }
 
-fn show_popup(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindow>) {
+fn show_popup(state: &mut State, deps: &LogicDeps) {
     // 主窗与行内小窗/填充下拉窗互斥：开主窗先关它们。
     if state.inline_visible {
         hide_inline(state, deps);
@@ -6740,7 +6686,7 @@ fn show_popup(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindo
             String::new()
         },
     ));
-    invoke_ui(weak, bundle);
+    publish_popup(PopupMsg::Frame(frame_of(bundle)));
     let store = deps.store.clone();
     let tx = deps.evt_tx.clone();
     let _ = std::thread::Builder::new()
@@ -6778,13 +6724,12 @@ fn field_ctx_fresh() -> bool {
 fn open_vault_quickpick(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     if state.fj.visible {
         fj_hide(state, deps);
     }
     if state.visible {
-        hide_popup(state, weak);
+        hide_popup(state);
         state.vault_autotype = false;
     } else {
         state.qf.end_if_active();
@@ -6792,14 +6737,14 @@ fn open_vault_quickpick(
         // 钥匙按钮让路：快选打开期间不挡输入框（探针 500ms 内也会自己藏，
         // 这里立即藏一次，省半秒穿帮）。
         set_vaultkey_visible(state, deps, false, 0, 0);
-        show_popup(state, deps, weak);
+        show_popup(state, deps);
         // 关联记忆预填：上次这个应用用的条目名，用户直接回车即填；
         // 没记忆就空 `bw `，靠 M0 的前台匹配置顶挑（浏览器防错位见
         // `vault_show_preset` 注释）。
         let exe = crate::win_popup::foreground_exe_base();
         state.query = vault_show_preset(&state.settings.vault_assoc, &exe);
-        refresh(state, deps, weak, true);
-        push_ui(state, weak);
+        refresh(state, deps, true);
+        push_ui(state);
     }
 }
 
@@ -7120,7 +7065,6 @@ fn fill_hide(state: &mut State, deps: &LogicDeps) {
 fn fill_pick(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     view_idx: usize,
 ) {
@@ -7143,11 +7087,11 @@ fn fill_pick(
         // 空态回车：退回大窗搜索（过滤串带过去当查询词）。
         let q = state.fill_filter.clone();
         fill_hide(state, deps);
-        open_vault_quickpick(state, deps, weak);
+        open_vault_quickpick(state, deps);
         if !q.trim().is_empty() {
             state.query = format!("bw {q}");
-            refresh(state, deps, weak, true);
-            push_ui(state, weak);
+            refresh(state, deps, true);
+            push_ui(state);
         }
         return;
     };
@@ -7159,9 +7103,8 @@ fn fill_pick(
     {
         state.foreground_at_show = crate::win_popup::foreground_hwnd();
     }
-    let _ = weak;
     fill_hide(state, deps);
-    if let Err(msg) = autotype_fill_item(state, deps, weak, clipboard, &cached) {
+    if let Err(msg) = autotype_fill_item(state, deps, clipboard, &cached) {
         notify_error(state, deps, msg);
     }
 }
@@ -7215,7 +7158,7 @@ fn set_vaultkey_visible(state: &mut State, deps: &LogicDeps, show: bool, x: i32,
     });
 }
 
-fn hide_popup(state: &mut State, weak: &slint::Weak<PopupWindow>) {
+fn hide_popup(state: &mut State) {
     if popup_renderer_on() {
         publish_popup(PopupMsg::Hide);
     }
@@ -7234,7 +7177,7 @@ fn hide_popup(state: &mut State, weak: &slint::Weak<PopupWindow>) {
     state.menu_index = -1;
     state.phrase_edit = None;
     state.text_edit = None;
-    sync_edit_chrome(state, weak);
+    sync_edit_chrome(state);
     state.hidden_at = Some(std::time::Instant::now());
     state.shown_at = None;
     keyboard_hook::set_visible(false);
@@ -7250,20 +7193,13 @@ fn hide_popup(state: &mut State, weak: &slint::Weak<PopupWindow>) {
             ),
         );
     }
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            crate::keyboard_hook::reinstall();
-            crate::mouse_hook::reinstall();
-            let _ = ui.window().hide();
-        }
-    });
+    crate::keyboard_hook::reinstall();
+    crate::mouse_hook::reinstall();
 }
 
 fn refresh(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     reset_selection: bool,
 ) {
     // 本次刷新已覆盖最新 query，去抖标记同步清理。
@@ -7282,36 +7218,36 @@ fn refresh(
         ensure_selection_visible(state);
     }
     ensure_window_thumbs(state, deps);
-    push_ui(state, weak);
+    push_ui(state);
 }
 
 /// 输入去抖刷新：距上次全量刷新超过阈值则立即刷（首字跟手），否则挂 dirty，
 /// 由 200ms pump 超时分支在输入停顿后补刷。连打/组词/粘贴长串时把 N 次重建并成 1 次。
-fn refresh_input(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindow>) {
+fn refresh_input(state: &mut State, deps: &LogicDeps) {
     let now = std::time::Instant::now();
     let due = state
         .last_refresh_at
         .map(|t| now.duration_since(t).as_millis() >= INPUT_DEBOUNCE_MS)
         .unwrap_or(true);
     if due {
-        refresh(state, deps, weak, true);
+        refresh(state, deps, true);
     } else {
         state.query_dirty_at = Some(now);
     }
 }
 
 /// 非输入按键先把挂起的查询刷了，保证导航/粘贴看到的是最新列表。
-fn flush_query_dirty(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindow>) {
+fn flush_query_dirty(state: &mut State, deps: &LogicDeps) {
     if state.query_dirty_at.is_some() {
-        refresh(state, deps, weak, true);
+        refresh(state, deps, true);
     }
 }
 
 /// pump 超时分支：输入停顿超过阈值才补刷，打字中不打断。
-fn flush_query_dirty_aged(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindow>) {
+fn flush_query_dirty_aged(state: &mut State, deps: &LogicDeps) {
     if let Some(t) = state.query_dirty_at {
         if state.visible && t.elapsed().as_millis() >= INPUT_DEBOUNCE_MS {
-            refresh(state, deps, weak, true);
+            refresh(state, deps, true);
         }
     }
 }
@@ -7676,7 +7612,6 @@ fn write_entry_clipboard(
 fn activate_item(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     idx: usize,
 ) {
@@ -7685,7 +7620,7 @@ fn activate_item(
         match item.id {
             ItemId::Ext("vault-suggest", n) => {
                 // 建议即填充意图：直接全填序列（UIA 直填优先、回落剪贴板）。
-                vault_suggest_fill(state, deps, weak, clipboard, n);
+                vault_suggest_fill(state, deps, clipboard, n);
                 return;
             }
             ItemId::Ext("vault-unlock", _) => {
@@ -7697,23 +7632,22 @@ fn activate_item(
                 return;
             }
             ItemId::Ext("vault-hello", _) => {
-                hello_unlock_flow(state, deps, weak);
+                hello_unlock_flow(state, deps);
                 return;
             }
             _ => {}
         }
     }
     if state.settings.batch_mode != "Off" {
-        batch_enqueue(state, deps, weak, clipboard, idx);
+        batch_enqueue(state, deps, clipboard, idx);
     } else {
-        do_paste(state, deps, weak, clipboard, idx);
+        do_paste(state, deps, clipboard, idx);
     }
 }
 
 fn do_paste(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     idx: usize,
 ) {
@@ -7746,9 +7680,9 @@ fn do_paste(
         let armed = state.vault_autotype;
         state.vault_autotype = false;
         let r = if armed {
-            autotype_fill_sequence(state, deps, weak, clipboard, item.id)
+            autotype_fill_sequence(state, deps, clipboard, item.id)
         } else {
-            fill_vault_secret(state, deps, weak, clipboard, item.id)
+            fill_vault_secret(state, deps, clipboard, item.id)
         };
         if let Err(msg) = r {
             notify_error(state, deps, msg);
@@ -7789,14 +7723,14 @@ fn do_paste(
     state.last_paste_at = Some(std::time::Instant::now());
     let pinned = state.window_pinned;
     if !pinned {
-        hide_popup(state, weak);
+        hide_popup(state);
     } else if state.settings.paste_touch_top && !matches!(item_id, ItemId::Ext(..)) {
         // 钉住不关：刷新使触顶可见，选中跟随被粘贴条目（按下次呼出 selected=0 等价）。
-        refresh(state, deps, weak, false);
+        refresh(state, deps, false);
         if let Some(pos) = state.items.iter().position(|m| m.id == item_id) {
             select_single(state, pos);
             ensure_selection_visible(state);
-            push_ui(state, weak);
+            push_ui(state);
         }
     }
     if state.settings.paste_simulate {
@@ -7847,7 +7781,6 @@ fn vault_secret(state: &State, field: &str, id: &str) -> Result<Zeroizing<String
 fn fill_vault_secret(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     id: ItemId,
 ) -> Result<(), String> {
@@ -7863,14 +7796,13 @@ fn fill_vault_secret(
         // 搜完到回车之间缓存被清/被换（锁过期、又搜了一次）：按旧下标拿不到。
         return Err("条目已过期：重新搜一次再回车".into());
     };
-    fill_vault_secret_item(state, deps, weak, clipboard, &cached)
+    fill_vault_secret_item(state, deps, clipboard, &cached)
 }
 
 /// 秘密单填本体（`bw ` 行与建议行共用）。
 fn fill_vault_secret_item(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     cached: &VaultItem,
 ) -> Result<(), String> {
@@ -7935,7 +7867,7 @@ fn fill_vault_secret_item(
     };
     let pinned = state.window_pinned;
     if !pinned {
-        hide_popup(state, weak);
+        hide_popup(state);
     }
     if state.settings.paste_simulate {
         std::thread::sleep(Duration::from_millis(80));
@@ -8024,7 +7956,6 @@ fn restore_clipboard_text(
 fn autotype_fill_sequence(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     id: ItemId,
 ) -> Result<(), String> {
@@ -8041,7 +7972,7 @@ fn autotype_fill_sequence(
     let Some(cached) = state.vault_cache.items.get(n as usize).cloned() else {
         return Err("条目已过期：重新搜一次再回车".into());
     };
-    autotype_fill_item(state, deps, weak, clipboard, &cached)
+    autotype_fill_item(state, deps, clipboard, &cached)
 }
 
 /// 建议行（无前缀融合 D）的填充入口：直接按「填充意图」跑全填序列
@@ -8049,7 +7980,6 @@ fn autotype_fill_sequence(
 fn vault_suggest_fill(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     n: u64,
 ) {
@@ -8061,7 +7991,7 @@ fn vault_suggest_fill(
         notify_error(state, deps, "建议已过期：重新呼出再回车");
         return;
     };
-    if let Err(msg) = autotype_fill_item(state, deps, weak, clipboard, &cached) {
+    if let Err(msg) = autotype_fill_item(state, deps, clipboard, &cached) {
         notify_error(state, deps, msg);
     }
 }
@@ -8070,7 +8000,6 @@ fn vault_suggest_fill(
 fn autotype_fill_item(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     cached: &VaultItem,
 ) -> Result<(), String> {
@@ -8080,7 +8009,7 @@ fn autotype_fill_item(
     if !state.settings.paste_simulate {
         // 纯复制模式：序列无意义，退回密码单填（与普通通道一致）。
         // 建议行没有 `bw ` 缓存下标——就地走秘密单填（现取现贴）。
-        return fill_vault_secret_item(state, deps, weak, clipboard, cached);
+        return fill_vault_secret_item(state, deps, clipboard, cached);
     }
     let password = match vault_secret(state, "password", &cached.id) {
         Ok(p) => p,
@@ -8104,7 +8033,7 @@ fn autotype_fill_item(
     let assoc_exe = crate::win_popup::foreground_exe_base();
     let pinned = state.window_pinned;
     if !pinned {
-        hide_popup(state, weak);
+        hide_popup(state);
     }
     std::thread::sleep(Duration::from_millis(80));
     #[cfg(windows)]
@@ -8364,7 +8293,6 @@ fn spawn_clipboard_clear(gate: ClipboardGate, secret: Zeroizing<String>, secs: u
 fn copy_vault_password(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     id: ItemId,
 ) {
@@ -8385,7 +8313,7 @@ fn copy_vault_password(
         notify_error(state, deps, "复制失败：剪贴板没写进去");
         return;
     }
-    hide_popup(state, weak);
+    hide_popup(state);
     notify(state, deps, "密码已复制，15 秒后自动清除");
     spawn_clipboard_clear(deps.gate.clone(), password, 15);
 }
@@ -8396,7 +8324,6 @@ fn copy_vault_password(
 fn vault_fill_field(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     idx: usize,
     field: u8,
@@ -8422,7 +8349,7 @@ fn vault_fill_field(
     match field {
         // 密码单填 = 回车通道（含 TOTP 续拷；武装位不动——分字段不算一次序列）。
         2 => {
-            if let Err(msg) = fill_vault_secret(state, deps, weak, clipboard, item.id) {
+            if let Err(msg) = fill_vault_secret(state, deps, clipboard, item.id) {
                 notify_error(state, deps, msg);
             }
         }
@@ -8474,7 +8401,7 @@ fn vault_fill_field(
                 };
                 let pinned = state.window_pinned;
                 if !pinned {
-                    hide_popup(state, weak);
+                    hide_popup(state);
                 }
                 std::thread::sleep(Duration::from_millis(80));
                 #[cfg(windows)]
@@ -8498,7 +8425,7 @@ fn vault_fill_field(
             };
             let pinned = state.window_pinned;
             if !pinned {
-                hide_popup(state, weak);
+                hide_popup(state);
             }
             if !state.settings.paste_simulate {
                 notify_error(state, deps, "当前是纯复制模式：用户名没有可粘的目标");
@@ -8537,7 +8464,7 @@ fn vault_fill_field(
                     }
                     let pinned = state.window_pinned;
                     if !pinned {
-                        hide_popup(state, weak);
+                        hide_popup(state);
                     }
                     notify(state, deps, "TOTP 已复制，15 秒后自动清除（直接粘贴）");
                     spawn_clipboard_clear(deps.gate.clone(), t, 15);
@@ -8621,7 +8548,7 @@ fn demo_queue_for(mode: &str, items: &[ListItem]) -> Vec<ItemId> {
 /// `--batch-demo` 灌进队列的条数。
 const DEMO_QUEUE_LEN: usize = 3;
 
-fn cycle_batch_mode(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<PopupWindow>) {
+fn cycle_batch_mode(state: &mut State, deps: &LogicDeps) {
     state.settings.batch_mode = next_batch_mode(&state.settings.batch_mode).to_string();
     if state.settings.batch_mode == "Off" {
         state.batch_queue.clear();
@@ -8629,18 +8556,16 @@ fn cycle_batch_mode(state: &mut State, deps: &LogicDeps, weak: &slint::Weak<Popu
     let _ = crate::settings::save(&deps.settings_path, &state.settings);
     // 列表 hover/selected 跟着模式主色走（WPF ApplyBatchModeChromeResources）。
     crate::settings_win::set_last_mode(&state.settings.batch_mode);
-    crate::settings_win::refresh_palette(weak);
     sync_batch_watch(state);
     refresh_tray(state, deps);
     if state.visible {
-        push_ui(state, weak);
+        push_ui(state);
     }
 }
 
 fn batch_enqueue(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     idx: usize,
 ) {
@@ -8675,11 +8600,11 @@ fn batch_enqueue(
     }
     sync_batch_watch(state);
     // 入队即刷新：队列置顶重排 + 角标（对齐 WPF ReorderAllItemsQueueFirst），选中跟随入队条目。
-    refresh(state, deps, weak, false);
+    refresh(state, deps, false);
     if let Some(pos) = state.items.iter().position(|m| m.id == id) {
         select_single(state, pos);
         ensure_selection_visible(state);
-        push_ui(state, weak);
+        push_ui(state);
     }
 }
 
@@ -8688,7 +8613,6 @@ fn batch_enqueue(
 fn paste_queue_all(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {
     if state.batch_queue.is_empty() {
@@ -8726,7 +8650,7 @@ fn paste_queue_all(
         notify_error(state, deps, "写入剪贴板失败");
         return;
     }
-    hide_popup(state, weak);
+    hide_popup(state);
     paste::send_paste(&state.settings.paste_mode);
     notify(state, deps, format!("已按顺序粘贴 {} 条", parts.len()));
 }
@@ -8734,7 +8658,6 @@ fn paste_queue_all(
 fn batch_advance(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {
     if state.settings.batch_mode == "Off" || state.batch_queue.is_empty() {
@@ -8761,7 +8684,7 @@ fn batch_advance(
         sync_batch_watch(state);
         refresh_tray(state, deps);
         if state.visible {
-            refresh(state, deps, weak, false);
+            refresh(state, deps, false);
         }
         return;
     }
@@ -8801,13 +8724,13 @@ fn batch_advance(
         );
         sync_batch_watch(state);
         if state.visible {
-            refresh(state, deps, weak, false);
+            refresh(state, deps, false);
         }
         return;
     }
     sync_batch_watch(state);
     if state.visible {
-        refresh(state, deps, weak, false);
+        refresh(state, deps, false);
     }
 }
 
@@ -8971,7 +8894,6 @@ fn ensure_selection_visible(state: &mut State) {
 fn scroll_page(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     direction: i32,
 ) {
     let n = state.items.len();
@@ -8987,7 +8909,7 @@ fn scroll_page(
     select_single(state, (new_first + rel).min(n - 1));
     state.pending_delete = None;
     reload_preview_if_open(state, deps);
-    push_ui(state, weak);
+    push_ui(state);
 }
 
 /// 可见窗口内第 1–9 项的显示序号（相对 `first_visible`）。
@@ -9130,16 +9052,6 @@ fn menu_entries(state: &State) -> Vec<MenuEntry> {
         .collect()
 }
 
-fn to_slint_menu(rows: Vec<MenuEntry>) -> Vec<MenuRow> {
-    rows.into_iter()
-        .map(|row| MenuRow {
-            label: row.label.into(),
-            action: row.action.into(),
-            danger: row.danger,
-            hot: row.hot,
-        })
-        .collect()
-}
 
 fn menu_action_at(state: &State, hl: usize) -> Option<MenuAction> {
     parse_menu_action(state.menu_rows_cache.get(hl)?.1.as_str())
@@ -9173,34 +9085,33 @@ fn menu_action(
     action: MenuAction,
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {
     let idx = state.menu_index.max(0) as usize;
     state.menu_open = false;
     if matches!(action, MenuAction::BatchAll) {
-        batch_flush_all(state, deps, weak, clipboard);
+        batch_flush_all(state, deps, clipboard);
         return;
     }
     let Some(item) = state.items.get(idx).cloned() else {
-        push_ui(state, weak);
+        push_ui(state);
         return;
     };
     let meta = &item.meta;
     match action {
         MenuAction::Paste => {
             select_single(state, idx);
-            activate_item(state, deps, weak, clipboard, idx);
+            activate_item(state, deps, clipboard, idx);
         }
         // 复制：只写剪贴板（不模拟 Ctrl+V），写完收起弹窗。
         // 密码库行走复制+15 秒自动清除通道。
         MenuAction::Copy => {
             if matches!(item.id, ItemId::Ext("vault", _)) {
-                copy_vault_password(state, deps, weak, clipboard, item.id);
+                copy_vault_password(state, deps, clipboard, item.id);
             } else if write_entry_clipboard(&item, deps, clipboard, &state.settings, false) {
-                hide_popup(state, weak);
+                hide_popup(state);
             } else {
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
         // 复制账号：只写元数据里的用户名（不碰秘密不进 15 秒清除；空账号直接说）。
@@ -9224,7 +9135,7 @@ fn menu_action(
             };
             deps.gate.arm();
             if paste::write_text(ctx, &username).is_ok() {
-                hide_popup(state, weak);
+                hide_popup(state);
                 notify(state, deps, "账号已复制");
             } else {
                 notify_error(state, deps, "复制失败：剪贴板没写进去");
@@ -9233,14 +9144,14 @@ fn menu_action(
         MenuAction::Pin => {
             match item.id {
                 ItemId::Ext(..) => {
-                    push_ui(state, weak);
+                    push_ui(state);
                     return;
                 }
                 ItemId::Db(db) => {
                     let _ = deps.store.toggle_pin(db);
                 }
             }
-            refresh(state, deps, weak, false);
+            refresh(state, deps, false);
             // 置顶浮动后选中跟随原条目
             select_single(
                 state,
@@ -9252,32 +9163,32 @@ fn menu_action(
             );
             ensure_selection_visible(state);
             reload_preview_if_open(state, deps);
-            push_ui(state, weak);
+            push_ui(state);
         }
         MenuAction::Delete => {
             delete_item(state, deps, item.id);
-            refresh(state, deps, weak, false);
+            refresh(state, deps, false);
             reload_preview_if_open(state, deps);
         }
         MenuAction::Phrase => {
-            begin_phrase_edit(state, deps, &item, weak);
-            push_ui(state, weak);
+            begin_phrase_edit(state, deps, &item);
+            push_ui(state);
         }
-        MenuAction::Edit => begin_text_edit(state, deps, &item, weak),
-        MenuAction::OcrPaste => paste_ocr(state, deps, weak, clipboard, idx),
-        MenuAction::OcrCopy => copy_ocr(state, deps, weak, clipboard, idx),
-        MenuAction::PasteAsFile => paste_as_file(state, deps, weak, clipboard, idx, false),
-        MenuAction::PasteAsJson => paste_as_file(state, deps, weak, clipboard, idx, true),
+        MenuAction::Edit => begin_text_edit(state, deps, &item),
+        MenuAction::OcrPaste => paste_ocr(state, deps, clipboard, idx),
+        MenuAction::OcrCopy => copy_ocr(state, deps, clipboard, idx),
+        MenuAction::PasteAsFile => paste_as_file(state, deps, clipboard, idx, false),
+        MenuAction::PasteAsJson => paste_as_file(state, deps, clipboard, idx, true),
         MenuAction::SaveImage => save_image_to_temp(state, deps, &item.meta, clipboard),
-        MenuAction::CopyPath => copy_entry_path(state, deps, &item.meta, clipboard, weak),
-        MenuAction::OpenFile => open_files(state, deps, &item.meta, weak, false),
-        MenuAction::RevealFile => open_files(state, deps, &item.meta, weak, true),
+        MenuAction::CopyPath => copy_entry_path(state, deps, &item.meta, clipboard),
+        MenuAction::OpenFile => open_files(state, deps, &item.meta, false),
+        MenuAction::RevealFile => open_files(state, deps, &item.meta, true),
         MenuAction::FilterSource => {
             if !meta.source_app.is_empty() {
                 state.source_filter = Some(meta.source_app.clone());
-                refresh(state, deps, weak, true);
+                refresh(state, deps, true);
             } else {
-                push_ui(state, weak);
+                push_ui(state);
             }
         }
         MenuAction::BatchAll => {}
@@ -9287,7 +9198,6 @@ fn menu_action(
 fn check_foreground(
     state: &mut State,
     deps: &LogicDeps,
-    _weak: &slint::Weak<PopupWindow>,
 ) {
     // 空闲 trim：隐藏满 5 秒归还一次工作集，之后每满 5 秒重复
     // （burst/预览等峰值操作后 WS 不虚高；trim 后 soft fault 廉价拉回）
@@ -10191,402 +10101,58 @@ fn ui_bundle(state: &mut State) -> UiBundle {
     bundle
 }
 
-fn push_ui(state: &mut State, weak: &slint::Weak<PopupWindow>) {
-    invoke_ui(weak, ui_bundle(state));
-}
-
-/// PreviewData 行框 → Slint 行模型。
-fn slint_ocr_lines(lines: &[OcrLineView]) -> Vec<OcrLine> {
-    lines
-        .iter()
-        .map(|l| OcrLine {
-            text: l.text.clone().into(),
-            x: l.x,
-            y: l.y,
-            w: l.w,
-            h: l.h,
-        })
-        .collect()
-}
-
-/// PreviewData 词框 → Slint 词模型（阅读序扁平化）。
-fn slint_ocr_words(lines: &[OcrLineView]) -> Vec<OcrWord> {
-    lines
-        .iter()
-        .flat_map(|l| l.words.iter())
-        .map(|w| OcrWord {
-            text: w.text.clone().into(),
-            x: w.x,
-            y: w.y,
-            w: w.w,
-            h: w.h,
-        })
-        .collect()
-}
-
-fn slint_rows(rows: Vec<RowSource>) -> Vec<RowData> {    rows.into_iter()
-        .map(|r| {
-            let thumb = if r.has_thumb {
-                cached_slint_thumb(r.id as i64, &r.thumb)
-            } else {
-                slint::Image::default()
-            };
-            RowData {
-                id: r.id,
-                kind: r.kind,
-                icon: r.icon.into(),
-                index_label: r.index_label.into(),
-                preview: r.preview.into(),
-                hit_pre: r.hit_pre.into(),
-                hit: r.hit.into(),
-                hit_post: r.hit_post.into(),
-                sub: r.sub.into(),
-                time_ago: r.time_ago.into(),
-                thumb,
-                has_thumb: r.has_thumb,
-                idx: r.idx,
-                picked: r.picked,
-                current: r.current,
-                pending_delete: r.pending_delete,
-            }
-        })
-        .collect()
-}
-
-// 事件循环线程专用的缩略图上传缓存：每刷新一次全量 Model 替换，
-// 不缓存则可见缩略图每键重新 memcpy + 建纹理。id 永不复用（AUTOINCREMENT），
-// 缩略图内容不变，缓存安全；超上限整体清空（极少触发，重传一次）。
-thread_local! {
-    static THUMB_UPLOADS: std::cell::RefCell<HashMap<i64, slint::Image>> =
-        std::cell::RefCell::new(HashMap::new());
-}
-const THUMB_UPLOAD_CAP: usize = 512;
-
-fn cached_slint_thumb(id: i64, d: &ImageData) -> slint::Image {
-    if d.w == 0 || d.h == 0 {
-        return slint::Image::default();
-    }
-    THUMB_UPLOADS.with(|m| {
-        let mut m = m.borrow_mut();
-        if let Some(img) = m.get(&id) {
-            return img.clone();
-        }
-        if m.len() >= THUMB_UPLOAD_CAP {
-            m.clear();
-        }
-        let img = to_slint_image(d.clone());
-        m.insert(id, img.clone());
-        img
-    })
-}
-
-/// 只改已有行的缩略图，不替换 Model（替换会拆掉 ListView 正在滚的行）。
-fn patch_row_thumbs(weak: &slint::Weak<PopupWindow>, patches: Vec<(usize, i64, ImageData)>) {
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let model = ui.get_rows();
-        for (idx, id, img) in patches {
-            let Some(mut row) = model.row_data(idx) else { continue };
-            row.has_thumb = img.w > 0;
-            row.thumb = cached_slint_thumb(id, &img);
-            model.set_row_data(idx, row);
-        }
-    });
+fn push_ui(state: &mut State) {
+    publish_popup(PopupMsg::Frame(frame_of(ui_bundle(state))));
 }
 
 /// 只推列表选中 + 预览加载壳（零像素上传，选中必须跟手）。
-fn push_selection_only(state: &State, weak: &slint::Weak<PopupWindow>) {
-    if popup_renderer_on() {
-        let info = state
-            .preview
-            .as_ref()
-            .map(|p| p.info.clone())
-            .unwrap_or_else(|| "加载中…".into());
-        publish_popup(PopupMsg::Selection {
-            selected: state.selected as i32,
-            first_visible: state.first_visible as i32,
-            preview_active: state.preview_open,
-            preview_loading: state.preview_loading,
-            preview_info: info,
-        });
-        return;
-    }
-    let selected = state.selected as i32;
-    let first_visible = state.first_visible as i32;
-    let preview_active = state.preview_open;
-    let loading = state.preview_loading;
-    let seq = state.preview_seq as i32;
+fn push_selection_only(state: &State) {
     let info = state
         .preview
         .as_ref()
-        .map(|p| p.info.as_str())
-        .unwrap_or("加载中…")
-        .into();
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        ui.set_selected_index(selected);
-        ui.set_first_visible(first_visible);
-        if preview_active {
-            ui.set_preview_active(true);
-            ui.set_preview_loading(loading);
-            ui.set_preview_has_image(false);
-            ui.set_preview_image(slint::Image::default());
-            ui.set_preview_text(SharedString::new());
-            ui.set_preview_info(info);
-            ui.set_preview_mono(false);
-            ui.set_preview_seq(seq);
-            // 切条先清行/词/选区，避免旧条目残留一帧。
-            ui.set_preview_ocr_lines(ModelRc::new(VecModel::from(Vec::<OcrLine>::new())));
-            ui.set_preview_ocr_words(ModelRc::new(VecModel::from(Vec::<OcrWord>::new())));
-            ui.set_preview_sel_active(false);
-        }
+        .map(|p| p.info.clone())
+        .unwrap_or_else(|| "加载中…".into());
+    publish_popup(PopupMsg::Selection {
+        selected: state.selected as i32,
+        first_visible: state.first_visible as i32,
+        preview_active: state.preview_open,
+        preview_loading: state.preview_loading,
+        preview_info: info,
     });
 }
 
 /// 方向键同页：预览开着时走 push_selection_only；否则全量推。
-fn push_preview_ui(state: &mut State, weak: &slint::Weak<PopupWindow>) {
+fn push_preview_ui(state: &mut State) {
     if state.preview_open {
-        push_selection_only(state, weak);
+        push_selection_only(state);
     } else {
-        push_ui(state, weak);
+        push_ui(state);
     }
 }
 
 /// 只刷新预览区加载壳（多图切图等，不改列表选中）。
-fn push_preview_loading_shell(state: &State, weak: &slint::Weak<PopupWindow>) {
-    if popup_renderer_on() {
-        let info = state
-            .preview
-            .as_ref()
-            .map(|p| p.info.clone())
-            .unwrap_or_else(|| "加载中…".into());
-        publish_popup(PopupMsg::Selection {
-            selected: state.selected as i32,
-            first_visible: state.first_visible as i32,
-            preview_active: true,
-            preview_loading: state.preview_loading,
-            preview_info: info,
-        });
-        return;
-    }
-    let loading = state.preview_loading;
-    let seq = state.preview_seq as i32;
+fn push_preview_loading_shell(state: &State) {
     let info = state
         .preview
         .as_ref()
-        .map(|p| p.info.as_str())
-        .unwrap_or("加载中…")
-        .into();
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        ui.set_preview_loading(loading);
-        ui.set_preview_has_image(false);
-        ui.set_preview_image(slint::Image::default());
-        ui.set_preview_info(info);
-        ui.set_preview_seq(seq);
+        .map(|p| p.info.clone())
+        .unwrap_or_else(|| "加载中…".into());
+    publish_popup(PopupMsg::Selection {
+        selected: state.selected as i32,
+        first_visible: state.first_visible as i32,
+        preview_active: true,
+        preview_loading: state.preview_loading,
+        preview_info: info,
     });
 }
 
-/// 预览像素就绪：下一拍再上传，让选中那一帧先画出来。
-fn push_preview_image(state: &mut State, weak: &slint::Weak<PopupWindow>, reset_zoom: bool) {
-    if popup_renderer_on() {
-        push_ui(state, weak);
-        return;
-    }
-    let seq = state.preview_seq as i32;
-    let loading = state.preview_loading;
-    let (has_image, image, text, info, mono, ocr_lines, img_w, img_h) =
-        match state.preview.as_ref() {
-            Some(p) => (
-                p.has_image,
-                p.image.clone(),
-                p.text.clone().into(),
-                p.info.clone().into(),
-                p.mono,
-                p.ocr_lines.clone(),
-                p.image.w.max(1) as f32,
-                p.image.h.max(1) as f32,
-            ),
-            None => (
-                false,
-                ImageData::default(),
-                SharedString::new(),
-                SharedString::new(),
-                false,
-                Vec::new(),
-                1.0,
-                1.0,
-            ),
-        };
-    let ocr_lines_s = slint_ocr_lines(&ocr_lines);
-    let ocr_words = slint_ocr_words(&ocr_lines);
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-            let Some(ui) = weak.upgrade() else { return };
-            if ui.get_preview_seq() != seq {
-                return;
-            }
-            ui.set_preview_has_image(has_image);
-            ui.set_preview_image(to_slint_image(image));
-            ui.set_preview_text(text);
-            ui.set_preview_info(info);
-            ui.set_preview_mono(mono);
-            ui.set_preview_ocr_lines(ModelRc::new(VecModel::from(ocr_lines_s)));
-            ui.set_preview_ocr_words(ModelRc::new(VecModel::from(ocr_words)));
-            ui.set_preview_img_w(img_w);
-            ui.set_preview_img_h(img_h);
-            ui.set_preview_loading(loading);
-            if reset_zoom {
-                ui.set_preview_seq(seq);
-            }
-        });
-    });
+/// 预览像素就绪：GPUI 帧里已经带图，重推一帧即可。
+fn push_preview_image(state: &mut State, _reset_zoom: bool) {
+    push_ui(state);
 }
 
-fn invoke_ui(weak: &slint::Weak<PopupWindow>, bundle: UiBundle) {
-    if popup_renderer_on() {
-        publish_popup(PopupMsg::Frame(frame_of(bundle)));
-        let weak = weak.clone();
-        // 钩子在 show_popup 里已经处理过。界面刷新再 revive / 抬修饰键会晚一拍：
-        // 第一下字还在旧钩上，随后换钩把它拆掉，后面的键就失效。
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak.upgrade() {
-                let _ = ui.window().hide();
-            }
-        });
-        return;
-    }
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        // 钩子在 show_popup 里处理。这里再换一次会落在首帧之后，把正在吃的键拆掉。
-        let t0 = std::time::Instant::now();
-        let rows = slint_rows(bundle.rows);
-        let nrows = rows.len();
-        // 选中必须最先改，再动预览像素 / 列表行。
-        ui.set_selected_index(bundle.selected);
-        ui.set_first_visible(bundle.first_visible);
-        if bundle.preview_active {
-            ui.set_preview_loading(bundle.preview_loading);
-            ui.set_preview_has_image(!bundle.preview_loading && bundle.preview_has_image);
-            ui.set_preview_image(if bundle.preview_loading {
-                slint::Image::default()
-            } else {
-                to_slint_image(bundle.preview_image)
-            });
-            ui.set_preview_text(bundle.preview_text.into());
-            ui.set_preview_info(bundle.preview_info.into());
-            ui.set_preview_mono(bundle.preview_mono);
-            ui.set_preview_ocr_lines(ModelRc::new(VecModel::from(slint_ocr_lines(
-                &bundle.preview_ocr_lines,
-            ))));
-            ui.set_preview_ocr_words(ModelRc::new(VecModel::from(slint_ocr_words(
-                &bundle.preview_ocr_lines,
-            ))));
-            ui.set_preview_sel_x0(bundle.preview_sel[0]);
-            ui.set_preview_sel_y0(bundle.preview_sel[1]);
-            ui.set_preview_sel_x1(bundle.preview_sel[2]);
-            ui.set_preview_sel_y1(bundle.preview_sel[3]);
-            ui.set_preview_sel_active(bundle.preview_sel_active);
-            ui.set_preview_img_w(bundle.preview_img_w);
-            ui.set_preview_img_h(bundle.preview_img_h);
-            ui.set_preview_seq(bundle.preview_seq as i32);
-            ui.set_preview_active(true);
-        }
-        ui.set_rows(ModelRc::new(VecModel::from(rows)));
-        ui.set_search_active(bundle.search_active);
-        ui.set_search_text(bundle.search_text.into());
-        ui.set_vault_label(bundle.vault_label.into());
-        ui.set_vault_unlocked(bundle.vault_unlocked);
-        ui.set_vault_busy(bundle.vault_busy);
-        ui.set_vault_busy_label(bundle.vault_busy_label.into());
-        ui.set_search_count(bundle.search_count.into());
-        ui.set_type_filter_label(bundle.filter_label.into());
-        ui.set_item_count(bundle.item_count.into());
-        ui.set_batch_label(bundle.batch_label.into());
-        ui.set_footer_hint(bundle.footer_hint.into());
-        ui.set_list_width_px(bundle.list_width);
-        ui.set_menu_visible(bundle.menu_visible);
-        ui.set_menu_index(bundle.menu_index);
-        ui.set_menu_rows(ModelRc::new(VecModel::from(to_slint_menu(bundle.menu_rows))));
-        let phrase_was = ui.get_phrase_edit_open();
-        let text_was = ui.get_text_edit_open();
-        ui.set_phrase_edit_open(bundle.phrase_edit_open);
-        ui.set_phrase_edit_preview(bundle.phrase_edit_preview.into());
-        if bundle.phrase_edit_open != phrase_was {
-            ui.set_phrase_edit_buffer(bundle.phrase_edit_buffer.into());
-        }
-        ui.set_text_edit_open(bundle.text_edit_open);
-        if bundle.text_edit_open != text_was {
-            ui.set_text_edit_buffer(bundle.text_edit_buffer.into());
-        }
-        ui.set_window_pinned(bundle.window_pinned);
-        ui.set_row_height_px(bundle.row_height_px);
-        ui.set_row_base(bundle.row_base);
-        ui.set_total_count(bundle.total_count);
-        ui.set_panel_opacity(bundle.opacity.clamp(0.4, 1.0) as f32);
-        ui.set_first_visible(bundle.first_visible);
-        if bundle.menu_position_keyboard && bundle.menu_index >= 0 {
-            ui.invoke_menu_position_at(bundle.menu_index);
-        }
-        let win = ui.window();
-        let w = bundle.width;
-        // 呼出重定位时不要先按窗口当前（往往是主屏）scale 写 Logical 尺寸：
-        // show 会按这套逻辑尺寸把 HWND 拉回主屏左上，随后的物理定位就被冲掉。
-        if !win_popup::is_resizing() && !(bundle.show && bundle.reposition) {
-            win.set_size(WindowSize::Logical(LogicalSize::new(w, bundle.height)));
-        }
-        if bundle.show {
-            #[cfg(windows)]
-            let scale_pre = win_popup::scale_now(win);
-            // 钩子必须在 show 前装上，才能拦住 show/DPI 把窗口拽到 (0,0)。
-            win_popup::ensure_resize_hook(win);
-            if bundle.reposition {
-                // show 前先按锚点屏 DPI 定好尺寸与初始位置：winit 首帧即落对，
-                // 不在主屏左上闪一下再挪（对齐 WPF ShowPopup 首定位）。
-                win_popup::lock_placement(true);
-                win_popup::position_at(win, w, bundle.height, bundle.anchor_x, bundle.anchor_y);
-            }
-            let _ = win.show();
-            if bundle.reposition {
-                // show 后二次确认：show 会重置 EXSTYLE/尺寸，再定一次位
-                //（对齐 WPF ShowPopup 次定位 + ApplyPendingPositionSetWindowPos）。
-                win_popup::position_at(win, w, bundle.height, bundle.anchor_x, bundle.anchor_y);
-                win_popup::apply_style(win);
-                // apply_style 的 SetWindowPos(SWP_NOMOVE) 若赶上 HWND 还在 (0,0)，
-                // 会把错误位置锁住；样式之后再钉一次物理坐标。
-                win_popup::position_at(win, w, bundle.height, bundle.anchor_x, bundle.anchor_y);
-                win_popup::store_hwnd(win);
-                win_popup::ensure_resize_hook(win);
-                win_popup::lock_placement(false);
-                #[cfg(windows)]
-                win_popup::append_pos_log(&format!(
-                    "shown anchor=({},{}) scale_pre={scale_pre:.2} scale_post={:.2}",
-                    bundle.anchor_x,
-                    bundle.anchor_y,
-                    win_popup::scale_now(win),
-                ));
-            }
-        } else if !win_popup::is_resizing() {
-            win_popup::clamp_to_work_area(win, w, bundle.height);
-        }
-        win_popup::ensure_resize_hook(win);
-        // 主线程推送耗时：全量行 + 图片上传；持续超 LowLevelHooksTimeout 量级
-        // 即有摘钩风险（列表虚拟化的数据依据）。
-        let ms = t0.elapsed().as_millis();
-        if bundle.show || ms > 250 {
-            #[cfg(windows)]
-            win_popup::append_debug_log(
-                "hotkey_debug.log",
-                &format!("ui-push rows={nrows} show={} {ms}ms", bundle.show),
-            );
-        }
-    });
-}
+/// 缩略图增量更新：GPUI 每帧自带缩略图，无需单独打补丁。
+fn patch_row_thumbs(_patches: Vec<(usize, i64, ImageData)>) {}
 
 fn build_rows(
     items: &[ListItem],
@@ -10881,7 +10447,6 @@ fn apply_filter_set(state: &mut State, kind: &str) {
 fn apply_batch_set(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     mode: &str,
 ) {
     let next = match mode {
@@ -10898,11 +10463,10 @@ fn apply_batch_set(
     }
     let _ = crate::settings::save(&deps.settings_path, &state.settings);
     crate::settings_win::set_last_mode(&state.settings.batch_mode);
-    crate::settings_win::refresh_palette(weak);
     sync_batch_watch(state);
     refresh_tray(state, deps);
     if state.visible {
-        push_ui(state, weak);
+        push_ui(state);
     }
 }
 
@@ -11509,7 +11073,6 @@ fn fj_on_dialog_gone(state: &mut State, deps: &LogicDeps) {
 fn fj_on_toggle(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<crate::PopupWindow>,
 ) {
     if !state.settings.filejump_enabled {
         // 以前这里是裸 return：功能没开时点托盘「文件夹跳转」什么都不会发生，
@@ -11535,7 +11098,7 @@ fn fj_on_toggle(
         return;
     }
     if state.visible {
-        hide_popup(state, weak);
+        hide_popup(state);
     }
     state.qf.end_if_active();
     #[cfg(windows)]
@@ -12078,7 +11641,6 @@ fn fj_key(k: KeyEvt, state: &mut State, deps: &LogicDeps) {
 fn apply_live_settings(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) -> Option<String> {
     let vault_enabled = state.settings.vault_enabled;
     let s = &state.settings;
@@ -12157,7 +11719,6 @@ fn apply_live_settings(
         s.filejump_show_delay_ms,
     );
     crate::settings_win::set_last_mode(&s.batch_mode);
-    crate::settings_win::apply_theme(&s.theme, weak);
     sync_batch_watch(state);
     refresh_tray(state, deps);
     let want = s.run_as_admin;
@@ -12182,12 +11743,10 @@ fn apply_live_settings(
 }
 
 fn request_quit() {
-    let _ = slint::invoke_from_event_loop(|| {
-        let _ = slint::quit_event_loop();
-    });
+    std::process::exit(0);
 }
 
-fn sync_edit_chrome(state: &State, weak: &slint::Weak<PopupWindow>) {
+fn sync_edit_chrome(state: &State) {
     let mode = if state.text_edit.is_some() {
         1
     } else if state.phrase_edit.is_some() {
@@ -12196,17 +11755,6 @@ fn sync_edit_chrome(state: &State, weak: &slint::Weak<PopupWindow>) {
         0
     };
     crate::keyboard_hook::set_edit_mode(mode);
-    // GPUI 弹窗自己去掉 NOACTIVATE 并聚焦输入框。隐藏的 Slint 窗若抢前台，键盘会进错窗口。
-    if popup_renderer_on() {
-        return;
-    }
-    let on = mode != 0;
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            crate::win_popup::set_edit_activate(&ui.window(), on);
-        }
-    });
 }
 
 /// 当前生效的是深色还是浅色（System 在这里就判定完，UI 不再各判一遍）。
@@ -12454,7 +12002,6 @@ fn draw_icon_letter(rgba: &mut image::RgbaImage, ch: char, color: (u8, u8, u8)) 
 fn tray_clear_flow(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     let armed = state
         .clear_armed_at
@@ -12484,7 +12031,7 @@ fn tray_clear_flow(
     state.items = merge_list_items(state, deps);
     select_single(state, 0);
     if state.visible {
-        push_ui(state, weak);
+        push_ui(state);
     }
     notify(state, deps, format!("已清空 {n} 条历史记录"));
 }
@@ -13289,7 +12836,6 @@ fn begin_phrase_edit(
     state: &mut State,
     deps: &LogicDeps,
     item: &ListItem,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     let meta = &item.meta;
     if let Some(idx) = phrase_idx(item.id) {
@@ -13299,7 +12845,7 @@ fn begin_phrase_edit(
                 buffer: p.phrase,
             });
         }
-        sync_edit_chrome(state, weak);
+        sync_edit_chrome(state);
         return;
     }
     if !matches!(meta.kind, EntryKind::Text | EntryKind::RichText) {
@@ -13313,22 +12859,21 @@ fn begin_phrase_edit(
         content,
         buffer: String::new(),
     });
-    sync_edit_chrome(state, weak);
+    sync_edit_chrome(state);
 }
 
 fn handle_phrase_edit_key(
     k: KeyEvt,
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     match k {
         KeyEvt::Esc => {
             state.phrase_edit = None;
-            sync_edit_chrome(state, weak);
-            push_ui(state, weak);
+            sync_edit_chrome(state);
+            push_ui(state);
         }
-        KeyEvt::Enter => commit_phrase_edit(state, deps, weak),
+        KeyEvt::Enter => commit_phrase_edit(state, deps),
         _ => {}
     }
 }
@@ -13336,15 +12881,14 @@ fn handle_phrase_edit_key(
 fn commit_phrase_edit(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     let Some(edit) = state.phrase_edit.take() else {
-        push_ui(state, weak);
+        push_ui(state);
         return;
     };
     let phrase = edit.buffer.trim().to_string();
     if phrase.is_empty() {
-        push_ui(state, weak);
+        push_ui(state);
         return;
     }
     state
@@ -13357,8 +12901,8 @@ fn commit_phrase_edit(
         use_count: 0,
     });
     let _ = crate::settings::save(&deps.settings_path, &state.settings);
-    sync_edit_chrome(state, weak);
-    refresh(state, deps, weak, false);
+    sync_edit_chrome(state);
+    refresh(state, deps, false);
 }
 
 fn row_picked(_current: usize, sel_set: &BTreeSet<usize>, i: usize) -> bool {
@@ -13653,12 +13197,11 @@ fn pinyin_starts_at_zero(preview: &str, q: &str) -> bool {
 fn paste_selection(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     with_newlines: bool,
 ) {
     if state.settings.batch_mode != "Off" {
-        activate_item(state, deps, weak, clipboard, state.selected);
+        activate_item(state, deps, clipboard, state.selected);
         return;
     }
     let idxs = selected_indices(state);
@@ -13666,7 +13209,6 @@ fn paste_selection(
         activate_item(
             state,
             deps,
-            weak,
             clipboard,
             idxs.first().copied().unwrap_or(state.selected),
         );
@@ -13676,7 +13218,7 @@ fn paste_selection(
         .iter()
         .filter_map(|&i| state.items.get(i).map(|m| (m.id, m.meta.kind)))
         .collect();
-    paste_ordered(state, deps, weak, clipboard, &ids, with_newlines);
+    paste_ordered(state, deps, clipboard, &ids, with_newlines);
 }
 
 fn is_text_seg(id: ItemId, kind: EntryKind) -> bool {
@@ -13726,7 +13268,6 @@ fn paste_nl() -> &'static str {
 fn paste_ordered(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     ids: &[(ItemId, EntryKind)],
     with_newlines: bool,
@@ -13757,9 +13298,9 @@ fn paste_ordered(
             return false;
         };
         apply_merged_write(state, deps, merged, ids);
-        finish_paste(state, weak);
+        finish_paste(state);
         if state.window_pinned {
-            refresh(state, deps, weak, true);
+            refresh(state, deps, true);
         }
         return true;
     }
@@ -13771,13 +13312,12 @@ fn paste_ordered(
             .map(|(id, k)| PasteSeg::Single(id, k))
             .collect()
     };
-    run_paste_segments(state, deps, weak, clipboard, &segs, ids, with_newlines)
+    run_paste_segments(state, deps, clipboard, &segs, ids, with_newlines)
 }
 
 fn run_paste_segments(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     segs: &[PasteSeg],
     orig: &[(ItemId, EntryKind)],
@@ -13798,7 +13338,7 @@ fn run_paste_segments(
     };
     let pinned = state.window_pinned;
     if !pinned {
-        hide_popup(state, weak);
+        hide_popup(state);
     }
     let own = crate::mouse_hook::POPUP_HWND.load(std::sync::atomic::Ordering::SeqCst);
     let mut any_merged = false;
@@ -13868,7 +13408,7 @@ fn run_paste_segments(
     }
     state.last_paste_at = Some(std::time::Instant::now());
     if pinned {
-        refresh(state, deps, weak, true);
+        refresh(state, deps, true);
     }
     std::thread::sleep(Duration::from_millis(85));
     ok_any
@@ -14069,7 +13609,7 @@ fn write_merged_clipboard(
     None
 }
 
-fn finish_paste(state: &mut State, weak: &slint::Weak<PopupWindow>) {
+fn finish_paste(state: &mut State) {
     state.last_paste_at = Some(std::time::Instant::now());
     let target = {
         #[cfg(windows)]
@@ -14082,7 +13622,7 @@ fn finish_paste(state: &mut State, weak: &slint::Weak<PopupWindow>) {
         }
     };
     if !state.window_pinned {
-        hide_popup(state, weak);
+        hide_popup(state);
     }
     if state.settings.paste_simulate {
         std::thread::sleep(Duration::from_millis(80));
@@ -14099,7 +13639,6 @@ fn finish_paste(state: &mut State, weak: &slint::Weak<PopupWindow>) {
 fn paste_ocr(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     idx: usize,
 ) {
@@ -14128,7 +13667,7 @@ fn paste_ocr(
     if paste::write_text(ctx, &text).is_err() {
         return;
     }
-    finish_paste(state, weak);
+    finish_paste(state);
 }
 
 /// 预览开着且正看该条目时，取展示文本（块合并后）；否则 None 走库。
@@ -14152,7 +13691,6 @@ fn preview_image_text(state: &State, id: i64) -> Option<String> {
 fn copy_ocr(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     idx: usize,
 ) {
@@ -14178,7 +13716,7 @@ fn copy_ocr(
     }
     deps.gate.arm();
     if paste::write_text(ctx, &text).is_ok() {
-        hide_popup(state, weak);
+        hide_popup(state);
     }
 }
 
@@ -14187,7 +13725,6 @@ fn copy_ocr(
 fn copy_preview_sel(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {
     let text = preview_sel_text_now(state);
@@ -14223,19 +13760,19 @@ fn copy_preview_sel(
     let stay = state.items.get(state.selected).map(|it| it.id);
     state.first_visible = 0;
     if state.visible {
-        refresh(state, deps, weak, false);
+        refresh(state, deps, false);
         if let Some(id) = stay {
             if let Some(idx) = state.items.iter().position(|it| it.id == id) {
                 if idx != state.selected {
                     select_single(state, idx);
                     // 不要 ensure_selection_visible：会把 first_visible 拉离顶部，新行滚出视口像「没刷」。
                     state.first_visible = 0;
-                    push_ui(state, weak);
+                    push_ui(state);
                 }
             }
         }
     } else {
-        push_ui(state, weak);
+        push_ui(state);
     }
     notify(state, deps, "已复制选区");
 }
@@ -14285,7 +13822,6 @@ fn urlencoding_minimal(s: &str) -> String {
 fn paste_as_file(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
     idx: usize,
     as_json: bool,
@@ -14321,7 +13857,7 @@ fn paste_as_file(
                 if let Some(paths) = deps.store.get_files(meta.id) {
                     deps.gate.arm();
                     if paste::write_files(ctx, &paths).is_ok() {
-                        finish_paste(state, weak);
+                        finish_paste(state);
                     }
                 }
                 return;
@@ -14334,7 +13870,7 @@ fn paste_as_file(
     };
     deps.gate.arm();
     if paste::write_temp_files(ctx, &files).is_ok() {
-        finish_paste(state, weak);
+        finish_paste(state);
     }
 }
 
@@ -14367,7 +13903,6 @@ fn copy_entry_path(
     deps: &LogicDeps,
     meta: &EntryMeta,
     clipboard: Option<&ClipboardContext>,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     let Some(ctx) = clipboard else {
         return;
@@ -14387,7 +13922,7 @@ fn copy_entry_path(
     }
     deps.gate.arm();
     if paste::write_text(ctx, &text).is_ok() {
-        hide_popup(state, weak);
+        hide_popup(state);
     }
 }
 
@@ -14397,7 +13932,6 @@ fn open_files(
     state: &mut State,
     deps: &LogicDeps,
     meta: &EntryMeta,
-    weak: &slint::Weak<PopupWindow>,
     reveal: bool,
 ) {
     if meta.kind != EntryKind::Files {
@@ -14420,10 +13954,10 @@ fn open_files(
         }
     }
     if ok > 0 {
-        hide_popup(state, weak);
+        hide_popup(state);
     } else {
         notify(state, deps, "打开失败：文件可能已移动或删除");
-        push_ui(state, weak);
+        push_ui(state);
     }
 }
 
@@ -14431,13 +13965,12 @@ fn begin_text_edit(
     state: &mut State,
     deps: &LogicDeps,
     item: &ListItem,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     let meta = &item.meta;
     if matches!(item.id, ItemId::Ext(..))
         || !matches!(meta.kind, EntryKind::Text | EntryKind::RichText)
     {
-        push_ui(state, weak);
+        push_ui(state);
         return;
     }
     let text = deps.store.get_text(meta.id).unwrap_or_default();
@@ -14445,23 +13978,22 @@ fn begin_text_edit(
         id: meta.id,
         buffer: text,
     });
-    sync_edit_chrome(state, weak);
-    push_ui(state, weak);
+    sync_edit_chrome(state);
+    push_ui(state);
 }
 
 fn handle_text_edit_key(
     k: KeyEvt,
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     match k {
         KeyEvt::Esc => {
             state.text_edit = None;
-            sync_edit_chrome(state, weak);
-            push_ui(state, weak);
+            sync_edit_chrome(state);
+            push_ui(state);
         }
-        KeyEvt::CtrlEnter => commit_text_edit(state, deps, weak),
+        KeyEvt::CtrlEnter => commit_text_edit(state, deps),
         _ => {}
     }
 }
@@ -14469,7 +14001,6 @@ fn handle_text_edit_key(
 fn commit_text_edit(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     let Some(edit) = state.text_edit.take() else {
         return;
@@ -14479,14 +14010,13 @@ fn commit_text_edit(
         return;
     }
     let _ = deps.store.update_text(edit.id, edit.buffer);
-    sync_edit_chrome(state, weak);
-    refresh(state, deps, weak, false);
+    sync_edit_chrome(state);
+    refresh(state, deps, false);
 }
 
 fn batch_flush_all(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
     clipboard: Option<&ClipboardContext>,
 ) {
     if state.batch_queue.is_empty() {
@@ -14497,7 +14027,7 @@ fn batch_flush_all(
         .iter()
         .filter_map(|id| item_by_id(state, deps, *id).map(|m| (m.id, m.meta.kind)))
         .collect();
-    if !paste_ordered(state, deps, weak, clipboard, &ids, false) {
+    if !paste_ordered(state, deps, clipboard, &ids, false) {
         return;
     }
     state.batch_queue.clear();
@@ -14614,7 +14144,6 @@ fn export_history(state: &mut State, deps: &LogicDeps) {
 fn import_history(
     state: &mut State,
     deps: &LogicDeps,
-    weak: &slint::Weak<PopupWindow>,
 ) {
     let path = deps
         .settings_path
@@ -14629,7 +14158,7 @@ fn import_history(
                 format!("导入完成：新增 {}，跳过 {}", st.inserted, st.skipped_dup),
             );
             if state.visible {
-                refresh(state, deps, weak, true);
+                refresh(state, deps, true);
             }
         }
         Err(e) => {

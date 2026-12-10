@@ -13,7 +13,7 @@ use crate::vault_dialog::{DialogInit, DialogMsg, DialogSnapshot};
 const W: f32 = 430.0;
 
 enum Op {
-    Show { dark: bool, glass: bool, h: f32, focus: Focus },
+    Show { dark: bool, glass: bool, h: f32, focus: Focus, scale: f32 },
     Resize { h: f32 },
     Hide,
 }
@@ -126,8 +126,8 @@ impl VaultDialogFloat {
                 let mut focus_after: Option<Focus> = None;
                 for op in ops {
                     match op {
-                        Op::Show { h, focus, .. } => {
-                            crate::gpui_float::show_document(raw, W, h);
+                        Op::Show { dark, glass, h, focus, scale } => {
+                            crate::gpui_float::show_document(raw, W, h, dark, glass, scale);
                             focus_after = Some(focus);
                         }
                         Op::Resize { h } => {
@@ -219,6 +219,7 @@ impl VaultDialogFloat {
             glass,
             h,
             focus,
+            scale: window.scale_factor(),
         });
         cx.notify();
     }
@@ -275,7 +276,11 @@ impl Render for VaultDialogFloat {
             return div().size_full();
         }
         let pal = self.pal();
-        let page = paint(pal.card);
+        let page = if pal.dark {
+            rgba_hex(0x1A1D22, 0xD8)
+        } else {
+            rgba_hex(0xFCFDFE, 0xD0)
+        };
         let text = paint(pal.text);
         let secondary = paint(pal.secondary);
         let muted = paint(pal.muted);
@@ -305,7 +310,7 @@ impl Render for VaultDialogFloat {
         let field_row = |label: &str, input: Entity<InputState>, width: f32| {
             let mut row = div().w_full().flex().items_center().gap(px(10.))
                 .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child(label.to_string()))
-                .child(div().w(px(width)).child(Input::new(&input).appearance(false).h(px(28.)).w_full()));
+                .child(field_box(&input, pal, width));
             row = row.child(div().flex_1());
             row
         };
@@ -356,7 +361,7 @@ impl Render for VaultDialogFloat {
                 let email_method = self.method == 1;
                 div().w_full().flex().items_center().gap(px(10.))
                     .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child("验证码"))
-                    .child(div().w(px(160.)).child(Input::new(&self.code).appearance(false).h(px(28.)).w_full()))
+                    .child(field_box(&self.code, pal, 160.))
                     .when(email_method, |this| this.child(
                         div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
                             .border_color(border).bg(paint(pal.surface)).flex().items_center()
@@ -375,7 +380,7 @@ impl Render for VaultDialogFloat {
                 let hello = self.hello_available;
                 div().w_full().flex().items_center().gap(px(10.))
                     .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child("主密码"))
-                    .child(div().w(px(240.)).child(Input::new(&self.pw).appearance(false).h(px(28.)).w_full()))
+                    .child(field_box(&self.pw, pal, 240.))
                     .when(hello, |this| this.child(
                         div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
                             .border_color(border).bg(paint(pal.surface)).flex().items_center()
@@ -445,10 +450,48 @@ impl Render for VaultDialogFloat {
             .size_full()
             .flex()
             .flex_col()
-            .p(px(18.))
+            .p(px(16.))
             .gap(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
             .bg(page)
-            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(text).child(title))
+            .overflow_hidden()
+            .child({
+                let tx_close = self.evt_tx.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(text)
+                            .child(title),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("vault-dialog-close")
+                            .w(px(24.))
+                            .h(px(24.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .text_color(secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba_hex(pal.mode, 0x18)).text_color(text))
+                            .child("×")
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx_close.send(AppEvt::VaultDialogClose);
+                                cx.stop_propagation();
+                            }),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                        window.start_window_move();
+                    })
+            })
             .child(div().w_full().text_size(px(11.)).text_color(muted).child(desc))
             .child(body)
             .child(div().flex_1())
@@ -513,3 +556,17 @@ fn small_btn(
         })
 }
 
+
+fn field_box(input: &Entity<InputState>, pal: Pal, width: f32) -> Div {
+    div()
+        .w(px(width))
+        .h(px(30.))
+        .rounded(px(6.))
+        .bg(paint(pal.surface))
+        .border_1()
+        .border_color(rgba_hex(pal.border, if pal.dark { 0x55 } else { 0x88 }))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .child(Input::new(input).appearance(false).h_full().w_full())
+}

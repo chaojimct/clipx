@@ -665,17 +665,17 @@ fn run_loop(
                     cx,
                 )),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("clipx 设置".into()),
-                    appears_transparent: false,
+                    title: None,
+                    appears_transparent: true,
                     traffic_light_position: None,
                 }),
                 kind: WindowKind::Normal,
                 focus: true,
                 show: false,
                 is_movable: true,
-                is_resizable: true,
-                is_minimizable: true,
-                window_background: WindowBackgroundAppearance::Opaque,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             };
             let settings_rx = Arc::new(Mutex::new(srx));
@@ -694,8 +694,8 @@ fn run_loop(
                     cx,
                 )),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("clipx 密码库".into()),
-                    appears_transparent: false,
+                    title: None,
+                    appears_transparent: true,
                     traffic_light_position: None,
                 }),
                 kind: WindowKind::Normal,
@@ -704,7 +704,7 @@ fn run_loop(
                 is_movable: true,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Opaque,
+                window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             };
             let dialog_rx = Arc::new(Mutex::new(drx));

@@ -850,7 +850,6 @@ fn main() -> Result<()> {
             rendition_dir,
         },
         evt_rx,
-        ui.as_weak(),
     )?;
 
     // CLIPX_DEMO_SHOW=1：启动后自动呼出一次弹窗。

@@ -21,7 +21,7 @@ use crate::section::{CfgKind, NavGroup};
 const NAV_W: f32 = 236.0;
 
 enum Op {
-    Show { dark: bool, glass: bool },
+    Show { dark: bool, glass: bool, scale: f32 },
     Hide,
 }
 
@@ -118,7 +118,9 @@ impl SettingsWindow {
                 });
                 for op in ops {
                     match op {
-                        Op::Show { .. } => crate::gpui_float::show_document(raw, 780.0, 620.0),
+                        Op::Show { dark, glass, scale } => {
+                            crate::gpui_float::show_document(raw, 780.0, 620.0, dark, glass, scale)
+                        }
                         Op::Hide => crate::gpui_float::hide_float(raw),
                     }
                 }
@@ -252,6 +254,7 @@ impl SettingsWindow {
             ops.push(Op::Show {
                 dark: self.dark,
                 glass: self.glass,
+                scale: window.scale_factor(),
             });
         }
         cx.notify();
@@ -282,6 +285,11 @@ impl Render for SettingsWindow {
         }
         let pal = self.pal();
         let page = paint(pal.card);
+        let card = if pal.dark {
+            rgba_hex(0x1A1D22, 0xD8)
+        } else {
+            rgba_hex(0xFCFDFE, 0xD0)
+        };
         let surface = paint(pal.surface);
         let text = paint(pal.text);
         let secondary = paint(pal.secondary);
@@ -412,9 +420,19 @@ impl Render for SettingsWindow {
                             CfgKind::Text { key, width, .. } => {
                                 if let Some(input) = self.inputs.get(*key).cloned() {
                                     right = right.child(
-                                        div().w(px(*width as f32 + 24.)).child(
-                                            Input::new(&input).appearance(false).h(px(28.)).w_full(),
-                                        ),
+                                        div().w(px(*width as f32 + 16.)).h(px(30.)).rounded(px(6.))
+                                            .bg(surface)
+                                            .border_1()
+                                            .border_color(border)
+                                            .px(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                Input::new(&input)
+                                                    .appearance(false)
+                                                    .h_full()
+                                                    .w_full(),
+                                            ),
                                     );
                                 }
                             }
@@ -600,12 +618,12 @@ impl Render for SettingsWindow {
                     .child(
                         div().flex().items_center().gap(px(12.))
                             .child(div().w(px(120.)).text_size(px(12.5)).text_color(text).child("触发词"))
-                            .child(div().w(px(220.)).child(Input::new(&self.trig).appearance(false).h(px(28.)).w_full())),
+                            .child(inline_field(&self.trig, 220., pal)),
                     )
                     .child(
                         div().flex().items_center().gap(px(12.))
                             .child(div().w(px(120.)).text_size(px(12.5)).text_color(text).child("正文"))
-                            .child(div().w(px(280.)).child(Input::new(&self.body).appearance(false).h(px(28.)).w_full())),
+                            .child(inline_field(&self.body, 280., pal)),
                     );
             }
 
@@ -748,10 +766,48 @@ impl Render for SettingsWindow {
             .size_full()
             .flex()
             .flex_col()
-            .p(px(16.))
+            .p(px(14.))
             .gap(px(10.))
-            .bg(page)
-            .child(div().text_size(px(17.)).font_weight(FontWeight::BOLD).text_color(text).child("设置"))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(card)
+            .overflow_hidden()
+            .child({
+                let tx_close = self.evt_tx.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(text)
+                            .child("设置"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("settings-close")
+                            .w(px(24.))
+                            .h(px(24.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .text_color(secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba_hex(pal.mode, 0x18)).text_color(text))
+                            .child("×")
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx_close.send(AppEvt::PluginClose);
+                                cx.stop_propagation();
+                            }),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                        window.start_window_move();
+                    })
+            })
             .child(
                 div().text_size(px(11.)).text_color(muted)
                     .child("左侧选条目，右侧调；所有改动即时生效并落盘（危险操作二次确认），无需保存。"),
@@ -777,4 +833,18 @@ impl Render for SettingsWindow {
                 )
             })
     }
+}
+
+fn inline_field(input: &Entity<InputState>, width: f32, pal: Pal) -> Div {
+    div()
+        .w(px(width))
+        .h(px(30.))
+        .rounded(px(6.))
+        .bg(paint(pal.surface))
+        .border_1()
+        .border_color(rgba_hex(pal.border, if pal.dark { 0x55 } else { 0x88 }))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .child(Input::new(input).appearance(false).h_full().w_full())
 }
