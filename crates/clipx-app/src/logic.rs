@@ -1993,8 +1993,12 @@ struct State {
     inline_gen: u64,
     /// ghost 是否正在显示（列表展开/隐藏时置 false，挡住迟到的 UIA 重画）。
     inline_ghost_on: bool,
-    /// 每个宿主的 TSF 校准量（dx = UIA 左 - TSF 左，dy = UIA 底 - TSF 底）。
-    inline_calib: HashMap<String, (i32, i32)>,
+    /// UIA 测得的行度量 (前台窗 hwnd, 行底, 行高)。TSF 的 y 会间歇性落到
+    /// 下一行、行高也会在两条值之间跳，垂直方向一律用 UIA 真值纠偏；
+    /// x 仍用 TSF 的每键即时值（实测 x 是准的）。
+    inline_uia_line: Option<(isize, i32, i32)>,
+    /// TSF 左缘校准（UIA 左 - TSF 左；仅同一行配对成功时更新）。
+    inline_tsf_dx: i32,
     /// 每个宿主上次后台 UIA 校准时刻（冷却用）。
     inline_probe_at: HashMap<String, std::time::Instant>,
     /// 插件管理窗口左侧导航选中（统一序号；只存不落盘，重开保持）。
@@ -2178,7 +2182,8 @@ impl State {
             inline_resolved_at: std::time::Instant::now(),
             inline_gen: 0,
             inline_ghost_on: false,
-            inline_calib: HashMap::new(),
+            inline_uia_line: None,
+            inline_tsf_dx: 0,
             inline_probe_at: HashMap::new(),
             plugin_selected: 0,
             plugin_open: false,
@@ -2808,16 +2813,31 @@ fn handle(
             {
                 // 同一时刻配对：dy 是宿主的「TSF 比真 caret 低/高多少」，
                 // 后续每键套在 TSF 矩形上，ghost 就能即时又正确。
-                if let (Some(u), Some(t0)) = (rect, tsf) {
-                    let (dx, dy) = (u.0 - t0.0, u.3 - t0.3);
-                    let (hu, ht) = (u.3 - u.1, t0.3 - t0.1);
-                    if dx.abs() <= 60 && dy.abs() <= 120 && (hu - ht).abs() <= 16 {
-                        state.inline_calib.insert(exe.clone(), (dx, dy));
+                if let Some(u) = rect {
+                    let (_, ut, _, ub) = u;
+                    let uh = ub - ut;
+                    if (6..=140).contains(&uh) {
+                        state.inline_uia_line =
+                            Some((crate::win_popup::foreground_hwnd(), ub, uh));
+                        // 只有「同一行」的配对才可信：TSF 落到下一行时 x 也跟着变，
+                        // 不能拿来学 dx（底边差 >5 直接跳过）。
+                        let tsf_dx = match tsf {
+                            Some(t0) if (t0.3 - ub).abs() <= 5 => {
+                                let dx = u.0 - t0.0;
+                                if dx.abs() <= 60 {
+                                    state.inline_tsf_dx = dx;
+                                    Some(dx)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
                         crate::win_popup::write_data_log(
                             "inline_focus.log",
                             &format!(
-                                "calib exe={exe} dy={dy:+} dx={dx:+} tsf.b={} uia.b={} h={ht}->{hu}",
-                                t0.3, u.3
+                                "uia-line exe={exe} bottom={ub} h={uh} tsf_dx={tsf_dx:?} tsf.b={:?}",
+                                tsf.map(|v| v.3)
                             ),
                         );
                     }
@@ -12591,13 +12611,19 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
                 let (l, top, r, b) = rc;
                 tsf = Some(rc);
                 if (8..=120).contains(&(b - top)) && (r - l) <= 80 {
-                    let (cdx, cdy) = state
-                        .inline_calib
-                        .get(&exe)
-                        .copied()
-                        .unwrap_or((0, 0));
-                    rect = Some((r + cdx, top + cdy, r + cdx, b + cdy));
-                    branch = format!("{tag}:rect(calib {cdx:+},{cdy:+})");
+                    // x 用 TSF（每键即时且准）；y/行高优先用 UIA 真值 —— TSF
+                    // 会间歇性报成下一行（实测底边 1290↔1310、行高 25↔20 跳）。
+                    let hwnd = crate::win_popup::foreground_hwnd();
+                    let (bottom, hgt) = match state.inline_uia_line {
+                        Some((h, ub, uh)) if h == hwnd && (6..=140).contains(&uh) => (ub, uh),
+                        _ => (b, b - top),
+                    };
+                    let xr = r + state.inline_tsf_dx;
+                    rect = Some((xr, bottom - hgt, xr, bottom));
+                    branch = format!(
+                        "{tag}:rect({},y={bottom}/{hgt})",
+                        if state.inline_uia_line.is_some() { "uia" } else { "tsf" }
+                    );
                 }
             }
         }
@@ -12622,7 +12648,7 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
             let due = state
                 .inline_probe_at
                 .get(&exe)
-                .map(|t| t.elapsed() >= std::time::Duration::from_millis(1500))
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(150))
                 .unwrap_or(true);
             if due {
                 state
