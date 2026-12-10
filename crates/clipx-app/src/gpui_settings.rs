@@ -270,8 +270,10 @@ impl SettingsWindow {
             }
         });
         self.snap = snap;
-        self.visible = true;
+        // visible 只在「真的 show」时置位：Patch 只更新数据，
+        // 否则 visible 先变 true，下一次 Open 会被 show && !visible 挡掉 —— 设置窗再也开不出来。
         if show {
+            self.visible = true;
             ops.push(Op::Show {
                 dark: self.dark,
                 glass: self.glass,
