@@ -44,6 +44,7 @@ mod gpui_inline;
 mod gpui_vaultkey;
 mod gpui_vaultfill;
 mod gpui_settings;
+mod gpui_vault_dialog;
 mod vault_key;
 mod win_popup;
 #[cfg(windows)]
@@ -1059,8 +1060,25 @@ fn main() -> Result<()> {
                 }
                 // --vault-dialog-demo：登录/解锁弹窗视觉自检（打开→等渲染→拍完即退）。
                 if let Some(kind) = vault_dialog_demo {
-                    let mode = if kind == "unlock" { 1 } else { 0 };
-                    let _ = tx.send(AppEvt::VaultDialogOpen(mode));
+                    // 自检直接开 GPUI 窗（不依赖 vault_enabled 门控）。
+                    let dark = !crate::settings_win::system_uses_light();
+                    let (mode, hello) = if kind == "unlock" {
+                        ("unlock", true)
+                    } else {
+                        ("login", false)
+                    };
+                    crate::vault_dialog::open(
+                        crate::vault_dialog::DialogInit {
+                            mode,
+                            step: 1,
+                            email: "dev@example.com".into(),
+                            server: String::new(),
+                            show_server: false,
+                            hello_available: hello,
+                        },
+                        dark,
+                        false,
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(700));
                     if kind == "2fa" {
                         // 步骤 2 形态注入（纯 UI push，不动业务状态；拍的是布局）。
@@ -1078,12 +1096,9 @@ fn main() -> Result<()> {
                         std::thread::sleep(std::time::Duration::from_millis(500));
                     }
                     if let Some(path) = snap_path {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if !crate::vault_dialog::snapshot_current_to(&path) {
-                                eprintln!("弹窗未打开，快照跳过");
-                            }
-                            let _ = slint::quit_event_loop();
-                        });
+                        // GPUI 窗：快照用外部 PrintWindow（pshot.py）抓，进程内不阻塞。
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let _ = slint::quit_event_loop();
                     }
                     return;
                 }

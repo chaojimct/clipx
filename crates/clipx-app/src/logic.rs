@@ -1490,7 +1490,8 @@ fn open_vault_dialog(state: &mut State, deps: &LogicDeps, mode: VaultDialogMode)
             show_server: state.vault_dialog.show_server,
             hello_available,
         },
-        deps.evt_tx.clone(),
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
     );
 }
 

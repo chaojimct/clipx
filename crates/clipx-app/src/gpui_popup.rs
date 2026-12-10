@@ -418,12 +418,15 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // 统一设置窗：独立通道。
     let (stx, srx) = mpsc::channel();
     let _ = crate::plugin_win::install_sender(stx);
+    // 登录/解锁弹窗：独立通道。
+    let (dtx, drx) = mpsc::channel();
+    let _ = crate::vault_dialog::install_sender(dtx);
     if !logic::install_popup_sender(tx) {
         anyhow::bail!("弹窗通道已经装过");
     }
     std::thread::Builder::new()
         .name("clipx-gpui".into())
-        .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, srx, evt_tx))
+        .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, srx, drx, evt_tx))
         .context("GPUI 线程启动失败")?;
     Ok(())
 }
@@ -437,6 +440,7 @@ fn run_loop(
     krx: mpsc::Receiver<crate::vault_key::VaultKeyMsg>,
     vrx: mpsc::Receiver<crate::vault_fill::FillMsg>,
     srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
+    drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
 ) {
     let incoming = Arc::new(Mutex::new(rx));
@@ -682,6 +686,40 @@ fn run_loop(
                 })
             }) {
                 eprintln!("clipx: GPUI 设置窗打开失败: {err}");
+            }
+            // ---- 登录/解锁弹窗：常驻隐藏 ----
+            let dialog_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(430.), px(420.)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("clipx 密码库".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: true,
+                show: false,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            };
+            let dialog_rx = Arc::new(Mutex::new(drx));
+            let dialog_evt = evt_tx.clone();
+            if let Err(err) = gpui_kit::open_window(dialog_options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::gpui_vault_dialog::VaultDialogFloat::new(
+                        window,
+                        cx,
+                        dialog_rx,
+                        dialog_evt,
+                    )
+                })
+            }) {
+                eprintln!("clipx: GPUI 密码库弹窗打开失败: {err}");
             }
             let toast_rx = Arc::new(Mutex::new(trx));
             if let Err(err) = gpui_kit::open_window(toast_options, cx, move |window, cx| {

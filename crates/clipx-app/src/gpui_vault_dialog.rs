@@ -1,0 +1,515 @@
+//! 登录 / 解锁弹窗（GPUI）：字体框是真正的输入框，状态由 DialogMsg 驱动。
+
+use std::sync::{Arc, Mutex, mpsc};
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::gpui_popup::{hwnd_raw, paint, rgba_hex, Pal};
+use crate::logic::AppEvt;
+use crate::vault_dialog::{DialogInit, DialogMsg, DialogSnapshot};
+
+const W: f32 = 430.0;
+
+enum Op {
+    Show { dark: bool, glass: bool, h: f32, focus: Focus },
+    Resize { h: f32 },
+    Hide,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    Email,
+    Pw,
+    Server,
+    Code,
+    None,
+}
+
+fn height(init: &DialogInit) -> f32 {
+    match (init.mode, init.step) {
+        ("unlock", _) => 310.0,
+        ("login", 2) => 420.0,
+        ("login", _) if init.show_server => 460.0,
+        _ => 400.0,
+    }
+}
+
+fn snap_height(mode: &str, step: u8, show_server: bool) -> f32 {
+    match (mode, step) {
+        ("unlock", _) => 310.0,
+        ("login", 2) => 420.0,
+        ("login", _) if show_server => 460.0,
+        _ => 400.0,
+    }
+}
+
+pub struct VaultDialogFloat {
+    mode: String,
+    step: u8,
+    busy: bool,
+    status: String,
+    status_warn: bool,
+    suggest_login: bool,
+    show_server: bool,
+    method: u8,
+    hello_available: bool,
+    visible: bool,
+    dark: bool,
+    glass: bool,
+    evt_tx: mpsc::Sender<AppEvt>,
+    email: Entity<InputState>,
+    pw: Entity<InputState>,
+    server: Entity<InputState>,
+    code: Entity<InputState>,
+}
+
+impl VaultDialogFloat {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        rx: Arc<Mutex<mpsc::Receiver<DialogMsg>>>,
+        evt_tx: mpsc::Sender<AppEvt>,
+    ) -> Self {
+        let handle = window.window_handle();
+        let raw = hwnd_raw(window).unwrap_or(0);
+        {
+            let tx = evt_tx.clone();
+            window.on_window_should_close(cx, move |_window, _cx| {
+                let _ = tx.send(AppEvt::VaultDialogClose);
+                false
+            });
+        }
+        let email = cx.new(|cx| InputState::new(window, cx));
+        let pw = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let server = cx.new(|cx| InputState::new(window, cx));
+        let code = cx.new(|cx| InputState::new(window, cx));
+        for (key, ent) in [
+            ("email", &email),
+            ("pw", &pw),
+            ("server", &server),
+            ("code", &code),
+        ] {
+            let tx = evt_tx.clone();
+            let k = key.to_string();
+            cx.subscribe(ent, move |_this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let v = input.read(cx).value().to_string();
+                    let _ = tx.send(AppEvt::VaultDialogField(k.clone(), v));
+                }
+            })
+            .detach();
+        }
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait_rx = rx.clone();
+                let msg = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let guard = wait_rx.lock().ok()?;
+                        guard.recv().ok()
+                    })
+                    .await;
+                let Some(msg) = msg else { break };
+                let mut ops: Vec<Op> = Vec::new();
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    this.update(cx, |ui, cx| match msg {
+                        DialogMsg::Open { init, dark, glass } => {
+                            ui.apply_open(*init, dark, glass, &mut ops, window, cx)
+                        }
+                        DialogMsg::Push(snap) => ui.apply_push(*snap, &mut ops, cx),
+                        DialogMsg::Hide => ui.apply_hide(&mut ops, cx),
+                    })
+                });
+                let mut focus_after: Option<Focus> = None;
+                for op in ops {
+                    match op {
+                        Op::Show { h, focus, .. } => {
+                            crate::gpui_float::show_document(raw, W, h);
+                            focus_after = Some(focus);
+                        }
+                        Op::Resize { h } => {
+                            crate::gpui_float::resize_document(raw, W, h);
+                        }
+                        Op::Hide => crate::gpui_float::hide_float(raw),
+                    }
+                }
+                if let Some(f) = focus_after {
+                    if f != Focus::None {
+                        let _ = cx.update_window(handle, |_, window, cx| {
+                            this.update(cx, |ui, cx| {
+                                if let Some(fh) = ui.focus_handle_for(f, cx) {
+                                    window.focus(&fh, cx);
+                                }
+                            })
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            mode: "login".into(),
+            step: 1,
+            busy: false,
+            status: String::new(),
+            status_warn: false,
+            suggest_login: false,
+            show_server: false,
+            method: 0,
+            hello_available: false,
+            visible: false,
+            dark: true,
+            glass: false,
+            evt_tx,
+            email,
+            pw,
+            server,
+            code,
+        }
+    }
+
+    fn pal(&self) -> Pal {
+        Pal::new(self.dark, "Off", 0x139493, self.glass)
+    }
+
+    fn apply_open(
+        &mut self,
+        init: DialogInit,
+        dark: bool,
+        glass: bool,
+        ops: &mut Vec<Op>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dark = dark;
+        self.glass = glass;
+        self.mode = init.mode.to_string();
+        self.step = init.step;
+        self.busy = false;
+        self.status.clear();
+        self.status_warn = false;
+        self.suggest_login = false;
+        self.show_server = init.show_server;
+        self.hello_available = init.hello_available;
+        self.method = 0;
+        let h = height(&init);
+        let _ = self.email.update(cx, |st, cx| {
+            st.set_value(init.email.clone(), window, cx)
+        });
+        let _ = self.pw.update(cx, |st, cx| st.set_value("", window, cx));
+        let _ = self.server.update(cx, |st, cx| {
+            st.set_value(init.server.clone(), window, cx)
+        });
+        let _ = self.code.update(cx, |st, cx| st.set_value("", window, cx));
+        let focus = if init.mode == "login" && init.step == 1 {
+            Focus::Email
+        } else if init.mode == "login" && init.step == 2 {
+            Focus::Code
+        } else {
+            Focus::Pw
+        };
+        let _ = window;
+        self.visible = true;
+        ops.push(Op::Show {
+            dark,
+            glass,
+            h,
+            focus,
+        });
+        cx.notify();
+    }
+
+    fn focus_handle_for(
+        &self,
+        f: Focus,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::FocusHandle> {
+        match f {
+            Focus::Email => Some(self.email.read(cx).focus_handle(cx)),
+            Focus::Pw => Some(self.pw.read(cx).focus_handle(cx)),
+            Focus::Server => Some(self.server.read(cx).focus_handle(cx)),
+            Focus::Code => Some(self.code.read(cx).focus_handle(cx)),
+            Focus::None => None,
+        }
+    }
+
+    fn apply_push(&mut self, snap: DialogSnapshot, ops: &mut Vec<Op>, cx: &mut Context<Self>) {
+        let old_h = snap_height(&self.mode, self.step, self.show_server);
+        let new_h = snap_height(snap.mode, snap.step, snap.show_server);
+        self.mode = snap.mode.to_string();
+        self.step = snap.step;
+        self.busy = snap.busy;
+        self.status = snap.status;
+        self.status_warn = snap.status_warn;
+        self.suggest_login = snap.suggest_login;
+        self.show_server = snap.show_server;
+        self.method = snap.method;
+        self.hello_available = snap.hello_available;
+        if (old_h - new_h).abs() > 0.5 {
+            ops.push(Op::Resize { h: new_h });
+        }
+        cx.notify();
+    }
+
+    fn apply_hide(&mut self, ops: &mut Vec<Op>, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        self.visible = false;
+        ops.push(Op::Hide);
+        cx.notify();
+    }
+
+    fn send(&self, evt: AppEvt) {
+        let _ = self.evt_tx.send(evt);
+    }
+}
+
+impl Render for VaultDialogFloat {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            return div().size_full();
+        }
+        let pal = self.pal();
+        let page = paint(pal.card);
+        let text = paint(pal.text);
+        let secondary = paint(pal.secondary);
+        let muted = paint(pal.muted);
+        let accent = paint(pal.mode);
+        let border = rgba_hex(pal.border, 0x88);
+        let danger = paint(pal.danger);
+        let login = self.mode == "login";
+        let unlock = !login;
+
+        let title = if unlock {
+            "解锁密码库"
+        } else if self.step == 2 {
+            "登录 · 二次验证"
+        } else {
+            "登录 Bitwarden"
+        };
+        let desc = if unlock {
+            "输入主密码解锁；关闭窗口即清空，不保存。"
+        } else if self.step == 2 {
+            "账号开启了二次验证，输入验证码完成登录。"
+        } else {
+            "主密码只进内存、永不保存；自建服务器（Vaultwarden）可在下方填地址。"
+        };
+
+        let mut body = div().w_full().flex().flex_col().gap(px(8.));
+        // 字段行 helper 由闭包不好写，逐段展开。
+        let field_row = |label: &str, input: Entity<InputState>, width: f32| {
+            let mut row = div().w_full().flex().items_center().gap(px(10.))
+                .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child(label.to_string()))
+                .child(div().w(px(width)).child(Input::new(&input).appearance(false).h(px(28.)).w_full()));
+            row = row.child(div().flex_1());
+            row
+        };
+
+        if login && self.step == 1 {
+            body = body
+                .child(section("账号", muted))
+                .child(field_row("邮箱", self.email.clone(), 240.))
+                .child(field_row("主密码", self.pw.clone(), 240.));
+            let tx = self.evt_tx.clone();
+            let open = self.show_server;
+            body = body.child(
+                div().w_full().flex().items_center().gap(px(10.))
+                    .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child("自建服务器"))
+                    .child(
+                        div().h(px(26.)).px(px(12.)).rounded(px(6.)).border_1()
+                            .border_color(if open { accent } else { border })
+                            .bg(if open { rgba_hex(pal.mode, 0x1E) } else { paint(pal.surface) })
+                            .flex().items_center().text_size(px(12.))
+                            .text_color(if open { accent } else { text }).cursor_pointer()
+                            .child(if open { "收起地址" } else { "展开填地址" })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx.send(AppEvt::VaultDialogAction("server".into()));
+                                cx.stop_propagation();
+                            }),
+                    ),
+            );
+            if self.show_server {
+                body = body.child(field_row("服务器地址", self.server.clone(), 260.));
+            }
+        }
+
+        if login && self.step == 2 {
+            body = body.child(section("验证方式", muted)).child({
+                let tx0 = self.evt_tx.clone();
+                let tx1 = self.evt_tx.clone();
+                let m = self.method;
+                div().w_full().flex().items_center().gap(px(8.)).child(chip("验证器 App", m == 0, accent, text, border, pal, move |cx| {
+                    let _ = tx0.send(AppEvt::VaultDialogField("method".into(), "0".into()));
+                    cx.stop_propagation();
+                })).child(chip("邮箱", m == 1, accent, text, border, pal, move |cx| {
+                    let _ = tx1.send(AppEvt::VaultDialogField("method".into(), "1".into()));
+                    cx.stop_propagation();
+                }))
+            });
+            body = body.child({
+                let tx = self.evt_tx.clone();
+                let email_method = self.method == 1;
+                div().w_full().flex().items_center().gap(px(10.))
+                    .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child("验证码"))
+                    .child(div().w(px(160.)).child(Input::new(&self.code).appearance(false).h(px(28.)).w_full()))
+                    .when(email_method, |this| this.child(
+                        div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
+                            .border_color(border).bg(paint(pal.surface)).flex().items_center()
+                            .text_size(px(12.)).text_color(text).cursor_pointer().child("发送验证码")
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx.send(AppEvt::VaultDialogAction("send-email".into()));
+                                cx.stop_propagation();
+                            }),
+                    ))
+            });
+        }
+
+        if unlock {
+            body = body.child(section("解锁", muted)).child({
+                let tx = self.evt_tx.clone();
+                let hello = self.hello_available;
+                div().w_full().flex().items_center().gap(px(10.))
+                    .child(div().w(px(92.)).text_size(px(12.5)).text_color(text).child("主密码"))
+                    .child(div().w(px(240.)).child(Input::new(&self.pw).appearance(false).h(px(28.)).w_full()))
+                    .when(hello, |this| this.child(
+                        div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
+                            .border_color(border).bg(paint(pal.surface)).flex().items_center()
+                            .text_size(px(12.)).text_color(text).cursor_pointer().child("Windows Hello")
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx.send(AppEvt::VaultDialogAction("hello".into()));
+                                cx.stop_propagation();
+                            }),
+                    ))
+            });
+        }
+
+        if !self.status.is_empty() {
+            body = body.child(
+                div().w_full().text_size(px(11.))
+                    .text_color(if self.status_warn { danger } else { secondary })
+                    .child(self.status.clone()),
+            );
+        }
+        if self.suggest_login {
+            let tx = self.evt_tx.clone();
+            body = body.child(
+                div().h(px(26.)).px(px(10.)).rounded(px(6.)).border_1().border_color(border)
+                    .bg(paint(pal.surface)).flex().items_center().text_size(px(12.)).text_color(text)
+                    .cursor_pointer().child("还没登录？改为登录 →")
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = tx.send(AppEvt::VaultDialogAction("switch".into()));
+                        cx.stop_propagation();
+                    }),
+            );
+        }
+
+        // 主按钮排
+        let submit_label = if self.busy {
+            "请稍候…"
+        } else if unlock {
+            "解锁"
+        } else if self.step == 2 {
+            "继续"
+        } else {
+            "登录"
+        };
+        let tx_submit = self.evt_tx.clone();
+        let tx_cancel = self.evt_tx.clone();
+        let tx_back = self.evt_tx.clone();
+        let en = !self.busy;
+        let mut buttons = div().w_full().flex().items_center().justify_end().gap(px(8.));
+        if login && self.step == 2 {
+            buttons = buttons.child(
+                small_btn("返回上一步", false, false, en, text, border, pal.surface, move |cx| {
+                    let _ = tx_back.send(AppEvt::VaultDialogAction("back".into()));
+                    cx.stop_propagation();
+                }),
+            );
+        }
+        buttons = buttons
+            .child(small_btn(submit_label, true, false, en, text, border, pal.surface, move |cx| {
+                let _ = tx_submit.send(AppEvt::VaultDialogAction("submit".into()));
+                cx.stop_propagation();
+            }))
+            .child(small_btn("取消", false, false, en, text, border, pal.surface, move |cx| {
+                let _ = tx_cancel.send(AppEvt::VaultDialogClose);
+                cx.stop_propagation();
+            }));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(18.))
+            .gap(px(10.))
+            .bg(page)
+            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(text).child(title))
+            .child(div().w_full().text_size(px(11.)).text_color(muted).child(desc))
+            .child(body)
+            .child(div().flex_1())
+            .child(buttons)
+    }
+}
+
+fn section(label: &str, muted: gpui::Hsla) -> Div {
+    div().pt(px(4.)).text_size(px(10.5)).text_color(muted).child(label.to_string())
+}
+
+fn chip(
+    label: &str,
+    armed: bool,
+    accent: gpui::Hsla,
+    text: gpui::Hsla,
+    border: gpui::Hsla,
+    pal: Pal,
+    on_click: impl Fn(&mut gpui::App) + 'static,
+) -> Div {
+    div()
+        .h(px(26.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if armed { accent } else { border })
+        .bg(if armed { rgba_hex(pal.mode, 0x1E) } else { paint(pal.surface) })
+        .flex()
+        .items_center()
+        .text_size(px(12.))
+        .text_color(if armed { accent } else { text })
+        .cursor_pointer()
+        .child(label.to_string())
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
+}
+
+fn small_btn(
+    label: &str,
+    primary: bool,
+    danger: bool,
+    enabled: bool,
+    text: gpui::Hsla,
+    border: gpui::Hsla,
+    surface: u32,
+    on_click: impl Fn(&mut gpui::App) + 'static,
+) -> Div {
+    div()
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(border)
+        .bg(if primary { paint(0x139493) } else { paint(surface) })
+        .flex()
+        .items_center()
+        .text_size(px(12.))
+        .text_color(if primary { paint(0xFFFFFF) } else if danger { text } else { text })
+        .when(enabled, |this| this.cursor_pointer())
+        .child(label.to_string())
+        .when(enabled, |this| {
+            this.on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
+        })
+}
+

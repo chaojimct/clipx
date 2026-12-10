@@ -139,6 +139,32 @@ pub(crate) fn show_document(raw: isize, logical_w: f32, logical_h: f32) {
 pub(crate) fn show_document(_raw: isize, _logical_w: f32, _logical_h: f32) {}
 
 #[cfg(windows)]
+pub(crate) fn resize_document(raw: isize, logical_w: f32, logical_h: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+    if raw == 0 {
+        return;
+    }
+    let (x, y, pw, ph) = crate::win_popup::document_rect(logical_w, logical_h);
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(raw as *mut std::ffi::c_void),
+            None,
+            x,
+            y,
+            pw,
+            ph,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn resize_document(_raw: isize, _logical_w: f32, _logical_h: f32) {}
+
+#[cfg(windows)]
 pub(crate) fn hide_float(raw: isize) {
     if raw == 0 {
         return;
