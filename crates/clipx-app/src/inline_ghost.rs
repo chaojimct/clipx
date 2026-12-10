@@ -136,17 +136,15 @@ mod win {
                         continue;
                     }
                     let c = if (xx as i32) < 5 + sw { fg } else { badge_fg };
-                    let r = (c & 0xFF) as u32;
+                    let r = ((c >> 16) & 0xFF) as u32;
                     let g = ((c >> 8) & 0xFF) as u32;
-                    let b = ((c >> 16) & 0xFF) as u32;
+                    let b = (c & 0xFF) as u32;
                     px[i] = ((b * a) / 255) as u8;
                     px[i + 1] = ((g * a) / 255) as u8;
                     px[i + 2] = ((r * a) / 255) as u8;
                     px[i + 3] = a as u8;
                 }
             }
-            let _ = SelectObject(dc, old);
-
             let screen = GetDC(None);
             let blend = windows::Win32::Graphics::Gdi::BLENDFUNCTION {
                 BlendOp: windows::Win32::Graphics::Gdi::AC_SRC_OVER as u8,
@@ -168,6 +166,7 @@ mod win {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            let _ = SelectObject(dc, old);
             let _ = ReleaseDC(None, screen);
             let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(dc);

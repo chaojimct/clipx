@@ -602,6 +602,15 @@ fn main() -> Result<()> {
     }
 
     gpui_popup::start(evt_tx.clone()).context("GPUI 弹窗启动失败")?;
+    // --ghost-demo：ghost 渲染自检（固定落点画 6 秒，外部截图像素判定）。
+    if std::env::args().any(|a| a == "--ghost-demo") {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            crate::inline_ghost::show(400, 400, 30, 40, "uffix ghost", 3, false);
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            crate::quit();
+        });
+    }
     // --gpui-toast-demo：提示条视觉自检（等 GPUI 窗建好后弹一条，带进度）。
     // --fj-demo：FileJump 浮层视觉自检（不成会话、不注入宿主）。
     if std::env::args().any(|a| a == "--fj-demo") {
