@@ -6074,6 +6074,22 @@ pub(crate) fn paint(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+/// 浮层/文档窗统一卡片色：与主弹窗同一套 alpha（玻璃更透）。
+pub(crate) fn card_bg(pal: Pal) -> Hsla {
+    let a = if pal.glass {
+        if pal.dark { 0x5A } else { 0x48 }
+    } else if pal.dark {
+        0x78
+    } else {
+        0x62
+    };
+    if pal.dark {
+        rgba_hex(0x1A1D22, a)
+    } else {
+        rgba_hex(0xFCFDFE, a)
+    }
+}
+
 pub(crate) fn ink(pal: Pal) -> Hsla {
     paint(pal.text)
 }

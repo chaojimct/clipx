@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::filejump::{FjFrame, FjMsg, FJ_SEARCH_H};
-use crate::gpui_popup::{apply_window_acrylic, hwnd_raw, ink, ink_muted, paint, rgba_hex, Pal};
+use crate::gpui_popup::{card_bg, apply_window_acrylic, hwnd_raw, ink, ink_muted, paint, rgba_hex, Pal};
 use crate::logic::AppEvt;
 
 /// 与主弹窗 Pal::radius_panel 一致：必须跟 DWMWCP_ROUND（~8px）对齐，
@@ -196,18 +196,7 @@ impl Render for FileJumpFloat {
         }
         let pal = self.pal();
         // 半透明 tint：跟主弹窗同一套密度，亚克力/玻璃透出来。
-        let alpha: u8 = if pal.glass {
-            if pal.dark { 0x5A } else { 0x48 }
-        } else if pal.dark {
-            0x78
-        } else {
-            0x62
-        };
-        let card = if pal.dark {
-            rgba_hex(0x1A1D22, alpha)
-        } else {
-            rgba_hex(0xFCFDFE, alpha)
-        };
+                let card = card_bg(pal);
         let fv = self.frame.first_visible.max(0) as usize;
         let selected = self.frame.selected.max(0) as usize;
         let hint = self.frame.hint.clone();

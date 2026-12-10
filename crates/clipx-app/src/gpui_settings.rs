@@ -11,7 +11,7 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue}
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::gpui_popup::{hwnd_raw, paint, rgba_hex, Pal};
+use crate::gpui_popup::{card_bg, hwnd_raw, paint, rgba_hex, Pal};
 use crate::logic::AppEvt;
 use crate::plugin_win::{
     clamp_selected, pack_view, PluginSnapshot, SettingsMsg,
@@ -38,6 +38,7 @@ pub struct SettingsWindow {
     opacity: Entity<SliderState>,
     dark: bool,
     glass: bool,
+    drag_origin: Option<(i32, i32, i32, i32)>,
 }
 
 impl SettingsWindow {
@@ -164,6 +165,7 @@ impl SettingsWindow {
             opacity,
             dark: true,
             glass: false,
+            drag_origin: None,
         }
     }
 
@@ -273,6 +275,21 @@ impl SettingsWindow {
         let _ = self.evt_tx.send(evt);
     }
 
+    /// Windows 上 GPUI 的 start_window_move 是空实现：自己记起点挪 HWND。
+    fn begin_drag(&mut self, window: &Window) {
+        let Some(raw) = hwnd_raw(window) else { return };
+        let (cx, cy) = crate::gpui_float::cursor_pos();
+        let (ox, oy) = crate::gpui_float::window_origin(raw);
+        self.drag_origin = Some((cx, cy, ox, oy));
+    }
+
+    fn drag_move(&mut self, window: &Window) {
+        let Some((sx, sy, ox, oy)) = self.drag_origin else { return };
+        let Some(raw) = hwnd_raw(window) else { return };
+        let (cx, cy) = crate::gpui_float::cursor_pos();
+        crate::gpui_float::queue_window_move(raw, ox + (cx - sx), oy + (cy - sy));
+    }
+
     fn pal(&self) -> Pal {
         Pal::new(self.dark, "Off", 0x139493, self.glass)
     }
@@ -285,11 +302,7 @@ impl Render for SettingsWindow {
         }
         let pal = self.pal();
         let page = paint(pal.card);
-        let card = if pal.dark {
-            rgba_hex(0x1A1D22, 0xD8)
-        } else {
-            rgba_hex(0xFCFDFE, 0xD0)
-        };
+        let card = card_bg(pal);
         let surface = paint(pal.surface);
         let text = paint(pal.text);
         let secondary = paint(pal.secondary);
@@ -409,7 +422,7 @@ impl Render for SettingsWindow {
                                             div().absolute().top(px(2.))
                                                 .left(px(if on { 20. } else { 2. }))
                                                 .w(px(16.)).h(px(16.)).rounded(px(8.))
-                                                .bg(if on { paint(pal.accent_ink) } else { paint(pal.card) }),
+                                                .bg(if on { paint(0xFFFFFF) } else { paint(pal.card) }),
                                         )
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             let _ = tx.send(AppEvt::CfgBool(k.clone()));
@@ -766,8 +779,6 @@ impl Render for SettingsWindow {
             .size_full()
             .flex()
             .flex_col()
-            .p(px(14.))
-            .gap(px(10.))
             .rounded(px(8.))
             .border_1()
             .border_color(border)
@@ -776,12 +787,16 @@ impl Render for SettingsWindow {
             .child({
                 let tx_close = self.evt_tx.clone();
                 div()
-                    .w_full()
+                    .h(px(40.))
+                    .px(px(14.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .border_b_1()
+                    .border_color(rgba_hex(pal.separator, 0xA0))
                     .child(
-                        div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(text)
+                        div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(text)
                             .child("设置"),
                     )
                     .child(div().flex_1())
@@ -804,18 +819,29 @@ impl Render for SettingsWindow {
                                 cx.stop_propagation();
                             }),
                     )
-                    .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                        window.start_window_move();
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, _| this.begin_drag(window)),
+                    )
             })
             .child(
-                div().text_size(px(11.)).text_color(muted)
-                    .child("左侧选条目，右侧调；所有改动即时生效并落盘（危险操作二次确认），无需保存。"),
-            )
-            .child(
-                div().flex_1().min_h(px(0.)).flex().gap(px(12.))
-                    .child(nav)
-                    .child(detail_card),
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .p(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div().text_size(px(11.)).text_color(muted).child(
+                            "左侧选条目，右侧调；所有改动即时生效并落盘（危险操作二次确认），无需保存。",
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_h(px(0.)).flex().gap(px(12.))
+                            .child(nav)
+                            .child(detail_card),
+                    ),
             )
             // 录制覆盖层：只做提示，按键由全局钩子吞并上报。
             .when(self.snap.recording >= 0, |this| {
@@ -832,6 +858,13 @@ impl Render for SettingsWindow {
                         ),
                 )
             })
+            .on_mouse_move(
+                cx.listener(|this, _event: &MouseMoveEvent, window, _| this.drag_move(window)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag_origin = None),
+            )
     }
 }
 

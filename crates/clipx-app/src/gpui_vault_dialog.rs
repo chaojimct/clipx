@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::gpui_popup::{hwnd_raw, paint, rgba_hex, Pal};
+use crate::gpui_popup::{card_bg, hwnd_raw, paint, rgba_hex, Pal};
 use crate::logic::AppEvt;
 use crate::vault_dialog::{DialogInit, DialogMsg, DialogSnapshot};
 
@@ -58,6 +58,7 @@ pub struct VaultDialogFloat {
     visible: bool,
     dark: bool,
     glass: bool,
+    drag_origin: Option<(i32, i32, i32, i32)>,
     evt_tx: mpsc::Sender<AppEvt>,
     email: Entity<InputState>,
     pw: Entity<InputState>,
@@ -164,12 +165,27 @@ impl VaultDialogFloat {
             visible: false,
             dark: true,
             glass: false,
+            drag_origin: None,
             evt_tx,
             email,
             pw,
             server,
             code,
         }
+    }
+
+    fn begin_drag(&mut self, window: &Window) {
+        let Some(raw) = hwnd_raw(window) else { return };
+        let (cx, cy) = crate::gpui_float::cursor_pos();
+        let (ox, oy) = crate::gpui_float::window_origin(raw);
+        self.drag_origin = Some((cx, cy, ox, oy));
+    }
+
+    fn drag_move(&mut self, window: &Window) {
+        let Some((sx, sy, ox, oy)) = self.drag_origin else { return };
+        let Some(raw) = hwnd_raw(window) else { return };
+        let (cx, cy) = crate::gpui_float::cursor_pos();
+        crate::gpui_float::queue_window_move(raw, ox + (cx - sx), oy + (cy - sy));
     }
 
     fn pal(&self) -> Pal {
@@ -276,11 +292,7 @@ impl Render for VaultDialogFloat {
             return div().size_full();
         }
         let pal = self.pal();
-        let page = if pal.dark {
-            rgba_hex(0x1A1D22, 0xD8)
-        } else {
-            rgba_hex(0xFCFDFE, 0xD0)
-        };
+        let page = card_bg(pal);
         let text = paint(pal.text);
         let secondary = paint(pal.secondary);
         let muted = paint(pal.muted);
@@ -450,8 +462,6 @@ impl Render for VaultDialogFloat {
             .size_full()
             .flex()
             .flex_col()
-            .p(px(16.))
-            .gap(px(10.))
             .rounded(px(8.))
             .border_1()
             .border_color(border)
@@ -460,12 +470,16 @@ impl Render for VaultDialogFloat {
             .child({
                 let tx_close = self.evt_tx.clone();
                 div()
-                    .w_full()
+                    .h(px(40.))
+                    .px(px(14.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .border_b_1()
+                    .border_color(rgba_hex(pal.separator, 0xA0))
                     .child(
-                        div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(text)
+                        div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(text)
                             .child(title),
                     )
                     .child(div().flex_1())
@@ -488,14 +502,31 @@ impl Render for VaultDialogFloat {
                                 cx.stop_propagation();
                             }),
                     )
-                    .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                        window.start_window_move();
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, _| this.begin_drag(window)),
+                    )
             })
-            .child(div().w_full().text_size(px(11.)).text_color(muted).child(desc))
-            .child(body)
-            .child(div().flex_1())
-            .child(buttons)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .p(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(div().w_full().text_size(px(11.)).text_color(muted).child(desc))
+                    .child(body)
+                    .child(div().flex_1())
+                    .child(buttons),
+            )
+            .on_mouse_move(
+                cx.listener(|this, _event: &MouseMoveEvent, window, _| this.drag_move(window)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag_origin = None),
+            )
     }
 }
 

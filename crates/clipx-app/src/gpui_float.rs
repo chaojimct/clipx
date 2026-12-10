@@ -232,6 +232,82 @@ pub(crate) fn resize_document(raw: isize, logical_w: f32, logical_h: f32) {
 #[cfg(not(windows))]
 pub(crate) fn resize_document(_raw: isize, _logical_w: f32, _logical_h: f32) {}
 
+/// 屏幕光标（物理像素）。
+#[cfg(windows)]
+pub(crate) fn cursor_pos() -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        (pt.x, pt.y)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn cursor_pos() -> (i32, i32) {
+    (0, 0)
+}
+
+/// 窗口左上角（物理像素）。
+#[cfg(windows)]
+pub(crate) fn window_origin(raw: isize) -> (i32, i32) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    if raw == 0 {
+        return (0, 0);
+    }
+    unsafe {
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(HWND(raw as *mut std::ffi::c_void), &mut rc);
+        (rc.left, rc.top)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_origin(_raw: isize) -> (i32, i32) {
+    (0, 0)
+}
+
+/// 拖动排队：SetWindowPos 不能在 GPUI 鼠标事件里同步跑
+/// （跨屏 WM_MOVE 会重入 AsyncApp::update 崩）。独立 worker 只保留最新一条。
+#[cfg(windows)]
+pub(crate) fn queue_window_move(raw: isize, x: i32, y: i32) {
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
+    static TX: OnceLock<mpsc::Sender<(isize, i32, i32)>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(isize, i32, i32)>();
+        std::thread::Builder::new()
+            .name("clipx-window-move".into())
+            .spawn(move || {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                };
+                while let Ok((raw, x, y)) = rx.recv() {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            HWND(raw as *mut std::ffi::c_void),
+                            None,
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            })
+            .ok();
+        tx
+    });
+    let _ = tx.send((raw, x, y));
+}
+
+#[cfg(not(windows))]
+pub(crate) fn queue_window_move(_raw: isize, _x: i32, _y: i32) {}
+
 #[cfg(windows)]
 pub(crate) fn hide_float(raw: isize) {
     if raw == 0 {

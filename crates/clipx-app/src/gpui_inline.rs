@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::gpui_popup::{hwnd_raw, ink, ink_muted, paint, rgba_hex, Pal};
+use crate::gpui_popup::{card_bg, hwnd_raw, ink, ink_muted, paint, rgba_hex, Pal};
 use crate::inline::{InlineFrame, InlineMsg};
 use crate::logic::AppEvt;
 
@@ -128,18 +128,7 @@ impl Render for InlineFloat {
             return div().size_full();
         }
         let pal = self.pal();
-        let alpha: u8 = if pal.glass {
-            if pal.dark { 0x5A } else { 0x48 }
-        } else if pal.dark {
-            0x78
-        } else {
-            0x62
-        };
-        let card = if pal.dark {
-            rgba_hex(0x1A1D22, alpha)
-        } else {
-            rgba_hex(0xFCFDFE, alpha)
-        };
+                let card = card_bg(pal);
         let selected = self.frame.selected;
         let hint = self.frame.hint.clone();
         let rows: Vec<_> = self

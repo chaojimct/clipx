@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::explorer_quickfind::{QfFrame, QfMsg};
-use crate::gpui_popup::{hwnd_raw, ink, ink_muted, ink_secondary, paint, rgba_hex, Pal};
+use crate::gpui_popup::{card_bg, hwnd_raw, ink, ink_muted, ink_secondary, paint, rgba_hex, Pal};
 use crate::logic::AppEvt;
 
 const CARD_RADIUS: f32 = 8.0;
@@ -158,18 +158,7 @@ impl Render for QuickFindFloat {
             }
         }
         let pal = self.pal();
-        let alpha: u8 = if pal.glass {
-            if pal.dark { 0x5A } else { 0x48 }
-        } else if pal.dark {
-            0x78
-        } else {
-            0x62
-        };
-        let card = if pal.dark {
-            rgba_hex(0x1A1D22, alpha)
-        } else {
-            rgba_hex(0xFCFDFE, alpha)
-        };
+                let card = card_bg(pal);
         let selected = self.frame.selected;
         let folder = self.frame.folder_label.clone();
         let typing = self.frame.typing.clone();
