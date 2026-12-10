@@ -12480,10 +12480,12 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
         };
         let scale = crate::win_popup::dpi_scale_at(ax, ay);
         let font = (15.0 * scale).round() as i32;
-        let h = (20.0 * scale).round() as i32;
+        // 锚点是光标矩形的**垂直中心**（tsf_caret::to_screen_point 取 center）：
+        // 窗口按中心对齐才会和光标同一行。
+        let h = font + 4;
         crate::inline_ghost::show(
             ax,
-            ay,
+            ay - h / 2,
             font,
             h,
             &suffix,

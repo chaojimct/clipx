@@ -80,7 +80,7 @@ mod win {
             let badge_text = format!("  ↓{badge}");
             let (sw, _) = measure(font, suffix);
             let (bw, _) = measure(font, &badge_text);
-            let w = (sw + bw + 10).max(12);
+            let w = (sw + bw + 6).max(12);
             let h = h.max(font_px + 4);
             let (bg, fg, badge_fg) = if dark {
                 (0u32, 0xC8D0D8u32, 0x8A94A0u32)
@@ -120,8 +120,8 @@ mod win {
             let _ = SetTextColor(dc, COLORREF(0));
             let _ = SelectObject(dc, HGDIOBJ(font.0));
             let dy = ((h - font_px) / 2).max(0);
-            draw(dc, 5, dy, suffix);
-            draw(dc, 5 + sw, dy, &badge_text);
+            draw(dc, 2, dy, suffix);
+            draw(dc, 2 + sw, dy, &badge_text);
 
             // 白底黑字 → 预乘 BGRA（颜色按 x 分段：后缀 / 角标）
             for yy in 0..h {
@@ -135,7 +135,7 @@ mod win {
                         px[i + 3] = 0;
                         continue;
                     }
-                    let c = if (xx as i32) < 5 + sw { fg } else { badge_fg };
+                    let c = if (xx as i32) < 2 + sw { fg } else { badge_fg };
                     let r = ((c >> 16) & 0xFF) as u32;
                     let g = ((c >> 8) & 0xFF) as u32;
                     let b = (c & 0xFF) as u32;
