@@ -464,6 +464,200 @@ pub fn uia_range_is_control_box(
     false
 }
 
+/// 原生 Win32 光标矩形（物理像素）：`GetGUIThreadInfo` 是标准 EDIT/RichEdit
+/// 的权威来源，零 COM、零注入。Electron/Chromium/WPF 没有原生 caret，返回 None。
+#[cfg(windows)]
+pub fn native_caret_rect() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, IsChild, GUITHREADINFO,
+    };
+    unsafe {
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut gti).is_err() || gti.hwndCaret.0.is_null() {
+            return None;
+        }
+        // caret 必须挂在「本线程的焦点窗」上（或其后代）。有些程序留着隐藏/陈旧的
+        // caret，按这条关系能挡掉大部分假点。
+        let focus = gti.hwndFocus;
+        if focus.0.is_null() || (gti.hwndCaret != focus && !IsChild(focus, gti.hwndCaret).as_bool())
+        {
+            return None;
+        }
+        let (mut l, mut t) = (gti.rcCaret.left, gti.rcCaret.top);
+        let (mut r, mut b) = (gti.rcCaret.right, gti.rcCaret.bottom);
+        if b <= t {
+            return None;
+        }
+        let mut p0 = POINT { x: l, y: t };
+        let mut p1 = POINT { x: r, y: b };
+        if !ClientToScreen(gti.hwndCaret, &mut p0).as_bool() {
+            return None;
+        }
+        let _ = ClientToScreen(gti.hwndCaret, &mut p1);
+        l = p0.x;
+        t = p0.y;
+        r = p1.x.max(p0.x + 1);
+        b = p1.y;
+        Some((l, t, r, b))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn native_caret_rect() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+/// ghost 用的 caret 矩形校验：线高合理、不是整框、落点在前台窗内。
+#[cfg(windows)]
+fn ghost_caret_ok(rc: (i32, i32, i32, i32), fg: Option<(i32, i32, i32, i32)>) -> bool {
+    let (l, t, r, b) = rc;
+    let (w, h) = (r - l, b - t);
+    if !(6..=140).contains(&h) || w > 200 {
+        return false;
+    }
+    let (cx, cy) = ((l + r) / 2, (t + b) / 2);
+    match fg {
+        Some(fg) => point_in_fg(cx, cy, fg),
+        None => true,
+    }
+}
+
+/// UIA TextPattern2 的 caret 矩形（物理像素）—— Chromium/Electron/WPF/UWP/Office
+/// 的正解，也是 Narrator 等读屏器取光标的同一通道。
+///
+/// 只问焦点元素的 caret range（必要时扩到一个字符取矩形），不扫整棵树；
+/// 调用方在独立线程跑（`GetFocusedElement` 冷启可达数百毫秒）。
+#[cfg(windows)]
+pub fn uia_caret_rect_now() -> (Option<(i32, i32, i32, i32)>, String) {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+        IUIAutomationTextPattern2, TextUnit_Character, TreeScope_Descendants,
+        UIA_HasKeyboardFocusPropertyId, UIA_TextPattern2Id, UIA_TextPatternId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    unsafe fn rect_of(range: &windows::Win32::UI::Accessibility::IUIAutomationTextRange)
+        -> Option<(i32, i32, i32, i32)>
+    {
+        let (x, y, w, h) = text_range_first_rect(range)?;
+        if w < 0 || h <= 0 {
+            return None;
+        }
+        Some((x, y, x + w.max(1), y + h))
+    }
+
+    unsafe fn try_el(
+        el: &IUIAutomationElement,
+        fg: Option<(i32, i32, i32, i32)>,
+    ) -> Option<((i32, i32, i32, i32), &'static str)> {
+        if let Ok(tp2) = el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) {
+            let mut active = BOOL(0);
+            if let Ok(range) = tp2.GetCaretRange(&mut active) {
+                if let Some(rc) = rect_of(&range) {
+                    if ghost_caret_ok(rc, fg) {
+                        return Some((rc, "uia:caret"));
+                    }
+                }
+                // collapsed range 的矩形常为空：扩到一个字符，左缘仍是插入点。
+                if range.ExpandToEnclosingUnit(TextUnit_Character).is_ok() {
+                    if let Some(rc) = rect_of(&range) {
+                        if ghost_caret_ok(rc, fg) {
+                            return Some((rc, "uia:caret-char"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+            if let Ok(sel) = tp.GetSelection() {
+                if sel.Length().unwrap_or(0) > 0 {
+                    if let Ok(range) = sel.GetElement(0) {
+                        if let Some(rc) = rect_of(&range) {
+                            if ghost_caret_ok(rc, fg) {
+                                return Some((rc, "uia:selection"));
+                            }
+                        }
+                        if let Ok(cloned) = range.Clone() {
+                            if cloned.ExpandToEnclosingUnit(TextUnit_Character).is_ok() {
+                                if let Some(rc) = rect_of(&cloned) {
+                                    if ghost_caret_ok(rc, fg) {
+                                        return Some((rc, "uia:sel-char"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    unsafe {
+        let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let done = |v, why: String| {
+            if co.is_ok() {
+                CoUninitialize();
+            }
+            (v, why)
+        };
+        let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        {
+            Ok(v) => v,
+            Err(_) => return done(None, "no-uia".to_string()),
+        };
+        let fg = fg_rect();
+        let el = match auto.GetFocusedElement() {
+            Ok(e) => e,
+            Err(_) => return done(None, "no-focus".to_string()),
+        };
+        if let Some((rc, tag)) = try_el(&el, fg) {
+            return done(Some(rc), tag.to_string());
+        }
+        // Electron/Chromium 的焦点元素常是整窗，真正的编辑框是带键盘焦点的后代。
+        if let Ok(cond) =
+            auto.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true))
+        {
+            if let Ok(child) = el.FindFirst(TreeScope_Descendants, &cond) {
+                if let Some((rc, tag)) = try_el(&child, fg) {
+                    return done(Some(rc), format!("{tag}:desc"));
+                }
+            }
+        }
+        // 焦点元素不在前台窗里（焦点丢失/瞬态窗）→ 从前台窗子树再找一次。
+        let hwnd = GetForegroundWindow();
+        if !hwnd.0.is_null() {
+            if let Ok(root) = auto.ElementFromHandle(hwnd) {
+                if let Ok(cond) = auto
+                    .CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true))
+                {
+                    if let Ok(child) = root.FindFirst(TreeScope_Descendants, &cond) {
+                        if let Some((rc, tag)) = try_el(&child, fg) {
+                            return done(Some(rc), format!("{tag}:hwnd"));
+                        }
+                    }
+                }
+            }
+        }
+        done(None, "no-caret".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn uia_caret_rect_now() -> (Option<(i32, i32, i32, i32)>, String) {
+    (None, "non-windows".to_string())
+}
+
 /// 宽输入框左上角的「假 caret」：WorkBuddy 的选区/CaretRange 会钉在文档开头。
 pub fn caret_at_pad_origin(x: i32, y: i32, ctrl: Option<(f64, f64, f64, f64)>) -> bool {
     let Some((cl, ct, cw, _ch)) = ctrl else {
@@ -1573,16 +1767,6 @@ fn hwnd_class_name(hwnd: windows::Win32::Foundation::HWND) -> String {
         }
         String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())])
     }
-}
-
-/// 前台是否 Chromium/Electron（自绘 caret 的宿主）。
-pub fn foreground_is_chromium() -> bool {
-    is_chromium_fg()
-}
-
-#[cfg(not(windows))]
-pub fn foreground_is_chromium() -> bool {
-    false
 }
 
 #[cfg(windows)]
