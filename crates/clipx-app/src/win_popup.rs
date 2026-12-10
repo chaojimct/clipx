@@ -3140,16 +3140,25 @@ pub fn document_rect(_logical_w: f32, _logical_h: f32) -> (i32, i32, i32, i32) {
 /// 文档窗落点：窗口所在屏居中；尺寸用 **GPUI 自己的 scale**，
 /// 避免跨 DPI 显示器时 GPUI 按另一套 scale 把窗口再缩一半。
 #[cfg(windows)]
-pub fn document_rect_for(raw: isize, logical_w: f32, logical_h: f32, scale: f32) -> (i32, i32, i32, i32) {
-    use windows::Win32::Foundation::HWND;
+pub fn document_rect_for(
+    raw: isize,
+    logical_w: f32,
+    logical_h: f32,
+    scale: f32,
+    anchor: Option<(i32, i32)>,
+) -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     let pw = (logical_w * scale.max(0.5)).round() as i32;
     let ph = (logical_h * scale.max(0.5)).round() as i32;
     unsafe {
-        let hwnd = HWND(raw as *mut _);
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        // 有锚点（剪贴板弹窗中心）就落到那一屏；没有才用本窗当前所在屏。
+        let mon = match anchor {
+            Some((x, y)) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromWindow(HWND(raw as *mut _), MONITOR_DEFAULTTONEAREST),
+        };
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -3170,6 +3179,7 @@ pub fn document_rect_for(
     logical_w: f32,
     logical_h: f32,
     _scale: f32,
+    _anchor: Option<(i32, i32)>,
 ) -> (i32, i32, i32, i32) {
     (0, 0, logical_w as i32, logical_h as i32)
 }

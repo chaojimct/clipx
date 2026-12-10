@@ -128,7 +128,7 @@ impl VaultDialogFloat {
                 for op in ops {
                     match op {
                         Op::Show { dark, glass, h, focus, scale } => {
-                            crate::gpui_float::show_document(raw, W, h, dark, glass, scale);
+                            crate::gpui_float::show_document(raw, W, h, dark, glass, scale, None);
                             focus_after = Some(focus);
                         }
                         Op::Resize { h } => {

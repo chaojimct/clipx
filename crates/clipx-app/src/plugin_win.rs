@@ -99,7 +99,7 @@ pub struct PhraseView {
 
 /// GPUI 设置窗消息。
 pub enum SettingsMsg {
-    Open(Box<PluginSnapshot>, usize),
+    Open(Box<PluginSnapshot>, usize, Option<(i32, i32)>),
     Patch(Box<PluginSnapshot>, usize),
     Hide,
 }
@@ -117,8 +117,8 @@ fn publish(msg: SettingsMsg) {
 }
 
 /// 打开（GPUI 侧显示常驻窗并应用首帧）。
-pub fn open(snap: PluginSnapshot, selected: usize) {
-    publish(SettingsMsg::Open(Box::new(snap), selected));
+pub fn open(snap: PluginSnapshot, selected: usize, anchor: Option<(i32, i32)>) {
+    publish(SettingsMsg::Open(Box::new(snap), selected, anchor));
 }
 
 /// 存量推送（开关拨动/下载状态变化后刷新内容，不重建窗口）。

@@ -107,9 +107,10 @@ pub(crate) fn style_document(raw: isize, dark: bool, glass: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+        GetWindowLongPtrW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+        GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+        WS_THICKFRAME,
     };
     if raw == 0 {
         return;
@@ -123,14 +124,17 @@ pub(crate) fn style_document(raw: isize, dark: bool, glass: bool) {
             | WS_MINIMIZEBOX.0
             | WS_MAXIMIZEBOX.0) as i32;
         let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !drop);
+        // 设置/密码库窗永远压在最上层：从剪贴板点进来时不能被别的窗口盖住。
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST.0 as isize);
         let _ = SetWindowPos(
             hwnd,
-            None,
+            Some(HWND_TOPMOST),
             0,
             0,
             0,
             0,
-            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
         );
         // 圆角（Win11）+ 深色边框，和主弹窗同一观感。
         let round: u32 = 2;
@@ -162,6 +166,7 @@ pub(crate) fn show_document(
     dark: bool,
     glass: bool,
     scale: f32,
+    anchor: Option<(i32, i32)>,
 ) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -172,7 +177,8 @@ pub(crate) fn show_document(
         return;
     }
     style_document(raw, dark, glass);
-    let (x, y, pw, ph) = crate::win_popup::document_rect_for(raw, logical_w, logical_h, scale);
+    let (x, y, pw, ph) =
+        crate::win_popup::document_rect_for(raw, logical_w, logical_h, scale, anchor);
     let hwnd = HWND(raw as *mut std::ffi::c_void);
     unsafe {
         let _ = SetWindowPos(
@@ -203,6 +209,7 @@ pub(crate) fn show_document(
     _dark: bool,
     _glass: bool,
     _scale: f32,
+    _anchor: Option<(i32, i32)>,
 ) {
 }
 

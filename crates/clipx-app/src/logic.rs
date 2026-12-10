@@ -2592,7 +2592,28 @@ fn open_unified_window_at(state: &mut State, deps: &LogicDeps, id: &str) {
     state.plugin_selected = secs.iter().position(|s| s.id == id).unwrap_or(0);
     open_unified_window(state, deps);
 }
+/// 剪贴板弹窗中心（物理像素）：设置/密码库窗以它所在显示器为落点。
+#[cfg(windows)]
+fn popup_anchor() -> Option<(i32, i32)> {
+    let raw = crate::mouse_hook::POPUP_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if raw == 0 {
+        return None;
+    }
+    crate::win_popup::window_rect_of(raw).map(|(l, t, w, h)| (l + w / 2, t + h / 2))
+}
+
+#[cfg(not(windows))]
+fn popup_anchor() -> Option<(i32, i32)> {
+    None
+}
+
 fn open_unified_window(state: &mut State, deps: &LogicDeps) {
+    // 落点先取：设置窗要出现在剪贴板所在的那块屏上。
+    let anchor = popup_anchor();
+    // 剪贴板是置顶窗，不先收起来会把设置盖住、点都点不到。
+    if state.visible {
+        hide_popup(state);
+    }
     // 打开即刷新 vault 状态（bw 可能在外部被 lock/logout）。
     // 快照先行 + 后台探活：同步等详情会堵逻辑线程（见 request_vault_status_async）。
     // 总开关关着不探活（不拉 `bw` 进程，状态行保持缺省）。
@@ -2614,7 +2635,7 @@ fn open_unified_window(state: &mut State, deps: &LogicDeps) {
     }
     let snap = plugin_win_snapshot(state, deps);
     state.plugin_open = true;
-    crate::plugin_win::open(snap, state.plugin_selected);
+    crate::plugin_win::open(snap, state.plugin_selected, anchor);
 }
 
 fn plugin_win_snapshot(

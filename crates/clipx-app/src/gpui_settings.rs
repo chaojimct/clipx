@@ -21,7 +21,12 @@ use crate::section::{CfgKind, NavGroup};
 const NAV_W: f32 = 236.0;
 
 enum Op {
-    Show { dark: bool, glass: bool, scale: f32 },
+    Show {
+        dark: bool,
+        glass: bool,
+        scale: f32,
+        anchor: Option<(i32, i32)>,
+    },
     Hide,
 }
 
@@ -38,6 +43,8 @@ pub struct SettingsWindow {
     opacity: Entity<SliderState>,
     dark: bool,
     glass: bool,
+    /// 打开时以哪一点所在显示器为落点（剪贴板弹窗中心；None = 本窗所在屏）。
+    anchor: Option<(i32, i32)>,
     drag_origin: Option<(i32, i32, i32, i32)>,
 }
 
@@ -112,16 +119,25 @@ impl SettingsWindow {
                 let mut ops: Vec<Op> = Vec::new();
                 let _ = cx.update_window(handle, |_, window, cx| {
                     this.update(cx, |ui, cx| match msg {
-                        SettingsMsg::Open(snap, sel) => ui.apply(*snap, sel, &mut ops, window, cx),
+                        SettingsMsg::Open(snap, sel, anchor) => {
+                            ui.anchor = anchor;
+                            ui.apply(*snap, sel, &mut ops, window, cx)
+                        }
                         SettingsMsg::Patch(snap, sel) => ui.apply(*snap, sel, &mut ops, window, cx),
                         SettingsMsg::Hide => ui.apply_hide(&mut ops, cx),
                     })
                 });
                 for op in ops {
                     match op {
-                        Op::Show { dark, glass, scale } => {
-                            crate::gpui_float::show_document(raw, 780.0, 620.0, dark, glass, scale)
-                        }
+                        Op::Show { dark, glass, scale, anchor } => crate::gpui_float::show_document(
+                            raw,
+                            780.0,
+                            620.0,
+                            dark,
+                            glass,
+                            scale,
+                            anchor,
+                        ),
                         Op::Hide => crate::gpui_float::hide_float(raw),
                     }
                 }
@@ -165,6 +181,7 @@ impl SettingsWindow {
             opacity,
             dark: true,
             glass: false,
+            anchor: None,
             drag_origin: None,
         }
     }
@@ -257,6 +274,7 @@ impl SettingsWindow {
                 dark: self.dark,
                 glass: self.glass,
                 scale: window.scale_factor(),
+                anchor: self.anchor,
             });
         }
         cx.notify();
@@ -558,7 +576,7 @@ impl Render for SettingsWindow {
                     line = line.child(
                         div().h(px(26.)).px(px(10.)).rounded(px(6.)).bg(accent)
                             .flex().items_center().text_size(px(11.5))
-                            .text_color(paint(pal.accent_ink)).cursor_pointer()
+                            .text_color(paint(0xFFFFFF)).cursor_pointer()
                             .child(label)
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 if is_url {
@@ -755,7 +773,7 @@ impl Render for SettingsWindow {
                 detail = detail.child(
                     div().h(px(28.)).px(px(12.)).rounded(px(6.)).bg(accent)
                         .flex().items_center().text_size(px(12.))
-                        .text_color(paint(pal.accent_ink))
+                        .text_color(paint(0xFFFFFF))
                         .when(en, |this| this.cursor_pointer())
                         .child(if self.snap.legacy_busy { "处理中…" } else { "停用老版开机自启" })
                         .when(en, |this| {

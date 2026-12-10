@@ -6593,11 +6593,13 @@ fn apply_acrylic_hwnd(raw: isize, log_diag: bool) {
         let glass = ACRYLIC_GLASS.load(std::sync::atomic::Ordering::Relaxed);
         // gradient 是 0xAABBGGRR。仍留一点桌面透感，但 alpha 抬高保证正文可读。
         // 液态玻璃比亚克力略透；浅色尤其不能再薄到海滩壁纸洗掉灰色时间戳。
+        // 比正文可读的底线再薄一档：卡片自己还有一层 alpha，两层叠加才是最终观感。
+        // 之前 0xC4/0xA8 把模糊整块盖死，设置窗看着就是实心灰。
         let tint: u32 = match (dark, glass) {
-            (true, true) => 0xB02D_2D2D,
-            (true, false) => 0xC42D_2D2D,
-            (false, true) => 0x8CF2_F2F2,
-            (false, false) => 0xA8F2_F2F2,
+            (true, true) => 0x992D_2D2D,
+            (true, false) => 0xA82D_2D2D,
+            (false, true) => 0x66F2_F2F2,
+            (false, false) => 0x80F2_F2F2,
         };
         let accent_ok = set_accent(hwnd, 4, tint);
         let set_err = set.err().map(|err| err.to_string());
