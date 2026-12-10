@@ -24,13 +24,12 @@ pub fn hide() {}
 mod win {
     use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
     use std::sync::Mutex;
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GetDC,
         GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TextOutW,
-        ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, HFONT,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FW_NORMAL, HGDIOBJ, TRANSPARENT,
+        ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FW_NORMAL, HFONT, HGDIOBJ, TRANSPARENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -82,12 +81,11 @@ mod win {
             let (bw, _) = measure(font, &badge_text);
             let w = (sw + bw + 6).max(12);
             let h = h.max(font_px + 4);
-            let (bg, fg, badge_fg) = if dark {
-                (0u32, 0xC8D0D8u32, 0x8A94A0u32)
+            let (fg, badge_fg) = if dark {
+                (0xC8D0D8u32, 0x8A94A0u32)
             } else {
-                (0u32, 0x8A929Cu32, 0xA9B1BAu32)
+                (0x8A929Cu32, 0xA9B1BAu32)
             };
-            let _ = bg;
 
             // 画到 32bpp DIB：白底黑字，亮度即 alpha。
             let dc = CreateCompatibleDC(None);
@@ -145,6 +143,7 @@ mod win {
                     px[i + 3] = a as u8;
                 }
             }
+
             let screen = GetDC(None);
             let blend = windows::Win32::Graphics::Gdi::BLENDFUNCTION {
                 BlendOp: windows::Win32::Graphics::Gdi::AC_SRC_OVER as u8,
@@ -166,11 +165,11 @@ mod win {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            // 复位必须在 ULW 之后：先复位会让 DC 失去 DIB，ULW 直接 ERROR_GEN_FAILURE。
             let _ = SelectObject(dc, old);
             let _ = ReleaseDC(None, screen);
             let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(dc);
-
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),

@@ -1575,6 +1575,16 @@ fn hwnd_class_name(hwnd: windows::Win32::Foundation::HWND) -> String {
     }
 }
 
+/// 前台是否 Chromium/Electron（自绘 caret 的宿主）。
+pub fn foreground_is_chromium() -> bool {
+    is_chromium_fg()
+}
+
+#[cfg(not(windows))]
+pub fn foreground_is_chromium() -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn is_chromium_fg() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;

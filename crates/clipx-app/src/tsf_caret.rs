@@ -274,6 +274,13 @@ pub fn foreground_pid() -> u32 {
 ///
 /// 做法：拿前台窗口的 client→screen 偏移量加上。若结果明显不在前台窗口范围内，
 /// 说明信标给的是屏幕坐标，直接用。
+/// 诊断：前台窗口矩形 + 客户区矩形（屏幕坐标），用于核对 caret rect 的换算。
+pub fn fg_geometry() -> String {
+    let win = foreground_window_rect();
+    let cli = client_rect_screen();
+    format!("win={win:?} client={cli:?}")
+}
+
 /// 前台窗口**客户区**的屏幕矩形（比窗口矩形严格：排除标题栏）。
 fn client_rect_screen() -> Option<(i32, i32, i32, i32)> {
     use windows::Win32::Foundation::RECT;

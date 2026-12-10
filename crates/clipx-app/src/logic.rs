@@ -12499,7 +12499,14 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
                 let scale = crate::win_popup::dpi_scale_at(r, b);
                 let font = ((hgt as f32) * 0.78).round() as i32;
                 let h = font + 4;
-                placed = Some((r + 2, b - h, font, h, format!("{tag}:rect")));
+                // Chromium/Electron 的 TSF caret 矩形比可见文字低一行（OpenCode
+                // composer 实测），往上提一行；原生控件按底边对齐即可。
+                let y = if crate::win_popup::foreground_is_chromium() {
+                    top - h
+                } else {
+                    b - h
+                };
+                placed = Some((r + 2, y, font, h, format!("{tag}:rect")));
             }
         }
         let (x, y, font, h, branch) = match placed {
@@ -12536,10 +12543,11 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
         crate::win_popup::write_data_log(
             "inline_focus.log",
             &format!(
-                "ghost x={x} y={y} font={font} suf={} n={} cost={}ms {rect_dbg} branch={branch}",
+                "ghost x={x} y={y} font={font} suf={} n={} cost={}ms {rect_dbg} {} branch={branch}",
                 suffix.chars().count(),
                 state.inline_items.len(),
-                t0.elapsed().as_millis()
+                t0.elapsed().as_millis(),
+                crate::tsf_caret::fg_geometry()
             ),
         );
     }
