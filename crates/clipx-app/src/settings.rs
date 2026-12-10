@@ -497,6 +497,10 @@ pub struct Settings {
     pub inline_ghost_dx: i32,
     #[serde(default)]
     pub inline_ghost_dy: i32,
+    /// 每个宿主（exe 基名小写，无 .exe）的 ghost 偏移。
+    /// TSF 光标矩形比可见文字低的宿主（Electron 自绘输入框）靠它对齐。
+    #[serde(default)]
+    pub inline_ghost_offsets: std::collections::BTreeMap<String, (i32, i32)>,
     #[serde(default = "default_inline_max")]
     pub inline_max_items: i64,
     #[serde(default = "default_inline_blacklist")]
@@ -717,6 +721,7 @@ impl Settings {
             inline_min_len: default_inline_min(),
             inline_ghost_dx: 0,
             inline_ghost_dy: 0,
+            inline_ghost_offsets: Default::default(),
             inline_max_items: default_inline_max(),
             inline_blacklist: Vec::new(),
             inline_in_terminal: true,

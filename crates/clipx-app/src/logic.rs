@@ -12167,21 +12167,25 @@ fn handle_inline_key(
         // Ctrl+Alt+方向键：ghost 手动微调（0,0 = 复位），按宿主单独记不住，
         // 先做成全局值 —— TSF 光标矩形错误的宿主靠它一次对好。
         KeyEvt::InlineNudge(dx, dy) => {
+            let exe = crate::win_popup::foreground_exe_base();
+            let e = state
+                .settings
+                .inline_ghost_offsets
+                .entry(exe)
+                .or_insert((0, 0));
             if dx == 0 && dy == 0 {
-                state.settings.inline_ghost_dx = 0;
-                state.settings.inline_ghost_dy = 0;
+                *e = (0, 0);
             } else {
-                state.settings.inline_ghost_dx =
-                    (state.settings.inline_ghost_dx + dx).clamp(-400, 400);
-                state.settings.inline_ghost_dy =
-                    (state.settings.inline_ghost_dy + dy).clamp(-400, 400);
+                e.0 = (e.0 + dx).clamp(-400, 400);
+                e.1 = (e.1 + dy).clamp(-400, 400);
             }
             let _ = crate::settings::save(&deps.settings_path, &state.settings);
             crate::win_popup::write_data_log(
                 "inline_focus.log",
                 &format!(
-                    "nudge dx={} dy={}",
-                    state.settings.inline_ghost_dx, state.settings.inline_ghost_dy
+                    "nudge exe={} -> {:?}",
+                    crate::win_popup::foreground_exe_base(),
+                    state.settings.inline_ghost_offsets
                 ),
             );
             if !state.inline_items.is_empty() {
@@ -12535,8 +12539,15 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
         } else {
             String::new()
         };
-        let x = x + state.settings.inline_ghost_dx;
-        let y = y + state.settings.inline_ghost_dy;
+        let exe = crate::win_popup::foreground_exe_base();
+        let (odx, ody) = state
+            .settings
+            .inline_ghost_offsets
+            .get(&exe)
+            .copied()
+            .unwrap_or((0, 0));
+        let x = x + odx;
+        let y = y + ody;
         crate::inline_ghost::show(
             x,
             y,
