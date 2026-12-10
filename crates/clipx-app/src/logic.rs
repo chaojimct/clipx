@@ -12466,9 +12466,31 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
             crate::keyboard_hook::set_inline_ghost(false);
             return;
         }
-        let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
-        state.inline_ax = ax;
-        state.inline_ay = ay;
+        let t0 = std::time::Instant::now();
+        // 位置优先用光标**矩形**：底边对齐行底、字号跟行高。
+        // 矩形退化（整框/0 高）就退回中心点；再拿不到就不画（宁缺毋滥）。
+        let mut placed: Option<(i32, i32, i32, i32, String)> = None;
+        if let Some(((l, top, r, b), tag)) = crate::tsf_caret::caret_screen_rect() {
+            let hgt = b - top;
+            if (8..=120).contains(&hgt) && r - l <= 80 {
+                let scale = crate::win_popup::dpi_scale_at(r, b);
+                let font = ((hgt as f32) * 0.78).round() as i32;
+                let h = font + 4;
+                placed = Some((r + 2, b - h, font, h, format!("{tag}:rect")));
+            }
+        }
+        let (x, y, font, h, branch) = match placed {
+            Some(v) => v,
+            None => {
+                let (ax, ay, br) = crate::win_popup::resolve_inline_anchor();
+                let scale = crate::win_popup::dpi_scale_at(ax, ay);
+                let font = (15.0 * scale).round() as i32;
+                let h = font + 4;
+                (ax, ay - h / 2, font, h, br)
+            }
+        };
+        state.inline_ax = x;
+        state.inline_ay = y;
         state.inline_resolved_at = std::time::Instant::now();
         let n = state.inline_buffer.chars().count();
         let top = &state.inline_items[0];
@@ -12478,14 +12500,9 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
         } else {
             String::new()
         };
-        let scale = crate::win_popup::dpi_scale_at(ax, ay);
-        let font = (15.0 * scale).round() as i32;
-        // 锚点是光标矩形的**垂直中心**（tsf_caret::to_screen_point 取 center）：
-        // 窗口按中心对齐才会和光标同一行。
-        let h = font + 4;
         crate::inline_ghost::show(
-            ax,
-            ay - h / 2,
+            x,
+            y,
             font,
             h,
             &suffix,
@@ -12496,9 +12513,10 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
         crate::win_popup::write_data_log(
             "inline_focus.log",
             &format!(
-                "ghost x={ax} y={ay} suf={} n={} branch={branch}",
+                "ghost x={x} y={y} font={font} suf={} n={} cost={}ms branch={branch}",
                 suffix.chars().count(),
-                state.inline_items.len()
+                state.inline_items.len(),
+                t0.elapsed().as_millis()
             ),
         );
     }

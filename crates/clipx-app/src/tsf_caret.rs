@@ -274,6 +274,24 @@ pub fn foreground_pid() -> u32 {
 ///
 /// 做法：拿前台窗口的 client→screen 偏移量加上。若结果明显不在前台窗口范围内，
 /// 说明信标给的是屏幕坐标，直接用。
+/// 整条光标矩形做同一套「屏幕坐标 / 客户区偏移」判定。
+pub fn to_screen_rect(rect: &proto::CaretRect) -> Option<(i32, i32, i32, i32)> {
+    let (l, t, r, b) = rect.rect;
+    let (cx, cy) = rect.center();
+    if let Some((wl, wt, wr, wb)) = foreground_window_rect() {
+        if wl <= cx && cx <= wr && wt <= cy && cy <= wb {
+            return Some((l, t, r, b));
+        }
+        if let Some((ox, oy)) = client_origin() {
+            let s = (l + ox, t + oy, r + ox, b + oy);
+            if wl <= s.0 && s.0 <= wr && wt <= s.1 && s.1 <= wb {
+                return Some(s);
+            }
+        }
+    }
+    Some((l, t, r, b))
+}
+
 pub fn to_screen_point(rect: &proto::CaretRect) -> Option<(i32, i32)> {
     let (_l, t, r, b) = rect.rect;
     let (cx, cy) = rect.center();
@@ -335,6 +353,19 @@ fn client_origin() -> Option<(i32, i32)> {
 /// 路线乙：先按需注入到前台进程测一次（不碰 profile / 不碰输入法）；
 /// 注入拿不到再退回「读共享内存里已有结果」（兼容路线甲/TIP 常驻形态）。
 pub fn caret_screen_point() -> Option<((i32, i32), String)> {
+    let (rect, tag) = measure_rect()?;
+    let point = to_screen_point(&rect)?;
+    Some((point, tag))
+}
+
+/// 光标矩形（屏幕坐标，l/t/r/b）。ghost 要靠它对齐行底与字号。
+pub fn caret_screen_rect() -> Option<((i32, i32, i32, i32), String)> {
+    let (rect, tag) = measure_rect()?;
+    let r = to_screen_rect(&rect)?;
+    Some((r, tag))
+}
+
+fn measure_rect() -> Option<(proto::CaretRect, String)> {
     let pid = foreground_pid();
     if pid == 0 {
         return None;
@@ -343,8 +374,7 @@ pub fn caret_screen_point() -> Option<((i32, i32), String)> {
     // 注入测量（按需、一次一个、用完即摘）。
     if let Some((rect, got_pid)) = crate::tsf_inject::measure_foreground_caret() {
         let _ = got_pid;
-        let point = to_screen_point(&rect)?;
-        return Some((point, "tsf:inject".to_string()));
+        return Some((rect, "tsf:inject".to_string()));
     }
 
     // 本轮宿主已应答（sane 的上面已返回；剩下的是退化/无结果）→ 直接回落，
@@ -377,6 +407,5 @@ pub fn caret_screen_point() -> Option<((i32, i32), String)> {
         }
         hit?
     };
-    let point = to_screen_point(&rect)?;
-    Some((point, "tsf:beacon".to_string()))
+    Some((rect, "tsf:beacon".to_string()))
 }
