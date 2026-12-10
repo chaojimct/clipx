@@ -1633,7 +1633,12 @@ mod platform {
             }
         }
         // 修饰组合（Ctrl/Alt/Win）：快捷键语义，重置 buffer，不吞。
+        // 例外：ghost 可见时按下的修饰键本身不重置 —— 否则 Ctrl+Alt+↑ 里
+        // Ctrl 一按下 ghost 就被关掉，方向键永远等不到。
         if ctrl_or_alt_or_win_down() {
+            if super::INLINE_GHOST.load(Ordering::SeqCst) && is_modifier_vk(kb.vkCode) {
+                return false;
+            }
             // 纯 Shift 放行给字符翻译（大小写），其余修饰直接重置。
             if kb.vkCode != 0x10 && kb.vkCode != 0xA0 && kb.vkCode != 0xA1 {
                 send(KeyEvt::InlineReset);

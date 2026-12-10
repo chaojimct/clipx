@@ -12177,6 +12177,13 @@ fn handle_inline_key(
                     (state.settings.inline_ghost_dy + dy).clamp(-400, 400);
             }
             let _ = crate::settings::save(&deps.settings_path, &state.settings);
+            crate::win_popup::write_data_log(
+                "inline_focus.log",
+                &format!(
+                    "nudge dx={} dy={}",
+                    state.settings.inline_ghost_dx, state.settings.inline_ghost_dy
+                ),
+            );
             if !state.inline_items.is_empty() {
                 show_inline_ghost(state, deps);
             }
@@ -12479,34 +12486,15 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
     #[cfg(windows)]
     {
         if state.inline_items.is_empty() {
+            crate::win_popup::write_data_log("inline_focus.log", "ghost skip: no items");
             crate::inline_ghost::hide();
             crate::keyboard_hook::set_inline_ghost(false);
             return;
         }
         let t0 = std::time::Instant::now();
-        // 输入法组字期间不画：预编辑串还没上屏，ghost 会贴在候选/拼音中间。
-        // UIA 判定偏贵，120ms 内复用上次结果。
-        let composing = {
-            use std::sync::Mutex;
-            use std::time::{Duration, Instant};
-            static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-            let mut g = LAST.lock().unwrap();
-            match *g {
-                Some((t, v)) if t.elapsed() < Duration::from_millis(120) => v,
-                _ => {
-                    let v = crate::win_popup::uia_composing();
-                    *g = Some((Instant::now(), v));
-                    v
-                }
-            }
-        };
-        if composing {
-            crate::inline_ghost::hide();
-            crate::keyboard_hook::set_inline_ghost(false);
-            return;
-        }
         // 位置优先用光标**矩形**：底边对齐行底、字号跟行高。
         // 矩形退化（整框/0 高）就退回中心点；再拿不到就不画（宁缺毋滥）。
+        crate::win_popup::write_data_log("inline_focus.log", "ghost enter");
         let mut placed: Option<(i32, i32, i32, i32, String)> = None;
         let mut rect_dbg = String::new();
         if let Some(((l, top, r, b), tag)) = crate::tsf_caret::caret_screen_rect() {
