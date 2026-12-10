@@ -6,11 +6,6 @@
 //! - 事件：导航选中/下载/链接/配置行全是现成 AppEvt（插件开关已并入各组，
 //!   专用 PluginToggle 通道已删，见 git 历史）。
 
-use std::cell::RefCell;
-use std::sync::mpsc;
-
-use slint::{ComponentHandle, ModelRc, VecModel};
-
 use crate::logic::AppEvt;
 use crate::plugin::PackInfo;
 use crate::section::NavGroup;
@@ -89,6 +84,9 @@ pub struct PluginSnapshot {
     pub legacy_status: String,
     pub legacy_has_autostart: bool,
     pub legacy_busy: bool,
+    /// 主题（GPUI 帧着色）。
+    pub dark: bool,
+    pub glass: bool,
 }
 
 /// 短语编辑器一帧（纯展示；写走 Phrase* 事件，live 直写）。
@@ -99,233 +97,38 @@ pub struct PhraseView {
     pub body: String,
 }
 
-/// 打开（销毁重建，躲软件渲染器 ReusedBuffer 的 hide→show 残缺坑——与设置窗同因）。
-/// 实例 weak 经 `AppEvt::PluginWindowReady` 回传。
-pub fn open(
-    snap: PluginSnapshot,
-    selected: usize,
-    evt_tx: mpsc::Sender<AppEvt>,
-) {
-    let _ = slint::invoke_from_event_loop(move || {
-        // 先关旧实例再建新实例：顺序不能反——先把 CURRENT 置空会让 close_current
-        // 拿不到旧句柄，旧窗靠 drop 留在屏幕上变幽灵（可见、点不动、X 也关不掉，
-        // 2026-11-04 真机复现：进一次设置叠一扇窗）。
-        close_current();
-        let Ok(ui) = crate::PluginWindow::new() else {
-            return;
-        };
-        bind(&ui, evt_tx.clone());
-        apply(&ui, snap, selected);
-        crate::settings_win::paint_theme_handle(ui.global::<crate::Theme>());
-        // 原生 X 走同一条关闭路径（清密码 + 销毁实例）：默认行为只隐藏窗口，
-        // CURRENT 残留旧实例 + 密码不清，必须拦截（右上「关闭」按钮已删，此处是唯一出口）。
-        {
-            let tx = evt_tx.clone();
-            ui.window().on_close_requested(move || {
-                let _ = tx.send(AppEvt::PluginClose);
-                slint::CloseRequestResponse::KeepWindowShown
-            });
-        }
-        let size = slint::LogicalSize::new(780.0, 620.0);
-        ui.window().set_size(slint::WindowSize::Logical(size));
-        let _ = ui.window().show();
-        // 文档型窗口收编：owner 是给浮窗治任务栏一闪的，挂到这里三宗罪
-        //（不进任务栏 / CW_USEDEFAULT 退化为 (0,0) / 不抢前台）。统一走
-        // adopt（后台等一拍再找窗+激活，可见性同帧没落定会扑空）。
-        crate::win_popup::center_on_cursor_monitor(ui.window(), 780.0, 620.0);
-        crate::win_popup::adopt_document_window("clipx 设置");
-        let _ = evt_tx.send(AppEvt::PluginWindowReady(crate::logic::PluginWinReady(
-            ui.as_weak(),
-        )));
-        CURRENT.with(|c| *c.borrow_mut() = Some(ui));
-    });
+/// GPUI 设置窗消息。
+pub enum SettingsMsg {
+    Open(Box<PluginSnapshot>, usize),
+    Patch(Box<PluginSnapshot>, usize),
+    Hide,
 }
 
-/// 关闭（叉号语义：只隐藏实例，无草稿可丢）。
+static TX: std::sync::OnceLock<std::sync::mpsc::Sender<SettingsMsg>> = std::sync::OnceLock::new();
+
+pub fn install_sender(tx: std::sync::mpsc::Sender<SettingsMsg>) -> bool {
+    TX.set(tx).is_ok()
+}
+
+fn publish(msg: SettingsMsg) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(msg);
+    }
+}
+
+/// 打开（GPUI 侧显示常驻窗并应用首帧）。
+pub fn open(snap: PluginSnapshot, selected: usize) {
+    publish(SettingsMsg::Open(Box::new(snap), selected));
+}
+
+/// 存量推送（开关拨动/下载状态变化后刷新内容，不重建窗口）。
+pub fn push(snap: PluginSnapshot, selected: usize) {
+    publish(SettingsMsg::Patch(Box::new(snap), selected));
+}
+
+/// 关闭（只隐藏；无草稿可丢）。
 pub fn hide() {
-    let _ = slint::invoke_from_event_loop(|| {
-        close_current();
-    });
-}
-
-/// 关闭并销毁当前插件窗口实例（与设置窗同因：只 hide 不 drop 会留幽灵窗口）。
-fn close_current() {
-    CURRENT.with(|c| {
-        if let Some(ui) = c.borrow_mut().take() {
-            let _ = ui.window().hide();
-        }
-    });
-}
-
-/// UI 自检用：把当前插件窗口渲染成 PNG（`CURRENT` 只在事件循环线程，
-/// 故本函数也必须在事件循环线程调用）。返回 false = 当前没有打开的窗口。
-pub fn snapshot_current_to(path: &str) -> bool {
-    CURRENT.with(|c| {
-        let borrow = c.borrow();
-        let Some(ui) = borrow.as_ref() else {
-            return false;
-        };
-        crate::save_snapshot(&ui.window(), path);
-        true
-    })
-}
-
-// 设置窗口强引用只存放在事件循环线程（Slint 组件的创建与 drop 都须在该线程）。
-thread_local! {
-    static CURRENT: RefCell<Option<crate::PluginWindow>> = const { RefCell::new(None) };
-}
-
-/// UI 回调 → 逻辑线程事件（窗口每次重建都要重新绑定）。
-fn bind(ui: &crate::PluginWindow, tx: mpsc::Sender<AppEvt>) {
-    ui.on_plugin_select({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::PluginSelect(v)); } });
-    ui.on_pack_download({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::PackDownload(v.into())); } });
-    ui.on_open_url({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::OpenUrl(v.into())); } });
-    ui.on_plugin_close({ let tx = tx.clone(); move || { let _ = tx.send(AppEvt::PluginClose); } });
-    ui.on_cfg_bool({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::CfgBool(v.into())); } });
-    ui.on_cfg_text({ let tx = tx.clone(); move |a, b| { let _ = tx.send(AppEvt::CfgText(a.into(), b.into())); } });
-    ui.on_cfg_choice({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::CfgChoice(v.into())); } });
-    ui.on_cfg_action({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::CfgAction(v.into())); } });
-    ui.on_cfg_record({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::CfgRecord(v)); } });
-    ui.on_cfg_slider({ let tx = tx.clone(); move |a, b| { let _ = tx.send(AppEvt::CfgSlider(a.into(), b)); } });
-    ui.on_plugin_key({ let tx = tx.clone(); move |t, m, r| { let _ = tx.send(AppEvt::PluginKey(t.to_string(), m as u32, r != 0)); } });
-    ui.on_plugin_key_rel({ let tx = tx.clone(); move |t| { let _ = tx.send(AppEvt::PluginKeyRel(t.into())); } });
-    ui.on_phrase_sel({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::PhraseSel(v)); } });
-    ui.on_phrase_add({ let tx = tx.clone(); move || { let _ = tx.send(AppEvt::PhraseAdd); } });
-    ui.on_phrase_del({ let tx = tx.clone(); move || { let _ = tx.send(AppEvt::PhraseDel); } });
-    ui.on_phrase_trig({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::PhraseTrig(v.into())); } });
-    ui.on_phrase_body({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::PhraseBody(v.into())); } });
-    ui.on_excl_del({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::ExclDel(v)); } });
-    ui.on_excl_add({ let tx = tx.clone(); move || { let _ = tx.send(AppEvt::ExclAdd); } });
-    ui.on_proc_sel({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::PluginProcSel(v)); } });
-    ui.on_rule_del({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::RuleDel(v)); } });
-    ui.on_custom_del({ let tx = tx.clone(); move |v| { let _ = tx.send(AppEvt::CustomDel(v)); } });
-    ui.on_legacy_disable({ let tx = tx.clone(); move || { let _ = tx.send(AppEvt::LegacyDisableAutostart); } });
-}
-
-/// 注册行 → Slint 行（kind 展平成字符串，UI 侧按 kind 分支渲染）。
-/// action 的目标（URL/数据目录）后端按 key 自取（deps/常量），行上不带路径字符串。
-fn map_cfg_row(r: &crate::section::CfgRow) -> crate::CfgRow {
-    use crate::section::CfgKind as K;
-    let (kind, key, on, text, width, choice, action, danger, enabled, recording, slot, num) =
-        match &r.kind {
-            K::Toggle { key, on } => ("toggle", *key, *on, "", 0, "", "", false, true, false, -1, 0.0),
-            K::Text { key, value, width } => ("text", *key, false, value.as_str(), *width, "", "", false, true, false, -1, 0.0),
-            K::Choice { key, label } => ("choice", *key, false, "", 0, label.as_str(), "", false, true, false, -1, 0.0),
-            K::Action { key, label, danger, enabled } => ("action", *key, false, "", 0, "", label.as_str(), *danger, *enabled, false, -1, 0.0),
-            K::Info { text, warn } => ("info", "", false, text.as_str(), 0, "", "", *warn, true, false, -1, 0.0),
-            K::Record { slot, label, recording } => ("record", "", false, "", 0, label.as_str(), "", false, true, *recording, *slot, 0.0),
-            K::Slider { key, value } => ("slider", *key, false, "", 0, "", "", false, true, false, -1, *value),
-            K::Progress { value } => ("progress", "", false, "", 0, "", "", false, true, false, -1, *value),
-        };
-    crate::CfgRow {
-        label: r.label.into(),
-        help: r.help.into(),
-        kind: kind.into(),
-        key: key.into(),
-        on,
-        text: text.into(),
-        width,
-        choice: choice.into(),
-        action: action.into(),
-        danger,
-        enabled,
-        recording,
-        slot,
-        num,
-    }
-}
-
-/// 快照应用到 UI 实例（open 重建与后续 patch 共用；selected 为扁平序号）。
-fn apply(ui: &crate::PluginWindow, snap: PluginSnapshot, selected: usize) {
-    let sel = clamp_selected(&snap, selected);
-    // 导航三组：同一 vec 按 group 切分，flat 即 vec 下标（单源，换序不散）。
-    let mut nav_settings = Vec::new();
-    let mut nav_plugins = Vec::new();
-    let mut nav_other = Vec::new();
-    for (i, s) in snap.sections.iter().enumerate() {
-        let row = crate::NavRow {
-            title: s.name.into(),
-            dot: s.dot.into(),
-            flat: i as i32,
-        };
-        match s.group {
-            NavGroup::Settings => nav_settings.push(row),
-            NavGroup::Plugins => nav_plugins.push(row),
-            NavGroup::Other => nav_other.push(row),
-        }
-    }
-    ui.set_nav_settings(ModelRc::new(VecModel::from(nav_settings)));
-    ui.set_nav_plugins(ModelRc::new(VecModel::from(nav_plugins)));
-    ui.set_nav_other(ModelRc::new(VecModel::from(nav_other)));
-    ui.set_selected(sel as i32);
-    ui.set_detail_recording(snap.recording);
-    ui.set_detail_phrase_rows(ModelRc::new(VecModel::from(
-        snap.phrase
-            .rows
-            .iter()
-            .map(|r| slint::SharedString::from(r.as_str()))
-            .collect::<Vec<slint::SharedString>>(),
-    )));
-    ui.set_detail_phrase_index(snap.phrase.index as i32);
-    ui.set_detail_phrase_trig(snap.phrase.trig.as_str().into());
-    ui.set_detail_phrase_body(snap.phrase.body.as_str().into());
-    ui.set_detail_excl_rows(strs(&snap.excl_rows));
-    ui.set_detail_proc_rows(strs(&snap.procs));
-    ui.set_detail_proc_index(snap.proc_index as i32);
-    ui.set_detail_rule_rows(strs(&snap.rule_rows));
-    ui.set_detail_custom_rows(strs(&snap.custom_rows));
-    ui.set_detail_legacy_visible(snap.legacy_visible);
-    ui.set_detail_legacy_status(snap.legacy_status.as_str().into());
-    ui.set_detail_legacy_has_autostart(snap.legacy_has_autostart);
-    ui.set_detail_legacy_busy(snap.legacy_busy);
-    // 详情单路：标题/行永远下发（切行不残留，见组渲染注释）。
-    if let Some(sec) = snap.sections.get(sel) {
-        ui.set_detail_title(sec.name.into());
-        ui.set_detail_desc(sec.note.into());
-        ui.set_detail_section_id(sec.id.into());
-        ui.set_detail_show_phrases(sec.phrases);
-        let rows: Vec<crate::CfgRow> = sec.rows.iter().map(map_cfg_row).collect();
-        ui.set_detail_rows(ModelRc::new(VecModel::from(rows)));
-        // 名下拓展包（目前：OCR 行认领 ocr-models，密码库行认领 bw）。
-        // 密码库「未装 CLI」阶段隐藏：下载已在阶段 A 的行里当主 CTA，
-        // 底部再放一张下载卡就是双按钮（用户不知道点哪个）。
-        let pv = sec.pack.and_then(|key| pack_view(&snap.packs, key));
-        let pv = if snap.vault_nocli && sec.id == "vault" { None } else { pv };
-        ui.set_detail_has_pack(pv.is_some());
-        if let Some(v) = pv {
-            ui.set_detail_pack_name(v.name.into());
-            ui.set_detail_pack_desc(v.desc.into());
-            ui.set_detail_pack_state(v.state.into());
-            ui.set_detail_pack_has_btn(v.has_btn);
-            ui.set_detail_pack_btn_label(v.btn_label.into());
-            ui.set_detail_pack_btn_is_url(v.btn_is_url);
-            ui.set_detail_pack_btn_target(v.btn_target.into());
-            ui.set_detail_pack_note(v.note.into());
-        }
-    }
-    ui.set_detail_vault_busy(snap.vault_busy);
-}
-
-/// Vec<String> → Slint 字符串模型（列表块共用）。
-fn strs(rows: &[String]) -> ModelRc<slint::SharedString> {
-    ModelRc::new(VecModel::from(
-        rows.iter()
-            .map(|r| slint::SharedString::from(r.as_str()))
-            .collect::<Vec<slint::SharedString>>(),
-    ))
-}
-
-/// 存量推送（开关拨动/下载状态变化后刷新内容，不重建实例）。
-pub fn push(
-    weak: &slint::Weak<crate::PluginWindow>,
-    snap: PluginSnapshot,
-    selected: usize,
-) {
-    let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        apply(&ui, snap, selected);
-    });
+    publish(SettingsMsg::Hide);
 }
 
 #[cfg(test)]
@@ -402,6 +205,8 @@ mod tests {
             legacy_status: String::new(),
             legacy_has_autostart: false,
             legacy_busy: false,
+            dark: true,
+            glass: false,
         }
     }
 
@@ -430,6 +235,8 @@ mod tests {
             legacy_status: String::new(),
             legacy_has_autostart: false,
             legacy_busy: false,
+            dark: true,
+            glass: false,
         };
         assert_eq!(nav_count(&empty), 0);
         assert_eq!(clamp_selected(&empty, 5), 0);
@@ -455,26 +262,4 @@ mod tests {
         assert_eq!(v.btn_target, "https://example.com");
     }
 
-    #[test]
-    fn map_cfg_row_flattens_kinds() {
-        let r = CfgRow {
-            label: "L",
-            help: "H",
-            kind: CfgKind::Slider { key: "opacity", value: 0.8 },
-        };
-        let m = map_cfg_row(&r);
-        assert_eq!(m.kind.as_str(), "slider");
-        assert_eq!(m.key.as_str(), "opacity");
-        assert!((m.num - 0.8).abs() < 1e-6);
-        let r = CfgRow {
-            label: "L",
-            help: "",
-            kind: CfgKind::Record { slot: 0, label: "Ctrl+`".to_string(), recording: true },
-        };
-        let m = map_cfg_row(&r);
-        assert_eq!(m.kind.as_str(), "record");
-        assert_eq!(m.slot, 0);
-        assert!(m.recording);
-        assert_eq!(m.choice.as_str(), "Ctrl+`");
     }
-}

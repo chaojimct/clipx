@@ -62,9 +62,9 @@ pub(crate) struct Pal {
     pub(crate) separator: u32,
     hover: u32,
     pub(crate) selected: u32,
-    highlight: u32,
+    pub(crate) highlight: u32,
     highlight_on_fill: u32,
-    danger: u32,
+    pub(crate) danger: u32,
     preview_bg: u32,
 }
 
@@ -415,12 +415,15 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // 账号填充下拉：独立通道。
     let (vtx, vrx) = mpsc::channel();
     let _ = crate::vault_fill::install_sender(vtx);
+    // 统一设置窗：独立通道。
+    let (stx, srx) = mpsc::channel();
+    let _ = crate::plugin_win::install_sender(stx);
     if !logic::install_popup_sender(tx) {
         anyhow::bail!("弹窗通道已经装过");
     }
     std::thread::Builder::new()
         .name("clipx-gpui".into())
-        .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, evt_tx))
+        .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, srx, evt_tx))
         .context("GPUI 线程启动失败")?;
     Ok(())
 }
@@ -433,6 +436,7 @@ fn run_loop(
     irx: mpsc::Receiver<crate::inline::InlineMsg>,
     krx: mpsc::Receiver<crate::vault_key::VaultKeyMsg>,
     vrx: mpsc::Receiver<crate::vault_fill::FillMsg>,
+    srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
 ) {
     let incoming = Arc::new(Mutex::new(rx));
@@ -649,6 +653,35 @@ fn run_loop(
                 })
             }) {
                 eprintln!("clipx: GPUI 填充下拉打开失败: {err}");
+            }
+            // ---- 统一设置窗：常驻隐藏，按需显示 ----
+            let settings_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(780.), px(620.)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("clipx 设置".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: true,
+                show: false,
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            };
+            let settings_rx = Arc::new(Mutex::new(srx));
+            let settings_evt = evt_tx.clone();
+            if let Err(err) = gpui_kit::open_window(settings_options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::gpui_settings::SettingsWindow::new(window, cx, settings_rx, settings_evt)
+                })
+            }) {
+                eprintln!("clipx: GPUI 设置窗打开失败: {err}");
             }
             let toast_rx = Arc::new(Mutex::new(trx));
             if let Err(err) = gpui_kit::open_window(toast_options, cx, move |window, cx| {

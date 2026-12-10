@@ -1,0 +1,780 @@
+//! 统一设置窗（GPUI）：左导航 + 右详情，全即时语义。
+//!
+//! 键盘录制由全局钩子在录制态直接吞键上报（RecordVk），这里只画覆盖层；
+//! 文本行是真正的 GPUI 输入框，改动即发 CfgText。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::gpui_popup::{hwnd_raw, paint, rgba_hex, Pal};
+use crate::logic::AppEvt;
+use crate::plugin_win::{
+    clamp_selected, pack_view, PluginSnapshot, SettingsMsg,
+};
+use crate::section::{CfgKind, NavGroup};
+
+const NAV_W: f32 = 236.0;
+
+enum Op {
+    Show { dark: bool, glass: bool },
+    Hide,
+}
+
+pub struct SettingsWindow {
+    snap: PluginSnapshot,
+    selected: usize,
+    visible: bool,
+    evt_tx: mpsc::Sender<AppEvt>,
+    inputs: HashMap<String, Entity<InputState>>,
+    trig: Entity<InputState>,
+    body: Entity<InputState>,
+    trig_seen: String,
+    body_seen: String,
+    opacity: Entity<SliderState>,
+    dark: bool,
+    glass: bool,
+}
+
+impl SettingsWindow {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        rx: Arc<Mutex<mpsc::Receiver<SettingsMsg>>>,
+        evt_tx: mpsc::Sender<AppEvt>,
+    ) -> Self {
+        let handle = window.window_handle();
+        let raw = hwnd_raw(window).unwrap_or(0);
+
+        // 原生 X：通知逻辑层收尾（清主密码等），窗口只隐藏不销毁。
+        {
+            let tx = evt_tx.clone();
+            window.on_window_should_close(cx, move |_window, _cx| {
+                let _ = tx.send(AppEvt::PluginClose);
+                false
+            });
+        }
+
+        let trig = cx.new(|cx| InputState::new(window, cx));
+        let body = cx.new(|cx| InputState::new(window, cx));
+        {
+            let tx = evt_tx.clone();
+            cx.subscribe(&trig, move |_this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let v = input.read(cx).value().to_string();
+                    let _ = tx.send(AppEvt::PhraseTrig(v));
+                }
+            })
+            .detach();
+            let tx = evt_tx.clone();
+            cx.subscribe(&body, move |_this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let v = input.read(cx).value().to_string();
+                    let _ = tx.send(AppEvt::PhraseBody(v));
+                }
+            })
+            .detach();
+        }
+        let opacity = cx.new(|_| {
+            SliderState::new().min(0.4).max(1.0).step(0.01).default_value(1.0)
+        });
+        {
+            let tx = evt_tx.clone();
+            cx.subscribe(&opacity, move |_this, _s, event: &SliderEvent, _cx| {
+                if let SliderEvent::Release(v) | SliderEvent::Change(v) = event {
+                    let n = match *v {
+                        SliderValue::Single(n) => n as f64,
+                        SliderValue::Range(_, end) => end as f64,
+                    }
+                    .clamp(0.4, 1.0);
+                    let _ = tx.send(AppEvt::CfgSlider("opacity".into(), n as f32));
+                }
+            })
+            .detach();
+        }
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait_rx = rx.clone();
+                let msg = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let guard = wait_rx.lock().ok()?;
+                        guard.recv().ok()
+                    })
+                    .await;
+                let Some(msg) = msg else { break };
+                let mut ops: Vec<Op> = Vec::new();
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    this.update(cx, |ui, cx| match msg {
+                        SettingsMsg::Open(snap, sel) => ui.apply(*snap, sel, &mut ops, window, cx),
+                        SettingsMsg::Patch(snap, sel) => ui.apply(*snap, sel, &mut ops, window, cx),
+                        SettingsMsg::Hide => ui.apply_hide(&mut ops, cx),
+                    })
+                });
+                for op in ops {
+                    match op {
+                        Op::Show { .. } => crate::gpui_float::show_document(raw, 780.0, 620.0),
+                        Op::Hide => crate::gpui_float::hide_float(raw),
+                    }
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            snap: PluginSnapshot {
+                packs: Vec::new(),
+                sections: Vec::new(),
+                recording: -1,
+                vault_busy: false,
+                vault_nocli: false,
+                phrase: crate::plugin_win::PhraseView {
+                    rows: Vec::new(),
+                    index: 0,
+                    trig: String::new(),
+                    body: String::new(),
+                },
+                procs: Vec::new(),
+                proc_index: 0,
+                custom_rows: Vec::new(),
+                rule_rows: Vec::new(),
+                excl_rows: Vec::new(),
+                legacy_visible: false,
+                legacy_status: String::new(),
+                legacy_has_autostart: false,
+                legacy_busy: false,
+                dark: true,
+                glass: false,
+            },
+            selected: 0,
+            visible: false,
+            evt_tx,
+            inputs: HashMap::new(),
+            trig,
+            body,
+            trig_seen: String::new(),
+            body_seen: String::new(),
+            opacity,
+            dark: true,
+            glass: false,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        snap: PluginSnapshot,
+        selected: usize,
+        ops: &mut Vec<Op>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let show = !self.visible;
+        self.dark = snap.dark;
+        self.glass = snap.glass;
+        self.selected = clamp_selected(&snap, selected);
+        // 文本行：建/同步输入框（值不同才写，避免光标跳）。
+        if let Some(sec) = snap.sections.get(self.selected) {
+            let rows: Vec<(String, String, i32)> = sec
+                .rows
+                .iter()
+                .filter_map(|r| match &r.kind {
+                    CfgKind::Text { key, value, width } => {
+                        Some((key.to_string(), value.clone(), *width))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (key, value, _w) in rows {
+                let entity = match self.inputs.get(&key) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let e = cx.new(|cx| InputState::new(window, cx));
+                        let tx = self.evt_tx.clone();
+                        let k = key.clone();
+                        cx.subscribe(&e, move |_this, input, event: &InputEvent, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let v = input.read(cx).value().to_string();
+                                let _ = tx.send(AppEvt::CfgText(k.clone(), v));
+                            }
+                        })
+                        .detach();
+                        self.inputs.insert(key.clone(), e.clone());
+                        e
+                    }
+                };
+                if entity.read(cx).value().as_ref() != value.as_str() {
+                    let _ = entity.update(cx, |st, cx| st.set_value(value.clone(), window, cx));
+                }
+            }
+        }
+        // 短语字段（不打断正在编辑的同一文本）。
+        if self.trig_seen != snap.phrase.trig {
+            let _ = self.trig.update(cx, |st, cx| {
+                st.set_value(snap.phrase.trig.clone(), window, cx)
+            });
+            self.trig_seen = snap.phrase.trig.clone();
+        }
+        if self.body_seen != snap.phrase.body {
+            let _ = self.body.update(cx, |st, cx| {
+                st.set_value(snap.phrase.body.clone(), window, cx)
+            });
+            self.body_seen = snap.phrase.body.clone();
+        }
+        // 不透明度滑条：与快照对齐（拖动中同值 no-op）。
+        let target = self
+            .snap
+            .sections
+            .iter()
+            .flat_map(|s| s.rows.iter())
+            .find_map(|r| match &r.kind {
+                CfgKind::Slider { key, value } if *key == "opacity" => Some(*value),
+                _ => None,
+            })
+            .unwrap_or(1.0);
+        let _ = self.opacity.update(cx, |st, cx| {
+            let cur = st.value();
+            let cur = match cur {
+                SliderValue::Single(n) => n as f32,
+                SliderValue::Range(_, e) => e as f32,
+            };
+            if (cur - target).abs() > 0.001 {
+                st.set_value(SliderValue::Single(target as f32), window, cx);
+            }
+        });
+        self.snap = snap;
+        self.visible = true;
+        if show {
+            ops.push(Op::Show {
+                dark: self.dark,
+                glass: self.glass,
+            });
+        }
+        cx.notify();
+    }
+
+    fn apply_hide(&mut self, ops: &mut Vec<Op>, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        self.visible = false;
+        ops.push(Op::Hide);
+        cx.notify();
+    }
+
+    fn send(&self, evt: AppEvt) {
+        let _ = self.evt_tx.send(evt);
+    }
+
+    fn pal(&self) -> Pal {
+        Pal::new(self.dark, "Off", 0x139493, self.glass)
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            return div().size_full();
+        }
+        let pal = self.pal();
+        let page = paint(pal.card);
+        let surface = paint(pal.surface);
+        let text = paint(pal.text);
+        let secondary = paint(pal.secondary);
+        let muted = paint(pal.muted);
+        let accent = paint(pal.mode);
+        let border = rgba_hex(pal.border, if pal.dark { 0x66 } else { 0x88 });
+        let danger = paint(pal.danger);
+        let selected = self.selected;
+
+        // ---- 左导航 ----
+        let mut nav = div().w(px(NAV_W)).flex_shrink_0().rounded(px(10.)).bg(surface)
+            .border_1().border_color(border).p(px(10.)).flex().flex_col().gap(px(4.));
+        let mut last_group: Option<NavGroup> = None;
+        for (i, sec) in self.snap.sections.iter().enumerate() {
+            if last_group != Some(sec.group) {
+                let label = match sec.group {
+                    NavGroup::Settings => "设置",
+                    NavGroup::Plugins => "插件",
+                    NavGroup::Other => "其他",
+                };
+                nav = nav.child(
+                    div().px(px(8.)).pt(px(6.)).pb(px(2.)).text_size(px(10.5))
+                        .text_color(muted).child(label),
+                );
+                last_group = Some(sec.group);
+            }
+            let on = i == selected;
+            let tx = self.evt_tx.clone();
+            let idx = i as i32;
+            let dot = sec.dot;
+            nav = nav.child(
+                div()
+                    .id(("nav", i))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .cursor_pointer()
+                    .when(on, |this| this.bg(rgba_hex(pal.mode, 0x1E)))
+                    .when(!on, |this| this.hover(|s| s.bg(rgba_hex(pal.mode, 0x10))))
+                    .when(!dot.is_empty(), |this| {
+                        this.child(
+                            div().w(px(8.)).h(px(8.)).rounded(px(4.)).bg(if dot == "ok" {
+                                accent
+                            } else if dot == "warn" {
+                                paint(pal.highlight)
+                            } else {
+                                muted
+                            }),
+                        )
+                    })
+                    .child(
+                        div().flex_1().min_w(px(0.)).h(px(18.)).line_height(px(18.))
+                            .overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text).child(sec.name),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = tx.send(AppEvt::PluginSelect(idx));
+                        cx.stop_propagation();
+                    }),
+            );
+        }
+        nav = nav.child(div().flex_1()).child(
+            div().px(px(8.)).pb(px(4.)).text_size(px(11.)).text_color(muted)
+                .child(format!("共 {} 项", self.snap.sections.len())),
+        );
+
+        // ---- 右详情 ----
+        let mut detail = div().flex().flex_col().gap(px(8.)).p(px(14.)).w_full();
+        if let Some(sec) = self.snap.sections.get(selected) {
+            detail = detail
+                .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(text).child(sec.name))
+                .child(div().text_size(px(12.)).text_color(muted).child(sec.note));
+
+            for (ri, row) in sec.rows.iter().enumerate() {
+                match &row.kind {
+                    CfgKind::Info { text: t, warn } => {
+                        detail = detail.child(
+                            div().w_full().px(px(2.)).text_size(px(12.))
+                                .text_color(if *warn { danger } else { secondary })
+                                .child(t.clone()),
+                        );
+                    }
+                    _ => {
+                        let mut line = div().w_full().flex().items_start().gap(px(12.));
+                        // 左列：label + help
+                        let mut left = div().w(px(170.)).flex_shrink_0().flex().flex_col().gap(px(1.));
+                        if !row.label.is_empty() {
+                            left = left.child(
+                                div().h(px(18.)).line_height(px(18.)).text_size(px(12.5))
+                                    .text_color(text).child(row.label),
+                            );
+                        }
+                        if !row.help.is_empty() {
+                            left = left.child(
+                                div().text_size(px(10.5)).text_color(muted).child(row.help),
+                            );
+                        }
+                        line = line.child(left);
+
+                        let mut right = div().flex_1().min_w(px(0.)).flex().items_center().gap(px(8.));
+                        match &row.kind {
+                            CfgKind::Toggle { key, on } => {
+                                let tx = self.evt_tx.clone();
+                                let k = key.to_string();
+                                let on = *on;
+                                right = right.child(
+                                    div()
+                                        .id(("tg", ri))
+                                        .w(px(38.)).h(px(20.)).rounded(px(10.))
+                                        .bg(if on { accent } else { rgba_hex(pal.border, 0xAA) })
+                                        .relative().cursor_pointer()
+                                        .child(
+                                            div().absolute().top(px(2.))
+                                                .left(px(if on { 20. } else { 2. }))
+                                                .w(px(16.)).h(px(16.)).rounded(px(8.))
+                                                .bg(if on { paint(pal.accent_ink) } else { paint(pal.card) }),
+                                        )
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = tx.send(AppEvt::CfgBool(k.clone()));
+                                            cx.stop_propagation();
+                                        }),
+                                );
+                            }
+                            CfgKind::Text { key, width, .. } => {
+                                if let Some(input) = self.inputs.get(*key).cloned() {
+                                    right = right.child(
+                                        div().w(px(*width as f32 + 24.)).child(
+                                            Input::new(&input).appearance(false).h(px(28.)).w_full(),
+                                        ),
+                                    );
+                                }
+                            }
+                            CfgKind::Choice { key, label } => {
+                                let tx = self.evt_tx.clone();
+                                let k = key.to_string();
+                                right = right.child(
+                                    div().h(px(28.)).px(px(12.)).rounded(px(6.))
+                                        .border_1().border_color(border).bg(surface)
+                                        .flex().items_center().gap(px(6.)).cursor_pointer()
+                                        .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
+                                        .text_size(px(12.)).text_color(text)
+                                        .child(label.clone())
+                                        .child(div().text_size(px(10.)).text_color(muted).child("▸"))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = tx.send(AppEvt::CfgChoice(k.clone()));
+                                            cx.stop_propagation();
+                                        }),
+                                );
+                            }
+                            CfgKind::Action { key, label, danger: d, enabled } => {
+                                let tx = self.evt_tx.clone();
+                                let k = key.to_string();
+                                let en = *enabled;
+                                let d = *d;
+                                right = right.child(
+                                    div().h(px(28.)).px(px(12.)).rounded(px(6.))
+                                        .border_1()
+                                        .border_color(if d { rgba_hex(pal.danger, 0x88) } else { border })
+                                        .bg(surface)
+                                        .flex().items_center().text_size(px(12.))
+                                        .text_color(if !en { muted } else if d { danger } else { text })
+                                        .when(en, |this| this.cursor_pointer().hover(|s| s.bg(rgba_hex(pal.mode, 0x14))))
+                                        .child(label.clone())
+                                        .when(en, |this| {
+                                            this.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                let _ = tx.send(AppEvt::CfgAction(k.clone()));
+                                                cx.stop_propagation();
+                                            })
+                                        }),
+                                );
+                            }
+                            CfgKind::Record { slot, label, recording } => {
+                                let tx = self.evt_tx.clone();
+                                let s = *slot;
+                                let rec = *recording;
+                                right = right.child(
+                                    div().h(px(28.)).px(px(12.)).rounded(px(6.))
+                                        .border_1()
+                                        .border_color(if rec { accent } else { border })
+                                        .bg(if rec { rgba_hex(pal.mode, 0x1E) } else { surface })
+                                        .flex().items_center().text_size(px(12.))
+                                        .text_color(if rec { accent } else { text })
+                                        .child(if rec { "按下快捷键… Esc 取消".to_string() } else { label.clone() })
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = tx.send(AppEvt::CfgRecord(s));
+                                            cx.stop_propagation();
+                                        }),
+                                );
+                            }
+                            CfgKind::Slider { value, .. } => {
+                                let v = *value;
+                                right = right
+                                    .child(div().w(px(160.)).child(Slider::new(&self.opacity)))
+                                    .child(
+                                        div().w(px(40.)).text_size(px(12.)).text_color(secondary)
+                                            .child(format!("{}%", (v * 100.0).round() as i32)),
+                                    );
+                            }
+                            CfgKind::Progress { value } => {
+                                let v = *value;
+                                right = right.child(
+                                    div().flex_1().h(px(6.)).rounded(px(3.))
+                                        .bg(rgba_hex(pal.border, 0xAA))
+                                        .child(
+                                            div().h(px(6.)).rounded(px(3.))
+                                                .w(px(if v < 0. { 160. } else { 160.0 * v.clamp(0., 1.) }))
+                                                .bg(accent),
+                                        ),
+                                );
+                            }
+                            _ => {}
+                        }
+                        line = line.child(right);
+                        detail = detail.child(line);
+                    }
+                }
+            }
+
+            // ---- 关联拓展包 ----
+            let pv = if self.snap.vault_nocli && sec.id == "vault" {
+                None
+            } else {
+                sec.pack.and_then(|k| pack_view(&self.snap.packs, k))
+            };
+            if let Some(pv) = pv {
+                let mut card = div().w_full().rounded(px(8.)).bg(page).p(px(10.))
+                    .flex().flex_col().gap(px(4.))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(text).child(pv.name))
+                    .child(div().text_size(px(11.)).text_color(muted).child(pv.desc));
+                let mut line = div().w_full().flex().items_center().gap(px(8.))
+                    .child(div().flex_1().text_size(px(11.)).text_color(secondary)
+                        .child(format!("状态：{}", pv.state)));
+                if pv.has_btn {
+                    let tx = self.evt_tx.clone();
+                    let label = pv.btn_label.clone();
+                    let is_url = pv.btn_is_url;
+                    let target = pv.btn_target.clone();
+                    line = line.child(
+                        div().h(px(26.)).px(px(10.)).rounded(px(6.)).bg(accent)
+                            .flex().items_center().text_size(px(11.5))
+                            .text_color(paint(pal.accent_ink)).cursor_pointer()
+                            .child(label)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                if is_url {
+                                    let _ = tx.send(AppEvt::OpenUrl(target.clone()));
+                                } else {
+                                    let _ = tx.send(AppEvt::PackDownload(target.clone()));
+                                }
+                                cx.stop_propagation();
+                            }),
+                    );
+                }
+                card = card.child(line)
+                    .child(div().text_size(px(11.)).text_color(muted).child(pv.note));
+                detail = detail.child(card);
+            }
+
+            // ---- 短语编辑器 ----
+            if sec.phrases {
+                detail = detail.child(
+                    div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("快捷短语"),
+                );
+                let mut list = div().w_full().flex().flex_col().gap(px(6.));
+                for (pi, line) in self.snap.phrase.rows.iter().enumerate() {
+                    let on = pi == self.snap.phrase.index;
+                    let tx = self.evt_tx.clone();
+                    let idx = pi as i32;
+                    list = list.child(
+                        div().h(px(32.)).w_full().rounded(px(8.)).px(px(10.))
+                            .bg(if on { rgba_hex(pal.mode, 0x1E) } else { surface })
+                            .border_1().border_color(if on { accent } else { border })
+                            .flex().items_center().cursor_pointer()
+                            .text_size(px(12.)).text_color(text)
+                            .overflow_hidden()
+                            .child(line.clone())
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx.send(AppEvt::PhraseSel(idx));
+                                cx.stop_propagation();
+                            }),
+                    );
+                }
+                detail = detail.child(list);
+                {
+                    let tx_add = self.evt_tx.clone();
+                    let tx_del = self.evt_tx.clone();
+                    detail = detail.child(
+                        div().flex().gap(px(8.)).child(
+                            div().h(px(28.)).px(px(12.)).rounded(px(6.)).border_1()
+                                .border_color(border).bg(surface).flex().items_center()
+                                .text_size(px(12.)).text_color(text).cursor_pointer()
+                                .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
+                                .child("新增空短语")
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = tx_add.send(AppEvt::PhraseAdd);
+                                    cx.stop_propagation();
+                                }),
+                        )
+                        .child(
+                            div().h(px(28.)).px(px(12.)).rounded(px(6.)).border_1()
+                                .border_color(rgba_hex(pal.danger, 0x88)).bg(surface)
+                                .flex().items_center().text_size(px(12.)).text_color(danger)
+                                .cursor_pointer().child("删除选中")
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = tx_del.send(AppEvt::PhraseDel);
+                                    cx.stop_propagation();
+                                }),
+                        ),
+                    );
+                }
+                detail = detail
+                    .child(
+                        div().flex().items_center().gap(px(12.))
+                            .child(div().w(px(120.)).text_size(px(12.5)).text_color(text).child("触发词"))
+                            .child(div().w(px(220.)).child(Input::new(&self.trig).appearance(false).h(px(28.)).w_full())),
+                    )
+                    .child(
+                        div().flex().items_center().gap(px(12.))
+                            .child(div().w(px(120.)).text_size(px(12.5)).text_color(text).child("正文"))
+                            .child(div().w(px(280.)).child(Input::new(&self.body).appearance(false).h(px(28.)).w_full())),
+                    );
+            }
+
+            // ---- 高级：穿透规则 / 排除应用 / 最近进程 ----
+            if sec.id == "advanced" {
+                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("穿透规则"));
+                let mut list = div().w_full().flex().flex_col().gap(px(6.));
+                for (i, r) in self.snap.rule_rows.iter().enumerate() {
+                    let tx = self.evt_tx.clone();
+                    let idx = i as i32;
+                    list = list.child(
+                        div().w_full().flex().items_center().gap(px(8.))
+                            .child(div().flex_1().text_size(px(12.)).text_color(text).child(r.clone()))
+                            .child(
+                                div().h(px(24.)).px(px(10.)).rounded(px(6.)).border_1()
+                                    .border_color(rgba_hex(pal.danger, 0x88)).text_size(px(11.))
+                                    .text_color(danger).flex().items_center().cursor_pointer()
+                                    .child("删除")
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = tx.send(AppEvt::RuleDel(idx));
+                                        cx.stop_propagation();
+                                    }),
+                            ),
+                    );
+                }
+                detail = detail.child(list);
+                detail = detail
+                    .child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("排除应用"))
+                    .child(div().text_size(px(11.)).text_color(muted).child("前台属于这些进程时，全局热键不触发"));
+                let mut list = div().w_full().flex().flex_col().gap(px(6.));
+                for (i, r) in self.snap.excl_rows.iter().enumerate() {
+                    let tx = self.evt_tx.clone();
+                    let idx = i as i32;
+                    list = list.child(
+                        div().w_full().flex().items_center().gap(px(8.))
+                            .child(div().flex_1().text_size(px(12.)).text_color(text).child(r.clone()))
+                            .child(
+                                div().h(px(24.)).px(px(10.)).rounded(px(6.)).border_1()
+                                    .border_color(rgba_hex(pal.danger, 0x88)).text_size(px(11.))
+                                    .text_color(danger).flex().items_center().cursor_pointer()
+                                    .child("删除")
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = tx.send(AppEvt::ExclDel(idx));
+                                        cx.stop_propagation();
+                                    }),
+                            ),
+                    );
+                }
+                detail = detail.child(list);
+                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("最近进程"));
+                let mut list = div().w_full().flex().flex_col().gap(px(4.));
+                for (i, r) in self.snap.procs.iter().enumerate() {
+                    let on = i == self.snap.proc_index;
+                    let tx = self.evt_tx.clone();
+                    let idx = i as i32;
+                    list = list.child(
+                        div().h(px(26.)).w_full().rounded(px(6.)).px(px(8.))
+                            .when(on, |this| this.bg(rgba_hex(pal.mode, 0x1E)))
+                            .flex().items_center().text_size(px(12.)).text_color(text)
+                            .cursor_pointer().child(r.clone())
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx.send(AppEvt::PluginProcSel(idx));
+                                cx.stop_propagation();
+                            }),
+                    );
+                }
+                detail = detail.child(list);
+                {
+                    let tx = self.evt_tx.clone();
+                    detail = detail.child(
+                        div().h(px(28.)).px(px(12.)).rounded(px(6.)).border_1()
+                            .border_color(border).bg(surface).flex().items_center()
+                            .text_size(px(12.)).text_color(text).cursor_pointer()
+                            .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
+                            .child("添加到排除")
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx.send(AppEvt::ExclAdd);
+                                cx.stop_propagation();
+                            }),
+                    );
+                }
+            }
+
+            // ---- filejump：自定义对话框列表 ----
+            if sec.id == "filejump" {
+                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("已收录窗口"));
+                let mut list = div().w_full().flex().flex_col().gap(px(6.));
+                for (i, r) in self.snap.custom_rows.iter().enumerate() {
+                    let tx = self.evt_tx.clone();
+                    let idx = i as i32;
+                    list = list.child(
+                        div().w_full().flex().items_center().gap(px(8.))
+                            .child(div().flex_1().text_size(px(12.)).text_color(text).child(r.clone()))
+                            .child(
+                                div().h(px(24.)).px(px(10.)).rounded(px(6.)).border_1()
+                                    .border_color(rgba_hex(pal.danger, 0x88)).text_size(px(11.))
+                                    .text_color(danger).flex().items_center().cursor_pointer()
+                                    .child("删除")
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = tx.send(AppEvt::CustomDel(idx));
+                                        cx.stop_propagation();
+                                    }),
+                            ),
+                    );
+                }
+                detail = detail.child(list);
+            }
+
+            // ---- about：老版迁移卡片 ----
+            if sec.id == "about" && self.snap.legacy_visible {
+                detail = detail
+                    .child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("老版 ClipboardX 迁移收尾"))
+                    .child(div().text_size(px(12.)).text_color(secondary).child(self.snap.legacy_status.clone()));
+                let tx = self.evt_tx.clone();
+                let en = self.snap.legacy_has_autostart && !self.snap.legacy_busy;
+                detail = detail.child(
+                    div().h(px(28.)).px(px(12.)).rounded(px(6.)).bg(accent)
+                        .flex().items_center().text_size(px(12.))
+                        .text_color(paint(pal.accent_ink))
+                        .when(en, |this| this.cursor_pointer())
+                        .child(if self.snap.legacy_busy { "处理中…" } else { "停用老版开机自启" })
+                        .when(en, |this| {
+                            this.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx.send(AppEvt::LegacyDisableAutostart);
+                                cx.stop_propagation();
+                            })
+                        }),
+                );
+                detail = detail.child(
+                    div().text_size(px(11.5)).text_color(danger)
+                        .child("停用只移除开机自启，不动老版程序与历史数据。确认历史已导入后，可运行老版卸载程序——卸载时选「否」保留数据，切勿选「是」（会一并删除历史库）。"),
+                );
+            }
+        }
+
+        let detail_card = div().id("settings-detail").flex_1().min_w(px(0.)).rounded(px(10.)).bg(surface)
+            .border_1().border_color(border).overflow_y_scroll().child(detail);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(16.))
+            .gap(px(10.))
+            .bg(page)
+            .child(div().text_size(px(17.)).font_weight(FontWeight::BOLD).text_color(text).child("设置"))
+            .child(
+                div().text_size(px(11.)).text_color(muted)
+                    .child("左侧选条目，右侧调；所有改动即时生效并落盘（危险操作二次确认），无需保存。"),
+            )
+            .child(
+                div().flex_1().min_h(px(0.)).flex().gap(px(12.))
+                    .child(nav)
+                    .child(detail_card),
+            )
+            // 录制覆盖层：只做提示，按键由全局钩子吞并上报。
+            .when(self.snap.recording >= 0, |this| {
+                this.child(
+                    div().absolute().inset_0().flex().items_center().justify_center()
+                        .bg(rgba_hex(0x000000, 0x66))
+                        .child(
+                            div().w(px(300.)).rounded(px(10.)).bg(surface)
+                                .border_1().border_color(accent).p(px(18.))
+                                .flex().flex_col().items_center().gap(px(6.))
+                                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text).child("按下快捷键…"))
+                                .child(div().text_size(px(11.)).text_color(muted).child("Esc 取消")),
+                        ),
+                )
+            })
+    }
+}

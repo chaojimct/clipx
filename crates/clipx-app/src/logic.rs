@@ -98,14 +98,6 @@ impl ImageData {
     }
 }
 
-/// 新建插件窗口实例的 weak（`slint::Weak` 未实现 Debug，包一层手写）。
-#[derive(Clone)]
-pub struct PluginWinReady(pub slint::Weak<crate::PluginWindow>);
-impl std::fmt::Debug for PluginWinReady {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PluginWinReady")
-    }
-}
 
 #[derive(Debug, Clone)]
 pub enum AppEvt {
@@ -357,7 +349,6 @@ pub enum AppEvt {
     PluginProcSel(i32),
     /// 统一窗口重建完成：回传新实例 weak
     /// （`slint::Weak` 未实现 Debug，包一层手写，见 PluginWinReady）。
-    PluginWindowReady(PluginWinReady),
     /// 后台 vault 状态探活完成（开窗冷启动不同步等 `bw status`，见代际号注释）。
     /// `probe` 结构化：`Missing` 驱动阶段门控（没装 CLI 只显示下载），
     /// `Info` 三段给状态行。过代（开窗后又有同步刷新）直接丢，不覆盖新状态。
@@ -440,8 +431,6 @@ pub struct LogicDeps {
     /// Vault 钥匙按钮小窗（常驻实例，显隐复用；UIA 探针定位显隐）
     /// 账号填充下拉窗（常驻实例，显隐复用；贴输入框下沿，独立于主弹窗）
     /// 统一设置窗口（按需重建；实例 weak 经 PluginWindowReady 回传后更新，
-    /// 故套 RefCell——LogicDeps 在逻辑线程独占，无跨线程共享）
-    pub plugin_win: std::cell::RefCell<slint::Weak<crate::PluginWindow>>,
     /// 设置文件路径（FileJump 收藏/最近写回用）
     pub settings_path: std::path::PathBuf,
     /// 预览渲染图队列（入库/预取）与目录（Tier2 磁盘缓存）
@@ -840,11 +829,7 @@ fn request_vault_status_async(state: &mut State, deps: &LogicDeps) {
 
 /// 统一窗密码库动作完成后统一收尾：状态刷新 + 详情重推（状态/圆点都走这次 push）。
 fn push_vault(state: &State, deps: &LogicDeps) {
-    crate::plugin_win::push(
-        &deps.plugin_win.borrow(),
-        plugin_win_snapshot(state, deps),
-        state.plugin_selected,
-    );
+    crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
 }
 
 /// vault 后台操作 kind（应用/登录/登出/同步/解锁/锁定全走后台线程：
@@ -2502,11 +2487,7 @@ fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
 
 /// 插件窗存量推送短写（开关/选项/动作后刷新行；text/slider 不走这里）。
 fn push_plugin(state: &State, deps: &LogicDeps) {
-    crate::plugin_win::push(
-        &deps.plugin_win.borrow(),
-        plugin_win_snapshot(state, deps),
-        state.plugin_selected,
-    );
+    crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
 }
 
 /// 统一窗口清空历史（两段确认；反馈走 toast）。
@@ -2637,7 +2618,8 @@ fn open_unified_window(state: &mut State, deps: &LogicDeps) {
             });
     }
     let snap = plugin_win_snapshot(state, deps);
-    crate::plugin_win::open(snap, state.plugin_selected, deps.evt_tx.clone());
+    state.plugin_open = true;
+    crate::plugin_win::open(snap, state.plugin_selected);
 }
 
 fn plugin_win_snapshot(
@@ -2707,6 +2689,8 @@ fn plugin_win_snapshot(
         legacy_status: state.settings_win.legacy_status().to_string(),
         legacy_has_autostart: state.settings_win.legacy_has_autostart(),
         legacy_busy: state.plugin_legacy_busy,
+        dark: theme_dark(&state.settings),
+        glass: theme_glass(&state.settings),
     }
 }
 
@@ -3374,10 +3358,6 @@ fn handle(
                 push_plugin(state, deps);
             }
         }
-        AppEvt::PluginWindowReady(w) => {
-            *deps.plugin_win.borrow_mut() = w.0;
-            state.plugin_open = true;
-        }
         AppEvt::OpenPlugin => {
             open_unified_window(state, deps);
         }
@@ -3388,11 +3368,7 @@ fn handle(
         // 左侧导航选中：存序号 + 重推详情（窗口没开时 push 是空操作，只存）。
         AppEvt::PluginSelect(i) => {
             state.plugin_selected = i.max(0) as usize;
-            crate::plugin_win::push(
-                &deps.plugin_win.borrow(),
-                plugin_win_snapshot(state, deps),
-                state.plugin_selected,
-            );
+            crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
         }
         AppEvt::PluginClose => {
             // 关窗即清弹窗内存态（主密码/验证码不留）。
@@ -3684,11 +3660,7 @@ fn handle(
                     if key == "hello" && !state.settings.vault_hello_remember {
                         crate::hello::clear_session(&data_dir_of(deps));
                     }
-                    crate::plugin_win::push(
-                        &deps.plugin_win.borrow(),
-                        plugin_win_snapshot(state, deps),
-                        state.plugin_selected,
-                    );
+                    crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
                 }
             }
         }
@@ -3719,11 +3691,7 @@ fn handle(
                     if let Some(err) = apply_live_settings(state, deps, weak) {
                         notify_error(state, deps, err);
                     }
-                    crate::plugin_win::push(
-                        &deps.plugin_win.borrow(),
-                        plugin_win_snapshot(state, deps),
-                        state.plugin_selected,
-                    );
+                    crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
                 }
             }
         }
@@ -3942,11 +3910,7 @@ fn handle(
                 state.vault = Vault::open_env(state.settings.vault_exe.clone())
                     .unwrap_or_else(|| Vault::new(state.settings.vault_exe.clone()));
                 state.vault_cache = VaultCache::default();
-                crate::plugin_win::push(
-                    &deps.plugin_win.borrow(),
-                    plugin_win_snapshot(state, deps),
-                    state.plugin_selected,
-                );
+                crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
                 // 新 CLI 到位：探活刷新阶段（NoCli → LoggedOut/Locked）。
                 if state.settings.vault_enabled {
                     request_vault_status_async(state, deps);

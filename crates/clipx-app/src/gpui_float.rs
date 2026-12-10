@@ -102,6 +102,43 @@ pub(crate) fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
 pub(crate) fn move_float(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
 #[cfg(windows)]
+pub(crate) fn show_document(raw: isize, logical_w: f32, logical_h: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_SHOW,
+    };
+    if raw == 0 {
+        return;
+    }
+    let (x, y, pw, ph) = crate::win_popup::document_rect(logical_w, logical_h);
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            pw,
+            ph,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    // 首次显示常被系统忽略前台请求：后台再抢一次。
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        unsafe {
+            let _ = SetForegroundWindow(HWND(raw as *mut std::ffi::c_void));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub(crate) fn show_document(_raw: isize, _logical_w: f32, _logical_h: f32) {}
+
+#[cfg(windows)]
 pub(crate) fn hide_float(raw: isize) {
     if raw == 0 {
         return;

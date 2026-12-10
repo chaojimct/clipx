@@ -3382,6 +3382,29 @@ fn inline_popup_rect(
 
 /// 行内小窗落位（`place_in_work` 的行内版：定位规则换成避让输入法）。
 #[cfg(windows)]
+/// 文档窗（设置/密码库）落点：光标所在屏居中，逻辑尺寸 → 物理 rect。
+#[cfg(windows)]
+pub fn document_rect(logical_w: f32, logical_h: f32) -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let (work, (sx, sy)) = monitor_work_and_dpi(pt.x, pt.y);
+        let pw = (logical_w as f64 * sx).round() as i32;
+        let ph = (logical_h as f64 * sy).round() as i32;
+        let (wl, wt, wr, wb) = work;
+        let x = wl + ((wr - wl - pw) / 2).max(0);
+        let y = wt + ((wb - wt - ph) / 2).max(0);
+        (x, y, pw, ph)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn document_rect(_logical_w: f32, _logical_h: f32) -> (i32, i32, i32, i32) {
+    (0, 0, 780, 620)
+}
+
 /// 行内补全落点（逻辑尺寸 → 物理 rect），GPUI 侧用。
 #[cfg(windows)]
 pub fn inline_rect(logical_w: f32, logical_h: f32, ax: i32, ay: i32) -> (i32, i32, i32, i32) {

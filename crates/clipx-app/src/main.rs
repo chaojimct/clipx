@@ -43,6 +43,7 @@ mod gpui_quickfind;
 mod gpui_inline;
 mod gpui_vaultkey;
 mod gpui_vaultfill;
+mod gpui_settings;
 mod vault_key;
 mod win_popup;
 #[cfg(windows)]
@@ -841,7 +842,6 @@ fn main() -> Result<()> {
             settings,
             gate,
             evt_tx: evt_tx.clone(),
-            plugin_win: std::cell::RefCell::new(slint::Weak::default()),
             tray: tray.as_ref().map(|t| t.as_weak()),
             hotkey_tx,
             settings_path: settings_path.clone(),
@@ -1051,12 +1051,9 @@ fn main() -> Result<()> {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1200));
                     if let Some(path) = snap_path {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if !crate::plugin_win::snapshot_current_to(&path) {
-                                eprintln!("插件窗口未打开，快照跳过");
-                            }
-                            let _ = slint::quit_event_loop();
-                        });
+                        // GPUI 窗：快照用外部 PrintWindow（pshot.py）抓，进程内不阻塞。
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let _ = slint::quit_event_loop();
                     }
                     return;
                 }
