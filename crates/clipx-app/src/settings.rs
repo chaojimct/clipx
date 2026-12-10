@@ -491,6 +491,10 @@ pub struct Settings {
     pub inline_enabled: bool,
     #[serde(default = "default_inline_min")]
     pub inline_min_len: i64,
+    /// ghost 浮层的手动微调（物理像素）。TSF 光标矩形不可靠的宿主（如部分
+    /// WebView/Electron 自绘输入框）靠它对齐；Ctrl+Alt+方向键调，0 复位。
+    pub inline_ghost_dx: i32,
+    pub inline_ghost_dy: i32,
     #[serde(default = "default_inline_max")]
     pub inline_max_items: i64,
     #[serde(default = "default_inline_blacklist")]
@@ -709,6 +713,8 @@ impl Settings {
             retention_days: 0,
             inline_enabled: false,
             inline_min_len: default_inline_min(),
+            inline_ghost_dx: 0,
+            inline_ghost_dy: 0,
             inline_max_items: default_inline_max(),
             inline_blacklist: Vec::new(),
             inline_in_terminal: true,
@@ -768,6 +774,8 @@ impl Settings {
         self.filejump_recent_max = self.filejump_recent_max.clamp(1, 10);
         self.filejump_auto_add_min = self.filejump_auto_add_min.clamp(1, 100);
         self.inline_min_len = self.inline_min_len.clamp(2, 8);
+        self.inline_ghost_dx = self.inline_ghost_dx.clamp(-400, 400);
+        self.inline_ghost_dy = self.inline_ghost_dy.clamp(-400, 400);
         self.inline_max_items = self.inline_max_items.clamp(1, 20);
         self.explorer_everything_quickfind_max_results =
             self.explorer_everything_quickfind_max_results.clamp(1, 2000);

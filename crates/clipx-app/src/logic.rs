@@ -12164,6 +12164,23 @@ fn handle_inline_key(
                 show_inline(state, deps);
             }
         }
+        // Ctrl+Alt+方向键：ghost 手动微调（0,0 = 复位），按宿主单独记不住，
+        // 先做成全局值 —— TSF 光标矩形错误的宿主靠它一次对好。
+        KeyEvt::InlineNudge(dx, dy) => {
+            if dx == 0 && dy == 0 {
+                state.settings.inline_ghost_dx = 0;
+                state.settings.inline_ghost_dy = 0;
+            } else {
+                state.settings.inline_ghost_dx =
+                    (state.settings.inline_ghost_dx + dx).clamp(-400, 400);
+                state.settings.inline_ghost_dy =
+                    (state.settings.inline_ghost_dy + dy).clamp(-400, 400);
+            }
+            let _ = crate::settings::save(&deps.settings_path, &state.settings);
+            if !state.inline_items.is_empty() {
+                show_inline_ghost(state, deps);
+            }
+        }
         KeyEvt::InlineReset => {
             if state.inline_visible || !state.inline_buffer.is_empty() {
                 hide_inline(state, deps);
@@ -12530,6 +12547,8 @@ fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
         } else {
             String::new()
         };
+        let x = x + state.settings.inline_ghost_dx;
+        let y = y + state.settings.inline_ghost_dy;
         crate::inline_ghost::show(
             x,
             y,
