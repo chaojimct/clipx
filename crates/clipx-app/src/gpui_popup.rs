@@ -3055,14 +3055,17 @@ fn row_view(
                 // Alt 会一直粘在鼠标事件里 —— 之后每次点击都被当成 Alt+点击，双击粘贴
                 // 变成入队、还把 batch_mode 自动切成 FIFO（现场 2026-12-11）。
                 // Alt+左键：入队/出队，不粘贴、不关窗。
-                let alt = crate::keyboard_hook::alt_down();
+                let alt = crate::keyboard_hook::alt_click_active();
                 if alt {
                     #[cfg(windows)]
-                    crate::win_popup::append_debug_log(
-                        "hotkey_debug.log",
+                    crate::win_popup::write_data_log(
+                        "mode_debug.log",
                         &format!(
-                            "row-alt i={pos} ev_alt={} hook_alt={alt} click={}",
-                            event.modifiers.alt, event.click_count
+                            "row-alt-click i={pos} ev_alt={} alt_click={alt} latch_alt={} phys_alt={} click={}",
+                            event.modifiers.alt,
+                            crate::keyboard_hook::alt_down(),
+                            crate::keyboard_hook::alt_physically_down(),
+                            event.click_count
                         ),
                     );
                     entity.update(cx, |this, _| {
@@ -4926,14 +4929,17 @@ fn tile_view(
                 // Alt 会一直粘在鼠标事件里 —— 之后每次点击都被当成 Alt+点击，双击粘贴
                 // 变成入队、还把 batch_mode 自动切成 FIFO（现场 2026-12-11）。
                 // Alt+左键：入队/出队，不粘贴、不关窗。
-                let alt = crate::keyboard_hook::alt_down();
+                let alt = crate::keyboard_hook::alt_click_active();
                 if alt {
                     #[cfg(windows)]
-                    crate::win_popup::append_debug_log(
-                        "hotkey_debug.log",
+                    crate::win_popup::write_data_log(
+                        "mode_debug.log",
                         &format!(
-                            "row-alt i={pos} ev_alt={} hook_alt={alt} click={}",
-                            event.modifiers.alt, event.click_count
+                            "row-alt-click i={pos} ev_alt={} alt_click={alt} latch_alt={} phys_alt={} click={}",
+                            event.modifiers.alt,
+                            crate::keyboard_hook::alt_down(),
+                            crate::keyboard_hook::alt_physically_down(),
+                            event.click_count
                         ),
                     );
                     entity.update(cx, |this, _| {

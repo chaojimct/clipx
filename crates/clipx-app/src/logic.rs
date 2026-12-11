@@ -2768,7 +2768,8 @@ fn handle_row_click(
             reload_preview_if_open(state, deps);
             push_ui(state);
         } else if !state.settings.paste_double_click || is_double {
-            activate_item(state, deps, clipboard, idx);
+            // 双击（或关闭了双击开关时的单击）永远是「粘贴」，与批量模式无关。
+            activate_item_paste(state, deps, clipboard, idx);
         } else {
             reload_preview_if_open(state, deps);
             push_ui(state);
@@ -3135,6 +3136,11 @@ fn handle(
             if !state.visible || state.items.is_empty() {
                 return;
             }
+            #[cfg(windows)]
+            crate::win_popup::write_data_log(
+                "mode_debug.log",
+                &format!("row-alt-toggle i={i} mode={}", state.settings.batch_mode),
+            );
             let idx = (state.row_base + i.max(0) as usize)
                 .min(state.items.len().saturating_sub(1));
             let Some(item) = state.items.get(idx).cloned() else {
@@ -3186,7 +3192,8 @@ fn handle(
             if state.visible {
                 let idx = (state.row_base + i.max(0) as usize)
                     .min(state.items.len().saturating_sub(1));
-                activate_item(state, deps, clipboard, idx);
+                // 双击是「贴这一条」：批量模式开着也直接粘贴（入队只认 Alt+点击）。
+                activate_item_paste(state, deps, clipboard, idx);
             }
         }
         AppEvt::FilterCycle => {
@@ -7652,6 +7659,28 @@ fn activate_item(
     clipboard: Option<&ClipboardContext>,
     idx: usize,
 ) {
+    activate_item_ex(state, deps, clipboard, idx, false);
+}
+
+/// 双击/单击粘贴（用户明确的「贴这一条」手势）：**无视 batch_mode 直接粘贴**。
+/// 旧实现把激活一律交给 `activate_item`，批处理模式开着时双击会变成入队——
+/// 用户要粘贴却只看到「FIFO」角标（2026-12-11 现场）。入队手势只认 Alt+点击。
+fn activate_item_paste(
+    state: &mut State,
+    deps: &LogicDeps,
+    clipboard: Option<&ClipboardContext>,
+    idx: usize,
+) {
+    activate_item_ex(state, deps, clipboard, idx, true);
+}
+
+fn activate_item_ex(
+    state: &mut State,
+    deps: &LogicDeps,
+    clipboard: Option<&ClipboardContext>,
+    idx: usize,
+    force_paste: bool,
+) {
     // vault 解锁/登录入口行 + 建议行：不进粘贴/批量通道。
     if let Some(item) = state.items.get(idx) {
         match item.id {
@@ -7675,7 +7704,7 @@ fn activate_item(
             _ => {}
         }
     }
-    if state.settings.batch_mode != "Off" {
+    if !force_paste && state.settings.batch_mode != "Off" {
         batch_enqueue(state, deps, clipboard, idx);
     } else {
         do_paste(state, deps, clipboard, idx);
@@ -8586,7 +8615,13 @@ fn demo_queue_for(mode: &str, items: &[ListItem]) -> Vec<ItemId> {
 const DEMO_QUEUE_LEN: usize = 3;
 
 fn cycle_batch_mode(state: &mut State, deps: &LogicDeps) {
+    let before = state.settings.batch_mode.clone();
     state.settings.batch_mode = next_batch_mode(&state.settings.batch_mode).to_string();
+    #[cfg(windows)]
+    crate::win_popup::write_data_log(
+        "mode_debug.log",
+        &format!("batch-cycle {before} -> {}", state.settings.batch_mode),
+    );
     if state.settings.batch_mode == "Off" {
         state.batch_queue.clear();
     }
@@ -10494,7 +10529,13 @@ fn apply_batch_set(
     if state.settings.batch_mode == next {
         return;
     }
+    let before = state.settings.batch_mode.clone();
     state.settings.batch_mode = next.to_string();
+    #[cfg(windows)]
+    crate::win_popup::write_data_log(
+        "mode_debug.log",
+        &format!("batch-set {before} -> {next} (request={mode})"),
+    );
     if next == "Off" {
         state.batch_queue.clear();
     }

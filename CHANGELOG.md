@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- **修复：批量模式开着时双击变成入队**：`activate_item` 在 `batch_mode != "Off"`
+  时一律走 `batch_enqueue`，双击也被当成“入队手势”；一旦模式被误切到 FIFO，
+  双击就再也贴不出来（2026-12-11 现场）。现在**双击/单击粘贴手势始终直接粘贴**
+  （入队只认 Alt+点击），并给 Alt+点击加“本次可见会话里新按下过 Alt”的门闩，
+  呼出热键的 Alt 不再能污染点击；切换来源记入 `Data/mode_debug.log`。
+
 - **修复：Alt+` 呼出后单击/双击被误判为 Alt+点击入队**：GPUI 鼠标事件的
   `modifiers.alt` 来自宿主线程 `GetKeyState`，不激活弹窗收不到键盘消息，
   呼出热键按着的 Alt 会粘在后续鼠标事件里——双击粘贴变成入队，`batch_mode`

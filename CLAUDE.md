@@ -204,6 +204,11 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     都记账），不要用 `event.modifiers.alt`。Shift/Ctrl 目前仍取并集（GPUI 事件在
     激活态更准）；若再出现「没按键却当成按住修饰键」，先查这里。诊断见
     `hotkey_debug.log` 的 `row-alt ev_alt=... hook_alt=...`。
+    **激活手势 ≠ 入队手势**：双击/单击（`paste_double_click=false` 时）永远是
+    「粘贴这一条」，`activate_item` 不得因为 `batch_mode != "Off"` 改成入队——
+    模式被误切到 FIFO 后，双击会静默变成入队，用户只会说「没法粘贴」。
+    入队只认 Alt+点击；Alt 门闩用「本次可见会话里新按下过 Alt」（`ALT_CLICK_OK`），
+    呼出热键的 Alt 不算。模式切换来源见 `Data/mode_debug.log`。
 
 ## 输入与检索陷阱（血泪，务必先读）
 

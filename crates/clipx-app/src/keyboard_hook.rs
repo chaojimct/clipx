@@ -240,6 +240,12 @@ static CTRL_HELD: AtomicBool = AtomicBool::new(false);
 /// 被吞的事件不进系统输入队列 → GetAsyncKeyState 状态不更新 → 后续键读到"Alt 未按"，
 /// 呼出热键 Alt+` 匹配失败、` 落进搜索框（实测 bug）。
 static ALT_HELD: AtomicBool = AtomicBool::new(false);
+/// 会话内「可见后重新按下过 Alt」：Alt+点击入队的唯一有效来源。
+///
+/// 呼出热键就是 Alt+`：即使记账位被清干净，只要系统侧 keyup 丢过一次，
+/// 旧会话的 Alt 按下仍可能残留在记账/物理态里 —— 那是「呼出修饰键」，
+/// 不是用户想入队的 Alt。每次 show 清零，只有可见期间新按下的 Alt 才置位。
+static ALT_CLICK_OK: AtomicBool = AtomicBool::new(false);
 static WIN_HELD: AtomicBool = AtomicBool::new(false);
 /// 呼出时若修饰键仍按着，必须先松开再按下，鼠标多选才生效。
 static SHIFT_CLICK_OK: AtomicBool = AtomicBool::new(true);
@@ -252,6 +258,8 @@ static IGNORE_PHYS_MOD: AtomicU32 = AtomicU32::new(0);
 pub fn arm_click_modifiers() {
     SHIFT_CLICK_OK.store(!SHIFT_HELD.load(Ordering::SeqCst), Ordering::SeqCst);
     CTRL_CLICK_OK.store(!CTRL_HELD.load(Ordering::SeqCst), Ordering::SeqCst);
+    // 呼出会话开始：只认「可见后新按下」的 Alt 作为入队修饰键。
+    ALT_CLICK_OK.store(false, Ordering::SeqCst);
 }
 
 pub fn click_shift() -> bool {
@@ -265,6 +273,26 @@ pub fn click_ctrl() -> bool {
 /// Alt 是否处于按下（只读自记账位；鼠标点击时判断 Alt+点击入队）。
 pub fn alt_down() -> bool {
     ALT_HELD.load(Ordering::SeqCst)
+}
+
+/// Alt+点击入队是否成立：**按住 Alt** 且 **本次可见会话里新按下过 Alt**。
+///
+/// 后者排除「呼出热键的 Alt」残留（Alt+` 呼出后即使 keyup 被丢，
+/// 调用方也不会把每一次普通点击误判成入队）。
+pub fn alt_click_active() -> bool {
+    ALT_HELD.load(Ordering::SeqCst) && ALT_CLICK_OK.load(Ordering::SeqCst)
+}
+
+/// 诊断用：Alt 的**物理**按下态（GetAsyncKeyState）。
+/// 弹窗可见时 Alt↓ 可能被钩子吞掉，物理态不一定可靠；只用于日志对照。
+#[cfg(windows)]
+pub fn alt_physically_down() -> bool {
+    platform::alt_physically_down()
+}
+
+#[cfg(not(windows))]
+pub fn alt_physically_down() -> bool {
+    false
 }
 
 fn note_modifier(vk: u32, down: bool, injected: bool) {
@@ -303,9 +331,15 @@ fn note_modifier(vk: u32, down: bool, injected: bool) {
             if down {
                 if ignore & crate::settings::MOD_ALT == 0 {
                     ALT_HELD.store(true, Ordering::SeqCst);
+                    // 只有弹窗可见期间新按下的 Alt 才算点击修饰键；
+                    // 呼出热键那次 Alt↓ 发生在隐藏态，不能污染本次会话。
+                    if !injected && VISIBLE.load(Ordering::SeqCst) {
+                        ALT_CLICK_OK.store(true, Ordering::SeqCst);
+                    }
                 }
             } else {
                 ALT_HELD.store(false, Ordering::SeqCst);
+                ALT_CLICK_OK.store(false, Ordering::SeqCst);
                 if !injected {
                     IGNORE_PHYS_MOD.fetch_and(!crate::settings::MOD_ALT, Ordering::SeqCst);
                 }
@@ -340,6 +374,7 @@ fn release_ignored_latches() {
     }
     if ignore & crate::settings::MOD_ALT != 0 {
         ALT_HELD.store(false, Ordering::SeqCst);
+        ALT_CLICK_OK.store(false, Ordering::SeqCst);
     }
     if ignore & crate::settings::MOD_SHIFT != 0 {
         SHIFT_HELD.store(false, Ordering::SeqCst);
@@ -353,6 +388,7 @@ fn release_ignored_latches() {
 fn clear_all_mod_latches() {
     CTRL_HELD.store(false, Ordering::SeqCst);
     ALT_HELD.store(false, Ordering::SeqCst);
+    ALT_CLICK_OK.store(false, Ordering::SeqCst);
     SHIFT_HELD.store(false, Ordering::SeqCst);
     WIN_HELD.store(false, Ordering::SeqCst);
     CTRL_CLICK_OK.store(true, Ordering::SeqCst);
@@ -1336,6 +1372,7 @@ mod platform {
                 || (GetAsyncKeyState(0xA5) as u16) & 0x8000 != 0;
             if !alt {
                 super::ALT_HELD.store(false, Ordering::SeqCst);
+                super::ALT_CLICK_OK.store(false, Ordering::SeqCst);
                 ALT_ARMED.store(false, Ordering::SeqCst);
                 ALT_COMBO.store(false, Ordering::SeqCst);
                 super::IGNORE_PHYS_MOD.fetch_and(!crate::settings::MOD_ALT, Ordering::SeqCst);
@@ -1559,6 +1596,7 @@ mod platform {
         }
         if ignore & crate::settings::MOD_ALT != 0 {
             super::ALT_HELD.store(false, Ordering::SeqCst);
+            super::ALT_CLICK_OK.store(false, Ordering::SeqCst);
         }
         if ignore & crate::settings::MOD_SHIFT != 0 {
             super::SHIFT_HELD.store(false, Ordering::SeqCst);
@@ -2016,6 +2054,10 @@ mod platform {
             Some(KeyEvt::Digit(n)) => Some((b'0' + n) as char),
             _ => None,
         }
+    }
+
+    pub fn alt_physically_down() -> bool {
+        unsafe { key_down(VK_MENU) }
     }
 
     unsafe fn key_down(vk: VIRTUAL_KEY) -> bool {
