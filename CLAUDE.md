@@ -192,6 +192,19 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
    可直接用。判据：表头 `everything` 与底栏快捷键必须在**首帧**（此时还显示
    「正在定位当前文件夹...」、结果尚未到达）就已完整。
 
+10. **不激活的 GPUI 弹窗里，鼠标事件的 `modifiers` 来自宿主线程的 `GetKeyState`，会粘住 ——
+    「按住修饰键才生效」的判定只信键盘钩子记账位。**
+    现象（2026-12-11）：Alt+` 呼出剪贴板后双击某行想粘贴，却触发 Alt+点击入队，
+    `batch_mode` 还被自动从 Off 切成 FIFO，双击无法粘贴。
+    原因：`MouseDownEvent.modifiers` 由 `gpui-pre-windows` 的 `current_modifiers()`
+    生成，内部是 `GetKeyState(VK_MENU)`；`GetKeyState` 是**线程局部**状态，
+    `WS_EX_NOACTIVATE` 弹窗不接收键盘消息，呼出时按着的呼出修饰键（Alt）会一直
+    粘在后续所有鼠标事件里。
+    规矩：Alt+点击判定只用 `keyboard_hook::alt_down()`（全局 LL 钩子每次按下/抬起
+    都记账），不要用 `event.modifiers.alt`。Shift/Ctrl 目前仍取并集（GPUI 事件在
+    激活态更准）；若再出现「没按键却当成按住修饰键」，先查这里。诊断见
+    `hotkey_debug.log` 的 `row-alt ev_alt=... hook_alt=...`。
+
 ## 输入与检索陷阱（血泪，务必先读）
 
 9. **VK→字符不要手写布局表，交给 `ToUnicodeEx`。**

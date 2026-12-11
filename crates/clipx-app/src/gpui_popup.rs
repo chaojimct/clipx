@@ -3049,13 +3049,22 @@ fn row_view(
             let entity = entity.clone();
             move |event, _, cx| {
                 let index = pos as i32;
-                // 修饰键取自 GPUI 事件本身：keyboard_hook 的记账位在「弹窗不抢焦点」时
-                // 读不到 Shift/Ctrl，这正是多选突然失效的根源。
-                // 两个来源取并集：GPUI 事件（激活时准） + 键盘钩子记账位（不抢焦点时准）。
-                // 只信任何一边都会出现「Shift/Ctrl 点了没反应」。
+                // Shift/Ctrl：GPUI 事件（激活时准） + 键盘钩子记账位（不抢焦点时准）。
+                // **Alt 只信键盘钩子记账位**：GPUI 的 `event.modifiers.alt` 来自宿主
+                // 线程的 `GetKeyState`，不激活的弹窗收不到键盘消息，Alt+` 呼出时按着的
+                // Alt 会一直粘在鼠标事件里 —— 之后每次点击都被当成 Alt+点击，双击粘贴
+                // 变成入队、还把 batch_mode 自动切成 FIFO（现场 2026-12-11）。
                 // Alt+左键：入队/出队，不粘贴、不关窗。
-                let alt = event.modifiers.alt || crate::keyboard_hook::alt_down();
+                let alt = crate::keyboard_hook::alt_down();
                 if alt {
+                    #[cfg(windows)]
+                    crate::win_popup::append_debug_log(
+                        "hotkey_debug.log",
+                        &format!(
+                            "row-alt i={pos} ev_alt={} hook_alt={alt} click={}",
+                            event.modifiers.alt, event.click_count
+                        ),
+                    );
                     entity.update(cx, |this, _| {
                         this.send(AppEvt::RowAltToggle(pos as i32));
                     });
@@ -4911,13 +4920,22 @@ fn tile_view(
             let entity = entity.clone();
             move |event, _, cx| {
                 let index = pos as i32;
-                // 修饰键取自 GPUI 事件本身：keyboard_hook 的记账位在「弹窗不抢焦点」时
-                // 读不到 Shift/Ctrl，这正是多选突然失效的根源。
-                // 两个来源取并集：GPUI 事件（激活时准） + 键盘钩子记账位（不抢焦点时准）。
-                // 只信任何一边都会出现「Shift/Ctrl 点了没反应」。
+                // Shift/Ctrl：GPUI 事件（激活时准） + 键盘钩子记账位（不抢焦点时准）。
+                // **Alt 只信键盘钩子记账位**：GPUI 的 `event.modifiers.alt` 来自宿主
+                // 线程的 `GetKeyState`，不激活的弹窗收不到键盘消息，Alt+` 呼出时按着的
+                // Alt 会一直粘在鼠标事件里 —— 之后每次点击都被当成 Alt+点击，双击粘贴
+                // 变成入队、还把 batch_mode 自动切成 FIFO（现场 2026-12-11）。
                 // Alt+左键：入队/出队，不粘贴、不关窗。
-                let alt = event.modifiers.alt || crate::keyboard_hook::alt_down();
+                let alt = crate::keyboard_hook::alt_down();
                 if alt {
+                    #[cfg(windows)]
+                    crate::win_popup::append_debug_log(
+                        "hotkey_debug.log",
+                        &format!(
+                            "row-alt i={pos} ev_alt={} hook_alt={alt} click={}",
+                            event.modifiers.alt, event.click_count
+                        ),
+                    );
                     entity.update(cx, |this, _| {
                         this.send(AppEvt::RowAltToggle(pos as i32));
                     });
