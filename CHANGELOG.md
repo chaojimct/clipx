@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **外观快捷菜单移除「强制自绘通知」**：它是通知行为开关，只保留在
+  设置 → 常规；外观菜单只放主题 / 窗口材质 / 布局 / 密度 / 主题色。
 - **修复：OpenCode 里误把 open.weixin 的 vault 条目顶到剪贴板列表**：
   vault 建议的 host 核心词用子串匹配，`open`（open.weixin.qq.com）命中
   前台进程 `opencode-desktop`，两条微信开放平台账号被当成弱相关置顶。

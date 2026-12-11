@@ -2604,14 +2604,7 @@ impl Popup {
                                     .child("本机"),
                             ),
                     )
-                    .child(pref_group(
-                        "强制自绘通知",
-                        &[("System", "关"), ("App", "开")],
-                        &self.frame.notify_style,
-                        "notify_style",
-                        pal,
-                        entity.clone(),
-                    ))
+
                     .child(pref_group(
                         "主题",
                         &[("Light", "浅色"), ("Dark", "深色"), ("System", "跟随")],
