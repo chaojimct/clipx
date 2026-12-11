@@ -54,6 +54,8 @@ pub mod ctrl {
     pub const CANCEL_SEQ: usize = 7;
     /// 信标已处理到的 cancel_seq。
     pub const CANCEL_ACK: usize = 8;
+    /// 组字取消结果：0=失败/超时，1=已清空组字，2=本来就没有组字。
+    pub const CANCEL_RESULT: usize = 9;
 }
 
 /// 结果槽的各字段在 u32 数组中的下标。

@@ -131,6 +131,11 @@ pub fn read_cancel_ack(base: *mut u8) -> u32 {
     unsafe { read_u32(base, proto::ctrl::CANCEL_ACK) }
 }
 
+/// 读组字取消结果：0=失败，1=已清空，2=本来没有组字。
+pub fn read_cancel_result(base: *mut u8) -> u32 {
+    unsafe { read_u32(base, proto::ctrl::CANCEL_RESULT) }
+}
+
 /// 扫结果槽，取目标 pid 的最新一条（不发请求、不等应答）。
 ///
 /// `want_pid == 0` 表示不按 pid 过滤，只要最新一条合理的。

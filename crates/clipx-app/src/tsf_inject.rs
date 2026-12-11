@@ -197,13 +197,13 @@ pub fn measure_foreground_caret() -> Option<(proto::CaretRect, u32)> {
 /// 通过共享内存 `cancel_seq/cancel_ack` 下发；信标在宿主 UI 线程的
 /// `WH_GETMESSAGE` 回调里执行 `ITfEditSession`：清空 composition range 的
 /// 文本并把 selection 收拢到末尾，让 IME 结束组字。返回 true = 信标已 ack。
-pub fn cancel_foreground_composition() -> bool {
+pub fn cancel_foreground_composition() -> u32 {
     let Some((target_tid, target_pid)) = focus_thread() else {
         ilog("cancel composition: no focus thread");
-        return false;
+        return 0;
     };
     if target_pid == std::process::id() {
-        return false;
+        return 0;
     }
     let ready = if target_is_32bit(target_pid) {
         ensure_injected_beacon(target_pid).is_some()
@@ -214,13 +214,13 @@ pub fn cancel_foreground_composition() -> bool {
         ilog(&format!(
             "cancel composition: beacon not ready tid={target_tid} pid={target_pid}"
         ));
-        return false;
+        return 0;
     }
     let Some(base) = crate::tsf_caret::shm_init() else {
-        return false;
+        return 0;
     };
     let Some(seq) = crate::tsf_caret::write_cancel_request(base) else {
-        return false;
+        return 0;
     };
     unsafe {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -230,17 +230,18 @@ pub fn cancel_foreground_composition() -> bool {
     let deadline = Instant::now() + std::time::Duration::from_millis(200);
     while Instant::now() < deadline {
         if crate::tsf_caret::read_cancel_ack(base) == seq {
+            let result = crate::tsf_caret::read_cancel_result(base);
             ilog(&format!(
-                "cancel composition: acked seq={seq} pid={target_pid}"
+                "cancel composition: acked seq={seq} pid={target_pid} result={result}"
             ));
-            return true;
+            return result;
         }
         std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
     }
     ilog(&format!(
         "cancel composition: timeout seq={seq} pid={target_pid}"
     ));
-    false
+    0
 }
 
 /// 对指定 pid 的 UI 线程做一次注入测量（自检用，不依赖抢焦点）。

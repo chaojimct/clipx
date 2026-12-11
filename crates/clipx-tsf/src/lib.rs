@@ -405,7 +405,7 @@ mod win {
     #[implement(ITfEditSession)]
     struct CancelComposition {
         context: ITfContext,
-        done: Cell<bool>,
+        result: std::sync::Arc<std::sync::atomic::AtomicU32>,
     }
 
     impl ITfEditSession_Impl for CancelComposition_Impl {
@@ -442,12 +442,14 @@ mod win {
                     }
                 }
                 let Some(comp) = comp else {
+                    self.result.store(2, std::sync::atomic::Ordering::SeqCst); // 本来就没有组字
                     log("cancel: no composition range");
                     return Ok(());
                 };
                 // 清空组字文本；再把 selection 收拢到末尾，促使 IME 结束组字。
                 // SetText 失败就停手：不能把原拼音提交进正文（否则后面粘贴会重复）。
                 if let Err(e) = comp.SetText(ec, 0, &[] as &[u16]) {
+                    self.result.store(0, std::sync::atomic::Ordering::SeqCst);
                     log(&format!(
                         "cancel: clear composition failed hr=0x{:08X}",
                         e.code().0
@@ -464,14 +466,14 @@ mod win {
                     }
                 }
                 let _ = comp.SetText(ec, 0, &[] as &[u16]);
-                self.done.set(true);
+                self.result.store(1, std::sync::atomic::Ordering::SeqCst);
                 log("cancel: composition cleared");
             }
             Ok(())
         }
     }
 
-    fn cancel_current_thread_composition() {
+    fn cancel_current_thread_composition() -> u32 {
         unsafe {
             let tim: ITfThreadMgr = match CoCreateInstance::<Option<&IUnknown>, ITfThreadMgr>(
                 &CLSID_TF_ThreadMgr,
@@ -484,7 +486,7 @@ mod win {
                         "cancel: CoCreateInstance(ITfThreadMgr) failed hr=0x{:08X}",
                         e.code().0
                     ));
-                    return;
+                    return 0;
                 }
             };
             let tid = match tim.Activate() {
@@ -494,28 +496,36 @@ mod win {
                         "cancel: thread mgr Activate failed hr=0x{:08X}",
                         e.code().0
                     ));
-                    return;
+                    return 0;
                 }
             };
             let Ok(dm) = tim.GetFocus() else {
                 log("cancel: thread mgr has no focus");
-                return;
+                return 0;
             };
             let Ok(ctx) = dm.GetBase() else {
                 log("cancel: no base context");
-                return;
+                return 0;
             };
-            let session: ITfEditSession = CancelComposition {
+            let session = CancelComposition {
                 context: ctx.clone(),
-                done: Cell::new(false),
-            }
-            .into();
+                result: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            };
+            let result = session.result.clone();
+            let session: ITfEditSession = session.into();
             match ctx.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READWRITE) {
-                Ok(_) => log("cancel: edit session done"),
-                Err(e) => log(&format!(
-                    "cancel: RequestEditSession failed hr=0x{:08X}",
-                    e.code().0
-                )),
+                Ok(_) => {
+                    let v = result.load(std::sync::atomic::Ordering::SeqCst);
+                    log(&format!("cancel: edit session done result={v}"));
+                    v
+                }
+                Err(e) => {
+                    log(&format!(
+                        "cancel: RequestEditSession failed hr=0x{:08X}",
+                        e.code().0
+                    ));
+                    0
+                }
             }
         }
     }
@@ -758,7 +768,11 @@ mod win {
                     let cancel_ack = read_u32(base, CTRL_CANCEL_ACK);
                     if cancel != 0 && cancel != cancel_ack {
                         log(&format!("inject hook: cancel_seq={cancel} -> end composition"));
-                        cancel_current_thread_composition();
+                        let result = cancel_current_thread_composition();
+                        core::ptr::write_volatile(
+                            (base as *mut u32).add(9),
+                            result,
+                        );
                         core::ptr::write_volatile(
                             (base as *mut u32).add(CTRL_CANCEL_ACK),
                             cancel,

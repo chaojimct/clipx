@@ -8,6 +8,7 @@
   `cancel_seq/cancel_ack`；信标在宿主 UI 线程的 edit session 里清空
   composition range 文本、收拢 selection，结束 IME 组字后再粘贴完整命中。
   修 Tab 后正文正确但候选窗不消失、再按键又继续出拼音数据的问题。
+  `cancel_result` 区分已清空/本来无组字/失败；失败时退回合成 Esc 再粘贴。
 - **TSF 信标：组字期间跳过 GetTextExt**：`ITfEditSession` 先查
   `GUID_PROP_COMPOSING`，命中直接返回，不再对 composition 范围做文本→屏幕
   映射。此前拼音输入中卡片一出现就可能把输入法组字搅失效（Cursor 现场）。
