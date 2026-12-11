@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- **TSF 信标：组字期间跳过 GetTextExt**：`ITfEditSession` 先查
+  `GUID_PROP_COMPOSING`，命中直接返回，不再对 composition 范围做文本→屏幕
+  映射。此前拼音输入中卡片一出现就可能把输入法组字搅失效（Cursor 现场）。
 - **行内补全：已提交只补后缀，输入法组字才整段替换**：回滚“候选窗压制/
   Tab 让路”方案（组字期间反复 hide/InlineReset 会取消输入法）。前缀命中的
   已提交文本恢复只补后缀；组字态（候选窗 Z 序 + UIA）**不发合成退格**，直接

@@ -334,6 +334,24 @@ mod win {
                 let range = (*sel[0].range)
                     .clone()
                     .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+                // 组字期间**绝不调 GetTextExt**：TSF 在输入法 composition 上做
+                // 文本->屏幕映射会把候选/组字状态搅坏（现场：拼音输入中突然
+                // 失效，甚至该应用暂时呼不出输入法）。先查 GUID_PROP_COMPOSING。
+                use windows::Win32::System::Variant::{VT_BOOL, VT_I4};
+                let composing = ctx
+                    .GetProperty(&GUID_PROP_COMPOSING)
+                    .and_then(|prop| prop.GetValue(ec, &range))
+                    .map(|v| {
+                        let vt = v.Anonymous.Anonymous.vt;
+                        let value = &v.Anonymous.Anonymous.Anonymous;
+                        (vt == VT_I4 && value.lVal != 0)
+                            || (vt == VT_BOOL && value.boolVal != VARIANT_FALSE)
+                    })
+                    .unwrap_or(false);
+                if composing {
+                    log("measure: composing, skip GetTextExt");
+                    return Ok(());
+                }
                 let view = ctx.GetActiveView()?;
                 let mut rect = RECT::default();
                 let mut clipped = BOOL::default();

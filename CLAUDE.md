@@ -327,6 +327,9 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     组字判定用候选窗 Z 序（caret 附近 ±180 物理px 的外来小浮层）+ UIA，只用于
     选择替换模式；**不要用这个判定去吞 Tab / 反复 hide / InlineReset** —— 那才会
     取消输入法。
+    信标测量同样要避开组字：`ITfEditSession` 里先查 `GUID_PROP_COMPOSING`，
+    组字中**绝不调 `GetTextExt`**（TSF 在 composition 上做文本→屏幕映射会把候选/
+    组字状态搅坏，现场：拼音输入中突然失效）。
 
 ### 主题自查（改完配色必须两套主题都过一遍）
 
