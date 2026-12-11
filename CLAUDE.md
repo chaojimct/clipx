@@ -338,6 +338,10 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     会把 Electron/WeType 的 selection 搞乱（乱粘）。主路径退回合成 Esc：
     让 IME 自己取消组字，再粘贴完整命中。信标 `cancel_seq/cancel_ack`
     协议保留为诊断（`--beacon-cancel`），行内补全不再调用。
+    **收起态卡片的 Tab 分三种**：列表已展开 → 补全选中项；收起态前缀命中 →
+    直接补全；收起态前缀匹配不到（卡片只有 `↓N 项`，拼音/子串命中）→ 与 ↓
+    一致，展开列表并吞键。别把最后一种改回「放行」（用户要的是与 ↓ 一致），
+    也别改成 `InlineReset`（会把卡片和 buffer 一起清掉）。
 
 ### 主题自查（改完配色必须两套主题都过一遍）
 

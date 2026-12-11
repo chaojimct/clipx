@@ -799,12 +799,32 @@ fn send(evt: KeyEvt) {
     }
 }
 
+/// 行内补全的 Tab 职责（纯函数，跨平台可测，钩子与逻辑层共用同一语义）。
+/// - 列表已展开 → 补全选中项；
+/// - 收起态前缀命中 → 直接补全；
+/// - 收起态前缀匹配不到（卡片只有 `↓N 项`，拼音/子串命中）→ 与 ↓ 一致展开列表；
+/// - 没有行内卡片 → None（放行给前台，由逻辑层 reset）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn inline_tab_evt(visible: bool, ghost: bool, acceptable: bool) -> Option<KeyEvt> {
+    if visible {
+        return Some(KeyEvt::InlineAccept);
+    }
+    if ghost {
+        return Some(if acceptable {
+            KeyEvt::InlineAccept
+        } else {
+            KeyEvt::InlineExpand
+        });
+    }
+    None
+}
+
 #[cfg(windows)]
 mod platform {
     use super::{
-        is_visible, qf_set_session, send, KeyEvt, ALT_HELD, QF_ACTIVE, QF_ENABLED, QF_FRAME,
-        INLINE_ACCEPTABLE, INLINE_GHOST,
-        FJ_PICKER, FJ_TYPE_PASSTHROUGH, REPLACE_WIN_V, WIN_HELD, WIN_V_INTERCEPTED,
+        inline_tab_evt, is_visible, qf_set_session, send, KeyEvt, ALT_HELD, QF_ACTIVE, QF_ENABLED,
+        QF_FRAME, INLINE_ACCEPTABLE, INLINE_GHOST, FJ_PICKER, FJ_TYPE_PASSTHROUGH, REPLACE_WIN_V,
+        WIN_HELD, WIN_V_INTERCEPTED,
     };
 
     use std::sync::atomic::Ordering;
@@ -1670,13 +1690,14 @@ mod platform {
             // 回车确认在聊天框（回车=发送）与 IME 选词（回车=确认候选）里都会
             // 搅烂输入：吞掉它等于劫持发送/选词。补全只认 Tab。
             0x09 => {
-                // 列表展开：Tab 补全选中项；收起态：只有前缀命中才吞键补全。
-                // 拼音命中的收起卡片只是「↓N」入口，Tab 必须放行（跳下一字段）。
-                if visible
-                    || (INLINE_GHOST.load(Ordering::SeqCst)
-                        && INLINE_ACCEPTABLE.load(Ordering::SeqCst))
-                {
-                    send(KeyEvt::InlineAccept);
+                // 列表已展开：Tab 补全选中项；收起态前缀命中：直接补全；
+                // 前缀匹配不到（卡片只有「↓N 项」）：与 ↓ 一致展开列表并吞键。
+                if let Some(evt) = inline_tab_evt(
+                    visible,
+                    INLINE_GHOST.load(Ordering::SeqCst),
+                    INLINE_ACCEPTABLE.load(Ordering::SeqCst),
+                ) {
+                    send(evt);
                     return true;
                 }
                 send(KeyEvt::InlineReset);
@@ -2919,6 +2940,18 @@ mod tests {
         // 面板已隐藏（如松手粘贴后残按）→ 不轮选
         assert!(!winv_cycle_advance(true, false));
         assert!(!winv_cycle_advance(false, false));
+    }
+
+    #[test]
+    fn inline_tab_matches_down_expand_when_no_prefix() {
+        // 列表已展开：Tab 补全选中项
+        assert_eq!(inline_tab_evt(true, false, false), Some(KeyEvt::InlineAccept));
+        // 收起态前缀命中：直接补全
+        assert_eq!(inline_tab_evt(false, true, true), Some(KeyEvt::InlineAccept));
+        // 收起态前缀匹配不到（卡片只有 ↓N 项）：与 ↓ 一致展开
+        assert_eq!(inline_tab_evt(false, true, false), Some(KeyEvt::InlineExpand));
+        // 没有任何行内卡片：放行（不进行内会话）
+        assert_eq!(inline_tab_evt(false, false, false), None);
     }
 
     #[test]
