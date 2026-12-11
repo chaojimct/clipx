@@ -12371,10 +12371,29 @@ fn inline_activate(
         state.inline_buffer.clear();
         return;
     }
-    // 一律整段替换：拼音组字时正文里没有真实字符，只补后缀会把未上屏的
-    // 拼音当成已提交文本（现场：hel → lo world）。退格 nchars 清掉已提交
-    // 文本或输入法组字串，再粘贴完整命中，两条路径都得到完整结果。
-    let backspaces = nchars;
+    // 组字态（候选窗开着 / UIA 组字）与已提交文本要分开处理：
+    // - 组字态：正文里没有真实字符，**不能发合成退格**（会搅坏输入法）；
+    //   直接粘贴完整命中，剪贴板粘贴会把未上屏的组字串替换掉。
+    // - 已提交：保持原来的“前缀命中只补后缀”，其余整段替换。
+    let composing = inline_ime_active()
+        || crate::win_popup::ime_overlay_near(state.inline_ax, state.inline_ay);
+    let suffix_only = !composing
+        && !text.contains('\n')
+        && text.chars().count() <= 220
+        && crate::inline::starts_with_ci(&text, &state.inline_buffer);
+    let backspaces = if composing || suffix_only { 0 } else { nchars };
+    let text: String = if suffix_only {
+        text.chars().skip(nchars).collect()
+    } else {
+        text
+    };
+    #[cfg(windows)]
+    crate::win_popup::write_data_log(
+        "inline_focus.log",
+        &format!(
+            "accept-mode composing={composing} suffix={suffix_only} backspaces={backspaces} buflen={nchars}"
+        ),
+    );
     let target = {
         #[cfg(windows)]
         {

@@ -3344,6 +3344,21 @@ fn obstruction_rect(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i3
     }
 }
 
+/// caret 附近是否有外来小浮层（输入法候选窗/工具条）。
+///
+/// **只用于判断“当前是组字态还是已提交文本”**，不参与吞键、不控制卡片显隐。
+/// 组字态下不能发合成退格（会把输入法搅坏），只能直接用完整命中替换组字串。
+#[cfg(windows)]
+pub fn ime_overlay_near(ax: i32, ay: i32) -> bool {
+    let m = 180;
+    obstruction_rect(ax - m, ay - m, m * 2, m * 2).is_some()
+}
+
+#[cfg(not(windows))]
+pub fn ime_overlay_near(_ax: i32, _ay: i32) -> bool {
+    false
+}
+
 /// 单行补全提示卡落点：光标右上角（右移 16 逻辑px，底边贴光标底边）。
 /// 只要求「在光标附近」，越界时翻到左上/下方。
 #[cfg(windows)]
