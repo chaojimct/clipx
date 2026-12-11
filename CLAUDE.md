@@ -330,13 +330,14 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     信标测量同样要避开组字：`ITfEditSession` 里先查 `GUID_PROP_COMPOSING`，
     组字中**绝不调 `GetTextExt`**（TSF 在 composition 上做文本→屏幕映射会把候选/
     组字状态搅坏，现场：拼音输入中突然失效）。
-    组字态按 Tab 时，先通过共享内存 `cancel_seq/cancel_ack` 让信标在宿主
-    UI 线程执行 `ITfEditSession`：清空 composition range 文本 + 把 selection
-    收拢到末尾，结束 IME 组字，然后再粘贴完整命中。否则候选窗会一直挂着，
-    后续按键继续进组字（现场：Tab 后 hello world 正确，但候选窗不消失，
-    再按一键又冒出拼音数据）。
-    信标回 `cancel_result`：1=已清空，2=本来无组字，0=失败；0 时退回
-    合成 Esc 再粘贴（旧 DLL/编辑会话被拒的最后手段）。
+    **行内锚点也不走 TSF**：`resolve_inline_anchor` 用 `allow_tsf=false` 的
+    快速链路（IMM/gui/UIA/MSAA）。每 700ms 一次的 TSF `RequestEditSession`/
+    `GetTextExt` 在 Electron 的 composition 上会搅坏输入法（现场：随便一输入
+    输入法就没了/乱粘）；位置精度让位于输入法稳定。主弹窗仍走完整 TSF 链路。
+    **组字态 Tab 不要用 TSF 结束 composition**：实测 `SetText`/`SetSelection`
+    会把 Electron/WeType 的 selection 搞乱（乱粘）。主路径退回合成 Esc：
+    让 IME 自己取消组字，再粘贴完整命中。信标 `cancel_seq/cancel_ack`
+    协议保留为诊断（`--beacon-cancel`），行内补全不再调用。
 
 ### 主题自查（改完配色必须两套主题都过一遍）
 

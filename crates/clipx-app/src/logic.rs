@@ -12438,20 +12438,15 @@ fn inline_activate(
                 // 组字态：先用 TSF 结束 composition（清空未上屏拼音、收拢 selection），
                 // 再粘贴完整命中；否则候选窗会一直挂着，后续按键继续进组字。
                 if composing {
-                    let result = crate::tsf_inject::cancel_foreground_composition();
+                    // TSF 结束 composition 在 Electron/WeType 上实测会把 selection
+                    // 搞乱（乱粘/输入法消失），主路径禁用；退回合成 Esc 让 IME
+                    // 自己取消组字，再粘贴完整命中。
                     crate::win_popup::write_data_log(
                         "inline_focus.log",
-                        &format!("cancel-composition result={result} target={target}"),
+                        "cancel-composition via Esc (TSF cancel disabled for inline)",
                     );
-                    if result == 1 {
-                        // TSF 已清空组字，等 IME 收尾一帧再粘贴。
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                    } else if result == 0 {
-                        // TSF 结束失败（旧 DLL / edit session 被拒）：退回 Esc
-                        // 取消组字，再粘贴完整命中。属于最后手段。
-                        crate::paste::send_vk_tap(0x1B);
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
+                    crate::paste::send_vk_tap(0x1B);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
                 }
                 // 高 IL 目标吞合成键：退格也不发（发了也到不了），只写剪贴板。
                 if !synthetic_blocked {

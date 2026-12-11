@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- **行内补全：回滚 TSF 锚点与 TSF 组字结束（Electron 乱粘/输入法消失）**：
+  行内锚点不再走 TSF 信标（每键/700ms 的 edit session 会搅坏 composition），
+  改用 IMM/gui/UIA/MSAA 快速链路；组字 Tab 不再调 TSF cancel，退回合成 Esc
+  取消组字后再粘贴完整命中。TSF cancel 协议保留为 `--beacon-cancel` 诊断。
+
 - **行内补全：Tab 组字时用 TSF 结束 composition**：共享内存新增
   `cancel_seq/cancel_ack`；信标在宿主 UI 线程的 edit session 里清空
   composition range 文本、收拢 selection，结束 IME 组字后再粘贴完整命中。

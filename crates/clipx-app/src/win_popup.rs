@@ -747,7 +747,10 @@ pub fn resolve_inline_anchor() -> (i32, i32, String) {
             return (a.0, a.1, "inline:shell-workarea".to_string());
         }
     }
-    let (pt, branch) = caret_screen_point_dbg_fresh(true);
+    // 行内补全**不走 TSF**：每次锚点刷新都做 TSF edit session 会把
+    // Electron/WeType 的组字搅坏（现场：随便一输入输入法就没了/乱粘）。
+    // 位置精度让位于输入法稳定；主弹窗仍走完整链路。
+    let (pt, branch) = caret_screen_point_dbg_fresh_ex(true, false);
     if let Some((x, y)) = pt {
         let fg = fg_rect();
         let exe = fg_exe_name().to_ascii_lowercase();
@@ -2298,6 +2301,17 @@ pub fn last_measure_timings() -> String {
 
 #[cfg(windows)]
 fn caret_screen_point_dbg_fresh(fresh: bool) -> (Option<(i32, i32)>, String) {
+    caret_screen_point_dbg_fresh_ex(fresh, true)
+}
+
+/// `allow_tsf=false`：跳过 TSF 信标注入，只走 IMM/gui/UIA/MSAA 等本地链路。
+/// 行内补全用它——TSF 的 `RequestEditSession/GetTextExt` 在 Electron 的
+/// composition 上会搅坏输入法，不能每键/每 700ms 调一次。
+#[cfg(windows)]
+fn caret_screen_point_dbg_fresh_ex(
+    fresh: bool,
+    allow_tsf: bool,
+) -> (Option<(i32, i32)>, String) {
     let mut timer = MeasureTimer::new();
     let fg = foreground_hwnd();
     let wechat = is_wechat_fg();
@@ -2308,10 +2322,12 @@ fn caret_screen_point_dbg_fresh(fresh: bool) -> (Option<(i32, i32)>, String) {
     // 但 32 位信标打通后（企业微信 `caret:tsf:inject` 实测可用），缓存反而成了
     // 主角 —— 30s TTL 内光标一移动，窗口就钉在老位置不动（用户实测「只有第一下对」）。
     // 信标 warm 路径只发一次请求/应答（几毫秒），没有理由让陈旧缓存抢先。
-    if let Some((p, tag)) = crate::tsf_caret::caret_screen_point() {
-        if caret_point_usable(p.0, p.1, fg_rc, wechat) {
-            cache_caret(fg, p);
-            return (Some(p), tag);
+    if allow_tsf {
+        if let Some((p, tag)) = crate::tsf_caret::caret_screen_point() {
+            if caret_point_usable(p.0, p.1, fg_rc, wechat) {
+                cache_caret(fg, p);
+                return (Some(p), tag);
+            }
         }
     }
     timer.stamp("beacon");
@@ -2349,10 +2365,12 @@ fn caret_screen_point_dbg_fresh(fresh: bool) -> (Option<(i32, i32)>, String) {
         }
     }
     timer.stamp("gui");
-    if let Some(p) = attached_caret() {
-        if caret_point_usable(p.0, p.1, fg_rc, wechat) {
-            cache_caret(fg, p);
-            return (Some(p), "attached".to_string());
+    if allow_tsf {
+        if let Some(p) = attached_caret() {
+            if caret_point_usable(p.0, p.1, fg_rc, wechat) {
+                cache_caret(fg, p);
+                return (Some(p), "attached".to_string());
+            }
         }
     }
     timer.stamp("attached");
@@ -2376,10 +2394,12 @@ fn caret_screen_point_dbg_fresh(fresh: bool) -> (Option<(i32, i32)>, String) {
         }
     }
     timer.stamp("msaa");
-    if let Some(p) = ime_query_char_point() {
-        if caret_point_usable(p.0, p.1, fg_rc, wechat) {
-            cache_caret(fg, p);
-            return (Some(p), "ime-char".to_string());
+    if allow_tsf {
+        if let Some(p) = ime_query_char_point() {
+            if caret_point_usable(p.0, p.1, fg_rc, wechat) {
+                cache_caret(fg, p);
+                return (Some(p), "ime-char".to_string());
+            }
         }
     }
     timer.stamp("ime");

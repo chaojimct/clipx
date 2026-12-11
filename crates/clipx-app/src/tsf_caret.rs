@@ -62,9 +62,15 @@ fn shm_view() -> Option<&'static ShmView> {
         if view.Value.is_null() {
             return None;
         }
-        Some(ShmView {
-            ptr: view.Value as *mut u8,
-        })
+        let ptr = view.Value as *mut u8;
+        // 清掉上次运行可能残留的组字取消请求：cancel_seq 悬空会让宿主
+        // 每收到一条消息都尝试结束 composition（输入法被反复打断）。
+        unsafe {
+            core::ptr::write_volatile((ptr as *mut u32).add(proto::ctrl::CANCEL_SEQ), 0);
+            core::ptr::write_volatile((ptr as *mut u32).add(proto::ctrl::CANCEL_ACK), 0);
+            core::ptr::write_volatile((ptr as *mut u32).add(proto::ctrl::CANCEL_RESULT), 0);
+        }
+        Some(ShmView { ptr })
     })
     .as_ref()
 }
