@@ -341,16 +341,30 @@ mod win {
                 // 文本->屏幕映射会把候选/组字状态搅坏（现场：拼音输入中突然
                 // 失效，甚至该应用暂时呼不出输入法）。先查 GUID_PROP_COMPOSING。
                 use windows::Win32::System::Variant::{VT_BOOL, VT_I4};
-                let composing = ctx
-                    .GetProperty(&GUID_PROP_COMPOSING)
-                    .and_then(|prop| prop.GetValue(ec, &range))
-                    .map(|v| {
-                        let vt = v.Anonymous.Anonymous.vt;
-                        let value = &v.Anonymous.Anonymous.Anonymous;
-                        (vt == VT_I4 && value.lVal != 0)
-                            || (vt == VT_BOOL && value.boolVal != VARIANT_FALSE)
-                    })
-                    .unwrap_or(false);
+                let truthy = |v: &windows::Win32::System::Variant::VARIANT| {
+                    let vt = v.Anonymous.Anonymous.vt;
+                    let value = &v.Anonymous.Anonymous.Anonymous;
+                    (vt == VT_I4 && value.lVal != 0)
+                        || (vt == VT_BOOL && value.boolVal != VARIANT_FALSE)
+                };
+                let mut composing = false;
+                if let Ok(prop) = ctx.GetProperty(&GUID_PROP_COMPOSING) {
+                    composing = prop.GetValue(ec, &range).map(|v| truthy(&v)).unwrap_or(false);
+                    // 选区是折叠 caret 时，属性可能挂在相邻的 composition range 上：
+                    // 再让 ITfProperty 自己找最近的 COMPOSING 区间，命中即算组字。
+                    if !composing {
+                        let mut found: Option<ITfRange> = None;
+                        if prop
+                            .FindRange(ec, &range, &mut found, TF_ANCHOR_START)
+                            .is_ok()
+                        {
+                            if let Some(r) = found {
+                                composing =
+                                    prop.GetValue(ec, &r).map(|v| truthy(&v)).unwrap_or(false);
+                            }
+                        }
+                    }
+                }
                 if composing {
                     SKIP_COMPOSING.with(|c| c.set(true));
                     log("measure: composing, skip GetTextExt");
