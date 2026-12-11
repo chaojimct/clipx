@@ -361,6 +361,16 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     一致，展开列表并吞键。别把最后一种改回「放行」（用户要的是与 ↓ 一致），
     也别改成 `InlineReset`（会把卡片和 buffer 一起清掉）。
 
+19. **独立顶层窗（密码库登录/解锁）打开时，必须暂停主弹窗的键路由。**
+    现场（2026-12-11）：弹窗是独立的 GPUI 顶层窗口，主弹窗仍在背后可见；
+    全局键盘钩子按「主弹窗可见」继续把字符 translate 成 `KeyEvt::Char` 写进
+    搜索框——用户输主密码，搜索框逐字出现密码前缀。
+    规矩：任何「真正持有焦点的独立输入窗」显示时，置 `VAULT_DIALOG_OPEN`（或同类
+    标志），钩子对 keydown/keyup **成对放行**（只放 keydown 会破坏按键状态），
+    让 GPUI/输入法自己处理；主弹窗只当背景。
+    配套：弹窗里 Enter 走 `InputEvent::PressEnter` → submit，Esc 在根元素
+    `on_key_down` 里关闭（InputState 的 Esc 会 `cx.propagate()`，能冒泡到根）。
+
 ### 主题自查（改完配色必须两套主题都过一遍）
 
 `Data/settings.json` 的 `"theme"` 取 `Light`/`Dark`/`System`，改它即可切换。

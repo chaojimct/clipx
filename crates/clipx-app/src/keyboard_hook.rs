@@ -230,6 +230,12 @@ static WIN_V_INTERCEPTED: AtomicBool = AtomicBool::new(false);
 static EXPLORER_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 /// FileJump Picker 可见：默认吞键进过滤；用户点击对话框输入框后放行。
 static FJ_PICKER: AtomicBool = AtomicBool::new(false);
+/// 密码库登录/解锁弹窗可见：它是独立顶层窗、有真正的 GPUI 输入框。
+///
+/// 主弹窗此时仍在背后（截图里可见），但**不能再吃键**——否则输入主密码的
+/// 每个字符都被 translate 成 KeyEvt::Char 写进搜索框（2026-12-11 现场）。
+/// 弹窗开着时键盘全部放行给系统/GPUI，主弹窗的键路由暂停。
+static VAULT_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
 static FJ_DIALOG: AtomicIsize = AtomicIsize::new(0);
 static FJ_TYPE_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 
@@ -449,6 +455,10 @@ pub fn set_replace_win_v(v: bool) {
 #[allow(dead_code)]
 pub fn set_explorer_passthrough(v: bool) {
     EXPLORER_PASSTHROUGH.store(v, Ordering::SeqCst);
+}
+
+pub fn set_vault_dialog_open(v: bool) {
+    VAULT_DIALOG_OPEN.store(v, Ordering::SeqCst);
 }
 
 pub fn set_fj_picker(v: bool) {
@@ -1038,7 +1048,7 @@ mod platform {
             // SendInput 注入的键必须放行（粘贴前抬 Ctrl、随后 Shift+Insert）。
             // 钉住面板时钩子仍在，不放行会把模拟粘贴吃掉。
             if kb.flags & LLKHF_INJECTED == KBDLLHOOKSTRUCT_FLAGS(0) {
-            if is_visible() {
+            if is_visible() && !super::VAULT_DIALOG_OPEN.load(Ordering::SeqCst) {
                 // 普通键到来时，物理已经松开的修饰键把记账清掉。
                 // 合成 keyup 之后系统补来的 Alt↓ 没有配对的抬起，会把 ALT_HELD 停在按下，
                 // 下一个字母才看得到物理态是松的。放在 translate 之前，这一下字就能进搜索框。
@@ -1178,7 +1188,11 @@ mod platform {
             }
         }
     }
-        if code == 0 && (wparam.0 == WM_KEYUP || wparam.0 == WM_SYSKEYUP) && is_visible() {
+        if code == 0
+            && (wparam.0 == WM_KEYUP || wparam.0 == WM_SYSKEYUP)
+            && is_visible()
+            && !super::VAULT_DIALOG_OPEN.load(Ordering::SeqCst)
+        {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             if kb.flags & LLKHF_INJECTED == KBDLLHOOKSTRUCT_FLAGS(0) {
                 // 连打轮选松手粘贴（issue #5）：轮选中修饰键一松且组合已破 →

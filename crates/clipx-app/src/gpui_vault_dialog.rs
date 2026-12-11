@@ -95,9 +95,18 @@ impl VaultDialogFloat {
             let tx = evt_tx.clone();
             let k = key.to_string();
             cx.subscribe(ent, move |_this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let v = input.read(cx).value().to_string();
-                    let _ = tx.send(AppEvt::VaultDialogField(k.clone(), v));
+                match event {
+                    InputEvent::Change => {
+                        let v = input.read(cx).value().to_string();
+                        let _ = tx.send(AppEvt::VaultDialogField(k.clone(), v));
+                    }
+                    // 解锁/登录窗里回车 = 点主按钮（和 WPF 版一致）。
+                    // 主弹窗的 Enter 被钩子当粘贴键；弹窗开着时钩子已放行，
+                    // 事件由 GPUI 输入框接住，这里转成 submit。
+                    InputEvent::PressEnter { .. } => {
+                        let _ = tx.send(AppEvt::VaultDialogAction("submit".into()));
+                    }
+                    _ => {}
                 }
             })
             .detach();
@@ -230,6 +239,8 @@ impl VaultDialogFloat {
         };
         let _ = window;
         self.visible = true;
+        // 主弹窗还在背后显示，但键盘必须全部让给本窗（否则字符进搜索框）。
+        crate::keyboard_hook::set_vault_dialog_open(true);
         ops.push(Op::Show {
             dark,
             glass,
@@ -278,6 +289,7 @@ impl VaultDialogFloat {
             return;
         }
         self.visible = false;
+        crate::keyboard_hook::set_vault_dialog_open(false);
         ops.push(Op::Hide);
         cx.notify();
     }
@@ -519,6 +531,13 @@ impl Render for VaultDialogFloat {
                     .child(div().flex_1())
                     .child(buttons),
             )
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                // Esc 关闭登录/解锁窗（先交给输入法取消组字，再到这里）。
+                if event.keystroke.key == "escape" {
+                    let _ = this.evt_tx.send(AppEvt::VaultDialogClose);
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_move(
                 cx.listener(|this, _event: &MouseMoveEvent, window, _| this.drag_move(window)),
             )
