@@ -12510,11 +12510,21 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
         let top = &state.inline_items[0];
         let hi = clipx_core::pinyin::pinyin_hit_span(&top.preview, &q);
         let rows = vec![(top.preview.clone(), top.badge.to_string(), top.pinned, hi)];
-        let hint = if state.inline_items.len() > 1 {
-            format!("Tab 补全 · ↓ 展开（共 {} 项）", state.inline_items.len())
+        let n = state.inline_items.len();
+        // 收起态：提示并进同一行，按内容估宽（尽量小）。
+        let hint = if n > 1 {
+            format!("Tab · ↓{n}")
         } else {
-            "Tab 补全 · Esc".to_string()
+            "Tab".to_string()
         };
+        let preview_w: f32 = top
+            .preview
+            .chars()
+            .take(48)
+            .map(|c| if c.is_ascii() { 7.0 } else { 12.5 })
+            .sum();
+        let hint_w = hint.chars().count() as f32 * 6.0 + 6.0;
+        let win_w = (18.0 + preview_w + hint_w + 30.0).clamp(170.0, 340.0);
         let newly = !state.inline_preview_on;
         let frame = crate::inline::InlineFrame {
             show: true,
@@ -12524,8 +12534,8 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             selected: 0,
             hint,
             opacity: state.settings.popup_opacity.clamp(0.4, 1.0) as f32,
-            win_w: 380.0,
-            win_h: 62.0,
+            win_w,
+            win_h: 32.0,
             ax: state.inline_ax,
             ay: state.inline_ay,
             newly_shown: newly,

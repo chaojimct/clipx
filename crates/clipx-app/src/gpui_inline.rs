@@ -192,6 +192,7 @@ impl Render for InlineFloat {
         let pal = self.pal();
                 let card = card_bg(pal);
         let selected = self.frame.selected;
+        let compact = self.frame.compact;
         let hint = self.frame.hint.clone();
         let rows: Vec<_> = self
             .frame
@@ -199,7 +200,9 @@ impl Render for InlineFloat {
             .iter()
             .enumerate()
             .map(|(i, (preview, badge, _pinned, hi))| {
-                let is_sel = i == selected;
+                // 收起态的 chip 不高亮整行，避免看起来像展开的列表。
+                let is_sel = !compact && i == selected;
+                let hint_inline = hint.clone();
                 let tx = self.evt_tx.clone();
                 let idx = i as i32;
                 let badge_c = paint(pal.mode);
@@ -272,6 +275,15 @@ impl Render for InlineFloat {
                                 div().whitespace_nowrap().text_color(text_c).child(after),
                             )
                     })
+                    .when(compact, |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(ink_muted(pal))
+                                .child(hint_inline),
+                        )
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = tx.send(AppEvt::PluginEvt {
                             plugin: crate::plugin::INLINE_ID,
@@ -298,7 +310,7 @@ impl Render for InlineFloat {
             .overflow_hidden()
             .opacity(self.frame.opacity.clamp(0.4, 1.0))
             .children(rows)
-            .child(
+            .when(!compact, |this| this.child(
                 div()
                     .h(px(FOOTER_H))
                     .px(px(10.))
@@ -310,6 +322,6 @@ impl Render for InlineFloat {
                     .text_size(px(10.))
                     .text_color(ink_muted(pal))
                     .child(hint),
-            )
+            ))
     }
 }
