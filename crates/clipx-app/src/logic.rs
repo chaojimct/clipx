@@ -1114,6 +1114,27 @@ fn cli_sync(job: &VaultJob) -> Result<(), String> {
 }
 
 
+/// CLI 解锁 + 会话回收（serve 不可用 / serve 失败时的兜底）。
+fn cli_unlock_verified(op: VaultOp, job: &VaultJob) -> VaultOpResult {
+    let mut v = Vault::new(&job.exe);
+    match v.unlock(job.password.as_str()) {
+        Ok(true) => {
+            // CLI 解锁成功 = 已登录态：serve 从此可用，清记账。
+            clipx_vault::serve::mark_serve_ok();
+            let session = v.clone_session().map(|s| s.to_string());
+            if let Some(ref s) = session {
+                maybe_remember(job, s);
+            }
+            vault_ok(op, "vault 已解锁".into(), session)
+        }
+        Ok(false) => vault_err(op, "解锁失败：主密码不对或 bw 返回空会话".into()),
+        Err(clipx_vault::VaultError::Unauthenticated) => {
+            vault_err(op, "还没登录：先点「登录」输入账号与主密码".into())
+        }
+        Err(e) => vault_err(op, format!("解锁失败：{}", zh_bw_err(&e))),
+    }
+}
+
 fn run_vault_job(op: VaultOp, job: VaultJob) -> VaultOpResult {
     match op {
         VaultOp::Login => {
@@ -1302,30 +1323,19 @@ fn run_vault_job(op: VaultOp, job: VaultJob) -> VaultOpResult {
                     op,
                     "还没登录：先点「登录」输入账号与主密码".into(),
                 ),
-                Err(e) => vault_err(op, format!("解锁失败：{e}")),
-            },
-            None => {
-                let mut v = Vault::new(&job.exe);
-                match v.unlock(job.password.as_str()) {
-                    Ok(true) => {
-                        // CLI 解锁成功 = 已登录态：serve 从此可用，清记账。
-                        clipx_vault::serve::mark_serve_ok();
-                        let session = v.clone_session().map(|s| s.to_string());
-                        if let Some(ref s) = session {
-                            maybe_remember(&job, s);
-                        }
-                        vault_ok(op, "vault 已解锁".into(), session)
-                    }
-                    Ok(false) => {
-                        vault_err(op, "解锁失败：主密码不对或 bw 返回空会话".into())
-                    }
-                    Err(clipx_vault::VaultError::Unauthenticated) => vault_err(
-                        op,
-                        "还没登录：先点「登录」输入账号与主密码".into(),
-                    ),
-                    Err(e) => vault_err(op, format!("解锁失败：{}", zh_bw_err(&e))),
+                Err(e) => {
+                    // daemon 可能是旧会话/旧服务配置遗留（现场：解锁报
+                    // Unable to fetch ServerConfig）。别让一个坏 daemon 把用户
+                    // 卡死：回落 CLI 再试一次，CLI 才是登录态的权威来源。
+                    #[cfg(windows)]
+                    crate::win_popup::append_debug_log(
+                        "hotkey_debug.log",
+                        &format!("vault-serve-unlock-fail fallback=cli err={e}"),
+                    );
+                    cli_unlock_verified(op, &job)
                 }
-            }
+            },
+            None => cli_unlock_verified(op, &job),
         },
         VaultOp::HelloUnlock => {
             // Hello 手势（弹系统确认框，阻塞等用户，后台线程里等）→ 读 DPAPI 会话 → 验活。

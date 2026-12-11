@@ -37,6 +37,11 @@ const BODY_LIMIT: u64 = 1024 * 1024;
 struct ServeState {
     base: String,
     owned: Option<std::process::Child>,
+    /// daemon 进程 pid（自起或认领）。认领的没有 Child，退出时靠 pid 收尸，
+    /// 否则每次异常退出都会留一个孤儿（2026-12-11 实测累积 13 个）。
+    daemon_pid: Option<u32>,
+    /// 本进程对应的锁文件；正常退出要删掉，别让下次去认领一个已死的 daemon。
+    lockfile: Option<PathBuf>,
 }
 
 fn slot() -> &'static Mutex<Option<ServeState>> {
@@ -102,9 +107,16 @@ pub fn ensure_client(data_dir: &Path, exe: &Path) -> Result<ServeClient, String>
             agent: agent(HTTP_TIMEOUT),
         });
     }
-    // 认领锁文件里的疑似孤儿（自己上次崩溃残留）：pid 活着且 /status 通就接管。
-    if let Some(base) = adopt_lockfile(data_dir) {
-        *guard = Some(ServeState { base: base.clone(), owned: None });
+    // 认领锁文件里的疑似孤儿（自己上次崩溃残留）：daemon pid 活着、确实是
+    // bw.exe、且 /status 通才接管。旧版锁文件只有 app pid（会被 pid 复用骗过）
+    // 一律不认领——宁可新起一个，也别连到别的会话/别的服务配置上。
+    if let Some((base, daemon_pid)) = adopt_lockfile(data_dir) {
+        *guard = Some(ServeState {
+            base: base.clone(),
+            owned: None,
+            daemon_pid: Some(daemon_pid),
+            lockfile: Some(lockfile_path(data_dir)),
+        });
         return Ok(ServeClient {
             base,
             agent: agent(HTTP_TIMEOUT),
@@ -132,10 +144,13 @@ pub fn ensure_client(data_dir: &Path, exe: &Path) -> Result<ServeClient, String>
         return Err(e);
     }
     SPAWN_DEAD.store(false, std::sync::atomic::Ordering::SeqCst);
-    write_lockfile(data_dir, port);
+    let daemon_pid = child.id();
+    write_lockfile(data_dir, port, daemon_pid);
     *guard = Some(ServeState {
         base: base.clone(),
         owned: Some(child),
+        daemon_pid: Some(daemon_pid),
+        lockfile: Some(lockfile_path(data_dir)),
     });
     Ok(ServeClient {
         base,
@@ -153,6 +168,14 @@ pub fn shutdown() {
         if let Some(mut child) = st.owned.take() {
             let _ = child.kill();
             let _ = child.wait();
+        } else if let Some(pid) = st.daemon_pid {
+            // 认领来的孤儿没有 Child 句柄：按 pid 收尸（先验明是 bw，防 pid 复用误杀）。
+            if pid_is_bw(pid) {
+                kill_process(pid);
+            }
+        }
+        if let Some(path) = st.lockfile.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -395,19 +418,31 @@ fn lockfile_path(data_dir: &Path) -> PathBuf {
     data_dir.join("bw_serve.json")
 }
 
-fn write_lockfile(data_dir: &Path, port: u16) {
+fn write_lockfile(data_dir: &Path, port: u16, daemon_pid: u32) {
     let _ = std::fs::create_dir_all(data_dir);
-    let body = serde_json::json!({ "port": port, "pid": std::process::id() });
+    let body = serde_json::json!({
+        "port": port,
+        "pid": std::process::id(),
+        "daemon": daemon_pid,
+    });
     let _ = std::fs::write(lockfile_path(data_dir), body.to_string());
 }
 
-/// 认领孤儿：锁文件 pid 还活着且 /status 通 → 当自己的用（退出时负责杀）。
-fn adopt_lockfile(data_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(lockfile_path(data_dir)).ok()?;
+/// 认领孤儿：锁文件里的 daemon pid 还活着、确实是 bw.exe、且 /status 通 →
+/// 当自己的用（退出时负责杀）。
+///
+/// 旧版锁文件只有 app pid：Windows 的 pid 复用会让一个无关进程「看起来活着」，
+/// 进而连到上一个会话遗留的 daemon（它的 serverUrl/账号都可能已失效）——
+/// 现场表现为解锁报 Unable to fetch ServerConfig（2026-12-11）。
+/// 旧格式一律不认领；无效锁文件顺手删掉。
+fn adopt_lockfile(data_dir: &Path) -> Option<(String, u32)> {
+    let path = lockfile_path(data_dir);
+    let text = std::fs::read_to_string(&path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let port = v.get("port")?.as_u64()? as u16;
-    let pid = v.get("pid")?.as_u64()? as u32;
-    if !pid_alive(pid) {
+    let daemon = v.get("daemon")?.as_u64()? as u32;
+    if !pid_alive(daemon) || !pid_is_bw(daemon) {
+        let _ = std::fs::remove_file(&path);
         return None;
     }
     let base = format!("http://127.0.0.1:{port}");
@@ -426,8 +461,9 @@ fn adopt_lockfile(data_dir: &Path) -> Option<String> {
         .and_then(|t| envelope(&t).ok())
         .is_some();
     if ok {
-        Some(base)
+        Some((base, daemon))
     } else {
+        let _ = std::fs::remove_file(&path);
         None
     }
 }
@@ -461,6 +497,59 @@ fn pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+
+/// 进程确实是 bw（防 pid 复用后误认领/误杀）。
+#[cfg(windows)]
+fn pid_is_bw(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let first = s.split(',').next().unwrap_or("").trim().trim_matches('"');
+            first.eq_ignore_ascii_case("bw.exe")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn pid_is_bw(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("bw"))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn kill_process(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+fn kill_process(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
 
 #[cfg(test)]
 mod live_tests {

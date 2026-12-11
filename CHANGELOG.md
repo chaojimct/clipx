@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- **修复：解锁报 Unable to fetch ServerConfig（连到了上次遗留的 bw serve）**：
+  旧锁文件只记 app pid，Windows pid 复用让程序误认领上个会话的 daemon
+  （serverUrl/账号已失效），unlock 报 ServerConfig 错误。现在锁文件记录
+  daemon pid，只认领确认是 bw.exe 且 /status 通的 daemon；正常退出杀掉
+  认领/自起的 daemon 并删锁文件；serve unlock 失败自动回落 CLI。
+  本机清理了 13 个历史孤儿 daemon（占满 8087–8099）。
 - **修复：密码库登录/解锁弹窗的键入被剪贴板搜索框吃掉**：解弹窗是独立顶层窗，
   主弹窗仍在背后可见，键盘钩子把字符翻译成 `KeyEvt::Char` 写进搜索框
   （2026-12-11 现场：输主密码，搜索框逐字变成密码前缀）。现在弹窗打开期间

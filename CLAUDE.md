@@ -505,3 +505,19 @@ clipx.exe --no-instance-lock --vault-fill-demo empty --snapshot C:/tmp/vfill_emp
   → 同级 `Data/clipboard_history.db`（便携对便携）→ `../clipboard/Data/clipboard_history.db`（开发机）。
   成功后写标记 `Data/.wpf-import.json`，此后不再自动跑；手动重跑 `clipx --import-wpf <clipboard_history.db>`。
   字段映射见 ARCHITECTURE §4。
+
+## 密码库 bw serve 生命周期（2026-12-11 血泪）
+
+- `Data/bw_serve.json` 必须同时记 **port + app pid + daemon pid**。只记 app pid 会被
+  Windows pid 复用骗过，认领到上一个会话遗留的 daemon（serverUrl/账号都可能失效）——
+  现场：解锁报 `Unable to fetch ServerConfig from https://.../api`。
+- 认领条件：daemon pid 活着 **且确实是 `bw.exe`**、`/status` 通。旧格式（无 daemon
+  字段）一律不认领，直接删锁文件。
+- 正常退出 `serve::shutdown()` 要杀掉**认领/自起**的 daemon（认领的没有 Child 句柄，
+  用 `taskkill /F /PID`，先验明是 bw）并删锁文件。否则每次异常退出都留一个孤儿——
+  本机曾累积 13 个，占满 8087–8099。
+- 解锁优先 daemon；daemon 失败（非「还没登录」）要**自动回落 CLI unlock**，
+  CLI 才是登录态的权威来源。坏 daemon 不能把用户卡死。
+- 排查：`Get-Process bw` + `Get-NetTCPConnection -State Listen` 看 8087–8099；
+  `http://127.0.0.1:<port>/status` 可看 daemon 自报的账号/状态。
+
