@@ -12305,8 +12305,33 @@ fn handle_inline_key(
             let idx = state.inline_selected as i32;
             inline_activate(state, deps, clipboard, idx);
         }
+        KeyEvt::InlineEnter => {
+            // 列表展开时的回车：选中粘贴，钩子已吞键，不穿透原程序。
+            if !state.inline_visible || state.inline_items.is_empty() {
+                return;
+            }
+            // 组字中回车属于输入法选词/上屏：重放一次回车，列表留着，
+            // 不抢候选确认（与 Tab 的组字处理同纪律，但不发退格/不粘完整串）。
+            if inline_ime_active() {
+                crate::paste::send_vk_tap(0x0D);
+                return;
+            }
+            let idx = state.inline_selected as i32;
+            #[cfg(windows)]
+            crate::win_popup::write_data_log(
+                "inline_focus.log",
+                &format!(
+                    "accept-enter sel={} buflen={} {}",
+                    state.inline_selected,
+                    state.inline_buffer.chars().count(),
+                    crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
+                ),
+            );
+            inline_activate(state, deps, clipboard, idx);
+        }
         KeyEvt::InlineDismiss => {
-            // 回车走原生放行（钩子侧已放行），这里只关窗清 buffer。
+            // 收起态的回车：钩子已放行给原程序，这里只关窗清 buffer；
+            // 列表展开的回车在 InlineEnter 分支里吞键粘贴。
             // 组字中回车本就直达输入法，无需重放。
             #[cfg(windows)]
             if state.inline_visible || state.inline_preview_on {
@@ -12715,12 +12740,12 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
     let selected = sel - start;
     let hint = if total > rows.len() {
         format!(
-            "Tab 补全 · ↓ 更多 · Esc（{}/{}）",
+            "Tab/Enter 粘贴 · ↑↓ 选择 · Esc（{}/{}）",
             sel + 1,
             total
         )
     } else {
-        "Tab 补全 · ↓ 更多 · Esc".to_string()
+        "Tab/Enter 粘贴 · ↑↓ 选择 · Esc".to_string()
     };
     let opacity = state.settings.popup_opacity.clamp(0.4, 1.0) as f32;
     // 行内窗只有 row + footer，32 是旧表头/搜索框的残留（底部会多出一条空白）。

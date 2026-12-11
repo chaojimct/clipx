@@ -111,6 +111,8 @@ pub enum KeyEvt {
     InlineNav(i32),
     /// Tab 补全选中（回车永不补全：聊天框回车=发送、IME 回车=确认候选，都不能吞）
     InlineAccept,
+    /// 列表展开时按回车：选中粘贴（收起态回车仍放行，见钩子注释）。
+    InlineEnter,
     /// Esc 关闭小窗（被吞掉的那个；回车走下面的 InlineDismiss，不吞）
     InlineEsc,
     /// 回车：永远原生放行，只顺手关窗清 buffer
@@ -162,6 +164,7 @@ impl KeyEvt {
                 | Self::InlineBackspace
                 | Self::InlineNav(_)
                 | Self::InlineAccept
+                | Self::InlineEnter
                 | Self::InlineEsc
                 | Self::InlineDismiss
                 | Self::InlineReset
@@ -1738,9 +1741,9 @@ mod platform {
                 send(KeyEvt::InlineReset);
                 return false;
             }
-            // Tab 补全；回车永不补全、永远放行。
-            // 回车确认在聊天框（回车=发送）与 IME 选词（回车=确认候选）里都会
-            // 搅烂输入：吞掉它等于劫持发送/选词。补全只认 Tab。
+            // Tab 补全。回车分两态：**列表展开**时回车 = 选中粘贴并吞键
+            //（用户明确要求，别穿透原程序）；收起态回车仍放行——聊天框里
+            // 回车=发送、IME 里回车=确认候选，不能劫持。
             0x09 => {
                 // 列表已展开：Tab 补全选中项；收起态前缀命中：直接补全；
                 // 前缀匹配不到（卡片只有「↓N 项」）：与 ↓ 一致展开列表并吞键。
@@ -1756,6 +1759,10 @@ mod platform {
                 return false;
             }
             0x0D => {
+                if visible {
+                    send(KeyEvt::InlineEnter);
+                    return true;
+                }
                 send(KeyEvt::InlineDismiss);
                 return false;
             }
