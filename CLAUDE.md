@@ -209,6 +209,14 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     模式被误切到 FIFO 后，双击会静默变成入队，用户只会说「没法粘贴」。
     入队只认 Alt+点击；Alt 门闩用「本次可见会话里新按下过 Alt」（`ALT_CLICK_OK`），
     呼出热键的 Alt 不算。模式切换来源见 `Data/mode_debug.log`。
+11. **GPUI 行内高亮（pre/hit/post）必须横排：容器要 `.flex()`。**
+    现象（2026-12-11）：过滤结果每行先单独显示搜索词、正文再换一行，固定行高
+    再把 sub 行裁掉（截图里一排排空白缺口）。根因是 `Div` 默认块级，
+    `.child(pre).child(hit).child(post)` 会纵向堆叠。
+    正确写法：外层 `.flex().items_center()`；`pre` 用 `flex_shrink_1 + min_w(0)`
+    （过长时先让出宽度），`hit` 用 `flex_shrink_0`（永远可见），`post` 用
+    `flex_1 + min_w(0) + overflow_hidden + whitespace_nowrap + text_ellipsis()`。
+    改完务必用 `--uitest --query <命中词>` 抓一张真实窗口像素（PrintWindow）验。
 
 ## 输入与检索陷阱（血泪，务必先读）
 

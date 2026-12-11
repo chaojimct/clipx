@@ -3296,28 +3296,55 @@ fn hit_line(
     pal: Pal,
     selected: bool,
 ) -> impl IntoElement {
+    // 必须显式 flex 横排：Div 默认块级，pre/hit/post 直接 child 会各占一行
+    //（现场：过滤结果先单独一行显示搜索词，正文再换行，行高不够还裁掉 sub）。
     let line = div()
+        .flex()
+        .items_center()
         .flex_1()
         .min_w(px(0.))
         .overflow_hidden()
         .whitespace_nowrap()
-        .text_ellipsis()
         .text_size(px(size))
         .text_color(color);
     if hit.is_empty() {
-        line.child(fallback.to_string())
+        line.child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(fallback.to_string()),
+        )
     } else {
-        line.child(pre.to_string())
-            .child(
-                div()
-                    .text_color(paint(if selected {
-                        pal.highlight_on_fill
-                    } else {
-                        pal.highlight
-                    }))
-                    .child(hit.to_string()),
-            )
-            .child(post.to_string())
+        line.child(
+            div()
+                .flex_shrink_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(pre.to_string()),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(paint(if selected {
+                    pal.highlight_on_fill
+                } else {
+                    pal.highlight
+                }))
+                .child(hit.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(post.to_string()),
+        )
     }
 }
 

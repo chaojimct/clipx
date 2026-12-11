@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- **修复：过滤结果把搜索词单独占一行、条目文字被裁切**：行内高亮把
+  pre/hit/post 三段直接挂到块级 Div 上，三段各占一行（搜索词一行、正文一行），
+  固定行高再把 sub 行裁掉。现在 `hit_line` 显式横向 flex：pre 收缩、hit 高亮
+  不收缩、post 占剩余宽度并尾部省略。
 - **修复：解锁报 Unable to fetch ServerConfig（连到了上次遗留的 bw serve）**：
   旧锁文件只记 app pid，Windows pid 复用让程序误认领上个会话的 daemon
   （serverUrl/账号已失效），unlock 报 ServerConfig 错误。现在锁文件记录
