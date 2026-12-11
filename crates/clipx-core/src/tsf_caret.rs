@@ -15,6 +15,8 @@
 //! [3] request_tick_lo / [4] request_tick_hi
 //! [5] ack_seq       信标已应答的 request_seq
 //! [6] flags
+//! [7] cancel_seq    clipx 递增，表示「请结束当前输入法组字」
+//! [8] cancel_ack    信标已处理到的 cancel_seq
 //! ```
 //!
 //! 槽 1..=63 = 测量结果环形缓冲
@@ -37,7 +39,7 @@ pub const SLOT_SIZE: usize = 64;
 
 pub const MAGIC_CTRL: u32 = 0x4342_4332; // "BC2"
 pub const MAGIC_SLOT: u32 = 0x4342_4331; // "BC1"
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 控制块槽的各字段在 u32 数组中的下标。
 pub mod ctrl {
@@ -48,6 +50,10 @@ pub mod ctrl {
     pub const REQUEST_TICK_HI: usize = 4;
     pub const ACK_SEQ: usize = 5;
     pub const FLAGS: usize = 6;
+    /// 「请结束当前组字」请求序号（v2 扩展；旧 DLL 忽略）。
+    pub const CANCEL_SEQ: usize = 7;
+    /// 信标已处理到的 cancel_seq。
+    pub const CANCEL_ACK: usize = 8;
 }
 
 /// 结果槽的各字段在 u32 数组中的下标。

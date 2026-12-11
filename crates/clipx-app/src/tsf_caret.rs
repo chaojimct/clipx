@@ -25,6 +25,7 @@ const ACK_TIMEOUT_SHORT_MS: u64 = 80;
 pub const MAX_AGE_MS: u64 = 1500;
 
 static REQUEST_SEQ: AtomicU32 = AtomicU32::new(1);
+static CANCEL_SEQ: AtomicU32 = AtomicU32::new(1);
 
 /// 共享内存视图（进程内单例）。
 struct ShmView {
@@ -108,6 +109,26 @@ pub fn write_request(base: *mut u8) -> Option<u32> {
         seq
     };
     Some(seq)
+}
+
+/// 写一次「请结束当前输入法组字」请求，返回本次 cancel_seq。
+///
+/// 与 `write_request` 共用控制块；旧 DLL 不认这两个字段，ack 不会推进，
+/// 调用方等超时后按原逻辑继续（最多多等 100~200ms）。
+pub fn write_cancel_request(base: *mut u8) -> Option<u32> {
+    let seq = unsafe {
+        let prev = read_u32(base, proto::ctrl::CANCEL_SEQ);
+        let local = CANCEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = prev.wrapping_add(1).max(local);
+        write_u32(base, proto::ctrl::CANCEL_SEQ, seq);
+        seq
+    };
+    Some(seq)
+}
+
+/// 读控制块的 cancel_ack（信标已处理到的组字取消序号）。
+pub fn read_cancel_ack(base: *mut u8) -> u32 {
+    unsafe { read_u32(base, proto::ctrl::CANCEL_ACK) }
 }
 
 /// 扫结果槽，取目标 pid 的最新一条（不发请求、不等应答）。

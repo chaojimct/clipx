@@ -12435,6 +12435,18 @@ fn inline_activate(
                 // 给目标窗口留一帧处理 Tab/Enter keyup，避免删词吞掉应用自己的收尾。
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 crate::win_popup::restore_foreground(target);
+                // 组字态：先用 TSF 结束 composition（清空未上屏拼音、收拢 selection），
+                // 再粘贴完整命中；否则候选窗会一直挂着，后续按键继续进组字。
+                if composing {
+                    let ok = crate::tsf_inject::cancel_foreground_composition();
+                    crate::win_popup::write_data_log(
+                        "inline_focus.log",
+                        &format!("cancel-composition ok={ok} target={target}"),
+                    );
+                    if ok {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
                 // 高 IL 目标吞合成键：退格也不发（发了也到不了），只写剪贴板。
                 if !synthetic_blocked {
                     crate::paste::send_backspaces(backspaces);

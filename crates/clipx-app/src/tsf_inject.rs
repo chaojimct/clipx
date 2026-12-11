@@ -192,6 +192,57 @@ pub fn measure_foreground_caret() -> Option<(proto::CaretRect, u32)> {
     measure_thread_caret(target_tid, target_pid)
 }
 
+/// 请求信标结束当前输入法组字（TSF composition），供 Tab 整段替换前使用。
+///
+/// 通过共享内存 `cancel_seq/cancel_ack` 下发；信标在宿主 UI 线程的
+/// `WH_GETMESSAGE` 回调里执行 `ITfEditSession`：清空 composition range 的
+/// 文本并把 selection 收拢到末尾，让 IME 结束组字。返回 true = 信标已 ack。
+pub fn cancel_foreground_composition() -> bool {
+    let Some((target_tid, target_pid)) = focus_thread() else {
+        ilog("cancel composition: no focus thread");
+        return false;
+    };
+    if target_pid == std::process::id() {
+        return false;
+    }
+    let ready = if target_is_32bit(target_pid) {
+        ensure_injected_beacon(target_pid).is_some()
+    } else {
+        ensure_hook(target_tid, target_pid).is_some()
+    };
+    if !ready {
+        ilog(&format!(
+            "cancel composition: beacon not ready tid={target_tid} pid={target_pid}"
+        ));
+        return false;
+    }
+    let Some(base) = crate::tsf_caret::shm_init() else {
+        return false;
+    };
+    let Some(seq) = crate::tsf_caret::write_cancel_request(base) else {
+        return false;
+    };
+    unsafe {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+        let _ = PostThreadMessageW(target_tid, 0 /*WM_NULL*/, WPARAM(0), LPARAM(0));
+    }
+    let deadline = Instant::now() + std::time::Duration::from_millis(200);
+    while Instant::now() < deadline {
+        if crate::tsf_caret::read_cancel_ack(base) == seq {
+            ilog(&format!(
+                "cancel composition: acked seq={seq} pid={target_pid}"
+            ));
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
+    }
+    ilog(&format!(
+        "cancel composition: timeout seq={seq} pid={target_pid}"
+    ));
+    false
+}
+
 /// 对指定 pid 的 UI 线程做一次注入测量（自检用，不依赖抢焦点）。
 ///
 /// 与 `measure_foreground_caret` 同一条链路，只是目标线程由调用方指定。

@@ -330,6 +330,11 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     信标测量同样要避开组字：`ITfEditSession` 里先查 `GUID_PROP_COMPOSING`，
     组字中**绝不调 `GetTextExt`**（TSF 在 composition 上做文本→屏幕映射会把候选/
     组字状态搅坏，现场：拼音输入中突然失效）。
+    组字态按 Tab 时，先通过共享内存 `cancel_seq/cancel_ack` 让信标在宿主
+    UI 线程执行 `ITfEditSession`：清空 composition range 文本 + 把 selection
+    收拢到末尾，结束 IME 组字，然后再粘贴完整命中。否则候选窗会一直挂着，
+    后续按键继续进组字（现场：Tab 后 hello world 正确，但候选窗不消失，
+    再按一键又冒出拼音数据）。
 
 ### 主题自查（改完配色必须两套主题都过一遍）
 

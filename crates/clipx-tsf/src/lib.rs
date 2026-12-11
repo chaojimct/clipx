@@ -24,6 +24,8 @@
 //     [3] request_tick_lo / [4] request_tick_hi
 //     [5] ack_seq       信标已应答的 request_seq
 //     [6] flags
+//     [7] cancel_seq    clipx 请求「结束当前输入法组字」
+//     [8] cancel_ack    信标已处理到的 cancel_seq
 //   槽 1..=63 = 测量结果环形缓冲
 //     [0] magic 0x43424331 ("BC1")
 //     [1] pid           宿主进程 id
@@ -64,7 +66,10 @@ mod win {
     const SLOT_SIZE: usize = 64;
     const MAGIC_CTRL: u32 = 0x4342_4332; // "BC2"
     const MAGIC_SLOT: u32 = 0x4342_4331; // "BC1"
-    const PROTOCOL_VERSION: u32 = 1;
+    const PROTOCOL_VERSION: u32 = 2;
+    /// 控制块 [7]/[8]：clipx 请求「结束当前组字」/ 信标应答。
+    const CTRL_CANCEL_SEQ: usize = 7;
+    const CTRL_CANCEL_ACK: usize = 8;
 
     fn log(msg: &str) {
         let ts = SystemTime::now()
@@ -394,6 +399,127 @@ mod win {
         }
     }
 
+    /// 结束当前输入法组字：清空 composition range 文本，并把 selection 收拢到
+    /// 范围末尾。windows-rs 没暴露 `ITfRange::GetComposition`，所以用
+    /// `GUID_PROP_COMPOSING` + `FindRange` 定位 composition 区间。
+    #[implement(ITfEditSession)]
+    struct CancelComposition {
+        context: ITfContext,
+        done: Cell<bool>,
+    }
+
+    impl ITfEditSession_Impl for CancelComposition_Impl {
+        fn DoEditSession(&self, ec: u32) -> Result<()> {
+            let ctx = &self.context;
+            unsafe {
+                let mut sel = [TF_SELECTION::default(); 1];
+                let mut fetched = 0u32;
+                ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)?;
+                if fetched == 0 {
+                    return Ok(());
+                }
+                let range = (*sel[0].range)
+                    .clone()
+                    .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+                let Ok(prop) = ctx.GetProperty(&GUID_PROP_COMPOSING) else {
+                    return Ok(());
+                };
+                let truthy = |v: &windows::Win32::System::Variant::VARIANT| {
+                    use windows::Win32::System::Variant::{VT_BOOL, VT_I4};
+                    let vt = v.Anonymous.Anonymous.vt;
+                    let value = &v.Anonymous.Anonymous.Anonymous;
+                    (vt == VT_I4 && value.lVal != 0)
+                        || (vt == VT_BOOL && value.boolVal != VARIANT_FALSE)
+                };
+                let mut comp: Option<ITfRange> = None;
+                if prop.GetValue(ec, &range).map(|v| truthy(&v)).unwrap_or(false) {
+                    comp = Some(range.clone());
+                }
+                if comp.is_none() {
+                    let mut found: Option<ITfRange> = None;
+                    if prop.FindRange(ec, &range, &mut found, TF_ANCHOR_START).is_ok() {
+                        comp = found;
+                    }
+                }
+                let Some(comp) = comp else {
+                    log("cancel: no composition range");
+                    return Ok(());
+                };
+                // 清空组字文本；再把 selection 收拢到末尾，促使 IME 结束组字。
+                // SetText 失败就停手：不能把原拼音提交进正文（否则后面粘贴会重复）。
+                if let Err(e) = comp.SetText(ec, 0, &[] as &[u16]) {
+                    log(&format!(
+                        "cancel: clear composition failed hr=0x{:08X}",
+                        e.code().0
+                    ));
+                    return Ok(());
+                }
+                if let Ok(end) = comp.Clone() {
+                    if end.Collapse(ec, TF_ANCHOR_END).is_ok() {
+                        let sel2 = [TF_SELECTION {
+                            range: core::mem::ManuallyDrop::new(Some(end)),
+                            style: TF_SELECTIONSTYLE::default(),
+                        }];
+                        let _ = ctx.SetSelection(ec, &sel2);
+                    }
+                }
+                let _ = comp.SetText(ec, 0, &[] as &[u16]);
+                self.done.set(true);
+                log("cancel: composition cleared");
+            }
+            Ok(())
+        }
+    }
+
+    fn cancel_current_thread_composition() {
+        unsafe {
+            let tim: ITfThreadMgr = match CoCreateInstance::<Option<&IUnknown>, ITfThreadMgr>(
+                &CLSID_TF_ThreadMgr,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    log(&format!(
+                        "cancel: CoCreateInstance(ITfThreadMgr) failed hr=0x{:08X}",
+                        e.code().0
+                    ));
+                    return;
+                }
+            };
+            let tid = match tim.Activate() {
+                Ok(t) => t,
+                Err(e) => {
+                    log(&format!(
+                        "cancel: thread mgr Activate failed hr=0x{:08X}",
+                        e.code().0
+                    ));
+                    return;
+                }
+            };
+            let Ok(dm) = tim.GetFocus() else {
+                log("cancel: thread mgr has no focus");
+                return;
+            };
+            let Ok(ctx) = dm.GetBase() else {
+                log("cancel: no base context");
+                return;
+            };
+            let session: ITfEditSession = CancelComposition {
+                context: ctx.clone(),
+                done: Cell::new(false),
+            }
+            .into();
+            match ctx.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READWRITE) {
+                Ok(_) => log("cancel: edit session done"),
+                Err(e) => log(&format!(
+                    "cancel: RequestEditSession failed hr=0x{:08X}",
+                    e.code().0
+                )),
+            }
+        }
+    }
+
     fn measure_context(ctx: &ITfContext, tid: u32) -> Option<(i32, i32, i32, i32)> {
         LAST_RECT.with(|c| c.set(None));
         SKIP_COMPOSING.with(|c| c.set(false));
@@ -626,6 +752,18 @@ mod win {
             let hit = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match shm() {
                 Some(base) => {
+                    // 组字取消请求优先：Tab 整段替换前，先把 IME 的 composition
+                    // 清掉，否则候选窗会一直挂着、后续按键继续进组字。
+                    let cancel = read_u32(base, CTRL_CANCEL_SEQ);
+                    let cancel_ack = read_u32(base, CTRL_CANCEL_ACK);
+                    if cancel != 0 && cancel != cancel_ack {
+                        log(&format!("inject hook: cancel_seq={cancel} -> end composition"));
+                        cancel_current_thread_composition();
+                        core::ptr::write_volatile(
+                            (base as *mut u32).add(CTRL_CANCEL_ACK),
+                            cancel,
+                        );
+                    }
                     let req = read_u32(base, 2);
                     let ack = read_u32(base, 5);
                     if req != 0 && req != ack {
