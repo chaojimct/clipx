@@ -284,6 +284,13 @@ fn main() -> Result<()> {
         if std::env::args().any(|a| a == "--beacon-inject") {
             return beacon_inject_cli();
         }
+        if std::env::args().any(|a| a == "--beacon-cancel") {
+            let result = crate::tsf_inject::cancel_foreground_composition();
+            println!(
+                "cancel composition result={result} (1=cleared, 2=no composition, 0=failed)"
+            );
+            return Ok(());
+        }
         // 定位链路诊断：并列打印每条分支的原始候选点（不弹窗、不改状态）。
         if std::env::args().any(|a| a == "--caret-probe") {
             for (name, p, ok) in crate::win_popup::caret_branch_probe() {
