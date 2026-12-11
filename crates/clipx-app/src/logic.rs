@@ -101,14 +101,7 @@ impl ImageData {
 #[derive(Debug, Clone)]
 pub enum AppEvt {
     Key(KeyEvt),
-    /// ghost 定位后台结果：UIA TextPattern2 的 caret 矩形（gen 过期丢弃）。
-    GhostCaret {
-        gen: u64,
-        exe: String,
-        tsf: Option<(i32, i32, i32, i32)>,
-        rect: Option<(i32, i32, i32, i32)>,
-        branch: String,
-    },
+
     Toggle,
     /// Vault 自动填充热键（默认 Ctrl+Alt+L）：开 vault 快选 + 武装序列填充。
     VaultShow,
@@ -1979,6 +1972,8 @@ struct State {
     /// 行内开窗切片起点（绝对下标；滚动跟随选中行，鼠标点击按此换算）。
     inline_offset: usize,
     inline_visible: bool,
+    /// 光标右上角的单行补全提示卡（ghost 的新形态；↓ 展开成列表）。
+    inline_preview_on: bool,
     #[cfg(windows)]
     inline_fg: isize,
     /// show 时算好的锚点：存量更新节流跟随，不再每键跑全量探测
@@ -1989,18 +1984,6 @@ struct State {
     /// 上次锚点解析时刻：存量更新 700ms 节流跟随光标
     #[cfg(windows)]
     inline_resolved_at: std::time::Instant,
-    /// ghost 定位代际：后台 UIA 结果过期就丢。
-    inline_gen: u64,
-    /// ghost 是否正在显示（列表展开/隐藏时置 false，挡住迟到的 UIA 重画）。
-    inline_ghost_on: bool,
-    /// UIA 测得的行度量 (前台窗 hwnd, 行底, 行高)。TSF 的 y 会间歇性落到
-    /// 下一行、行高也会在两条值之间跳，垂直方向一律用 UIA 真值纠偏；
-    /// x 仍用 TSF 的每键即时值（实测 x 是准的）。
-    inline_uia_line: Option<(isize, i32, i32)>,
-    /// TSF 左缘校准（UIA 左 - TSF 左；仅同一行配对成功时更新）。
-    inline_tsf_dx: i32,
-    /// 每个宿主上次后台 UIA 校准时刻（冷却用）。
-    inline_probe_at: HashMap<String, std::time::Instant>,
     /// 插件管理窗口左侧导航选中（统一序号；只存不落盘，重开保持）。
     plugin_selected: usize,
     /// 统一设置窗口是否打开（Slint Weak::upgrade 有创建线程亲和性，
@@ -2172,6 +2155,7 @@ impl State {
             inline_selected: 0,
             inline_offset: 0,
             inline_visible: false,
+            inline_preview_on: false,
             #[cfg(windows)]
             inline_fg: 0,
             #[cfg(windows)]
@@ -2180,11 +2164,7 @@ impl State {
             inline_ay: 0,
             #[cfg(windows)]
             inline_resolved_at: std::time::Instant::now(),
-            inline_gen: 0,
-            inline_ghost_on: false,
-            inline_uia_line: None,
-            inline_tsf_dx: 0,
-            inline_probe_at: HashMap::new(),
+
             plugin_selected: 0,
             plugin_open: false,
             plugin_phrase_index: 0,
@@ -2802,70 +2782,6 @@ fn handle(
     clipboard: Option<&ClipboardContext>,
 ) {
     match evt {
-        AppEvt::GhostCaret {
-            gen,
-            exe,
-            tsf,
-            rect,
-            branch,
-        } => {
-            #[cfg(windows)]
-            {
-                // 同一时刻配对：dy 是宿主的「TSF 比真 caret 低/高多少」，
-                // 后续每键套在 TSF 矩形上，ghost 就能即时又正确。
-                if let Some(u) = rect {
-                    let (_, ut, _, ub) = u;
-                    let uh = ub - ut;
-                    if (6..=140).contains(&uh) {
-                        state.inline_uia_line =
-                            Some((crate::win_popup::foreground_hwnd(), ub, uh));
-                        // 只有「同一行」的配对才可信：TSF 落到下一行时 x 也跟着变，
-                        // 不能拿来学 dx（底边差 >5 直接跳过）。
-                        let tsf_dx = match tsf {
-                            Some(t0) if (t0.3 - ub).abs() <= 5 => {
-                                let dx = u.0 - t0.0;
-                                if dx.abs() <= 60 {
-                                    state.inline_tsf_dx = dx;
-                                    Some(dx)
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        };
-                        crate::win_popup::write_data_log(
-                            "inline_focus.log",
-                            &format!(
-                                "uia-line exe={exe} bottom={ub} h={uh} tsf_dx={tsf_dx:?} tsf.b={:?}",
-                                tsf.map(|v| v.3)
-                            ),
-                        );
-                    }
-                }
-                if gen == state.inline_gen
-                    && state.inline_ghost_on
-                    && !state.inline_items.is_empty()
-                {
-                    match rect {
-                        Some(u) => draw_inline_ghost(
-                            state,
-                            (u.0, u.1, u.0, u.3),
-                            None,
-                            &format!("{branch}:redraw"),
-                            std::time::Instant::now(),
-                        ),
-                        None => crate::win_popup::write_data_log(
-                            "inline_focus.log",
-                            &format!("probe gen={gen} exe={exe} miss={branch}"),
-                        ),
-                    }
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (gen, exe, tsf, rect, branch);
-            }
-        }
         AppEvt::Toggle => {
             // 按住连发去抖（WM_HOTKEY 在按住期间按 typematic 速率重发）。
             let now = std::time::Instant::now();
@@ -3059,7 +2975,7 @@ fn handle(
         }
         AppEvt::Hide => {
             // 点外：行内小窗跟随关闭（鼠标点击即换上下文）。
-            if state.inline_visible {
+            if state.inline_visible || state.inline_preview_on {
                 hide_inline(state, deps);
                 state.inline_buffer.clear();
             }
@@ -3412,7 +3328,7 @@ fn handle(
             }
             if state.visible {
                 // 主弹窗打开时行内小窗让路，避免双窗打架。
-                if state.inline_visible {
+                if state.inline_visible || state.inline_preview_on {
                     hide_inline(state, deps);
                 }
                 handle_key(k, state, deps, clipboard);
@@ -6727,7 +6643,7 @@ fn request_window_thumbs(state: &mut State, deps: &LogicDeps) {
 
 fn show_popup(state: &mut State, deps: &LogicDeps) {
     // 主窗与行内小窗/填充下拉窗互斥：开主窗先关它们。
-    if state.inline_visible {
+    if state.inline_visible || state.inline_preview_on {
         hide_inline(state, deps);
     }
     if state.fill_visible {
@@ -12253,36 +12169,11 @@ fn handle_inline_key(
                 show_inline(state, deps);
             }
         }
-        // Ctrl+Alt+方向键：ghost 手动微调（0,0 = 复位），按宿主单独记不住，
-        // 先做成全局值 —— TSF 光标矩形错误的宿主靠它一次对好。
-        KeyEvt::InlineNudge(dx, dy) => {
-            let exe = crate::win_popup::foreground_exe_base();
-            let e = state
-                .settings
-                .inline_ghost_offsets
-                .entry(exe)
-                .or_insert((0, 0));
-            if dx == 0 && dy == 0 {
-                *e = (0, 0);
-            } else {
-                e.0 = (e.0 + dx).clamp(-400, 400);
-                e.1 = (e.1 + dy).clamp(-400, 400);
-            }
-            let _ = crate::settings::save(&deps.settings_path, &state.settings);
-            crate::win_popup::write_data_log(
-                "inline_focus.log",
-                &format!(
-                    "nudge exe={} -> {:?}",
-                    crate::win_popup::foreground_exe_base(),
-                    state.settings.inline_ghost_offsets
-                ),
-            );
-            if !state.inline_items.is_empty() {
-                show_inline_ghost(state, deps);
-            }
-        }
         KeyEvt::InlineReset => {
-            if state.inline_visible || !state.inline_buffer.is_empty() {
+            if state.inline_visible
+                || state.inline_preview_on
+                || !state.inline_buffer.is_empty()
+            {
                 hide_inline(state, deps);
                 state.inline_buffer.clear();
             }
@@ -12304,7 +12195,10 @@ fn handle_inline_key(
             inline_refresh(state, deps, false);
         }
         KeyEvt::InlineBackspace => {
-            if state.inline_buffer.pop().is_none() && !state.inline_visible {
+            if state.inline_buffer.pop().is_none()
+                && !state.inline_visible
+                && !state.inline_preview_on
+            {
                 return;
             }
             inline_refresh(state, deps, false);
@@ -12341,7 +12235,9 @@ fn handle_inline_key(
             push_inline_ui(state, deps, false);
         }
         KeyEvt::InlineAccept => {
-            if !state.inline_visible || state.inline_items.is_empty() {
+            if (!state.inline_visible && !state.inline_preview_on)
+                || state.inline_items.is_empty()
+            {
                 return;
             }
             // 组字中 Tab 是确认候选：重放后清场，绝不删词粘贴。
@@ -12369,7 +12265,7 @@ fn handle_inline_key(
             // 回车走原生放行（钩子侧已放行），这里只关窗清 buffer。
             // 组字中回车本就直达输入法，无需重放。
             #[cfg(windows)]
-            if state.inline_visible {
+            if state.inline_visible || state.inline_preview_on {
                 crate::win_popup::write_data_log(
                     "inline_focus.log",
                     &format!(
@@ -12404,21 +12300,31 @@ fn inline_on_dismissed(state: &mut State, deps: &LogicDeps) {
 fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
     if !inline_guarded(state) {
         #[cfg(windows)]
-        if state.inline_visible || !state.inline_buffer.is_empty() {
-            crate::win_popup::write_data_log(
-                "inline_focus.log",
-                &format!(
-                    "guarded-off buflen={} {}",
-                    state.inline_buffer.chars().count(),
-                    crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
-                ),
-            );
-        }
+        crate::win_popup::write_data_log(
+            "inline_focus.log",
+            &format!(
+                "guarded-off buflen={} {}",
+                state.inline_buffer.chars().count(),
+                crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
+            ),
+        );
         hide_inline(state, deps);
         state.inline_buffer.clear();
         return;
     }
     let items = crate::inline::query_items(&deps.store, &state.settings, &state.inline_buffer);
+    #[cfg(windows)]
+    if items.is_empty()
+        && (state.inline_buffer.chars().count() as i64) >= state.settings.inline_min_len
+    {
+        crate::win_popup::write_data_log(
+            "inline_focus.log",
+            &format!(
+                "refresh buflen={} matches=0",
+                state.inline_buffer.chars().count()
+            ),
+        );
+    }
     if items.is_empty() {
         hide_inline(state, deps);
         // buffer 保留：继续打字可能重新命中；删到 min_len 以下才算结束。
@@ -12443,8 +12349,8 @@ fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
         // 列表已展开：只换内容 + 跟位置。
         push_inline_ui(state, deps, false);
     } else {
-        // 默认只画 ghost，列表等 ↓ 展开。
-        show_inline_ghost(state, deps);
+        // 默认只出光标右上角的单行提示卡，列表等 ↓ 展开。
+        show_inline_preview(state, deps);
     }
 }
 
@@ -12454,7 +12360,7 @@ fn inline_activate(
     _clipboard: Option<&ClipboardContext>,
     idx: i32,
 ) {
-    if !state.inline_visible || state.inline_items.is_empty() {
+    if (!state.inline_visible && !state.inline_preview_on) || state.inline_items.is_empty() {
         return;
     }
     let i = (idx.max(0) as usize).min(state.inline_items.len() - 1);
@@ -12573,215 +12479,106 @@ fn inline_activate(
         .ok();
 }
 
-/// 只画 ghost：光标后一行灰后缀 + ↓N（不展开列表）。
-///
-/// 位置来源按可信度排序：原生 caret（`GetGUIThreadInfo`）→ TSF 注入矩形
-/// （按宿主自动校准 dx/dy）→ 输入框/点击锚点。后台 UIA 探针负责学习/纠正
-/// 宿主差异（Chromium/Electron 的 TSF 矩形比可见文字低一行），结果经
-/// `AppEvt::GhostCaret` 回投，过期代际丢弃。
-fn show_inline_ghost(state: &mut State, deps: &LogicDeps) {
+/// 光标右上角的单行补全提示卡（替代贴字 ghost）。
+/// 只展示第一条建议 + ↓ 展开；定位只要求「在光标附近」，统一走跨应用锚点。
+fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
+    let _ = deps;
     #[cfg(windows)]
     {
-        state.inline_gen = state.inline_gen.wrapping_add(1);
         if state.inline_items.is_empty() {
-            crate::win_popup::write_data_log("inline_focus.log", "ghost skip: no items");
-            crate::inline_ghost::hide();
-            crate::keyboard_hook::set_inline_ghost(false);
-            state.inline_ghost_on = false;
+            hide_inline(state, deps);
             return;
         }
-        let t0 = std::time::Instant::now();
-        let exe = crate::win_popup::foreground_exe_base();
-        let mut branch = String::new();
-        let mut rect: Option<(i32, i32, i32, i32)> = None;
-        let mut font_hint: Option<i32> = None;
-        let mut tsf: Option<(i32, i32, i32, i32)> = None;
-
-        // 1) 原生 caret：标准 EDIT/RichEdit 即时且精确。
-        if let Some((_, top, r, b)) = crate::win_popup::native_caret_rect() {
-            if (6..=140).contains(&(b - top)) {
-                // 右缘 = 插入点（原生 caret 是 1px 竖线）。
-                rect = Some((r, top, r, b));
-                branch = "gui:caret".to_string();
-            }
+        if !state.inline_preview_on
+            || state.inline_resolved_at.elapsed() >= std::time::Duration::from_millis(700)
+        {
+            let t0 = std::time::Instant::now();
+            let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
+            state.inline_ax = ax;
+            state.inline_ay = ay;
+            state.inline_resolved_at = std::time::Instant::now();
+            crate::win_popup::write_data_log(
+                "inline_focus.log",
+                &format!(
+                    "preview-anchor {} branch={branch} cost={}ms",
+                    crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
+                    t0.elapsed().as_millis()
+                ),
+            );
         }
-        // 2) TSF 注入：每键稳定（~5-30ms）。套用该宿主已学到的垂直偏移。
-        if rect.is_none() {
-            if let Some((rc, tag)) = crate::tsf_caret::caret_screen_rect() {
-                let (l, top, r, b) = rc;
-                tsf = Some(rc);
-                if (8..=120).contains(&(b - top)) && (r - l) <= 80 {
-                    // x 用 TSF（每键即时且准）；y/行高优先用 UIA 真值 —— TSF
-                    // 会间歇性报成下一行（实测底边 1290↔1310、行高 25↔20 跳）。
-                    let hwnd = crate::win_popup::foreground_hwnd();
-                    let (bottom, hgt) = match state.inline_uia_line {
-                        Some((h, ub, uh)) if h == hwnd && (6..=140).contains(&uh) => (ub, uh),
-                        _ => (b, b - top),
-                    };
-                    let xr = r + state.inline_tsf_dx;
-                    rect = Some((xr, bottom - hgt, xr, bottom));
-                    branch = format!(
-                        "{tag}:rect({},y={bottom}/{hgt})",
-                        if state.inline_uia_line.is_some() { "uia" } else { "tsf" }
-                    );
-                }
-            }
-        }
-        // 3) 输入框/点击锚点：最后兜底。
-        if rect.is_none() {
-            let (ax, ay, br) = crate::win_popup::resolve_inline_anchor();
-            let scale = crate::win_popup::dpi_scale_at(ax, ay);
-            let font = (15.0 * scale).round() as i32;
-            let h = font + 4;
-            font_hint = Some(font);
-            rect = Some((ax, ay - h / 2, ax, ay + h / 2));
-            branch = br;
-        }
-
-        if let Some(rc) = rect {
-            draw_inline_ghost(state, rc, font_hint, &branch, t0);
-        }
-
-        // 4) 后台 UIA 校准：Chromium/Electron/WPF/Office 的正解。
-        //    原生 caret 已准就不探；其余宿主每 1.5s 最多探一次（缺校准立刻探）。
-        if !branch.starts_with("gui:") {
-            let due = state
-                .inline_probe_at
-                .get(&exe)
-                .map(|t| t.elapsed() >= std::time::Duration::from_millis(150))
-                .unwrap_or(true);
-            if due {
-                state
-                    .inline_probe_at
-                    .insert(exe.clone(), std::time::Instant::now());
-                crate::ghost_probe::request(
-                    state.inline_gen,
-                    exe.clone(),
-                    tsf,
-                    deps.evt_tx.clone(),
-                );
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (state, deps);
-    }
-}
-
-/// 按光标矩形画 ghost：x 取插入点、y 底边对齐行底，字号跟行高。
-/// 手动微调（`settings.inline_ghost_offsets`）最后叠加。
-fn draw_inline_ghost(
-    state: &mut State,
-    rc: (i32, i32, i32, i32),
-    font_hint: Option<i32>,
-    branch: &str,
-    t0: std::time::Instant,
-) {
-    #[cfg(windows)]
-    {
-        let (l, top, right, b) = rc;
-        let hgt = b - top;
-        if !(6..=140).contains(&hgt) {
-            return;
-        }
-        let font = font_hint.unwrap_or_else(|| ((hgt as f32) * 0.78).round().max(11.0) as i32);
-        let h = font + 4;
-        let exe = crate::win_popup::foreground_exe_base();
-        let (odx, ody) = state
-            .settings
-            .inline_ghost_offsets
-            .get(&exe)
-            .copied()
-            .unwrap_or((0, 0));
-        let x = l + 2 + odx;
-        let y = b - h + ody;
-        state.inline_ax = x;
-        state.inline_ay = y;
-        state.inline_resolved_at = std::time::Instant::now();
-        state.inline_ghost_on = true;
-
-        let n = state.inline_buffer.chars().count();
-        let top_item = &state.inline_items[0];
-        let suffix = if top_item.is_prefix {
-            let s: String = top_item.preview.chars().skip(n).collect();
-            s.chars().take(40).collect::<String>()
+        let q = state.inline_buffer.clone();
+        let top = &state.inline_items[0];
+        let hi = clipx_core::pinyin::pinyin_hit_span(&top.preview, &q);
+        let rows = vec![(top.preview.clone(), top.badge.to_string(), top.pinned, hi)];
+        let hint = if state.inline_items.len() > 1 {
+            format!("Tab 补全 · ↓ 展开（共 {} 项）", state.inline_items.len())
         } else {
-            String::new()
+            "Tab 补全 · Esc".to_string()
         };
-        crate::inline_ghost::show(
-            x,
-            y,
-            font,
-            h,
-            &suffix,
-            state.inline_items.len(),
-            theme_dark(&state.settings),
-        );
+        let newly = !state.inline_preview_on;
+        let frame = crate::inline::InlineFrame {
+            show: true,
+            dark: theme_dark(&state.settings),
+            glass: theme_glass(&state.settings),
+            rows,
+            selected: 0,
+            hint,
+            opacity: state.settings.popup_opacity.clamp(0.4, 1.0) as f32,
+            win_w: 380.0,
+            win_h: 62.0,
+            ax: state.inline_ax,
+            ay: state.inline_ay,
+            newly_shown: newly,
+            compact: true,
+        };
+        state.inline_preview_on = true;
         crate::keyboard_hook::set_inline_ghost(true);
-        crate::win_popup::write_data_log(
-            "inline_focus.log",
-            &format!(
-                "ghost x={x} y={y} font={font} suf={} n={} gen={} cost={}ms rect={l},{top},{right},{b} {} branch={branch}",
-                suffix.chars().count(),
-                state.inline_items.len(),
-                state.inline_gen,
-                t0.elapsed().as_millis(),
-                crate::tsf_caret::fg_geometry()
-            ),
-        );
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (state, rc, font_hint, branch, t0);
+        crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
     }
 }
 
 fn show_inline(state: &mut State, deps: &LogicDeps) {
-    state.inline_gen = state.inline_gen.wrapping_add(1);
-    state.inline_ghost_on = false;
-    crate::inline_ghost::hide();
-    crate::keyboard_hook::set_inline_ghost(false);
+    let had_preview = state.inline_preview_on;
     state.inline_visible = true;
+    state.inline_preview_on = false;
+    crate::keyboard_hook::set_inline_ghost(false);
     crate::keyboard_hook::set_inline_visible(true);
     #[cfg(windows)]
     {
         state.inline_fg = crate::win_popup::foreground_hwnd();
-        // 锚点走无缓存的新鲜链路（resolve_inline_anchor）：30s 的
-        // cached_caret_fast 会把上次位置钉住「很长一段」，LAST_ANCHOR 还会
-        // 跨应用串味——这正是「触发过一次后，后面一直是上次的位置」。
-        let t0 = std::time::Instant::now();
-        let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
-        state.inline_ax = ax;
-        state.inline_ay = ay;
-        state.inline_resolved_at = std::time::Instant::now();
-        crate::win_popup::write_data_log(
-            "inline_focus.log",
-            &format!(
-                "anchor {} branch={branch} cost={}ms",
-                crate::win_popup::fg_info_line(state.inline_fg),
-                t0.elapsed().as_millis(),
-            ),
-        );
+        // 从提示卡展开时沿用同一锚点，只换尺寸（避免窗口跳一下）。
+        if !had_preview {
+            let t0 = std::time::Instant::now();
+            let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
+            state.inline_ax = ax;
+            state.inline_ay = ay;
+            state.inline_resolved_at = std::time::Instant::now();
+            crate::win_popup::write_data_log(
+                "inline_focus.log",
+                &format!(
+                    "anchor {} branch={branch} cost={}ms",
+                    crate::win_popup::fg_info_line(state.inline_fg),
+                    t0.elapsed().as_millis(),
+                ),
+            );
+        }
     }
-    push_inline_ui(state, deps, true);
+    push_inline_ui(state, deps, !had_preview);
 }
 
 fn hide_inline(state: &mut State, deps: &LogicDeps) {
     let _ = deps;
-    state.inline_gen = state.inline_gen.wrapping_add(1);
-    state.inline_ghost_on = false;
-    crate::inline_ghost::hide();
+    let had = state.inline_visible || state.inline_preview_on;
+    state.inline_visible = false;
+    state.inline_preview_on = false;
     crate::keyboard_hook::set_inline_ghost(false);
-    if !state.inline_visible {
-        crate::keyboard_hook::set_inline_visible(false);
+    crate::keyboard_hook::set_inline_visible(false);
+    if !had {
         return;
     }
-    state.inline_visible = false;
     state.inline_items.clear();
     state.inline_selected = 0;
     state.inline_offset = 0;
-    crate::keyboard_hook::set_inline_visible(false);
     #[cfg(windows)]
     {
         // 取证：小窗隐藏前后谁是前台（历史上出过「关窗抢焦点」）。
@@ -12867,6 +12664,7 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
         ax: state.inline_ax,
         ay: state.inline_ay,
         newly_shown,
+        compact: false,
     };
     crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
 }

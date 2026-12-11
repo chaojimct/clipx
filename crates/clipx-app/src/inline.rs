@@ -36,6 +36,8 @@ pub struct InlineFrame {
     pub ay: i32,
     /// 首次显示：需要 show + 重新落位；存量更新只换内容/移动。
     pub newly_shown: bool,
+    /// 单行提示卡（光标右上角的补全预览），false = 展开的候选列表。
+    pub compact: bool,
 }
 
 pub enum InlineMsg {

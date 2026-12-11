@@ -16,8 +16,22 @@ const ROW_H: f32 = 30.0;
 const FOOTER_H: f32 = 30.0;
 
 enum InlineOp {
-    Show { dark: bool, glass: bool, w: f32, h: f32, ax: i32, ay: i32 },
-    Move { w: f32, h: f32, ax: i32, ay: i32 },
+    Show {
+        dark: bool,
+        glass: bool,
+        w: f32,
+        h: f32,
+        ax: i32,
+        ay: i32,
+        compact: bool,
+    },
+    Move {
+        w: f32,
+        h: f32,
+        ax: i32,
+        ay: i32,
+        compact: bool,
+    },
     Hide,
 }
 
@@ -57,12 +71,20 @@ impl InlineFloat {
                 });
                 for op in ops {
                     match op {
-                        InlineOp::Show { dark, glass, w, h, ax, ay } => {
-                            let (x, y, _, _) = crate::win_popup::inline_rect(w, h, ax, ay);
+                        InlineOp::Show { dark, glass, w, h, ax, ay, compact } => {
+                            let (x, y, _, _) = if compact {
+                                crate::win_popup::inline_preview_rect(w, h, ax, ay)
+                            } else {
+                                crate::win_popup::inline_rect(w, h, ax, ay)
+                            };
                             crate::gpui_float::show_float(raw, dark, glass, x, y, w, h);
                         }
-                        InlineOp::Move { w, h, ax, ay } => {
-                            let (x, y, _, _) = crate::win_popup::inline_rect(w, h, ax, ay);
+                        InlineOp::Move { w, h, ax, ay, compact } => {
+                            let (x, y, _, _) = if compact {
+                                crate::win_popup::inline_preview_rect(w, h, ax, ay)
+                            } else {
+                                crate::win_popup::inline_rect(w, h, ax, ay)
+                            };
                             crate::gpui_float::move_float(raw, x, y, w, h);
                         }
                         InlineOp::Hide => crate::gpui_float::hide_float(raw),
@@ -95,14 +117,29 @@ impl InlineFloat {
             || ay != self.frame.ay;
         let dark = frame.dark;
         let glass = frame.glass;
+        let compact = frame.compact;
         let was = self.visible;
         self.frame = frame;
         if show {
             self.visible = true;
             if newly || !was {
-                ops.push(InlineOp::Show { dark, glass, w, h, ax, ay });
+                ops.push(InlineOp::Show {
+                    dark,
+                    glass,
+                    w,
+                    h,
+                    ax,
+                    ay,
+                    compact,
+                });
             } else if changed {
-                ops.push(InlineOp::Move { w, h, ax, ay });
+                ops.push(InlineOp::Move {
+                    w,
+                    h,
+                    ax,
+                    ay,
+                    compact,
+                });
             }
         }
         cx.notify();

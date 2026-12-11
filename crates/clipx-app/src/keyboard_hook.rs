@@ -119,8 +119,6 @@ pub enum KeyEvt {
     InlineReset,
     /// ghost 状态下按 ↓：展开候选列表
     InlineExpand,
-    /// ghost 微调（Ctrl+Alt+方向键）：dx, dy 物理像素
-    InlineNudge(i32, i32),
     // ===== 账号填充下拉窗（独立于主弹窗）=====
     /// 上/下导航（仅下拉窗可见时吞键）
     FillNav(i32),
@@ -168,7 +166,6 @@ impl KeyEvt {
                 | Self::InlineDismiss
                 | Self::InlineReset
                 | Self::InlineExpand
-                | Self::InlineNudge(_, _)
         )
     }
 
@@ -1609,36 +1606,15 @@ mod platform {
         if last != fg_isize {
             LAST_INLINE_FG.store(fg_isize, Ordering::SeqCst);
             if last != 0 {
+                crate::win_popup::write_data_log(
+                    "inline_focus.log",
+                    &format!("fg change 0x{last:X} -> 0x{fg_isize:X} (reset)"),
+                );
                 send(KeyEvt::InlineReset);
             }
         }
-        // ghost 可见时 Ctrl+Alt+方向键 = 微调位置（0 复位）。必须排在
-        // 修饰键放行之前，否则永远走不到。
-        if INLINE_GHOST.load(Ordering::SeqCst)
-            && ctrl_or_alt_or_win_down()
-            && key_down(VK_CONTROL)
-            && key_down(VK_MENU)
-        {
-            let nudge = match kb.vkCode {
-                0x25 => Some((-4, 0)),
-                0x26 => Some((0, -4)),
-                0x27 => Some((4, 0)),
-                0x28 => Some((0, 4)),
-                0x30 => Some((0, 0)),
-                _ => None,
-            };
-            if let Some((dx, dy)) = nudge {
-                send(KeyEvt::InlineNudge(dx, dy));
-                return true;
-            }
-        }
         // 修饰组合（Ctrl/Alt/Win）：快捷键语义，重置 buffer，不吞。
-        // 例外：ghost 可见时按下的修饰键本身不重置 —— 否则 Ctrl+Alt+↑ 里
-        // Ctrl 一按下 ghost 就被关掉，方向键永远等不到。
         if ctrl_or_alt_or_win_down() {
-            if super::INLINE_GHOST.load(Ordering::SeqCst) && is_modifier_vk(kb.vkCode) {
-                return false;
-            }
             // 纯 Shift 放行给字符翻译（大小写），其余修饰直接重置。
             if kb.vkCode != 0x10 && kb.vkCode != 0xA0 && kb.vkCode != 0xA1 {
                 send(KeyEvt::InlineReset);
