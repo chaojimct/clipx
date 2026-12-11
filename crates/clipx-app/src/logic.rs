@@ -12449,8 +12449,11 @@ fn inline_activate(
     // - 组字态：正文里没有真实字符，**不能发合成退格**（会搅坏输入法）；
     //   直接粘贴完整命中，剪贴板粘贴会把未上屏的组字串替换掉。
     // - 已提交：保持原来的“前缀命中只补后缀”，其余整段替换。
+    #[cfg(windows)]
     let composing = inline_ime_active()
         || crate::win_popup::ime_overlay_near(state.inline_ax, state.inline_ay);
+    #[cfg(not(windows))]
+    let composing = inline_ime_active();
     let suffix_only = !composing
         && !text.contains('\n')
         && text.chars().count() <= 220
@@ -12768,6 +12771,10 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
             );
         }
     }
+    #[cfg(windows)]
+    let (ax, ay) = (state.inline_ax, state.inline_ay);
+    #[cfg(not(windows))]
+    let (ax, ay) = (0, 0);
     let frame = crate::inline::InlineFrame {
         show: true,
         dark: theme_dark(&state.settings),
@@ -12778,8 +12785,8 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
         opacity,
         win_w: 340.0,
         win_h: h,
-        ax: state.inline_ax,
-        ay: state.inline_ay,
+        ax,
+        ay,
         newly_shown,
         compact: false,
     };

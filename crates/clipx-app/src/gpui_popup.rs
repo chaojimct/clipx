@@ -6452,6 +6452,7 @@ fn slide_in_hwnd(raw: isize) {
 }
 
 #[allow(dead_code)]
+#[cfg(windows)]
 fn slide_in_hwnd_legacy(raw: isize) {
     if raw == 0 {
         return;
@@ -6989,6 +6990,7 @@ fn flush_composition() -> bool {
     false
 }
 
+#[cfg(windows)]
 fn move_hwnd_to(raw: isize, x: i32, y: i32) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
