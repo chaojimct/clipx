@@ -313,6 +313,9 @@ mod win {
         static LAST_RECT: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
         /// `false` 时 `DoEditSession` 只记账不发布（无焦点枚举先验后发）。
         static PUBLISH_ON: Cell<bool> = const { Cell::new(true) };
+        /// 本次测量命中组字：通知 measure_context 直接收工，**不要**再走
+        /// 无焦点文档枚举（那条路会 SetFocus 到别的文档，必然搅坏 IME）。
+        static SKIP_COMPOSING: Cell<bool> = const { Cell::new(false) };
     }
 
     #[implement(ITfEditSession)]
@@ -349,6 +352,7 @@ mod win {
                     })
                     .unwrap_or(false);
                 if composing {
+                    SKIP_COMPOSING.with(|c| c.set(true));
                     log("measure: composing, skip GetTextExt");
                     return Ok(());
                 }
@@ -378,6 +382,7 @@ mod win {
 
     fn measure_context(ctx: &ITfContext, tid: u32) -> Option<(i32, i32, i32, i32)> {
         LAST_RECT.with(|c| c.set(None));
+        SKIP_COMPOSING.with(|c| c.set(false));
         unsafe {
             let session: ITfEditSession = SelectionRect {
                 context: ctx.clone(),
@@ -390,6 +395,11 @@ mod win {
                     e.code().0
                 ));
             }
+        }
+        // 组字：编辑会话里已经决定跳过；返回一个哨兵让调用方别再枚举
+        // 其他文档（SetFocus 会直接取消输入法组字）。
+        if SKIP_COMPOSING.with(|c| c.get()) {
+            return Some((0, 0, 0, 0));
         }
         LAST_RECT.with(|c| c.get())
     }
