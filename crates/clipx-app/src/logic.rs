@@ -13033,12 +13033,30 @@ fn vault_suggest_rows(state: &mut State, deps: &LogicDeps, out: &mut Vec<ListIte
         }
         return;
     }
-    for idx in suggest_rank(
-        &state.vault_cache.suggest,
-        &exe,
-        &title,
-        &vault_words(state),
-    ) {
+    let words = vault_words(state);
+    let ranked = suggest_rank(&state.vault_cache.suggest, &exe, &title, &words);
+    #[cfg(windows)]
+    {
+        // 诊断：为什么这些条目会出现在列表顶部（前台 exe/title + 每条得分）。
+        // 只在 CLIPX_DEBUG=1 时落盘；name/username 非秘密（Bitwarden UI 同展示）。
+        let detail: Vec<String> = ranked
+            .iter()
+            .map(|&i| {
+                let it = &state.vault_cache.suggest[i];
+                format!(
+                    "{:?}/{:?} score={}",
+                    it.name,
+                    it.username,
+                    it.match_score_with(&exe, &title, &words)
+                )
+            })
+            .collect();
+        crate::win_popup::append_debug_log(
+            "vaultkey_watch.log",
+            &format!("suggest fg=({exe:?},{title:?}) n={} [{}]", ranked.len(), detail.join("; ")),
+        );
+    }
+    for idx in ranked {
         let it = &state.vault_cache.suggest[idx];
         let row = vault_suggest_row(idx, it);
         out.insert(0, row);

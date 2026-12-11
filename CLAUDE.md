@@ -526,6 +526,9 @@ clipx.exe --no-instance-lock --vault-fill-demo empty --snapshot C:/tmp/vfill_emp
   本机曾累积 13 个，占满 8087–8099。
 - 解锁优先 daemon；daemon 失败（非「还没登录」）要**自动回落 CLI unlock**，
   CLI 才是登录态的权威来源。坏 daemon 不能把用户卡死。
+- 前台匹配的 host 核心词必须**词元整段**匹配（`has_word`），不能子串：
+  `open` 会命中 `opencode-desktop`、`app` 会命中 `AppData`，把不相干的
+  vault 条目顶到剪贴板列表（2026-12-11 现场）。
 - 排查：`Get-Process bw` + `Get-NetTCPConnection -State Listen` 看 8087–8099；
   `http://127.0.0.1:<port>/status` 可看 daemon 自报的账号/状态。
 

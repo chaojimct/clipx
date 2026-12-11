@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- **修复：OpenCode 里误把 open.weixin 的 vault 条目顶到剪贴板列表**：
+  vault 建议的 host 核心词用子串匹配，`open`（open.weixin.qq.com）命中
+  前台进程 `opencode-desktop`，两条微信开放平台账号被当成弱相关置顶。
+  改为**词元整段匹配**（非字母数字切分）：`open` 不再命中 `opencode`，
+  `app` 不再命中路径里的 `AppData`。
 - **修复：过滤结果把搜索词单独占一行、条目文字被裁切**：行内高亮把
   pre/hit/post 三段直接挂到块级 Div 上，三段各占一行（搜索词一行、正文一行），
   固定行高再把 sub 行裁掉。现在 `hit_line` 显式横向 flex：pre 收缩、hit 高亮

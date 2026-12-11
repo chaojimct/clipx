@@ -88,8 +88,11 @@ impl VaultItem {
             return 3;
         }
         // 弱相关：host 核心词（首 label）命中 exe/标题，或名落在标题里。
+        // 核心词必须命中**完整词元**：`open` 不能命中 `opencode-desktop`，
+        // `app` 不能命中路径里的 `AppData`（2026-12-11 现场：OpenCode 里
+        // 冒出 open.weixin 的两条填充建议）。
         let core = host_core(&host);
-        if !core.is_empty() && (exe.contains(&core) || title.contains(&core)) {
+        if !core.is_empty() && (has_word(&exe, &core) || has_word(&title, &core)) {
             return 2;
         }
         if !name.is_empty() && title.contains(&name) {
@@ -115,6 +118,13 @@ fn uri_host(uri: &str) -> String {
     let s = s.split('@').last().unwrap_or("");
     let s = s.split(':').next().unwrap_or("");
     s.trim().trim_end_matches('.').to_string()
+}
+
+/// 词元匹配（大小写不敏感）：按非字母数字切分，整段相等才算。
+/// 用于 host 核心词这类短串，避免子串误伤（`open` ⊂ `opencode`）。
+fn has_word(hay: &str, needle: &str) -> bool {
+    hay.split(|c: char| !c.is_alphanumeric())
+        .any(|t| t.eq_ignore_ascii_case(needle))
 }
 
 /// host 核心词：首 label，长度 ≤2 视为无意义（如 `co.uk` 的 `co`）。
@@ -272,6 +282,23 @@ mod tests {
         let uk = scored("bank", "https://bank.co.uk/login");
         assert_eq!(uk.match_score("chrome", "Bank - Chrome"), 2);
         assert_eq!(uk.match_score("co", ""), 0);
+    }
+
+    #[test]
+    fn host_core_matches_whole_word_only() {
+        // OpenCode 的前台 exe 是 opencode-desktop：`open` 只是前缀，不能算命中。
+        let wx = scored("微信开放平台", "https://open.weixin.qq.com/cgi-bin/x");
+        assert_eq!(wx.match_score("opencode-desktop", "OpenCode (Rune)"), 0);
+        // Windows 路径里的 AppData 不能命中 host 核心词 app。
+        let app = scored("某后台", "http://app.99.protected.fun:8081/install.php");
+        assert_eq!(
+            app.match_score("windowsterminal", "C:\\Users\\x\\AppData\\Roaming"),
+            0
+        );
+        // 完整词元仍然命中。
+        let gh = scored("GitHub Enterprise", "https://github.com");
+        assert_eq!(gh.match_score("github-desktop", ""), 2);
+        assert_eq!(gh.match_score("chrome", "GitHub - Sign in"), 2);
     }
 
     #[test]
