@@ -1713,7 +1713,9 @@ mod platform {
         let visible = super::INLINE_VISIBLE.load(Ordering::SeqCst);
         match kb.vkCode {
             0x1B => {
-                if visible {
+                // 行内窗（列表或收起卡片）显示时，Esc **只关我们的并吞键**：
+                // 与输入法候选窗共存时先退我们的，下一次 Esc 再去关候选/退原程序。
+                if visible || INLINE_GHOST.load(Ordering::SeqCst) {
                     send(KeyEvt::InlineEsc);
                     return true;
                 }

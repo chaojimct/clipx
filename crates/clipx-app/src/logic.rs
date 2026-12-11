@@ -12348,11 +12348,9 @@ fn handle_inline_key(
             state.inline_buffer.clear();
         }
         KeyEvt::InlineEsc => {
-            // Esc 被钩子吞了：组字中必须重放（取消选词/关闭候选窗），
-            // 否则输入法吃掉一次 Esc，候选窗关不掉。
-            if inline_ime_active() {
-                crate::paste::send_vk_tap(0x1B);
-            }
+            // 只关我们的行内窗，**不重放 Esc**：与输入法候选窗共存时，
+            // 第一次 Esc 先退我们的；窗已隐藏后下一次 Esc 自然放行，
+            // 由输入法取消组字 / 原程序处理（分层消费，2026-12-11 用户要求）。
             hide_inline(state, deps);
             state.inline_buffer.clear();
         }
