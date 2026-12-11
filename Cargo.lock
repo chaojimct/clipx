@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-app"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "anyhow",
  "clipboard-rs",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-core"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "blake3",
  "chrono",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-doc"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "anyhow",
  "calamine",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-everything"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "serde_json",
  "windows 0.59.0",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-filejump"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "anyhow",
  "clipx-core",
@@ -1017,14 +1017,14 @@ dependencies = [
 
 [[package]]
 name = "clipx-host"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "clipx-core",
 ]
 
 [[package]]
 name = "clipx-jump"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "anyhow",
  "windows 0.59.0",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-monitor"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "anyhow",
  "clipboard-rs",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-ocr"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "anyhow",
  "clipx-core",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-store"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "anyhow",
  "clipx-core",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-tsf"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-vault"
-version = "0.10.27"
+version = "0.10.28"
 dependencies = [
  "serde_json",
  "ureq",
