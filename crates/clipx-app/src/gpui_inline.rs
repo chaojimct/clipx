@@ -110,14 +110,16 @@ impl InlineFloat {
     fn apply(&mut self, frame: InlineFrame, ops: &mut Vec<InlineOp>, cx: &mut Context<Self>) {
         let show = frame.show;
         let newly = frame.newly_shown;
+        let compact = frame.compact;
         let (w, h, ax, ay) = (frame.win_w, frame.win_h, frame.ax, frame.ay);
-        let changed = (w - self.frame.win_w).abs() > 0.5
+        // 收起态每键重算位置：输入法候选窗随时会弹/收，必须跟着避让。
+        let changed = compact
+            || (w - self.frame.win_w).abs() > 0.5
             || (h - self.frame.win_h).abs() > 0.5
             || ax != self.frame.ax
             || ay != self.frame.ay;
         let dark = frame.dark;
         let glass = frame.glass;
-        let compact = frame.compact;
         let was = self.visible;
         self.frame = frame;
         if show {

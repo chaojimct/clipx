@@ -3299,6 +3299,51 @@ pub fn inline_rect(_logical_w: f32, _logical_h: f32, _ax: i32, _ay: i32) -> (i32
 }
 
 
+/// 卡片位置上的「外来小浮层」：从 Z 序顶部往下枚举，停在宿主窗之前。
+/// 这段里可见、和卡片相交、又不属于宿主进程的小窗，典型就是输入法候选窗/
+/// 输入法工具条（TextInputHost / 搜狗 / QQ 拼音都是独立进程的小窗）。
+#[cfg(windows)]
+fn obstruction_rect(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetTopWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId,
+        IsWindowVisible, GW_HWNDNEXT,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        let me = std::process::id();
+        let mut cur = GetTopWindow(None).ok();
+        while let Some(win) = cur {
+            if win.0.is_null() {
+                break;
+            }
+            // 走到宿主窗就停：它下面的是「被宿主盖住」的窗，不会挡在卡片上。
+            if win == fg {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(win, Some(&mut pid));
+            if pid != me && pid != fg_pid && IsWindowVisible(win).as_bool() {
+                let mut rc = RECT::default();
+                if GetWindowRect(win, &mut rc).is_ok() {
+                    let (l, t0, r, b) = (rc.left, rc.top, rc.right, rc.bottom);
+                    let (ww, wh) = (r - l, b - t0);
+                    // 只躲小浮层；全屏/大窗是宿主或桌面，躲不完也不该躲。
+                    if ww > 0 && wh > 0 && wh <= 320 && ww <= 1000 && r > x && l < x + w
+                        && b > y && t0 < y + h
+                    {
+                        return Some((l, t0, r, b));
+                    }
+                }
+            }
+            cur = GetWindow(win, GW_HWNDNEXT).ok();
+        }
+        None
+    }
+}
+
 /// 单行补全提示卡落点：光标右上角（右移 16 逻辑px，底边贴光标底边）。
 /// 只要求「在光标附近」，越界时翻到左上/下方。
 #[cfg(windows)]
@@ -3328,6 +3373,25 @@ pub fn inline_preview_rect(
         side = "below-right";
         if y + ph > wb {
             y = (wb - ph).max(wt);
+        }
+    }
+    // 输入法候选窗/工具条压在同一位置时：抬到它上方；上面放不下就挪到它右侧。
+    for _ in 0..2 {
+        let Some((_ol, ot, orr, _ob)) = obstruction_rect(x, y, pw, ph) else {
+            break;
+        };
+        let ny = ot - 6 - ph;
+        if ny >= wt {
+            y = ny;
+            side = "above-obstruction";
+        } else {
+            let nx = orr + 8;
+            if nx + pw <= wr {
+                x = nx;
+                side = "right-obstruction";
+            } else {
+                break;
+            }
         }
     }
     write_data_log(
