@@ -12,10 +12,15 @@
 //!
 //! 安全性论证（对应"会不会影响正常输入法"）：
 //! 1. `DONTCARECURRENTINPUTLANGUAGE` 保证活动 profile 不变。
-//! 2. 信标 `Activate` 期间把 keyboard openclose 置 0（IME 直通），
-//!    `Deactivate` 立刻恢复为 1（铁律 2）。
+//! 2. 信标**绝不写 keyboard openclose**（2026-12 修正）：旧实现 Activate
+//!    置 0 / Deactivate 恢复 1，一旦 Deactivate 没跑到（DLL 缺失、宿主被强杀）
+//!    就会把该应用的 IME 永久卡在英文直通态——这是阻断级事故。
 //! 3. 信标的 `ITfKeyEventSink` 全部返回 FALSE —— 一个键都不吞。
 //! 4. `Deactivate` 保留 sink，信标只是**只读观察者**。
+//!
+//! **路线甲（注册成键盘 TIP）已退役**：正常路径是路线乙（DLL 注入），
+//! 不需要 profile、不会出现在 Win+Space 输入法列表里。这里的 activate /
+//! deactivate 仅保留给历史诊断；生产启动不会再调用。
 
 use windows::core::{Interface, GUID};
 use windows::Win32::System::Com::{
@@ -148,6 +153,54 @@ pub fn activate_profile(
 /// 微信输入法的 CLSID / profile（用于恢复用户的输入法）。
 pub const CLSID_WETYPE: GUID = GUID::from_u128(0x86598fb9_66a2_463e_b9c2_aeb906d477ad);
 pub const PROFILE_WETYPE: GUID = GUID::from_u128(0x607fdf85_fcc8_4dbd_a365_41296f980c9c);
+
+/// 清理历史遗留的信标 TIP 用户级注册（旧 spike / 旧版注册脚本）。
+///
+/// 只动 HKCU（无需管理员）：
+/// - `HKCU\SOFTWARE\Microsoft\CTF\TIP\{CLSID}`：用户级 Enable=1 的覆盖
+/// - `HKCU\SOFTWARE\Classes\CLSID\{CLSID}`
+///
+/// 旧版把信标注册成键盘 TIP 后，用户可能在 Win+Space 里误选它；DLL 一旦
+/// 缺失/被强杀，该应用的输入法会永久停在英文直通态。正常路径（DLL 注入）
+/// 不需要这些注册。HKLM 残留请跑 `scripts\unregister_beacon_hklm.bat`。
+#[cfg(windows)]
+pub fn cleanup_user_registration() {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteKeyW, RegDeleteTreeW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+        KEY_ALL_ACCESS,
+    };
+    let cases = [
+        (
+            w!(r"SOFTWARE\Microsoft\CTF\TIP"),
+            w!("{C4BE0C0A-9326-4C1A-BEAC-0CBEAC0DEC01}"),
+        ),
+        (
+            w!(r"SOFTWARE\Classes\CLSID"),
+            w!("{C4BE0C0A-9326-4C1A-BEAC-0CBEAC0DEC01}"),
+        ),
+    ];
+    for (parent_path, child) in cases {
+        unsafe {
+            let mut parent = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                parent_path,
+                None,
+                KEY_ALL_ACCESS,
+                &mut parent,
+            )
+            .0 != 0
+            {
+                continue;
+            }
+            // 先递归清子键/值，再删空键本身；两步都失败也无害。
+            let _ = RegDeleteTreeW(parent, child);
+            let _ = RegDeleteKeyW(parent, child);
+            let _ = RegCloseKey(parent);
+        }
+    }
+}
 
 /// 信标 profile 是否已注册并可用。
 ///

@@ -287,9 +287,18 @@ impl Render for InlineFloat {
                         )
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        // 收起态点击 = 展开列表（不是补全）：卡片可能只是「↓N」入口，
+                        // 点一下就补全第一条会把拼音命中整段替换，太容易误伤。
+                        let payload = if compact {
+                            crate::plugin::PluginPayload::InlineKey(
+                                crate::keyboard_hook::KeyEvt::InlineExpand,
+                            )
+                        } else {
+                            crate::plugin::PluginPayload::InlineActivate(idx)
+                        };
                         let _ = tx.send(AppEvt::PluginEvt {
                             plugin: crate::plugin::INLINE_ID,
-                            payload: crate::plugin::PluginPayload::InlineActivate(idx),
+                            payload,
                         });
                         cx.stop_propagation();
                     })

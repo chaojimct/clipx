@@ -12507,24 +12507,40 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             );
         }
         let q = state.inline_buffer.clone();
-        let top = &state.inline_items[0];
-        let hi = clipx_core::pinyin::pinyin_hit_span(&top.preview, &q);
-        let rows = vec![(top.preview.clone(), top.badge.to_string(), top.pinned, hi)];
         let n = state.inline_items.len();
-        // 收起态：提示并进同一行，按内容估宽（尽量小）。
-        let hint = if n > 1 {
-            format!("Tab · ↓{n}")
+        let top = &state.inline_items[0];
+        // 收起态只给「前缀命中」画补全；拼音/子串命中只给「↓N」计数入口。
+        // 否则打 xiao 会看到一条毫不相干的长文本（pinyin blob 子串恰好命中）。
+        let prefix_top = top.is_prefix;
+        let (rows, hint, label) = if prefix_top {
+            let hi = clipx_core::pinyin::pinyin_hit_span(&top.preview, &q);
+            let hint = if n > 1 {
+                format!("Tab · ↓{n}")
+            } else {
+                "Tab".to_string()
+            };
+            (
+                vec![(top.preview.clone(), top.badge.to_string(), top.pinned, hi)],
+                hint,
+                top.preview.clone(),
+            )
         } else {
-            "Tab".to_string()
+            let label = format!("↓ {n} 项");
+            (
+                vec![(label.clone(), String::new(), false, None)],
+                String::new(),
+                label,
+            )
         };
-        let preview_w: f32 = top
-            .preview
+        // 收起态：提示并进同一行，按内容估宽（尽量小）。
+        let preview_w: f32 = label
             .chars()
             .take(48)
             .map(|c| if c.is_ascii() { 7.0 } else { 12.5 })
             .sum();
         let hint_w = hint.chars().count() as f32 * 6.0 + 6.0;
-        let win_w = (18.0 + preview_w + hint_w + 30.0).clamp(170.0, 340.0);
+        let win_w = (18.0 + preview_w + hint_w + 30.0)
+            .clamp(if prefix_top { 120.0 } else { 92.0 }, 340.0);
         let newly = !state.inline_preview_on;
         let frame = crate::inline::InlineFrame {
             show: true,
@@ -12543,6 +12559,7 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
         };
         state.inline_preview_on = true;
         crate::keyboard_hook::set_inline_ghost(true);
+        crate::keyboard_hook::set_inline_acceptable(prefix_top);
         crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
     }
 }
@@ -12552,6 +12569,7 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
     state.inline_visible = true;
     state.inline_preview_on = false;
     crate::keyboard_hook::set_inline_ghost(false);
+    crate::keyboard_hook::set_inline_acceptable(false);
     crate::keyboard_hook::set_inline_visible(true);
     #[cfg(windows)]
     {
@@ -12582,6 +12600,7 @@ fn hide_inline(state: &mut State, deps: &LogicDeps) {
     state.inline_visible = false;
     state.inline_preview_on = false;
     crate::keyboard_hook::set_inline_ghost(false);
+    crate::keyboard_hook::set_inline_acceptable(false);
     crate::keyboard_hook::set_inline_visible(false);
     if !had {
         return;

@@ -34,6 +34,9 @@ reg delete "HKCU\SOFTWARE\WOW6432Node\Classes\CLSID\%TIP%" /f >> "%LOG%" 2>&1
 echo [3/3] 移除证书信任...
 certutil -delstore Root "%CER_NAME%" >> "%LOG%" 2>&1
 certutil -delstore TrustedPublisher "%CER_NAME%" >> "%LOG%" 2>&1
+rem 旧 spike 用的证书名（与 clipx 不同），一并清掉
+certutil -delstore Root "CaretBeacon Spike" >> "%LOG%" 2>&1
+certutil -delstore TrustedPublisher "CaretBeacon Spike" >> "%LOG%" 2>&1
 
 echo unregister done >> "%LOG%"
 echo.

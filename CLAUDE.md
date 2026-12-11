@@ -289,9 +289,13 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
       再装钩子，最后跑消息循环保持存活。`hMod` 传本 DLL 的 `HINSTANCE` 即可
       （传 NULL 反而不触发，与部分文档描述不符，以实测为准）。
     产物：`clipx_caret_beacon.dll`（x64）+ `clipx_caret_beacon32.dll`（x86），
-    构建 `scripts\build_beacon.ps1`，注册（路线甲）两份分别落
-    `HKLM\SOFTWARE\Classes\CLSID\{…}\InProcServer32` 与
-    `HKLM\SOFTWARE\WOW6432Node\Classes\CLSID\{…}\InProcServer32`。
+    构建 `scripts\build_beacon.ps1`。
+    **路线甲（注册成键盘 TIP）已退役**：信标一旦出现在 Win+Space 输入法列表，
+    用户误选后宿主就没有真正的 IME；更早的 DLL 还会写 keyboard openclose=0，
+    DLL 缺失/宿主被强杀时该应用会**永久打不出中文，切换输入法也无效**。
+    正常路径只用路线乙（DLL 注入），不需要任何 HKLM 注册；历史残留跑
+    `scripts\unregister_beacon_hklm.bat`（管理员）。
+    **信标硬约束：任何模式下都不得写 `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`。**
 
 17. **「候选点排序」和「失败记账」是两件事：真值永远先于缓存，退化不等于失败。**
     两条都是 v0.10.12 上线后踩出来的，症状都像「定位不准」，根因完全不同：

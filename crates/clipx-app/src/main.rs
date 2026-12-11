@@ -385,6 +385,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // 自愈历史遗留的信标 TIP 注册：旧版/旧 spike 把它注册成键盘 TIP，
+    // 用户误选后 DLL 缺失会把该应用输入法永久卡在英文直通态。只清 HKCU，
+    // 正常路径（DLL 注入）不需要这些注册；后台线程做，不拖慢启动。
+    #[cfg(windows)]
+    std::thread::spawn(crate::tsf_activate::cleanup_user_registration);
+
     let gate = ClipboardGate::new();
 
     #[cfg(windows)]

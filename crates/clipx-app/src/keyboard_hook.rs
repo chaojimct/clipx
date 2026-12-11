@@ -199,6 +199,9 @@ fn epoch_ms() -> u64 {
 static INLINE_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// ghost 浮层是否可见（逻辑线程写，钩子读：↓ 展开列表用）。
 static INLINE_GHOST: AtomicBool = AtomicBool::new(false);
+/// 收起态是否真的有可补全的前缀命中（只有这时 Tab 才该吞键补全）。
+/// 拼音/子串命中只给「↓N」计数，不提供补全，Tab 必须放行给应用。
+static INLINE_ACCEPTABLE: AtomicBool = AtomicBool::new(false);
 /// 账号填充下拉窗可见（导航/回车/Esc 需吞；普通字符只观察不吞——键照常进
 /// 输入框，逻辑层只镜像一份做过滤）
 static FILL_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -465,6 +468,14 @@ pub fn set_inline_in_terminal(v: bool) {
 
 pub fn set_inline_ghost(v: bool) {
     INLINE_GHOST.store(v, Ordering::SeqCst);
+    if !v {
+        INLINE_ACCEPTABLE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 收起态是否有可补全的前缀命中（Tab 是否该吞）。
+pub fn set_inline_acceptable(v: bool) {
+    INLINE_ACCEPTABLE.store(v, Ordering::SeqCst);
 }
 
 pub fn set_inline_visible(v: bool) {
@@ -792,7 +803,7 @@ fn send(evt: KeyEvt) {
 mod platform {
     use super::{
         is_visible, qf_set_session, send, KeyEvt, ALT_HELD, QF_ACTIVE, QF_ENABLED, QF_FRAME,
-        INLINE_GHOST,
+        INLINE_ACCEPTABLE, INLINE_GHOST,
         FJ_PICKER, FJ_TYPE_PASSTHROUGH, REPLACE_WIN_V, WIN_HELD, WIN_V_INTERCEPTED,
     };
 
@@ -1659,7 +1670,12 @@ mod platform {
             // 回车确认在聊天框（回车=发送）与 IME 选词（回车=确认候选）里都会
             // 搅烂输入：吞掉它等于劫持发送/选词。补全只认 Tab。
             0x09 => {
-                if visible {
+                // 列表展开：Tab 补全选中项；收起态：只有前缀命中才吞键补全。
+                // 拼音命中的收起卡片只是「↓N」入口，Tab 必须放行（跳下一字段）。
+                if visible
+                    || (INLINE_GHOST.load(Ordering::SeqCst)
+                        && INLINE_ACCEPTABLE.load(Ordering::SeqCst))
+                {
                     send(KeyEvt::InlineAccept);
                     return true;
                 }

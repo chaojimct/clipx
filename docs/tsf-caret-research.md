@@ -133,7 +133,7 @@
 
 **③ 由此得出的架构分叉（待马老师拍板）：**
 
-- **路线甲（当前实现，TSF profile）**：注册信标为键盘类 TIP + FORSESSION 激活。
+- **路线甲（历史方案，已退役）**：注册信标为键盘类 TIP + FORSESSION 激活。
   - 优点：零注入、零权限、进程内一手坐标、已实证拿到精确 caret rect。
   - 缺点：**新启动的进程不加载** → 只能服务于「激活时刻已在运行」的应用。
   - 补救：clipx 侧可周期性重新 FORSESSION 激活，把新进程「拉进来」；但这会让信标短暂成为
@@ -309,8 +309,11 @@ measure: thread mgr has no focus          ← 宿主不在前台 / 无 TSF 焦�
 - 构建：`scripts\build_beacon.ps1`（含 i686 target 自动安装、占用时改名回退）。
 - CI：`release.yml` 双 target 构建，x86 产物改名为 `clipx_caret_beacon32.dll` 后校验。
 - 安装包：`clipx.iss` 两个都带。
-- 路线甲（TSF TIP 注册）：`register_beacon_hklm.bat` 同时写
-  `WOW6432Node\Classes\CLSID`，供 32 位宿主按 COM 视图加载。
+- 路线甲（TSF TIP 注册）：**2026-12 已退役**。信标绝不再写
+  `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`，也不再注册成输入法——它会出现在
+  Win+Space 列表，误选后宿主没有真正的 IME；旧 DLL 还会把 keyboard 置 0，
+  DLL 缺失/宿主被强杀时该应用永久打不出中文。历史残留跑
+  `scripts\unregister_beacon_hklm.bat`（管理员）清理。
 
 ### 9.6 回归工具
 

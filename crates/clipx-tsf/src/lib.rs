@@ -9,8 +9,10 @@
 //
 // 三条铁律（任何改动都必须遵守）：
 // 1. 绝不吞键：ITfKeyEventSink 一律返回 FALSE，键全部透传给应用。
-// 2. 激活期间把「键盘开关」compartment 置 0（IME 直通 = 英文直通），
-//    Deactivate 必须恢复为 1，否则下一个 IME 会卡在英文态打不出中文。
+// 2. **绝不写 keyboard openclose compartment**：信标是纯观察者。
+//    历史事故：旧实现 Activate 置 0（英文直通）、靠 Deactivate 恢复 1；
+//    一旦 TIP DLL 缺失 / 宿主被强杀 / Deactivate 没跑到，该应用的输入法
+//    就永久停在关闭态——打不出中文，切换输入法也无效。
 // 3. Deactivate **保留** sink：信标要常驻宿主进程持续应答 clipx 的测量请求，
 //    用户真正的输入法（微信输入法等）照常活动，两者互不干扰。
 //
@@ -146,26 +148,17 @@ mod win {
                     )),
                 }
 
-                // 键盘置「关闭」= IME 直通（英文直通），键原样上屏。
-                set_keyboard_open(&tim, tid, 0, "activate");
-
+                // 铁律 2：绝不写 keyboard openclose。信标只观察，不碰 IME 状态。
                 attach_sink(self, &tim, tid);
             }
             Ok(())
         }
 
         fn Deactivate(&self) -> Result<()> {
-            // 铁律 2：必须把键盘开关恢复成「打开」，
-            // 否则用户切回微信输入法后会卡在英文态（打不出中文）。
-            let tid = self.client_id.get();
-            if let Some(tim) = self.mgr.borrow().as_ref() {
-                unsafe {
-                    set_keyboard_open(tim, tid, 1, "deactivate");
-                }
-            }
             // 铁律 3：sink 故意保留 —— 信标要常驻宿主进程，
             // 继续应答 clipx 的测量请求；用户的输入法照常活动。
-            log("Deactivate (sinks kept, keyboard restored open)");
+            // 铁律 2：这里也绝不写 keyboard openclose（信标全程不碰 IME 状态）。
+            log("Deactivate (sinks kept; keyboard state untouched)");
             Ok(())
         }
     }
@@ -177,8 +170,8 @@ mod win {
     /// - 注入模式：`ClipxBeaconStart` 由 clipx 注入后调用（不碰 profile，
     ///   **完全不影响用户的输入法**）。
     ///
-    /// 关键：**不**在这里动 keyboard openclose —— 那是 TIP 模式专属
-    /// （TIP 被激活时需要置 0 走英文直通；注入模式压根不该碰输入法状态）。
+    /// 关键：**任何模式都不动 keyboard openclose** —— 信标只读。
+    /// 写它会把宿主的 IME 卡在英文直通态（历史事故见文件头铁律 2）。
     unsafe fn attach_sink(beacon: &Beacon_Impl, tim: &ITfThreadMgr, tid: u32) {
         unsafe {
             let source: ITfSource = tim.cast().expect("ITfSource");
@@ -198,24 +191,6 @@ mod win {
         }
         measure_caret(tim, tid);
         ensure_worker();
-    }
-
-    unsafe fn set_keyboard_open(tim: &ITfThreadMgr, tid: u32, open: i32, why: &str) {
-        let Ok(compartment_mgr) = tim.cast::<ITfCompartmentMgr>() else {
-            return;
-        };
-        let Ok(compartment) = compartment_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)
-        else {
-            return;
-        };
-        let v: i32 = open;
-        match compartment.SetValue(tid, &v.into()) {
-            Ok(()) => log(&format!("keyboard openclose = {open} ({why})")),
-            Err(e) => log(&format!(
-                "set openclose failed hr=0x{:08X}",
-                e.code().0
-            )),
-        }
     }
 
     impl ITfThreadMgrEventSink_Impl for Beacon_Impl {
