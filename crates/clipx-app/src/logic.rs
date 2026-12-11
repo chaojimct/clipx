@@ -12240,13 +12240,6 @@ fn handle_inline_key(
             {
                 return;
             }
-            // 组字中 Tab 是确认候选：重放后清场，绝不删词粘贴。
-            if inline_ime_active() {
-                crate::paste::send_vk_tap(0x09);
-                hide_inline(state, deps);
-                state.inline_buffer.clear();
-                return;
-            }
             #[cfg(windows)]
             crate::win_popup::write_data_log(
                 "inline_focus.log",
@@ -12373,26 +12366,15 @@ fn inline_activate(
     } else {
         deps.store.get_text(item.id).unwrap_or(item.preview.clone())
     };
-    // 只在「单行、不算太长、原文确以前缀开头」时补后缀；其余维持整段替换。
-    let suffix_only = !text.contains('\n')
-        && text.chars().count() <= 220
-        && crate::inline::starts_with_ci(&text, &state.inline_buffer);
     if text.is_empty() {
         hide_inline(state, deps);
         state.inline_buffer.clear();
         return;
     }
-    let backspaces = if suffix_only { 0 } else { nchars };
-    let text: String = if suffix_only {
-        text.chars().skip(nchars).collect()
-    } else {
-        text
-    };
-    if text.is_empty() {
-        hide_inline(state, deps);
-        state.inline_buffer.clear();
-        return;
-    }
+    // 一律整段替换：拼音组字时正文里没有真实字符，只补后缀会把未上屏的
+    // 拼音当成已提交文本（现场：hel → lo world）。退格 nchars 清掉已提交
+    // 文本或输入法组字串，再粘贴完整命中，两条路径都得到完整结果。
+    let backspaces = nchars;
     let target = {
         #[cfg(windows)]
         {

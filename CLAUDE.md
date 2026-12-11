@@ -315,6 +315,15 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     - 排查工具：`clipx --caret-probe` 并列打印各分支原始候选点与 `usable`，
       配合 `Data/pos_debug.log` 的 `branch=` 字段，能一眼看出是哪条链短路。
 
+18. **行内补全的 Tab = 整段替换，不做 suffix-only；也不要用“候选窗检测”去拦 Tab。**
+    现场（2026-12）：微信输入法组字 `hel`、候选窗开着时，行内卡片显示 `hello world`；
+    旧实现判定“原文以前缀开头” → 只粘贴后缀 `lo world`，而 `hel` 是未上屏的组字串，
+    最终正文只剩 `lo world`。改为：Tab 一律退格 `buffer.chars().count()` 再粘贴完整命中，
+    已提交文本和组字串都能得到完整结果。
+    不要试图用 UIA `GetActiveComposition` 或候选窗 Z 序去“让 Tab 给 IME”：
+    Electron/CodeMirror 上会漏报；而组字期间反复 hide/InlineReset 会让输入法被取消，
+    甚至该应用暂时无法再呼出输入法。候选窗开着时卡片照常显示，Tab 由我们整段替换。
+
 ### 主题自查（改完配色必须两套主题都过一遍）
 
 `Data/settings.json` 的 `"theme"` 取 `Light`/`Dark`/`System`，改它即可切换。
