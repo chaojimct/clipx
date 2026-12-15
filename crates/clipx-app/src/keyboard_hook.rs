@@ -273,22 +273,6 @@ static CTRL_HELD: AtomicBool = AtomicBool::new(false);
 /// 被吞的事件不进系统输入队列 → GetAsyncKeyState 状态不更新 → 后续键读到"Alt 未按"，
 /// 呼出热键 Alt+` 匹配失败、` 落进搜索框（实测 bug）。
 static ALT_HELD: AtomicBool = AtomicBool::new(false);
-/// 真实 Alt↓ 被我们吞掉了（`handle_alt_down` 的吞键路径）。
-///
-/// 与 `WIN_TAKEN` 同款：吞掉的 keydown 不进系统输入队列，`GetAsyncKeyState`
-/// 读成 up，于是 `heal_stuck_modifiers` 看到「记账说按下、系统说抬起」→ 清掉
-/// `ALT_HELD`（`HealAction::ClearLatch`）。latch 一没，上面那条注释描述的
-/// 病就回来了：按住 Alt 点 `` ` `` 被当成普通字符打进搜索框、触发过滤
-/// （2026-12-15 现场），而且 `clip_mod_satisfied()` 还会连带失效。
-///
-/// 所以只要 Alt↓ 是我们吞的，heal 整体跳过 Alt 这一族；收尾交给真实的 Alt↑。
-static ALT_TAKEN: AtomicBool = AtomicBool::new(false);
-/// 裸 Alt 单击语义的黑匣子。钩子里只许写原子，日志由逻辑线程读。
-///
-/// 位布局：0..4 阶段 / 4 忽略位含 Alt / 5 进入时已记着按下 / 6 出来时 armed。
-/// 阶段：2 忽略位放行 / 3 已按下早退 / 4 Ctrl|Win 放行 / 5 武装成功
-/// 6 抬起未武装（放行）/ 7 抬起组合位为真（吞、不出菜单）/ 8 发出 AltTap。
-static ALT_TRACE: AtomicU32 = AtomicU32::new(0);
 static WIN_HELD: AtomicBool = AtomicBool::new(false);
 /// 呼出时若修饰键仍按着，必须先松开再按下，鼠标多选才生效。
 static SHIFT_CLICK_OK: AtomicBool = AtomicBool::new(true);
@@ -465,8 +449,6 @@ fn note_modifier(vk: u32, down: bool, injected: bool) {
                 ALT_HELD.store(false, Ordering::SeqCst);
                 if !injected {
                     IGNORE_PHYS_MOD.fetch_and(!crate::settings::MOD_ALT, Ordering::SeqCst);
-                    // 真实抬起：吞键期间的记账到此结束，heal 可以重新接管 Alt。
-                    ALT_TAKEN.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -509,16 +491,6 @@ pub fn ignore_clip_mods_until_release() {
 /// 系统侧读成 up，只有记账位能证明它还按着。两者取并集再裁剪。
 pub fn ignore_after_show(clip_mod: u32, held: u32) -> u32 {
     clip_mod & held
-}
-
-/// 真实 Alt↓ 是我们吞的吗（系统侧读不到按下）。
-pub fn alt_taken() -> bool {
-    ALT_TAKEN.load(Ordering::SeqCst)
-}
-
-/// 裸 Alt 黑匣子的位打包，见 `ALT_TRACE` 的位布局。
-pub fn alt_trace_bits(stage: u32, ignore_alt: bool, before: bool, after: bool) -> u32 {
-    stage | (ignore_alt as u32) << 4 | (before as u32) << 5 | (after as u32) << 6
 }
 
 fn release_ignored_latches() {
@@ -885,7 +857,7 @@ pub fn modifier_blocks_typing(ignore: u32, phys: u32, latch: u32) -> bool {
 /// 隐藏日志用：钩子回调里不写盘，逻辑线程读这个快照。
 pub fn modifier_debug() -> String {
     format!(
-        "ign={:X} alt={} ctrl={} sh={} win={} cyc={} vkdown={} clipvk=0x{:X} atr=0x{:X} taken={} {} held={}",
+        "ign={:X} alt={} ctrl={} sh={} win={} cyc={} vkdown={} clipvk=0x{:X} {} held={}",
         IGNORE_PHYS_MOD.load(Ordering::SeqCst),
         ALT_HELD.load(Ordering::SeqCst) as u8,
         CTRL_HELD.load(Ordering::SeqCst) as u8,
@@ -894,8 +866,6 @@ pub fn modifier_debug() -> String {
         CYCLE_MOD_RELEASED.load(Ordering::SeqCst) as u8,
         CLIP_VK_DOWN.load(Ordering::SeqCst) as u8,
         CLIPVK_TRACE.load(Ordering::SeqCst),
-        ALT_TRACE.load(Ordering::SeqCst),
-        ALT_TAKEN.load(Ordering::SeqCst) as u8,
         // 唯一仲裁的账本快照（会话 / 本次会话见过真实抬起的族）+ 当前结论
         crate::modifier::debug(),
         summon_modifier_held() as u8,
@@ -2205,30 +2175,23 @@ mod platform {
         if vk != 0x12 && vk != 0xA4 && vk != 0xA5 {
             return false;
         }
-        let ignore_alt = super::IGNORE_PHYS_MOD.load(Ordering::SeqCst) & crate::settings::MOD_ALT != 0;
         // 呼出组合的 Alt 系统已经收过 keydown。忽略窗口里的自动重复若再吞，
         // 后面的 keyup 会被 handle_alt_up 吃掉，系统侧一直认为 Alt 按着，字就全部失效。
-        if ignore_alt {
-            super::ALT_TRACE.store(super::alt_trace_bits(2, ignore_alt, already, false), Ordering::SeqCst);
+        if super::IGNORE_PHYS_MOD.load(Ordering::SeqCst) & crate::settings::MOD_ALT != 0 {
             return false;
         }
         // 这一下之前就已经记着按下：自动重复，或合成抬起之后系统补来的 keydown。
         // 再武装会把下一次真正的抬起当成单击菜单吞掉。重复本身仍然吞，免得系统菜单弹出。
         if already {
-            super::ALT_TAKEN.store(true, Ordering::SeqCst);
-            super::ALT_TRACE.store(super::alt_trace_bits(3, ignore_alt, already, false), Ordering::SeqCst);
             return true;
         }
         unsafe {
             if key_down(VK_CONTROL) || key_down(VK_LWIN) || key_down(VK_RWIN) {
-                super::ALT_TRACE.store(super::alt_trace_bits(4, ignore_alt, already, false), Ordering::SeqCst);
                 return false;
             }
         }
         ALT_ARMED.store(true, Ordering::SeqCst);
         ALT_COMBO.store(false, Ordering::SeqCst);
-        super::ALT_TAKEN.store(true, Ordering::SeqCst);
-        super::ALT_TRACE.store(super::alt_trace_bits(5, ignore_alt, already, true), Ordering::SeqCst);
         true
     }
 
@@ -2237,14 +2200,9 @@ mod platform {
             return false;
         }
         if !ALT_ARMED.swap(false, Ordering::SeqCst) {
-            super::ALT_TRACE.store(super::alt_trace_bits(6, false, false, false), Ordering::SeqCst);
             return false;
         }
         let combo = ALT_COMBO.swap(false, Ordering::SeqCst);
-        super::ALT_TRACE.store(
-            super::alt_trace_bits(if combo { 7 } else { 8 }, false, false, combo),
-            Ordering::SeqCst,
-        );
         if !combo {
             send(KeyEvt::AltTap);
         }
@@ -2366,8 +2324,6 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
     pub fn clear_alt_tap_state() {
         ALT_ARMED.store(false, Ordering::SeqCst);
         ALT_COMBO.store(false, Ordering::SeqCst);
-        // 会话边界：上一会话「吞掉过 Alt↓」的结论不再有效。
-        super::ALT_TAKEN.store(false, Ordering::SeqCst);
     }
 
     /// 自愈修饰键状态：系统物理态与钩子记账位**任一方向**不一致都纠正。
@@ -2454,25 +2410,17 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
             crate::modifier::HealAction::None => {}
         }
         // Alt：同上（Alt↑ 被吞是 v0.10.10 前的实测路径，见 `set_visible` 注释）。
-        //
-        // 吞键期间（`ALT_TAKEN`，真实 Alt↓ 被我们吞掉）这里**必须整体跳过**：
-        // 物理态读不到按下的 Alt，heal 会以为「记账说按下、系统说抬起」→ 清掉
-        // `ALT_HELD`。latch 一没，按住 Alt 点 `` ` `` 就被判成「已松开」，
-        // 热键变普通字符落进搜索框、触发过滤（2026-12-15 现场）。
-        // 与下面 Win 那段同一个道理，收尾交给真实 Alt↑。
-        if !super::alt_taken() {
-            let alt_phys = phys_down(0x12) || phys_down(0xA4) || phys_down(0xA5);
-            match crate::modifier::heal_action(
-                alt_phys,
-                super::ALT_HELD.load(Ordering::SeqCst),
-                ignore & crate::settings::MOD_ALT == 0,
-            ) {
-                crate::modifier::HealAction::InjectUp => release(&[0x12, 0xA4, 0xA5], false),
-                crate::modifier::HealAction::ClearLatch => {
-                    super::ALT_HELD.store(false, Ordering::SeqCst);
-                }
-                crate::modifier::HealAction::None => {}
+        let alt_phys = phys_down(0x12) || phys_down(0xA4) || phys_down(0xA5);
+        match crate::modifier::heal_action(
+            alt_phys,
+            super::ALT_HELD.load(Ordering::SeqCst),
+            ignore & crate::settings::MOD_ALT == 0,
+        ) {
+            crate::modifier::HealAction::InjectUp => release(&[0x12, 0xA4, 0xA5], false),
+            crate::modifier::HealAction::ClearLatch => {
+                super::ALT_HELD.store(false, Ordering::SeqCst);
             }
+            crate::modifier::HealAction::None => {}
         }
         // Win：Shell 前台不注入（会切开始菜单）；记账位方向照清。
         //
