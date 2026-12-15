@@ -29,6 +29,44 @@ const INTRO_SECS: f32 = 0.16;
 /// 入场时卡片下移的起点距离（逻辑像素），随后上浮到位。
 /// 别调太大：偏移期间会在上沿露出一条底色带。
 const INTRO_RISE: f32 = 6.0;
+/// 滚轮/触控板停顿这么久（ms）后，把列表吸附到最近的整条目。
+const LIST_SNAP_SETTLE_MS: u64 = 90;
+/// 吸附补间时长（ms）。距离通常不到一行，太快像跳、太慢肉。
+const LIST_SNAP_ANIM_MS: u64 = 150;
+/// 鼠标点选后这么久（ms）内不做键盘式 reveal 对齐；选中一旦被键盘改走会立即解除。
+const POINTER_FOLLOW_MS: u64 = 700;
+/// 鼠标滚轮事件间隔超过该值视为一次新的滚动手势，重新以当前位置建立整行基准。
+const NOTCH_FRESH_MS: u64 = 220;
+
+/// 列表整行吸附补间：offset.y 从 from_y 缓动到 to_y（均为负值）。
+#[derive(Clone, Copy)]
+struct ListSnapTween {
+    from_y: f32,
+    to_y: f32,
+    started: std::time::Instant,
+}
+
+/// 鼠标刻度滚轮的「按条目」量化状态。
+/// GPUI 按系统文本行高换算滚轮（本机 3 行/格 ≈ 78px），与列表条目高（56px）
+/// 不成整数倍，直接像素滚动会停在半行并在吸附时反向修正。这里自行累积条目余量、
+/// 只在凑整时推进目标，并在同一事件帧撤销内置像素位移，保证滚动方向单调、不回拉。
+#[derive(Clone, Copy)]
+struct NotchWheel {
+    /// 量化目标滚动距离（正值，pitch 整数倍；到达列表两端时可为边界值）。
+    target_y: f32,
+    /// 最近一帧由我们写入的 offset.y（负值），用于撤销 GPUI 内置像素滚动。
+    rendered_y: f32,
+    /// 尚未凑整的条目余量（带符号，跨刻度累积以保留系统滚轮速度）。
+    rem_items: f32,
+    last_at: std::time::Instant,
+}
+
+/// 滚动手感诊断：仅 CLIPX_DEBUG 时写 Data/scroll_debug.log。
+fn scroll_trace(msg: &str) {
+    if std::env::var("CLIPX_DEBUG").is_ok() {
+        crate::win_popup::append_debug_log("scroll_debug.log", msg);
+    }
+}
 
 use anyhow::Context as _;
 use gpui_kit::assets::IconName;
@@ -834,6 +872,14 @@ struct Popup {
     seen_top: Rc<Cell<i32>>,
     /// 呼出后第一帧列表还停在上次的滚动位置。这一帧不要把它回传成逻辑层的首行。
     hold_scroll: Rc<Cell<bool>>,
+    /// 滚轮停顿后的整行吸附补间；None 表示当前没有吸附动画。
+    list_snap: Option<ListSnapTween>,
+    /// 吸附调度代际：每次真实滚轮事件 +1，作废旧的停顿等待与在跑补间。
+    list_snap_gen: u64,
+    /// 鼠标刻度滚轮按条目量化的累积状态；触控板/滚动条/键盘不使用。
+    notch: Option<NotchWheel>,
+    /// 鼠标点选抑制 reveal：(被点中的全局条目 idx, 按下时刻)。
+    pointer_pick: Option<(i32, std::time::Instant)>,
     evt_tx: mpsc::Sender<AppEvt>,
     search: Entity<InputState>,
     /// 与逻辑层查询串对齐过的文本。用来区分「钩子推过来的」和「搜索框自己清掉的」。
@@ -1082,6 +1128,10 @@ impl Popup {
             scroll: UniformListScrollHandle::default(),
             seen_top: Rc::new(Cell::new(0)),
             hold_scroll: Rc::new(Cell::new(false)),
+            list_snap: None,
+            list_snap_gen: 0,
+            notch: None,
+            pointer_pick: None,
             evt_tx,
             search,
             search_seen: String::new(),
@@ -1381,6 +1431,10 @@ impl Popup {
                 if revealing {
                     self.hold_scroll.set(true);
                     self.seen_top.set(frame.first_visible);
+                    // 呼出是全新定位，不能被上一次鼠标点选的 reveal 抑制挡住。
+                    self.pointer_pick = None;
+                    self.list_snap = None;
+                    self.notch = None;
                 }
                 let old_top = self.rows.first().map(|r| (r.id, r.time_ago.clone(), r.preview.clone()));
                 let old_len = self.rows.len();
@@ -1495,6 +1549,25 @@ impl Popup {
     }
 
     fn follow_selection(&mut self, sel_changed: bool, first_changed: bool) {
+        // 鼠标点选不做键盘式 reveal：能点到的行本就在视口内。滚轮是像素滚动、
+        // 会停在条目中间，点击后逻辑层回推的 first_visible 与 UI 缓存不一致，
+        // 若这里再 strict Top / Nearest，就会把半行偏移瞬间掰正——表现为点击闪烁、
+        // 列表跳一下。选中一旦被键盘改走（idx 不匹配）立即恢复正常跟随。
+        if let Some((idx, at)) = self.pointer_pick {
+            let expired = at.elapsed() > Duration::from_millis(POINTER_FOLLOW_MS);
+            if expired {
+                self.pointer_pick = None;
+            } else if self.frame.selected == idx {
+                // 仅同步虚拟化首行记账，避免 range 闭包把旧首行回传；不移动 offset。
+                self.seen_top.set(self.frame.first_visible);
+                return;
+            } else {
+                self.pointer_pick = None;
+            }
+        }
+        // 键盘/翻页/呼出等程序化定位会直接改 offset，鼠标刻度量化基准随之失效；
+        // 下一次滚轮会按当前位置重新建立基准。
+        self.notch = None;
         let base = self.frame.row_base;
         if first_changed {
             let pos = (self.frame.first_visible - base).max(0) as usize;
@@ -1517,6 +1590,213 @@ impl Popup {
         } else {
             40.0
         }
+    }
+
+    /// 鼠标按下某一行（显示位置）时记账，供 follow_selection 跳过 reveal。
+    fn note_pointer_pick(&mut self, display_pos: i32) {
+        let global = self.frame.row_base + display_pos.max(0);
+        self.pointer_pick = Some((global, std::time::Instant::now()));
+    }
+
+    /// 真实滚轮/触控板事件：取消在跑的吸附，停顿 SETTLE 后吸到最近整条目。
+    /// 不拦截 GPUI 原生像素滚动，只在停手后做一次短补间，保留原有滚动手感。
+    fn schedule_list_snap(&mut self, cx: &mut Context<Popup>) {
+        self.list_snap = None;
+        self.list_snap_gen = self.list_snap_gen.wrapping_add(1);
+        let gen = self.list_snap_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(LIST_SNAP_SETTLE_MS))
+                .await;
+            let _ = this.update(cx, |popup, cx| {
+                if popup.list_snap_gen != gen || !popup.visible || popup.hold_scroll.get() {
+                    return;
+                }
+                if popup.begin_list_snap() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 鼠标刻度滚轮（非精确触控板）按条目行走。
+    ///
+    /// GPUI 已在同一事件的 Bubble 阶段按系统文本行高写过一次像素 offset；这里在父视口
+    /// 回调里用「我们上一帧写入的位置」覆盖它（事件处理完才布局绘制，超调不会上屏），
+    /// 再按真实像素速度把条目余量凑整、启动短补间。目标只沿滚动方向单调推进，
+    /// 因此不会出现「滚过一条又被最近邻吸附拽回一点」的回弹。
+    fn handle_notch_wheel(
+        &mut self,
+        ev: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Popup>,
+    ) {
+        use gpui_kit::base::ScrollbarHandle;
+        let (pitch, max_y) = self.list_geometry();
+        if pitch <= 0.0 {
+            return;
+        }
+        // 作废旧的触控板停顿吸附，避免它和条目补间抢 offset。
+        self.list_snap_gen = self.list_snap_gen.wrapping_add(1);
+
+        // 与 div.rs 内置滚动完全相同的换算：Lines 用 window 文本行高，Pixels 原样。
+        let native_px = -ev.delta.pixel_delta(window.line_height()).y.as_f32();
+        if !native_px.is_finite() || native_px.abs() < 0.01 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let off = ScrollbarHandle::offset(&self.scroll);
+        let cur_y = off.y.as_f32();
+
+        let mut notch = match self.notch.take() {
+            Some(n)
+                if now.duration_since(n.last_at)
+                    <= Duration::from_millis(NOTCH_FRESH_MS) =>
+            {
+                n
+            }
+            _ => {
+                // 新手势（或键盘/滚动条刚改过位置）：扣除本格原生位移还原手势前位置，
+                // 对齐到最近整条目作为基准，避免把旧的半行偏移带进量化。
+                let before = (-cur_y - native_px) / pitch;
+                let base = (before.round() * pitch).clamp(0.0, max_y);
+                NotchWheel {
+                    target_y: base,
+                    rendered_y: -base,
+                    rem_items: 0.0,
+                    last_at: now,
+                }
+            }
+        };
+        notch.last_at = now;
+
+        // 撤销内置像素滚动，回到我们动画的当前位置（同帧覆盖，不可见）。
+        let start_y = notch.rendered_y;
+        ScrollbarHandle::set_offset(&self.scroll, point(off.x, px(start_y)));
+
+        // 保留系统滚轮速度：按条目累积，凑整才推进，余数结转到下一格。
+        notch.rem_items += native_px / pitch;
+        let steps = notch.rem_items.trunc() as i32;
+        notch.rem_items -= steps as f32;
+        if steps != 0 {
+            notch.target_y =
+                (notch.target_y + steps as f32 * pitch).clamp(0.0, max_y);
+        }
+        if notch.target_y <= 0.5 || notch.target_y >= max_y - 0.5 {
+            // 到两端清掉余量，避免反向滚动时被旧余数延迟。
+            notch.rem_items = 0.0;
+        }
+
+        let to_y = -notch.target_y;
+        self.notch = Some(notch);
+        if (to_y - start_y).abs() > 0.5 {
+            self.list_snap = Some(ListSnapTween {
+                from_y: start_y,
+                to_y,
+                started: now,
+            });
+            // 不能在输入事件里直接 request_animation_frame（仅布局/绘制期合法）；
+            // notify 触发一次 render，由其中的补间帧循环自行 request 续帧。
+            cx.notify();
+        } else {
+            self.list_snap = None;
+            ScrollbarHandle::set_offset(&self.scroll, point(off.x, px(to_y)));
+            if let Some(n) = self.notch.as_mut() {
+                n.rendered_y = to_y;
+            }
+        }
+    }
+
+    /// 列表纵向几何：(实测槽高, 最大可滚距离)。
+    /// 内容总高 = 最大滚动距离 + 视口高；uniform_list 等高槽位，除以槽数即真实槽高
+    /// （含 padding，rows/tiles 通用），不依赖 box-sizing 假设。
+    fn list_geometry(&self) -> (f32, f32) {
+        use gpui_kit::base::ScrollbarHandle;
+        let content_h = ScrollbarHandle::content_size(&self.scroll)
+            .height
+            .as_f32();
+        let viewport_h = ScrollbarHandle::viewport_bounds(&self.scroll)
+            .size
+            .height
+            .as_f32();
+        let max_y = (content_h - viewport_h).max(0.0);
+        let total = self.rows.len();
+        let slots = if self.frame.ui_layout.eq_ignore_ascii_case("Tile") {
+            total.div_ceil(2)
+        } else {
+            total
+        };
+        let pitch = if slots > 0 {
+            content_h / slots as f32
+        } else {
+            0.0
+        };
+        let pitch = if pitch > 4.0 {
+            pitch
+        } else {
+            self.fallback_item_pitch()
+        };
+        (pitch, max_y)
+    }
+
+    /// 按当前 offset 与实测槽高计算整行吸附终点并启动补间；已对齐则返回 false。
+    fn begin_list_snap(&mut self) -> bool {
+        use gpui_kit::base::ScrollbarHandle;
+        let offset = ScrollbarHandle::offset(&self.scroll);
+        let cur = -offset.y.as_f32();
+        let (pitch, max_y) = self.list_geometry();
+        if !cur.is_finite() || cur <= 0.5 || pitch <= 0.0 {
+            scroll_trace(&format!(
+                "snap skip cur={cur:.1} pitch={pitch:.1} max={max_y:.1}"
+            ));
+            return false;
+        }
+        let target = ((cur / pitch).round() * pitch).clamp(0.0, max_y);
+        let to_y = -target;
+        let delta = to_y - offset.y.as_f32();
+        scroll_trace(&format!(
+            "snap cur={cur:.1} pitch={pitch:.1} max={max_y:.1} target={target:.1} adjust={delta:.1}"
+        ));
+        if delta.abs() < 0.5 {
+            return false;
+        }
+        self.list_snap = Some(ListSnapTween {
+            from_y: offset.y.as_f32(),
+            to_y,
+            started: std::time::Instant::now(),
+        });
+        true
+    }
+
+    fn fallback_item_pitch(&self) -> f32 {
+        let row_h = self.row_px();
+        if self.frame.ui_layout.eq_ignore_ascii_case("Tile") {
+            (row_h * 1.85).max(96.0)
+        } else {
+            row_h
+        }
+    }
+
+    /// 滚动手感诊断：仅 CLIPX_DEBUG 时写 Data/scroll_debug.log。
+    fn trace_wheel(&self, ev: &ScrollEvent) {
+        if std::env::var("CLIPX_DEBUG").is_err() {
+            return;
+        }
+        use gpui_kit::base::ScrollbarHandle;
+        let (pitch, _) = self.list_geometry();
+        let off_y = ScrollbarHandle::offset(&self.scroll).y.as_f32();
+        let lines_y = ev.delta.pixel_delta(px(pitch.max(1.0))).y.as_f32() / pitch.max(1.0);
+        crate::win_popup::append_debug_log(
+            "scroll_debug.log",
+            &format!(
+                "wheel precise={} src={:?} phase={:?} raw={:?} as_rows={lines_y:.3} pitch={pitch:.1} off_y={off_y:.1}",
+                ev.delta.precise(),
+                ev.source,
+                ev.touch_phase,
+                ev.delta,
+            ),
+        );
     }
 
     /// 窗口宽是卡片宽，不是 Slint 那圈阴影。
@@ -1739,6 +2019,26 @@ impl Render for Popup {
                 window.request_animation_frame();
             }
         }
+        // 列表整行吸附：跟 vsync 逐帧 set_offset，easeOutQuint，与预览宽度补间同一手感。
+        if let Some(tw) = self.list_snap {
+            let dur = LIST_SNAP_ANIM_MS as f32 / 1000.0;
+            let t = (tw.started.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - t).powi(5);
+            let y = tw.from_y + (tw.to_y - tw.from_y) * e;
+            let off = gpui_kit::base::ScrollbarHandle::offset(&self.scroll);
+            gpui_kit::base::ScrollbarHandle::set_offset(
+                &self.scroll,
+                point(off.x, px(y)),
+            );
+            if let Some(n) = self.notch.as_mut() {
+                n.rendered_y = y;
+            }
+            if t >= 1.0 {
+                self.list_snap = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
         if self.insert_anim_id != 0 && !self.insert_anim_text.is_empty() {
             let el = self.insert_anim_started.elapsed().as_secs_f32() / INSERT_FLY_SECS;
             self.insert_anim_t = el.clamp(0.0, 1.0);
@@ -1944,6 +2244,19 @@ impl Render for Popup {
                     .min_h(px(0.))
                     .overflow_hidden()
                     .relative()
+                    // 滚轮停手后把半行偏移平滑吸附到整条目；不拦截原生滚动。
+                    .on_scroll(cx.listener(
+                        |this, event: &ScrollEvent, window, cx| {
+                            this.trace_wheel(event);
+                            if event.delta.precise() {
+                                // 触控板/精密像素设备：保留原生惯性，停手后再吸附整行。
+                                this.schedule_list_snap(cx);
+                            } else {
+                                // 鼠标刻度滚轮：按条目量化行走，避免半行与反向回弹。
+                                this.handle_notch_wheel(event, window, cx);
+                            }
+                        },
+                    ))
                     // 记录列表视口的窗口坐标：右键菜单靠它把点击位置换算成行号。
                     .child(
                         canvas(
@@ -1970,6 +2283,41 @@ impl Render for Popup {
                         .size_full(),
                     )
                     .child(list)
+                    .when(total > 0, |this| {
+                        // OD 细滚动条：9px 命中轨道全透明，5px thumb 右/上下留 3px，
+                        // 全圆角；滚动/悬停时由 gpui-base 自动淡入，idle 淡出。
+                        // rows 与 tiles 共用同一个 UniformListScrollHandle，一处挂载即可。
+                        let thumb_rgb = if pal.dark { 0x9FB0C0 } else { 0x788492 };
+                        let (a, a_hover, a_active) = if pal.dark {
+                            (0x66u8, 0x8Cu8, 0xA6u8)
+                        } else {
+                            (0x73u8, 0x99u8, 0xB8u8)
+                        };
+                        let thumb = |alpha: u8| {
+                            move |t: gpui_kit::base::ScrollbarThumbStyle| {
+                                t.bg(rgba_hex(thumb_rgb, alpha))
+                                    .width(px(5.))
+                                    .inset(px(3.))
+                                    .radius(px(999.))
+                                    .min_length(px(32.))
+                            }
+                        };
+                        let track = |t: gpui_kit::base::ScrollbarTrackStyle| {
+                            t.bg(transparent_black()).width(px(9.))
+                        };
+                        this.child(
+                            gpui_kit::base::Scrollbar::vertical(&self.scroll)
+                                .mode(gpui_kit::base::ScrollbarMode::Scrolling)
+                                .styles(|s| {
+                                    s.track(track)
+                                        .track_hover(track)
+                                        .track_active(track)
+                                        .thumb(thumb(a))
+                                        .thumb_hover(thumb(a_hover))
+                                        .thumb_active(thumb(a_active))
+                                }),
+                        )
+                    })
                     .when(
                         insert_anim_gen != 0 && !insert_anim_text.is_empty(),
                         |this| {
@@ -3199,6 +3547,8 @@ fn row_view(
                     ),
                 );
                 entity.update(cx, |this, _| {
+                    // 鼠标点选：后续 Selection/Frame 不做 reveal 对齐，避免半行点击跳变。
+                    this.note_pointer_pick(index);
                     this.send(AppEvt::PreviewTextFocus(false));
                     if event.click_count >= 2 && !shift && !ctrl {
                         this.send(AppEvt::RowDoubleClicked(index));
@@ -3215,6 +3565,7 @@ fn row_view(
             move |event, _, cx| {
                 entity.update(cx, |this, _| {
                     this.menu_pos = event.position;
+                    this.note_pointer_pick(pos as i32);
                     this.send(AppEvt::MenuRequest(pos as i32));
                 });
             }
@@ -5248,6 +5599,8 @@ fn tile_view(
                     ),
                 );
                 entity.update(cx, |this, _| {
+                    // 鼠标点选：后续 Selection/Frame 不做 reveal 对齐，避免半行点击跳变。
+                    this.note_pointer_pick(index);
                     this.send(AppEvt::PreviewTextFocus(false));
                     if event.click_count >= 2 && !shift && !ctrl {
                         this.send(AppEvt::RowDoubleClicked(index));
@@ -5263,6 +5616,7 @@ fn tile_view(
             move |event, _, cx| {
                 entity.update(cx, |this, _| {
                     this.menu_pos = event.position;
+                    this.note_pointer_pick(pos as i32);
                     this.send(AppEvt::MenuRequest(pos as i32));
                 });
             }
