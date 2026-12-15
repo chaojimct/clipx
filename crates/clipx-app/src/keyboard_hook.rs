@@ -306,12 +306,15 @@ pub fn clip_hotkey_registered() -> bool {
 
 /// WM_HOTKEY 路径下「按住功能键再按热键」= 轮选：武装轮选会话。
 ///
-/// **已停用（2026-12-15）。** 它回答的是「功能键**现在**按着吗」，而按 Alt+`
-/// 时功能键必然按着——于是每一次呼出都被判成轮选（选中下一条 + 松手粘贴）。
-/// 轮选只有一个判定者：钩子 `translate` 走 `gesture::hotkey_press` +
-/// `CYCLE_MOD_RELEASED`（问的是「自上次热键后松开过没有」）。留着函数体只为
-/// 说明历史，别再调用它。
-#[allow(dead_code)]
+/// **回答的是另一个问题**：钩子 `translate` 走 `gesture::hotkey_press` +
+/// `CYCLE_MOD_RELEASED`，问「自上次热键后松开过没有」。这个问法有个洞：
+/// 呼出时松开 Alt、随后**重新**按住 Alt 再点 `` ` ``，`CYCLE_MOD_RELEASED`
+/// 已经是 true → 判成 Toggle → 面板被收起（用户要的是轮选）。
+/// 所以逻辑层还要按唯一仲裁补一刀：面板可见 + 功能键此刻真按着 → 轮选。
+///
+/// 重复投递由 `AppEvt::Toggle` 的 200ms 去抖挡（那条去抖同时看
+/// `last_toggle_at` 与 `last_cycle_at`），不会再出现
+/// 「同一次按下被处理两遍 → 第二遍变轮选」的老毛病。
 pub fn arm_cycle_from_hotkey() {
     CYCLE_ARMED.store(true, Ordering::SeqCst);
     CYCLE_COMBO_MOD.store(CLIP_MOD.load(Ordering::SeqCst), Ordering::SeqCst);

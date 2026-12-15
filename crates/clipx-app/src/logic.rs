@@ -2863,6 +2863,24 @@ fn handle(
                 return;
             }
             state.last_toggle_at = Some(now);
+            // 面板已经开着、功能键此刻真按着 → 用户要的是轮选，不是收起。
+            //
+            // 钩子的 `CYCLE_MOD_RELEASED` 只能回答「自上次热键后松开过没有」：
+            // 呼出时松了 Alt、随后重新按住 Alt 再点 `` ` ``，它已是 true → 判 Toggle
+            // → 面板被收起（2026-12-15 现场「按住 Alt 连点 ` 不切换」）。
+            // 唯一仲裁 `summon_modifier_held()` 能看见「现在按着」，这一刀补上。
+            // 重复投递（WM_HOTKEY 与钩子同发）由上面那条去抖挡住：轮选那路会写
+            // `last_cycle_at`，同一次按下的后到 Toggle 到不了这里。
+            if state.visible && !state.fj.visible && keyboard_hook::summon_modifier_held() {
+                #[cfg(windows)]
+                crate::win_popup::append_debug_log(
+                    "hotkey_debug.log",
+                    &format!("toggle-as-cycle items={} {}", state.items.len(), keyboard_hook::modifier_debug()),
+                );
+                keyboard_hook::arm_cycle_from_hotkey();
+                cycle_advance(state, deps);
+                return;
+            }
             if state.fj.visible {
                 fj_hide(state, deps);
             }
