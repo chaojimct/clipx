@@ -137,6 +137,19 @@ mod platform {
         }
     }
 
+    /// 句柄在场且窗口真的可见。`FJ_HWND`/`PREVIEW_HWND` 是常驻句柄，不可见时
+    /// 仍然非零（只是 `SW_HIDE`），只判非零会让**每一次全系统点击**都投一次 Hide。
+    fn window_shown(hwnd: isize) -> bool {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+            if hwnd == 0 {
+                return false;
+            }
+            let h = HWND(hwnd as *mut _);
+            IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool()
+        }
+    }
+
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         HITS.fetch_add(1, Ordering::Relaxed);
         if code == 0 && (wparam.0 == WM_LBUTTONDOWN || wparam.0 == WM_RBUTTONDOWN) {
@@ -148,8 +161,9 @@ mod platform {
             let popup = POPUP_HWND.load(Ordering::SeqCst);
             let preview = PREVIEW_HWND.load(Ordering::SeqCst);
             let fj = FJ_HWND.load(Ordering::SeqCst);
-            if popup == 0 && preview == 0 && fj == 0 {
-                // 无弹窗可见：FileJump 自动跳转的"首次左键兜底"由前台轮询覆盖，此处不处理
+            if !window_shown(popup) && !window_shown(preview) && !window_shown(fj) {
+                // 没有可见弹窗：FileJump 自动跳转的"首次左键兜底"由前台轮询覆盖，此处不处理。
+                // 只判句柄非零会把「常驻但已隐藏」的窗当成在场，每次点击都白投一发 Hide。
             } else {
                 let inside_popup = popup != 0 && cursor_hits_popup(popup);
                 let inside_preview = preview != 0 && cursor_hits_popup(preview);

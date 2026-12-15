@@ -4952,6 +4952,18 @@ fn handle_key(
         KeyEvt::CtrlEnter => paste_selection(state, deps, clipboard, true),
         KeyEvt::ShiftEnter => paste_ocr(state, deps, clipboard, state.selected),
         KeyEvt::AltTap => {
+            // 裸点 Alt 的落地现场：有没有到、有没有被上一会话的点选标记吃掉。
+            #[cfg(windows)]
+            crate::win_popup::append_debug_log(
+                "hotkey_debug.log",
+                &format!(
+                    "alt-tap visible={} used={} items={} menu={}",
+                    state.visible,
+                    state.alt_click_used,
+                    state.items.len(),
+                    state.menu_open
+                ),
+            );
             // Alt 用来点选入队了：这一次松开 Alt 不该再弹上下文菜单。
             if state.alt_click_used {
                 state.alt_click_used = false;
@@ -6930,6 +6942,8 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
     // 热键修饰键可能还按着：清空记账，忽略物理态到真正 keyup（Alt+` 呼出路径）。
     // 这里不注入 keyup。注入会让系统补一发 keydown，第二次呼出后记账停在 Alt 按下。
     keyboard_hook::release_hotkey_modifiers();
+    // 同 hide_popup：上一会话残留的「Alt 已用于点选」不能跨会话，见 hide_popup 注释。
+    state.alt_click_used = false;
     #[cfg(windows)]
     {
         state.foreground_at_show = win_popup::foreground_hwnd();
@@ -7464,6 +7478,10 @@ fn hide_popup(state: &mut State) {
     sync_edit_chrome(state);
     state.hidden_at = Some(std::time::Instant::now());
     state.shown_at = None;
+    // 「这次 Alt 是拿来点选入队的」只对一次会话有效：会话结束必须清，
+    // 否则它会活到下一次呼出，把那次裸点 Alt 的菜单吞掉一次
+    // （2026-12-15 现场：呼出后第一次点 Alt 没反应、第二次才出菜单）。
+    state.alt_click_used = false;
     keyboard_hook::set_visible(false);
     #[cfg(windows)]
     {
