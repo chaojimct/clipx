@@ -444,9 +444,6 @@ pub struct LogicDeps {
     /// 统一设置窗口（按需重建；实例 weak 经 PluginWindowReady 回传后更新，
     /// 设置文件路径（FileJump 收藏/最近写回用）
     pub settings_path: std::path::PathBuf,
-    /// 预览渲染图队列（入库/预取）与目录（Tier2 磁盘缓存）
-    pub rendition: crate::preview_rendition::RenditionQueue,
-    pub rendition_dir: std::path::PathBuf,
 }
 
 /// vault 可执行文件解析：用户显式配置优先；默认 `"bw"` 且内建包就绪时
@@ -1829,7 +1826,7 @@ fn vault_lock_flow(state: &mut State, deps: &LogicDeps,
 
 /// 列表行：路由 id + 载荷（Step 4）。
 ///
-/// 路由一律看 `id`；`meta.id` 仅 Db 行有效（= 入库 id，供 store/thumb/rendition/
+/// 路由一律看 `id`；`meta.id` 仅 Db 行有效（= 入库 id，供 store/thumb/
 /// Preview 管道），Ext 行沿用 legacy 负值、永不进上述管道。Slint 行 id（i32）
 /// 由 [`ui_legacy_id`] 换算，与历史值逐字节一致。
 #[derive(Debug, Clone)]
@@ -2307,11 +2304,9 @@ pub fn spawn(
                 let rx = preview_rx;
                 let store = deps.store.clone();
                 let evt_tx = deps.evt_tx.clone();
-                let rdir = deps.rendition_dir.clone();
-                let rendition = deps.rendition.clone();
                 let _ = std::thread::Builder::new()
                     .name("clipx-preview".into())
-                    .spawn(move || preview_worker(rx, store, evt_tx, rdir, rendition));
+                    .spawn(move || preview_worker(rx, store, evt_tx));
             }
             let mut state = State::new(&deps, preview_tx);
             let clipboard = ClipboardContext::new().ok();
@@ -2558,7 +2553,6 @@ fn plugin_clear_flow(state: &mut State, deps: &LogicDeps) {
     state.thumb_inflight.clear();
     state.preview_cache.clear();
     state.file_preview_cache.clear();
-    let _ = std::fs::remove_dir_all(&deps.rendition_dir);
     state.batch_queue.clear();
     state.queue_view = false;
     sync_batch_watch(state);
@@ -2581,7 +2575,6 @@ fn plugin_clear_unpinned_flow(state: &mut State, deps: &LogicDeps) {
     state.thumb_inflight.clear();
     state.preview_cache.clear();
     state.file_preview_cache.clear();
-    let _ = std::fs::remove_dir_all(&deps.rendition_dir);
     state.batch_queue.clear();
     sync_batch_watch(state);
     query_programmatic(state, None);
@@ -3163,22 +3156,6 @@ fn handle(
                     state.preview_cache.clear();
                 }
                 state.preview_cache.insert(id, preview.clone());
-                // 邻居预取：上下各一张图片进渲染队列，切过去时 Tier2 秒出。
-                if let Some(pos) = state.items.iter().position(|m| m.meta.id == id) {
-                    for delta in [-1i64, 1] {
-                        let npos = pos as i64 + delta;
-                        if npos < 0 {
-                            continue;
-                        }
-                        if let Some(nm) = state.items.get(npos as usize) {
-                            if nm.meta.kind == EntryKind::Image
-                                && !state.preview_cache.contains_key(&nm.meta.id)
-                            {
-                                deps.rendition.request(nm.meta.id);
-                            }
-                        }
-                    }
-                }
             }
             state.preview = Some(preview);
             state.preview_loading = false;
@@ -5493,7 +5470,6 @@ fn dispatch_preview_load(state: &mut State, deps: &LogicDeps, item: &ListItem) {
                 item,
                 &deps.store,
                 &state.settings,
-                &deps.rendition,
                 PREVIEW_DECODE_WIDTH,
             ));
         }
@@ -5580,8 +5556,6 @@ fn preview_worker(
     rx: std::sync::mpsc::Receiver<PreviewReq>,
     store: Store,
     evt_tx: std::sync::mpsc::Sender<AppEvt>,
-    rdir: std::path::PathBuf,
-    rendition: crate::preview_rendition::RenditionQueue,
 ) {
     loop {
         let mut req = match rx.recv() {
@@ -5614,56 +5588,19 @@ fn preview_worker(
                 }
                 break;
             }
-            // JPEG 命中即出图（放大时解到 1280 原宽，不再压到 520）。
-            if preview_tier2(&req, &store, &evt_tx, &rdir) {
-                break;
-            }
-            preview_tier3(&req, &store, &evt_tx, &rendition);
+            // 直接从原图无损缩放到目标宽度（WIC，后台线程）。不再使用有损
+            // JPEG 渲染缓存：截图里的文字/平涂色块经 q88 + 4:2:0 会渗色发虚。
+            preview_tier3(&req, &store, &evt_tx);
             break;
         }
     }
 }
 
-/// Tier2：磁盘渲染图（1280 JPEG，小文件快解）先上图。返回是否已出图。
-fn preview_tier2(
-    req: &PreviewReq,
-    store: &Store,
-    evt_tx: &std::sync::mpsc::Sender<AppEvt>,
-    rdir: &std::path::Path,
-) -> bool {
-    if req.meta.kind != EntryKind::Image {
-        return false;
-    }
-    let Some(jpg) = crate::preview_rendition::load(rdir, req.meta.id) else {
-        return false;
-    };
-    let mid = decode_image_limited(&jpg, req.decode_width);
-    if mid.w == 0 {
-        return false;
-    }
-    let p = image_preview_data(&req.meta, store, mid, req.meta.preview.clone());
-    let _ = evt_tx.send(AppEvt::PreviewReady {
-        gen: req.gen,
-        id: req.meta.id,
-        tier: preview_ready_tier(req.decode_width),
-        has_image: p.has_image,
-        image: p.image,
-        text: p.text,
-        info: p.info,
-        mono: p.mono,
-        file_images: p.file_images,
-        file_image_idx: p.file_image_idx,
-        ocr_lines: p.ocr_lines,
-    });
-    true
-}
-
-/// Tier3：全解精化（放大/200% DPI 用），结果进内存缓存。
+/// 从原图解码出图（首屏目标宽 / 放大高清宽），结果进内存缓存。
 fn preview_tier3(
     req: &PreviewReq,
     store: &Store,
     evt_tx: &std::sync::mpsc::Sender<AppEvt>,
-    rendition: &crate::preview_rendition::RenditionQueue,
 ) {
     let p = load_preview(
         &ListItem {
@@ -5672,7 +5609,6 @@ fn preview_tier3(
         },
         store,
         &req.settings,
-        rendition,
         req.decode_width,
     );
     let _ = evt_tx.send(AppEvt::PreviewReady {
@@ -5715,7 +5651,6 @@ fn load_preview(
     item: &ListItem,
     store: &Store,
     settings: &Settings,
-    rendition: &crate::preview_rendition::RenditionQueue,
     decode_width: u32,
 ) -> PreviewData {
     let meta = &item.meta;
@@ -5752,8 +5687,6 @@ fn load_preview(
             let (image, dims) = match store.get_image(meta.id) {
                 Some(row) => {
                     let img = decode_image_limited(&row.blob, decode_width);
-                    // 渲染图交给 rendition worker 落盘（预览 worker 只管显示，不编码）。
-                    rendition.request(meta.id);
                     (img, format!("图片 {}×{}", row.w, row.h))
                 }
                 None => (ImageData::default(), "图片".to_string()),
@@ -12684,7 +12617,6 @@ fn tray_clear_flow(
     state.thumb_inflight.clear();
     state.preview_cache.clear();
     state.file_preview_cache.clear();
-    let _ = std::fs::remove_dir_all(&deps.rendition_dir);
     state.batch_queue.clear();
     sync_batch_watch(state);
     query_programmatic(state, None);
@@ -13705,7 +13637,6 @@ fn delete_item(state: &mut State, deps: &LogicDeps, id: ItemId) {
     match id {
         ItemId::Db(db) => {
             state.preview_cache.remove(&db);
-            crate::preview_rendition::remove(&deps.rendition_dir, db);
             deps.store.delete(db);
         }
         ItemId::Ext("phrases", n) => {

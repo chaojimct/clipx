@@ -6379,8 +6379,32 @@ pub(crate) fn raster(data: &logic::ImageData) -> Option<Arc<RenderImage>> {
     if bytes.len() < need {
         return None;
     }
-    let buf = image::RgbaImage::from_raw(w, h, bytes[..need].to_vec())?;
+    // GPUI 的 `RenderImage` 字节契约是 BGRA（其内置图片解码统一 R/B 交换，
+    // wgpu atlas 也按 BGRA 上传/回退交换）；而 `ImageData` 全链路是直色 RGBA。
+    // 这是进入 GPUI 的唯一构造边界，必须交换 R/B，否则红蓝图反相（青蓝显金黄）。
+    let mut raw = bytes[..need].to_vec();
+    rgba_to_bgra(&mut raw);
+    let buf = image::RgbaImage::from_raw(w, h, raw)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+}
+
+/// 原地把每像素 RGBA 交换为 GPUI `RenderImage` 要求的 BGRA，alpha 不变。
+pub(crate) fn rgba_to_bgra(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+}
+
+#[cfg(test)]
+mod raster_color_tests {
+    use super::rgba_to_bgra;
+
+    #[test]
+    fn swaps_red_blue_keeps_green_and_alpha() {
+        let mut px = vec![200, 10, 30, 255, 1, 2, 3, 0];
+        rgba_to_bgra(&mut px);
+        assert_eq!(px, vec![30, 10, 200, 255, 3, 2, 1, 0]);
+    }
 }
 
 pub(crate) fn paint(hex: u32) -> Hsla {

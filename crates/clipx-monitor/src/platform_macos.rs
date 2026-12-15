@@ -66,14 +66,6 @@ impl Forwarder {
             return;
         }
         let (w, h) = img.get_size();
-        let deriv = img
-            .thumbnail(
-                clipx_core::PREVIEW_RENDITION_WIDTH,
-                clipx_core::PREVIEW_RENDITION_WIDTH,
-            )
-            .ok()
-            .and_then(|m| m.get_dynamic_image().ok())
-            .map(clipx_core::make_image_derivatives);
         let Ok(png) = img.to_png() else {
             return;
         };
@@ -82,10 +74,8 @@ impl Forwarder {
         if bytes.is_empty() || bytes.len() > max_image_bytes() {
             return;
         }
-        let (thumb, thumb_w, thumb_h, rendition_jpeg) = match deriv {
-            Some(d) => (d.thumb, d.thumb_w, d.thumb_h, d.rendition_jpeg),
-            None => (Vec::new(), 0, 0, Vec::new()),
-        };
+        // 列表小缩略图用无损 PNG；大图预览回源缩放，不预压有损 JPEG。
+        let (thumb, thumb_w, thumb_h) = clipx_core::make_thumbnail(&bytes);
         let _ = self.tx.send(ClipEvent::Image {
             blob: bytes,
             width: w,
@@ -94,7 +84,6 @@ impl Forwarder {
             thumb,
             thumb_w,
             thumb_h,
-            rendition_jpeg,
         });
     }
 }

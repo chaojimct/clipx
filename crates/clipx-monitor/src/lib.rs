@@ -116,23 +116,14 @@ pub(crate) mod platform {
                         return;
                     }
                     let (w, h) = img.get_size();
-                    // 缩略图 + 预览 JPEG 从已解码位图压出（先缩到 1280 再编，不解 PNG）。
-                    let deriv = img
-                        .thumbnail(
-                            clipx_core::PREVIEW_RENDITION_WIDTH,
-                            clipx_core::PREVIEW_RENDITION_WIDTH,
-                        )
-                        .ok()
-                        .and_then(|m| m.get_dynamic_image().ok())
-                        .map(clipx_core::make_image_derivatives);
                     if let Ok(png) = img.to_png() {
                         let bytes = png.get_bytes().to_vec();
                         drop(img);
                         if !bytes.is_empty() && bytes.len() <= max_image_bytes() {
-                            let (thumb, thumb_w, thumb_h, rendition_jpeg) = match deriv {
-                                Some(d) => (d.thumb, d.thumb_w, d.thumb_h, d.rendition_jpeg),
-                                None => (Vec::new(), 0, 0, Vec::new()),
-                            };
+                            // 列表小缩略图用无损 PNG；大图预览直接回源由 WIC 缩放，
+                            // 不再预压有损 JPEG（截图文字/平涂色会有色度伪影）。
+                            let (thumb, thumb_w, thumb_h) =
+                                clipx_core::make_thumbnail(&bytes);
                             let _ = self.tx.send(ClipEvent::Image {
                                 blob: bytes,
                                 width: w,
@@ -141,7 +132,6 @@ pub(crate) mod platform {
                                 thumb,
                                 thumb_w,
                                 thumb_h,
-                                rendition_jpeg,
                             });
                         }
                     }

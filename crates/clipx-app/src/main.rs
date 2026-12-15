@@ -24,7 +24,6 @@ mod paste;
 mod plugin;
 mod plugin_win;
 mod policy;
-mod preview_rendition;
 mod queue_hud;
 mod settings;
 mod settings_win;
@@ -454,17 +453,6 @@ fn main() -> Result<()> {
         );
     }
 
-    // 预览渲染图（Tier2）：入库后异步生成 1280 JPEG，预览秒开；旧文件启动时清上限
-    let rendition_dir = preview_rendition::dir_for(&settings_path);
-    {
-        let d = rendition_dir.clone();
-        let _ = std::thread::Builder::new()
-            .name("clipx-rendition-prune".into())
-            .spawn(move || preview_rendition::prune(&d));
-    }
-    let rendition_queue =
-        preview_rendition::RenditionQueue::spawn(store.clone(), rendition_dir.clone())?;
-
     // 剪贴板监听（事件直发处理器；Gate 防自环）
     let (clip_tx, clip_rx) = mpsc::channel::<ClipEvent>();
     clipx_monitor::spawn(clip_tx, gate.clone()).context("启动剪贴板监听失败")?;
@@ -579,8 +567,6 @@ fn main() -> Result<()> {
         store.clone(),
         evt_tx.clone(),
         ocr_queue.clone(),
-        rendition_queue.clone(),
-        rendition_dir.clone(),
     )?;
 
     // 钩子事件通道先行建立，再安装钩子（避免早期事件丢失）；
@@ -655,8 +641,6 @@ fn main() -> Result<()> {
             tray: tray.clone(),
             hotkey_tx,
             settings_path: settings_path.clone(),
-            rendition: rendition_queue,
-            rendition_dir,
         },
         evt_rx,
     )?;
@@ -1231,8 +1215,6 @@ fn spawn_processor(
     store: Store,
     evt_tx: mpsc::Sender<AppEvt>,
     ocr: Option<OcrQueue>,
-    rendition: preview_rendition::RenditionQueue,
-    rendition_dir: std::path::PathBuf,
 ) -> Result<()> {
     std::thread::Builder::new()
         .name("clipx-processor".into())
@@ -1256,7 +1238,6 @@ fn spawn_processor(
                         continue;
                     }
                 }
-                let mut ready_jpeg = Vec::new();
                 let entry = match event {
                     ClipEvent::Text(text) => NewEntry::from_text(text).with_source(src),
                     ClipEvent::Image {
@@ -1267,9 +1248,7 @@ fn spawn_processor(
                         thumb,
                         thumb_w,
                         thumb_h,
-                        rendition_jpeg,
                     } => {
-                        ready_jpeg = rendition_jpeg;
                         if thumb.is_empty() {
                             NewEntry::from_image(blob, width, height, mime).with_source(src)
                         } else {
@@ -1290,14 +1269,6 @@ fn spawn_processor(
                         if is_image && crate::policy::is_ocr_enabled() {
                             if let Some(q) = ocr.as_ref() {
                                 q.enqueue(id);
-                            }
-                        }
-                        if is_image {
-                            if !ready_jpeg.is_empty() {
-                                // 捕获时已压好，立刻落盘：复制完按空格走 Tier2。
-                                preview_rendition::store_bytes(&rendition_dir, id, &ready_jpeg);
-                            } else {
-                                rendition.request(id);
                             }
                         }
                         let _ = evt_tx.send(AppEvt::ListChanged);

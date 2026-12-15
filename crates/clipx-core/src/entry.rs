@@ -303,87 +303,6 @@ pub fn make_thumbnail(png: &[u8]) -> (Vec<u8>, u32, u32) {
     encode_thumb(img)
 }
 
-/// 预览中尺寸渲染图宽度：预览面板 440 逻辑像素，200% DPI 下 880 物理像素，
-/// 1280 给出约 1.5× 余量，滚轮放大 2× 内依然清晰；再往上由 1600 全解精化。
-pub const PREVIEW_RENDITION_WIDTH: u32 = 1280;
-/// 渲染图 JPEG 质量：截图文字在 2× 内无可见 artifact，文件只有同尺寸 PNG 的约 1/4。
-pub const PREVIEW_RENDITION_JPEG_Q: u8 = 88;
-
-/// 捕获/入库共用：从已解码位图一次压出列表缩略图 + 预览 JPEG。
-#[derive(Debug, Clone)]
-pub struct ImageDerivatives {
-    pub thumb: Vec<u8>,
-    pub thumb_w: u32,
-    pub thumb_h: u32,
-    pub rendition_jpeg: Vec<u8>,
-}
-
-/// 已解码位图 → 64 宽 PNG 缩略图 + 1280 JPEG。调用方不再解 PNG。
-pub fn make_image_derivatives(img: image::DynamicImage) -> ImageDerivatives {
-    let mid = scale_to_rendition(img);
-    let jpeg = encode_jpeg_dyn(&mid).unwrap_or_default();
-    let (thumb, thumb_w, thumb_h) = encode_thumb(mid);
-    ImageDerivatives {
-        thumb,
-        thumb_w,
-        thumb_h,
-        rendition_jpeg: jpeg,
-    }
-}
-
-/// 预览中尺寸渲染图：1280 宽 JPEG（小文件、解码快），只做显示，粘贴仍走原图。
-/// 入库 worker 与预览 miss 路径共用；失败回 None（调用方走全解路径）。
-pub fn make_preview_rendition(png: &[u8]) -> Option<Vec<u8>> {
-    let Ok(img) = image::load_from_memory(png) else {
-        return None;
-    };
-    encode_jpeg_dyn(&scale_to_rendition(img))
-}
-
-/// RGBA 已是目标尺寸时直接编 JPEG（WIC 边解边缩后的 rendition 补做路径）。
-pub fn encode_preview_jpeg_rgba(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
-    let n = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    if rgba.len() != n {
-        return None;
-    }
-    let mut rgb = Vec::with_capacity(n / 4 * 3);
-    for px in rgba.chunks_exact(4) {
-        rgb.extend_from_slice(&px[..3]);
-    }
-    encode_jpeg_rgb(&rgb, w, h)
-}
-
-fn scale_to_rendition(img: image::DynamicImage) -> image::DynamicImage {
-    if img.width().max(img.height()) > PREVIEW_RENDITION_WIDTH {
-        img.thumbnail(PREVIEW_RENDITION_WIDTH, PREVIEW_RENDITION_WIDTH)
-    } else {
-        img
-    }
-}
-
-fn encode_jpeg_dyn(img: &image::DynamicImage) -> Option<Vec<u8>> {
-    let rgb = img.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    encode_jpeg_rgb(rgb.as_raw(), w, h)
-}
-
-fn encode_jpeg_rgb(rgb: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
-    let n = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
-    if rgb.len() != n {
-        return None;
-    }
-    let mut buf = Vec::new();
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-        &mut buf,
-        PREVIEW_RENDITION_JPEG_Q,
-    );
-    use image::ImageEncoder;
-    match enc.write_image(rgb, w, h, image::ExtendedColorType::Rgb8) {
-        Ok(()) => Some(buf),
-        Err(_) => None,
-    }
-}
-
 pub fn build_preview(text: &str) -> String {
     let line = text
         .lines()
@@ -552,30 +471,6 @@ mod tests {
         };
         assert!(thumb.is_empty());
         assert_eq!((*thumb_w, *thumb_h), (0, 0));
-    }
-
-    #[test]
-    fn rendition_is_capped_jpeg() {
-        let png = tiny_png(2560, 1440);
-        let jpg = make_preview_rendition(&png).expect("rendition");
-        assert_eq!(&jpg[0..2], &[0xFF, 0xD8], "JPEG magic");
-        let img = image::load_from_memory(&jpg).expect("decode rendition");
-        assert_eq!(img.width(), PREVIEW_RENDITION_WIDTH);
-        assert_eq!(img.height(), 720); // 2560:1440 = 1280:720
-        assert!(jpg.len() < png.len(), "rendition smaller than source png");
-        assert!(make_preview_rendition(&[0u8, 1, 2, 3]).is_none());
-    }
-
-    #[test]
-    fn derivatives_from_decoded_bitmap() {
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(2560, 1440));
-        let d = make_image_derivatives(img);
-        assert_eq!(d.thumb_w, THUMB_DECODE_WIDTH);
-        assert_eq!(d.thumb_h, 36); // 2560:1440 = 64:36
-        assert!(!d.thumb.is_empty());
-        assert_eq!(&d.rendition_jpeg[0..2], &[0xFF, 0xD8]);
-        let jpg = image::load_from_memory(&d.rendition_jpeg).expect("jpeg");
-        assert_eq!((jpg.width(), jpg.height()), (PREVIEW_RENDITION_WIDTH, 720));
     }
 
     #[test]
