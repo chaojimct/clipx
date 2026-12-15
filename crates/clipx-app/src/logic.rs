@@ -134,12 +134,23 @@ pub enum AppEvt {
         shift: bool,
         ctrl: bool,
     },
-    /// Alt+单击：加入/移出粘贴队列（不粘贴、不隐藏窗口）。
-    RowAltToggle(i32),
+    /// 行点击的「入队/出队」手势：加入/移出粘贴队列（不粘贴、不隐藏窗口）。
+    ///
+    /// `held` 是**点击那一刻**由 `keyboard_hook::row_click_enqueues()`
+    /// （= `modifier::held_in` 的唯一仲裁）算出的结论，随事件带过来，不在逻辑层
+    /// 重新算一遍——那正是「同一件事两套判定」的来源。
+    /// 语义见 docs/INTERACTIONS.md R5：功能键还按着（Alt+` 的 Alt / Win+V 的 Win，
+    /// 或可见期间新按下的 Alt）点行 = 角标逐个加、Off 自动切 FIFO、选中跟随点击行。
+    RowQueueGesture {
+        idx: i32,
+        held: bool,
+    },
     /// 切换「只看队列」视图。
     QueueViewToggle,
     /// 清空队列。
     QueueClear,
+    /// 队列 HUD 左键点击：打开面板并切到队列视图。
+    QueueHudOpen,
     RowDoubleClicked(i32),
     FilterCycle,
     /// 类型菜单点选：all / text / image / files / phrase。
@@ -1847,6 +1858,12 @@ fn ui_legacy_id(item: &ListItem) -> i32 {
 
 struct State {
     query: String,
+    /// 搜索框「整串选中」：`Ctrl+A` 置位，之后的输入/退格替换整串。
+    /// 没有逐字符光标（`←/→` 是列表翻页），所以选区只能是「全选或不选」，
+    /// 见 `docs/KEYMAP.md` §5 与 `edit.rs`。
+    query_sel: bool,
+    /// 搜索框撤销/重做栈（`Ctrl+Z` / `Ctrl+Y`）。
+    history: crate::edit::History,
     filter: Option<EntryKind>,
     items: Vec<ListItem>,
     selected: usize,
@@ -1898,6 +1915,18 @@ struct State {
     batch_queue: Vec<ItemId>,
     /// 「只看队列」视图：列表只显示队列条目，按粘贴顺序排列。
     queue_view: bool,
+    /// 队列 HUD 当前是否认为自己在显示（槽位状态；窗口实体另有一份）。
+    queue_hud_shown: bool,
+    /// 上次推送的 HUD 指纹：内容没变就不重复推帧（OCR 回填时事件很密）。
+    queue_hud_sig: String,
+    /// HUD 锚点缓存（插入点解析有成本，短时间内复用）。
+    queue_hud_ax: i32,
+    queue_hud_ay: i32,
+    queue_hud_resolved_at: Option<std::time::Instant>,
+    /// 隐藏态「试试能不能回来」的节流时刻（避免无焦点时每 200ms 跑一次锚点探测）。
+    queue_hud_probe_at: Option<std::time::Instant>,
+    /// 行内补全浮窗当前的实际窗口矩形（物理像素）：队列 HUD 贴到它右侧、上下居中。
+    inline_rect: Option<(i32, i32, i32, i32)>,
     /// 本次 Alt 按下期间用过 Alt+点击入队：松开 Alt 时不要当成「Alt 轻点」去开菜单。
     alt_click_used: bool,
     /// 密码库会话（内存会话，解锁 UI 落地前靠启动环境 `BW_SESSION`）。
@@ -2076,6 +2105,8 @@ impl State {
     fn new(deps: &LogicDeps, preview_tx: std::sync::mpsc::Sender<PreviewReq>) -> Self {
         Self {
             query: String::new(),
+            query_sel: false,
+            history: crate::edit::History::default(),
             filter: None,
             items: Vec::new(),
             selected: 0,
@@ -2109,6 +2140,13 @@ impl State {
             last_paste_at: None,
             batch_queue: Vec::new(),
             queue_view: false,
+            queue_hud_shown: false,
+            queue_hud_sig: String::new(),
+            queue_hud_ax: 0,
+            queue_hud_ay: 0,
+            queue_hud_resolved_at: None,
+            queue_hud_probe_at: None,
+            inline_rect: None,
             alt_click_used: false,
             // 启动环境 BW_SESSION（终端 bw unlock --raw 后导出）优先，
             // 否则空会话（`bw ` 显示锁定提示行）。路径经内建包解析。
@@ -2298,6 +2336,8 @@ pub fn spawn(
                     Err(RecvTimeoutError::Timeout) => {
                         flush_query_dirty_aged(&mut state, &deps);
                         check_foreground(&mut state, &deps);
+                        // 队列 HUD：可见时跟随插入点；隐藏时按节流试探能否回来。
+                        queue_hud_pump(&mut state);
                         // QF 会话位对账：钩子认为在会话中、逻辑侧却已结束（事件被
                         // 丢弃/线程重启），钩子会一直吞键且窗口不出现 —— 自愈。
                         if !state.qf.is_active() && crate::keyboard_hook::qf_active() {
@@ -2336,6 +2376,7 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "winv" => s.replace_win_v ^= true,
         "merge" => s.batch_merge_text ^= true,
         "autooff" => s.batch_auto_off_when_empty ^= true,
+        "qhud" => s.queue_hud_enabled ^= true,
         "clearexit" => s.clear_history_on_exit ^= true,
         "ocr" => s.image_ocr_enabled ^= true,
         "simulate" => s.paste_simulate ^= true,
@@ -2521,7 +2562,7 @@ fn plugin_clear_flow(state: &mut State, deps: &LogicDeps) {
     state.batch_queue.clear();
     state.queue_view = false;
     sync_batch_watch(state);
-    state.query.clear();
+    query_programmatic(state, None);
     notify(state, deps, format!("已清空 {n} 条历史（快捷短语保留）"));
     push_plugin(state, deps);
 }
@@ -2543,7 +2584,7 @@ fn plugin_clear_unpinned_flow(state: &mut State, deps: &LogicDeps) {
     let _ = std::fs::remove_dir_all(&deps.rendition_dir);
     state.batch_queue.clear();
     sync_batch_watch(state);
-    state.query.clear();
+    query_programmatic(state, None);
     notify(
         state,
         deps,
@@ -2796,11 +2837,30 @@ fn handle(
         AppEvt::Toggle => {
             // 按住连发去抖（WM_HOTKEY 在按住期间按 typematic 速率重发）。
             let now = std::time::Instant::now();
-            if state
+            let debounced = state
                 .last_toggle_at
                 .map(|t| now.duration_since(t) < Duration::from_millis(200))
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            #[cfg(windows)]
+            crate::win_popup::append_debug_log(
+                "hotkey_debug.log",
+                &format!(
+                    "toggle visible={} debounced={} cycle_active={} {}",
+                    state.visible,
+                    debounced,
+                    state.cycle_active,
+                    keyboard_hook::modifier_debug()
+                ),
+            );
+            if debounced {
+                return;
+            }
+            // 热键已注册（WM_HOTKEY 路径）：面板已开 + 功能键还按着 → 这是连点轮选，
+            // 不是"再按一次关闭"。旧实现在这里直接 hide，用户看到的就是
+            // 「按住 Alt 连点，第二次把面板关了」。
+            if state.visible && keyboard_hook::summon_modifier_held() {
+                keyboard_hook::arm_cycle_from_hotkey();
+                cycle_advance(state, deps);
                 return;
             }
             state.last_toggle_at = Some(now);
@@ -2985,6 +3045,16 @@ fn handle(
                 });
         }
         AppEvt::Hide => {
+            // 点外关窗的诊断：外部点击经 mouse_hook → AppEvt::Hide 进来，
+            // 这里再被设置/钉住门槛拦掉时用户只会看到「点了不关」。
+            #[cfg(windows)]
+            crate::win_popup::append_debug_log(
+                "hotkey_debug.log",
+                &format!(
+                    "AppEvt::Hide visible={} setting={} pinned={}",
+                    state.visible, state.settings.hide_on_click_outside, state.window_pinned
+                ),
+            );
             // 点外：行内小窗跟随关闭（鼠标点击即换上下文）。
             if state.inline_visible || state.inline_preview_on {
                 hide_inline(state, deps);
@@ -3016,6 +3086,8 @@ fn handle(
                 ensure_window_thumbs(state, deps);
                 refresh(state, deps, false);
             }
+            // 新复制在 FIFO/LIFO 下会自动入队：数量/下一条要实时跟上（面板关着时走 HUD）。
+            queue_hud_sync(state);
         }
         AppEvt::OcrDone => {
             // OCR 文本 baked 进预览缓存：整清，下次 reload 重解（低频事件，开销可忽略）。
@@ -3141,44 +3213,107 @@ fn handle(
             refresh(state, deps, false);
             push_ui(state);
             notify(state, deps, format!("已清空队列（{n} 项）"));
+            queue_hud_sync(state);
         }
-        AppEvt::RowAltToggle(i) => {
+        AppEvt::QueueHudOpen => {
+            // HUD 左键：打开面板并直接进「只看队列」视图。
+            if state.settings.batch_mode == "Off" || state.batch_queue.is_empty() {
+                return;
+            }
+            if !state.visible {
+                show_popup(state, deps);
+            }
+            // show_popup 会把 queue_view 复位，必须在它之后置位。
+            state.queue_view = true;
+            refresh(state, deps, false);
+            push_ui(state);
+        }
+        AppEvt::RowQueueGesture { idx: i, held } => {
             if !state.visible || state.items.is_empty() {
                 return;
             }
-            #[cfg(windows)]
-            crate::win_popup::write_data_log(
-                "mode_debug.log",
-                &format!("row-alt-toggle i={i} mode={}", state.settings.batch_mode),
-            );
             let idx = (state.row_base + i.max(0) as usize)
                 .min(state.items.len().saturating_sub(1));
             let Some(item) = state.items.get(idx).cloned() else {
                 return;
             };
             let id = item.id;
+            let in_queue = state.batch_queue.iter().any(|q| *q == id);
+            // 语义由 `gesture` 的真值表定（docs/INTERACTIONS.md R4/R5），入参是
+            // 点击那一刻算出的 `held`，不是常量。
+            let action = crate::gesture::click_action(held, in_queue);
+            if action == crate::gesture::ClickAction::Paste {
+                // 判定的那一瞬到投递之间功能键松开了：按普通点击处理（粘贴语义），
+                // 不悄悄变成入队。
+                handle_row_click(state, deps, clipboard, i, false, false);
+                return;
+            }
+            let t0 = std::time::Instant::now();
+            #[cfg(windows)]
+            crate::win_popup::write_data_log(
+                "mode_debug.log",
+                &format!(
+                    "row-queue-gesture i={i} action={action:?} in_queue={in_queue} mode={} {}",
+                    state.settings.batch_mode,
+                    keyboard_hook::modifier_debug()
+                ),
+            );
             // 标记「这次 Alt 是用来点选的」，松开 Alt 时不要再弹菜单。
             state.alt_click_used = true;
             // Off 模式下 Alt 点击自动切 FIFO：否则用户点半天没反应。
+            let mut t_save = 0.0f64;
             if state.settings.batch_mode == "Off" {
                 state.settings.batch_mode = "Fifo".to_string();
+                let ts = std::time::Instant::now();
+                let _ = crate::settings::save(&deps.settings_path, &state.settings);
+                t_save = ts.elapsed().as_secs_f64() * 1000.0;
+            }
+            let t_switch = t0.elapsed().as_secs_f64() * 1000.0;
+            // 入队/出队直接执行上面真值表算出的动作（R5）。
+            match action {
+                crate::gesture::ClickAction::Enqueue => state.batch_queue.push(id),
+                crate::gesture::ClickAction::Dequeue => {
+                    state.batch_queue.retain(|q| *q != id);
+                }
+                // 上面已经提前 return 过 Paste 分支。
+                crate::gesture::ClickAction::Paste => {}
+            }
+            // R5：功能键按着把队列取消到 0（且开了"贴完回普通模式"）→ 自动切回 Off。
+            if crate::gesture::switch_off_when_drained(
+                state.batch_queue.len(),
+                state.settings.batch_auto_off_when_empty,
+                state.settings.batch_mode != "Off",
+            ) {
+                state.settings.batch_mode = "Off".to_string();
                 let _ = crate::settings::save(&deps.settings_path, &state.settings);
             }
-            if let Some(pos) = state.batch_queue.iter().position(|q| *q == id) {
-                state.batch_queue.remove(pos);
-            } else {
-                state.batch_queue.push(id);
-            }
             sync_batch_watch(state);
+            let t_watch = t0.elapsed().as_secs_f64() * 1000.0;
             refresh_tray(state, deps);
-            // 选中跟随这次点击：否则默认高亮还停在第 1 行，
-            // Alt 连续点其它行时看起来像「没选中」。
-            if let Some(pos) = state.items.iter().position(|m| m.id == id) {
-                select_single(state, pos);
-                ensure_selection_visible(state);
+            let t_tray = t0.elapsed().as_secs_f64() * 1000.0;
+            // **不要走 `refresh()`**：它会重新查库（本机 7000 条 / 115MB 库实测
+            // merge 40ms 上下，首次最冷），角标要等这笔查询完才出现——第一下点选
+            // 尤其明显。队列增减不改列表内容、也不改顺序，只重推一帧即可。
+            push_after_queue_change(state, Some(id));
+            queue_hud_sync(state);
+            let t_refresh = t0.elapsed().as_secs_f64() * 1000.0;
+            // 性能诊断：Alt 点选入队要「跟手」。>16ms（一帧）才落盘，
+            // 分阶段一眼看出是哪段慢（settings 写盘 / 托盘图标重建 / 重排推帧）。
+            #[cfg(windows)]
+            if t0.elapsed().as_millis() > 16 {
+                crate::win_popup::write_data_log(
+                    "perf_click.log",
+                    &format!(
+                        "row-alt-toggle i={i} total={:.1}ms save={:.1} switch={:.1} watch={:.1} tray={:.1} redraw={:.1}",
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        t_save,
+                        t_switch,
+                        t_watch - t_switch,
+                        t_tray - t_watch,
+                        t_refresh - t_tray,
+                    ),
+                );
             }
-            refresh(state, deps, false);
-            push_ui(state);
         }
         AppEvt::RowClickMod { idx, shift, ctrl } => {
             handle_row_click(state, deps, clipboard, idx, shift, ctrl);
@@ -3228,7 +3363,7 @@ fn handle(
             if state.visible && state.text_edit.is_none() && state.phrase_edit.is_none() {
                 let s: String = s.chars().take(QUERY_MAX_CHARS).collect();
                 if s != state.query {
-                    state.query = s;
+                    query_programmatic(state, Some(&s));
                     refresh_input(state, deps);
                 }
             }
@@ -4808,7 +4943,7 @@ fn handle_key(
                 state.pending_delete = None;
                 push_ui(state);
             } else if !state.query.is_empty() {
-                state.query.clear();
+                query_programmatic(state, None);
                 refresh(state, deps, true);
             } else {
                 hide_popup(state);
@@ -4882,8 +5017,70 @@ fn handle_key(
             }
         }
         KeyEvt::Char(c) => {
+            if state.query_sel {
+                // 整串选中后又打字 = 替换整串（标准编辑器语义）。
+                state.history.record(&state.query);
+                state.query.clear();
+                state.query_sel = false;
+            }
             if state.query.chars().count() < QUERY_MAX_CHARS {
+                state.history.record(&state.query);
                 state.query.push(c);
+                refresh_input(state, deps);
+            }
+        }
+        // ===== 搜索框编辑（键位与语义见 `docs/KEYMAP.md` §3.5 / `edit.rs`）=====
+        KeyEvt::QuerySelectAll => {
+            if !state.query.is_empty() {
+                state.query_sel = true;
+                // 选中态要立刻可见：不推帧屏幕上一个像素都不变，用户按了等于没按。
+                push_ui(state);
+            }
+        }
+        KeyEvt::QueryUndo => {
+            if let Some(prev) = state.history.undo(&state.query) {
+                state.query = prev;
+                state.query_sel = false;
+                refresh_input(state, deps);
+            }
+        }
+        KeyEvt::QueryRedo => {
+            if let Some(next) = state.history.redo(&state.query) {
+                state.query = next;
+                state.query_sel = false;
+                refresh_input(state, deps);
+            }
+        }
+        KeyEvt::QueryBackspaceWord => {
+            let next = crate::edit::trim_last_word(&state.query).to_string();
+            if next != state.query {
+                state.history.record(&state.query);
+                state.query = next;
+                state.query_sel = false;
+                refresh_input(state, deps);
+            }
+        }
+        KeyEvt::QueryCut => {
+            if !state.query.is_empty() {
+                if let Some(ctx) = clipboard {
+                    let _ = crate::paste::write_text(ctx, &state.query);
+                }
+                state.history.record(&state.query);
+                state.query.clear();
+                state.query_sel = false;
+                refresh_input(state, deps);
+            }
+        }
+        KeyEvt::QueryPaste => {
+            // 剪贴板文本压成一行（多行粘贴只取折叠后的内容），替换整串。
+            let text = clipboard
+                .and_then(|ctx| ctx.get_text().ok())
+                .map(|s| crate::edit::sanitize_query_input(&s, QUERY_MAX_CHARS))
+                .unwrap_or_default();
+            if !text.is_empty() && text != state.query {
+                state.history.record(&state.query);
+                state.query = text;
+                state.query_sel = false;
                 refresh_input(state, deps);
             }
         }
@@ -5016,7 +5213,14 @@ fn handle_key(
             }
         }
         KeyEvt::Backspace => {
-            if state.query.pop().is_some() {
+            if state.query_sel {
+                state.history.record(&state.query);
+                query_programmatic(state, None);
+                state.query_sel = false;
+                refresh_input(state, deps);
+            } else if !state.query.is_empty() {
+                state.history.record(&state.query);
+                state.query.pop();
                 refresh_input(state, deps);
             }
         }
@@ -5124,7 +5328,25 @@ fn cycle_advance(
     state: &mut State,
     deps: &LogicDeps,
 ) {
-    if !state.visible || state.items.is_empty() {
+    // 隐藏态收到 CycleNext（热键被判成“按住连打”）→ **按呼出处理**。
+    // 旧实现直接 return：用户按 Alt+` 没反应，只能以为程序坏了
+    //（2026-12-14 现场「粘贴之后 Alt+` 呼不出来」就是这样）。
+    if !state.visible {
+        #[cfg(windows)]
+        crate::win_popup::append_debug_log(
+            "hotkey_debug.log",
+            &format!(
+                "cycle-as-toggle items={} {}",
+                state.items.len(),
+                keyboard_hook::modifier_debug()
+            ),
+        );
+        let summon_held = keyboard_hook::clip_mod_satisfied();
+        show_popup(state, deps);
+        keyboard_hook::note_cycle_shown(summon_held);
+        return;
+    }
+    if state.items.is_empty() {
         return;
     }
     let now = std::time::Instant::now();
@@ -5178,6 +5400,8 @@ fn toggle_preview(state: &mut State, deps: &LogicDeps) {
         state.preview_open = true;
         reload_preview_if_open(state, deps);
     }
+    // 重排可能把图片行换进可见窗口：补齐缩略图（未缓存的才查库，实测 ~1ms）。
+    ensure_window_thumbs(state, deps);
     push_ui(state);
 }
 
@@ -6659,6 +6883,9 @@ fn request_window_thumbs(state: &mut State, deps: &LogicDeps) {
 }
 
 fn show_popup(state: &mut State, deps: &LogicDeps) {
+    // 先收 HUD 再关行内窗：hide_inline 会给槽位补一次判定，而此刻 visible 还是 false，
+    // 直接判定会先把 HUD 亮出来再被下面的 show 收掉。
+    queue_hud_hide_now(state);
     // 主窗与行内小窗/填充下拉窗互斥：开主窗先关它们。
     if state.inline_visible || state.inline_preview_on {
         hide_inline(state, deps);
@@ -6667,7 +6894,7 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
         fill_hide(state, deps);
     }
     state.inline_buffer.clear();
-    state.query.clear();
+    query_programmatic(state, None);
     state.query_dirty_at = None;
     state.last_refresh_at = Some(std::time::Instant::now());
     state.filter = None;
@@ -6741,6 +6968,8 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
         },
     ));
     publish_popup(PopupMsg::Frame(frame_of(bundle)));
+    // 主弹窗接管槽位：队列 HUD 让位（面板自带胶囊/队列视图）。
+    queue_hud_sync(state);
     let store = deps.store.clone();
     let tx = deps.evt_tx.clone();
     let _ = std::thread::Builder::new()
@@ -6796,7 +7025,8 @@ fn open_vault_quickpick(
         // 没记忆就空 `bw `，靠 M0 的前台匹配置顶挑（浏览器防错位见
         // `vault_show_preset` 注释）。
         let exe = crate::win_popup::foreground_exe_base();
-        state.query = vault_show_preset(&state.settings.vault_assoc, &exe);
+        let preset = vault_show_preset(&state.settings.vault_assoc, &exe);
+        query_programmatic(state, Some(&preset));
         refresh(state, deps, true);
         push_ui(state);
     }
@@ -7143,7 +7373,8 @@ fn fill_pick(
         fill_hide(state, deps);
         open_vault_quickpick(state, deps);
         if !q.trim().is_empty() {
-            state.query = format!("bw {q}");
+            let preset = format!("bw {q}");
+            query_programmatic(state, Some(&preset));
             refresh(state, deps, true);
             push_ui(state);
         }
@@ -7249,17 +7480,22 @@ fn hide_popup(state: &mut State) {
     }
     crate::keyboard_hook::reinstall();
     crate::mouse_hook::reinstall();
+    // 面板收起：队列非空且补全会话不在时，HUD 回到插入点槽位。
+    queue_hud_sync(state);
 }
 
+#[track_caller]
 fn refresh(
     state: &mut State,
     deps: &LogicDeps,
     reset_selection: bool,
 ) {
+    let t0 = std::time::Instant::now();
     // 本次刷新已覆盖最新 query，去抖标记同步清理。
     state.query_dirty_at = None;
     state.last_refresh_at = Some(std::time::Instant::now());
     state.items = merge_list_items(state, deps);
+    let t_merge = t0.elapsed().as_secs_f64() * 1000.0;
     // 去重/触顶可能删掉旧 id，队列里失效项对齐 WPF Deduplicate* 出队。
     state.batch_queue.retain(|id| {
         matches!(id, ItemId::Ext(..)) || state.items.iter().any(|m| m.id == *id)
@@ -7272,11 +7508,44 @@ fn refresh(
         ensure_selection_visible(state);
     }
     ensure_window_thumbs(state, deps);
+    let t_thumbs = t0.elapsed().as_secs_f64() * 1000.0;
     push_ui(state);
+    // 刷新是逻辑线程的热路径：>20ms 就要能看出是查库、缩略图还是推帧慢。
+    #[cfg(windows)]
+    if t0.elapsed().as_millis() >= 20 {
+        crate::win_popup::write_data_log(
+            "perf_click.log",
+            &format!(
+                "refresh total={:.1}ms merge={:.1} thumbs={:.1} push={:.1} at={}:{}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                t_merge,
+                t_thumbs - t_merge,
+                t0.elapsed().as_secs_f64() * 1000.0 - t_thumbs,
+                std::panic::Location::caller().file(),
+                std::panic::Location::caller().line(),
+            ),
+        );
+    }
 }
 
 /// 输入去抖刷新：距上次全量刷新超过阈值则立即刷（首字跟手），否则挂 dirty，
 /// 由 200ms pump 超时分支在输入停顿后补刷。连打/组词/粘贴长串时把 N 次重建并成 1 次。
+/// 查询串被**程序**改写（清空、预置 `bw xxx`、模式切换）：撤销历史与选区一起清。
+///
+/// 为什么必须清：否则 `Ctrl+Z` 会把查询跳回上一个模式的串
+///（比如从密码库回来按撤销，回到 `bw github`），用户看到的是「撤销撤销出了别的模式」。
+fn query_programmatic(state: &mut State, new: Option<&str>) {
+    state.history.reset();
+    state.query_sel = false;
+    match new {
+        Some(s) => {
+            state.query.clear();
+            state.query.push_str(s);
+        }
+        None => state.query.clear(),
+    }
+}
+
 fn refresh_input(state: &mut State, deps: &LogicDeps) {
     let now = std::time::Instant::now();
     let due = state
@@ -8643,6 +8912,7 @@ fn cycle_batch_mode(state: &mut State, deps: &LogicDeps) {
     if state.visible {
         push_ui(state);
     }
+    queue_hud_sync(state);
 }
 
 fn batch_enqueue(
@@ -8688,6 +8958,7 @@ fn batch_enqueue(
         ensure_selection_visible(state);
         push_ui(state);
     }
+    queue_hud_sync(state);
 }
 
 /// Ctrl+Shift+V：把队列按消费顺序拼成多行，一次写入并粘贴。
@@ -8768,9 +9039,12 @@ fn batch_advance(
         if state.visible {
             refresh(state, deps, false);
         }
+        // 队列空了（或自动回 Off）：HUD 立即消失。
+        queue_hud_sync(state);
         return;
     }
     let Some(head) = queue_next(&mode, &state.batch_queue) else {
+        queue_hud_sync(state);
         return;
     };
     let mut wrote = false;
@@ -8808,12 +9082,14 @@ fn batch_advance(
         if state.visible {
             refresh(state, deps, false);
         }
+        queue_hud_sync(state);
         return;
     }
     sync_batch_watch(state);
     if state.visible {
         refresh(state, deps, false);
     }
+    queue_hud_sync(state);
 }
 
 /// 对齐 WPF `BatchQueueHeadStillThisEntry`：写队首前校验模式仍在、队列非空、队首仍是预期条目，
@@ -8835,6 +9111,191 @@ fn reorder_queue_first(state: &State, out: &mut Vec<ListItem>) {
         || state.source_filter.is_some()
         || state.phrase_only;
     reorder_queue_first_by(&state.settings.batch_mode, &state.batch_queue, filtered, out);
+}
+
+/// 队列增减后的重绘：**不改列表顺序**，只让角标/选中跟上。
+///
+/// 两点约束：
+/// 1. 入队/出队只改「哪些行在队列里」，列表顺序必须保持原样（用户明确要求：
+///    「不要改变列表的顺序，只是加角标」）。所以这里**不做**任何 reorder。
+/// 2. 不重跑 `merge_list_items`：那是完整一次查库（本机 7000 条 / 115MB 库实测
+///    40ms 上下，首次尤其冷）。角标/队列序号/选中都在推帧时从 `batch_queue` /
+///    `sel_set` 现算，点一下只要重推一帧。
+fn push_after_queue_change(state: &mut State, focus: Option<ItemId>) {
+    // 去重/触顶可能删掉旧 id：队列里的失效项对齐 WPF Deduplicate* 出队。
+    state.batch_queue.retain(|id| {
+        matches!(id, ItemId::Ext(..)) || state.items.iter().any(|m| m.id == *id)
+    });
+    // 选中跟到这次点击的条目（顺序没动，按 id 找与旧下标等价，但更稳）。
+    match focus.and_then(|id| state.items.iter().position(|m| m.id == id)) {
+        Some(pos) => {
+            select_single(state, pos);
+            ensure_selection_visible(state);
+        }
+        None => {
+            clamp_selection(state);
+            ensure_selection_visible(state);
+        }
+    }
+    push_ui(state);
+}
+
+/// 队列 HUD 的唯一写入点：算槽位/内容，变了才推帧。
+///
+/// 可见性见 `queue_hud::should_show`：弹窗可见 / 队列空 / 模式 Off 都不显示；
+/// 行内补全**不再互斥** —— 卡片显示时贴到它右侧、上下居中。
+fn inline_rect_if_shown(state: &State) -> Option<(i32, i32, i32, i32)> {
+    // 只认「此刻真的在显示」的补全卡片；否则用上一会话残留的矩形会把 HUD
+    // 钉在早已消失的旧位置（2026-12-14 现场：胶囊跑到屏幕左上角）。
+    if state.inline_visible || state.inline_preview_on {
+        state.inline_rect
+    } else {
+        None
+    }
+}
+
+fn queue_hud_sync(state: &mut State) {
+    // 只看「补全卡片此刻是否占着槽位」：**不要**把 buffer 非空也算进来。
+    // 用户要的是「Esc 或匹配不到、卡片消失后，队列 HUD 回到槽位」；buffer 在
+    // 这两种情况下还留着前缀，用它会一直把 HUD 压住（2026-12-14 现场）。
+    let count = state.batch_queue.len();
+    let show = crate::queue_hud::should_show(
+        state.settings.queue_hud_enabled,
+        &state.settings.batch_mode,
+        count,
+        state.visible,
+    );
+    if !show {
+        queue_hud_hide_now(state);
+        return;
+    }
+    let dark = theme_dark(&state.settings);
+    let glass = theme_glass(&state.settings);
+    let newly = !state.queue_hud_shown;
+    // 行内补全浮窗开着时贴到它右侧（上下居中）；否则贴插入点上方。
+    // 只有补全卡片此刻真的在显示，才贴到它右侧；否则回到插入点锚点。
+    let right_of = inline_rect_if_shown(state);
+    let sig = format!(
+        "{}|{}|{}|{}|{:?}",
+        state.settings.batch_mode, count, dark, glass, right_of
+    );
+    if !newly && state.queue_hud_sig == sig {
+        return;
+    }
+    // 锚点 = 插入点（与行内补全同一条链路）。出队后插入点已前移，所以内容一变就重测；
+    // 连续 Ctrl+V 时 250ms 内复用，避免每条都跑一次解析。
+    let now = std::time::Instant::now();
+    let stale = state
+        .queue_hud_resolved_at
+        .map(|t| now.duration_since(t).as_millis() >= 250)
+        .unwrap_or(true);
+    if right_of.is_some() {
+        // 贴在行内补全卡片右侧：位置由卡片矩形决定，不需要插入点锚点。
+    } else if newly || stale {
+        let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
+        state.queue_hud_resolved_at = Some(now);
+        if !crate::queue_hud::branch_is_caret(&branch) {
+            // 没有输入焦点（锚点是鼠标/窗口兜底）：直接收起，不要停在旧位置装死，
+            // 也不要跟着鼠标跑。焦点回到输入框后泵会重新把它请出来。
+            queue_hud_hide_now(state);
+            return;
+        }
+        state.queue_hud_ax = ax;
+        state.queue_hud_ay = ay;
+    }
+    state.queue_hud_shown = true;
+    state.queue_hud_sig = sig;
+    publish_queue_hud_frame(state, newly);
+}
+
+/// 强制收起 HUD（不重新判定槽位）。
+/// 主弹窗呼出时要在「关行内窗」之前先收掉 HUD：那一刻 `state.visible` 还是 false，
+/// 让 `queue_hud_sync` 去判会先 show 一下再被 Hide 掉（闪一帧）。
+fn queue_hud_hide_now(state: &mut State) {
+    if state.queue_hud_shown {
+        state.queue_hud_shown = false;
+        state.queue_hud_sig.clear();
+        crate::queue_hud::publish_queue_hud(crate::queue_hud::QueueHudMsg::Hide);
+    }
+}
+
+/// 按当前状态产一帧（内容不变也可以推，用于「只移动」的跟随）。
+fn publish_queue_hud_frame(state: &State, newly: bool) {
+    let count = state.batch_queue.len();
+    let right_of = inline_rect_if_shown(state);
+    crate::queue_hud::publish_queue_hud(crate::queue_hud::QueueHudMsg::Frame(Box::new(
+        crate::queue_hud::QueueHudFrame {
+            show: true,
+            dark: theme_dark(&state.settings),
+            glass: theme_glass(&state.settings),
+            accent: crate::settings::parse_accent_hex(&state.settings.ui_accent),
+            mode: state.settings.batch_mode.clone(),
+            letter: crate::queue_hud::mode_letter(&state.settings.batch_mode).to_string(),
+            count,
+            w: crate::queue_hud::hud_width(count),
+            h: crate::queue_hud::QUEUE_HUD_H,
+            ax: state.queue_hud_ax,
+            ay: state.queue_hud_ay,
+            right_of,
+            newly_shown: newly,
+        },
+    )));
+}
+
+/// HUD 跟随插入点：可见期间按泵周期（200ms）重测锚点，位置变了就挪窗。
+///
+/// 只在有队列、面板隐藏、补全会话不在时 HUD 才是可见的，所以这里的重测频率与
+/// 「用户正在目标应用里打字/换行」同量级；锚点链路本身是 `allow_tsf=false` 快链。
+fn queue_hud_follow(state: &mut State) {
+    if !state.queue_hud_shown {
+        return;
+    }
+    // 贴在行内卡片右侧时位置由卡片驱动（卡片每次发布帧都会重推 HUD），不跟插入点。
+    if inline_rect_if_shown(state).is_some() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if state
+        .queue_hud_resolved_at
+        .map(|t| now.duration_since(t).as_millis() < 150)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    state.queue_hud_resolved_at = Some(now);
+    let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
+    // 没有输入焦点（锚点是鼠标/窗口兜底）：立刻收起，别停在旧位置装死。
+    if !crate::queue_hud::branch_is_caret(&branch) {
+        // 焦点已经离开输入框：收起 HUD，别停在旧位置。
+        queue_hud_hide_now(state);
+        return;
+    }
+    if (ax - state.queue_hud_ax).abs() < 2 && (ay - state.queue_hud_ay).abs() < 2 {
+        return;
+    }
+    state.queue_hud_ax = ax;
+    state.queue_hud_ay = ay;
+    publish_queue_hud_frame(state, false);
+}
+
+/// 泵周期调度：可见时跟随插入点；不可见时重新判定槽位（焦点回到输入框就请出来）。
+fn queue_hud_pump(state: &mut State) {
+    if state.queue_hud_shown {
+        queue_hud_follow(state);
+        return;
+    }
+    // 隐藏态：锚点探测在无焦点时会走 UIA 兜底（Electron 上几十毫秒），
+    // 按 600ms 节流试探即可；有了插入点就回来。
+    let now = std::time::Instant::now();
+    if state
+        .queue_hud_probe_at
+        .map(|t| now.duration_since(t).as_millis() < 600)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    state.queue_hud_probe_at = Some(now);
+    queue_hud_sync(state);
 }
 
 /// `reorder_queue_first` 的纯核心：只要模式、队列、是否处于过滤态，不碰 State。
@@ -9511,6 +9972,8 @@ pub(crate) struct PopupFrame {
     pub selected: i32,
     pub search_active: bool,
     pub search_text: String,
+    /// 搜索框「整串选中」：`Ctrl+A` 之后整条搜索框画成选中态。
+    pub query_sel: bool,
     /// 结果条数。界面改到标题栏的计数后，这栏先留着，避免帧结构再改一圈。
     #[allow(dead_code)]
     pub search_count: String,
@@ -9608,6 +10071,7 @@ impl PopupFrame {
             selected: 0,
             search_active: false,
             search_text: String::new(),
+            query_sel: false,
             search_count: String::new(),
             vault_label: String::new(),
             vault_unlocked: false,
@@ -9782,6 +10246,7 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         selected: bundle.selected,
         search_active: bundle.search_active,
         search_text: bundle.search_text,
+        query_sel: bundle.query_sel,
         search_count: bundle.search_count,
         vault_label: bundle.vault_label,
         vault_unlocked: bundle.vault_unlocked,
@@ -9848,6 +10313,8 @@ struct UiBundle {
     selected: i32,
     search_active: bool,
     search_text: String,
+    /// 搜索框「整串选中」（Ctrl+A）：界面上要把整条搜索框画成选中态。
+    query_sel: bool,
     search_count: String,
     vault_label: String,
     vault_unlocked: bool,
@@ -10062,6 +10529,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         selected: state.selected as i32,
         search_active: !state.query.is_empty(),
         search_text: state.query.clone(),
+        query_sel: state.query_sel,
         search_count: format!("{} 条结果", state.items.len()),
         vault_label: if vault_is_unlocked(state) {
             "已解锁".into()
@@ -11827,6 +12295,8 @@ fn apply_live_settings(
         set_vaultkey_visible(state, deps, false, 0, 0);
         state.vault_autotype = false;
     }
+    // 开关/主题/队列相关的设置变化即时反映到 HUD（关掉就消失，换材质就换肤）。
+    queue_hud_sync(state);
     None
 }
 
@@ -11985,13 +12455,48 @@ fn tray_mode_palette(mode: &str) -> ((u8, u8, u8), (u8, u8, u8), Option<char>) {
 }
 
 /// 托盘图标：按模式重上色 + 叠 F/L 字母。
-fn tray_icon_rgba(mode: &str) -> (Vec<u8>, u32, u32) {
+pub(crate) fn tray_icon_rgba(mode: &str) -> (Vec<u8>, u32, u32) {
     let bytes = include_bytes!("../assets/tray.png");
     let img = image::load_from_memory(bytes)
         .unwrap_or_else(|_| image::DynamicImage::new_rgba8(TRAY_ICON_SIZE, TRAY_ICON_SIZE));
     let rgba = colorize_tray(img.to_rgba8(), mode);
     let (w, h) = rgba.dimensions();
     (rgba.into_raw(), w, h)
+}
+
+/// 启动首帧的托盘状态（**带图标**）。
+///
+/// 托盘线程 `NIM_ADD` 那一刻就必须拿到图标：空 HICON 会「注册成功但托盘不画」，
+/// 之后只能等某次 `refresh_tray` 才补上，而启动路径一次都没调过（2026-12-13
+/// 用户报的「托盘没有图标、右键却正常」）。文案/配色/字母与 `refresh_tray` 同源，
+/// 所以首帧就是当前批量模式的颜色（FIFO 蓝 + F / LIFO 琥珀 + L / 普通青）。
+pub(crate) fn initial_tray_state(settings: &crate::settings::Settings) -> crate::tray::TrayState {
+    let paused = crate::policy::is_capture_paused();
+    let batch = match settings.batch_mode.as_str() {
+        "Fifo" => " · FIFO",
+        "Lifo" => " · LIFO",
+        _ => "",
+    };
+    let tip = if paused {
+        format!(
+            "clipx · 已暂停采集{batch} ({})",
+            settings.hotkey.display()
+        )
+    } else if let Some(tag) = settings.last_update_tag.as_ref() {
+        format!("clipx{batch} · 新版本 {tag} ({})", settings.hotkey.display())
+    } else {
+        format!("clipx{batch} ({})", settings.hotkey.display())
+    };
+    let (icon, icon_w, icon_h) = tray_icon_rgba(&settings.batch_mode);
+    crate::tray::TrayState {
+        tip,
+        pause_label: if paused { "继续采集" } else { "暂停采集" }.into(),
+        clear_label: "清空历史".into(),
+        about_label: "关于 clipx".into(),
+        icon,
+        icon_w,
+        icon_h,
+    }
 }
 
 /// 图标上色 + 叠字（纯计算，无 Slint 依赖；生产与落盘自检共用同一条路径，
@@ -12106,7 +12611,7 @@ fn tray_clear_flow(
     let _ = std::fs::remove_dir_all(&deps.rendition_dir);
     state.batch_queue.clear();
     sync_batch_watch(state);
-    state.query.clear();
+    query_programmatic(state, None);
     state.items = merge_list_items(state, deps);
     select_single(state, 0);
     if state.visible {
@@ -12227,12 +12732,16 @@ fn handle_inline_key(
             {
                 hide_inline(state, deps);
                 state.inline_buffer.clear();
+                // buffer 清掉后补一次槽位判定：否则 HUD 会因为「会话已结束但 buffer 还非空」
+                // 一直藏着，直到下一个队列事件才回来。
+                queue_hud_sync(state);
             }
         }
         KeyEvt::InlineChar(c) => {
             if !crate::inline::push_char(&mut state.inline_buffer, c) {
                 hide_inline(state, deps);
                 state.inline_buffer.clear();
+                queue_hud_sync(state);
                 return;
             }
             #[cfg(windows)]
@@ -12652,6 +13161,13 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
         crate::keyboard_hook::set_inline_ghost(true);
         crate::keyboard_hook::set_inline_acceptable(prefix_top);
         crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
+        // 收起态提示卡也记矩形：HUD 贴在它右侧（不互斥，2026-12-14 用户改版）。
+        #[cfg(windows)]
+        {
+            state.inline_rect =
+                Some(crate::win_popup::inline_preview_rect(win_w, 32.0, state.inline_ax, state.inline_ay));
+        }
+        queue_hud_sync(state);
     }
 }
 
@@ -12683,6 +13199,8 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
         }
     }
     push_inline_ui(state, deps, !had_preview);
+    // 同一槽位互斥：补全卡片出现，队列 HUD 让位。
+    queue_hud_sync(state);
 }
 
 fn hide_inline(state: &mut State, deps: &LogicDeps) {
@@ -12690,6 +13208,10 @@ fn hide_inline(state: &mut State, deps: &LogicDeps) {
     let had = state.inline_visible || state.inline_preview_on;
     state.inline_visible = false;
     state.inline_preview_on = false;
+    // 先清矩形：下面 `if !had { return; }` 是早退路径（补全本来就不可见），
+    // 不清的话队列 HUD 会一直贴着上一次补全卡片的旧位置（2026-12-14 现场：
+    // 胶囊被钉在屏幕左上角/旧卡片旁）。
+    state.inline_rect = None;
     crate::keyboard_hook::set_inline_ghost(false);
     crate::keyboard_hook::set_inline_acceptable(false);
     crate::keyboard_hook::set_inline_visible(false);
@@ -12709,6 +13231,8 @@ fn hide_inline(state: &mut State, deps: &LogicDeps) {
         );
     }
     crate::inline::publish_inline(crate::inline::InlineMsg::Hide);
+    // 补全会话结束：队列非空且面板隐藏时，HUD 回到插入点槽位。
+    queue_hud_sync(state);
 }
 
 /// newly_shown=true 时才 show + 落位；存量更新只换内容 + 700ms 节流跟随。
@@ -12791,6 +13315,12 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
         compact: false,
     };
     crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
+    // 记录行内卡片实际窗口矩形：队列 HUD 要贴到它右侧、上下居中。
+    #[cfg(windows)]
+    {
+        state.inline_rect = Some(crate::win_popup::inline_rect(340.0, h, ax, ay));
+    }
+    queue_hud_sync(state);
 }
 
 fn phrase_entry_id(index: usize) -> i64 {
@@ -15110,6 +15640,7 @@ mod tests {
             ("winv", |s| s.replace_win_v),
             ("merge", |s| s.batch_merge_text),
             ("autooff", |s| s.batch_auto_off_when_empty),
+            ("qhud", |s| s.queue_hud_enabled),
             ("clearexit", |s| s.clear_history_on_exit),
             ("ocr", |s| s.image_ocr_enabled),
             ("simulate", |s| s.paste_simulate),

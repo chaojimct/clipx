@@ -1,0 +1,32 @@
+[package]
+name = "clipx-gpui-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "clipx 弹窗的 GPUI Kit 原型。不进主 workspace。"
+
+# 自己当 workspace 根，上层 clipboardx-rs 不会把它吸进去。
+# gpui-kit 会拉一套和主工程 windows 0.59 冲突的依赖，必须隔开解析。
+[workspace]
+resolver = "2"
+
+[[bin]]
+name = "clipx-gpui-spike"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "=0.9.1"
+raw-window-handle = "0.6"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+] }

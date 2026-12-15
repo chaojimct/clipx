@@ -222,6 +222,12 @@ fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
             tg("替换系统 Win+V", "", "winv", s.replace_win_v),
             tg("文本批量合并粘贴", "相邻纯文本合一段；关则逐条", "merge", s.batch_merge_text),
             tg("队列贴完后回普通模式", "", "autooff", s.batch_auto_off_when_empty),
+            tg(
+                "队列状态浮窗",
+                "FIFO/LIFO 时在插入点旁显示剩余条数与下一条（与行内补全互斥）",
+                "qhud",
+                s.queue_hud_enabled,
+            ),
         ],
         phrases: false,
         group: NavGroup::Settings,

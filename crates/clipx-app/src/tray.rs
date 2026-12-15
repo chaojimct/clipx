@@ -35,14 +35,22 @@ impl TrayHandle {
     }
 }
 
-/// 起托盘线程。返回 None = 系统托盘不可用（与旧实现一致：只打日志，不致命）。
+/// 起托盘线程。`initial` 是**带图标的**首帧状态。
+///
+/// 必须带图标：`NIM_ADD` 时 `hIcon` 为空会**注册成功但托盘里什么都不画**
+/// （右键菜单照样能弹，因为回调消息是通的）—— 2026-12-13 用户报的
+/// 「托盘没有图标，右键却正常」正是这个：旧实现 `TrayState::default()`
+/// 的 `icon` 是空 Vec，`make_icon` 返回 None，于是 `NIM_ADD` 挂了个空图标；
+/// 之后只有等某次 `refresh_tray` 才会补上，而启动路径一次都没调过。
+///
+/// 返回 None = 系统托盘不可用（与旧实现一致：只打日志，不致命）。
 #[cfg(windows)]
-pub fn spawn(evt_tx: Sender<crate::logic::AppEvt>) -> Option<TrayHandle> {
+pub fn spawn(evt_tx: Sender<crate::logic::AppEvt>, initial: TrayState) -> Option<TrayHandle> {
     let (tx, rx) = channel::<Cmd>();
     let (ready_tx, ready_rx) = channel::<bool>();
     std::thread::Builder::new()
         .name("clipx-tray".into())
-        .spawn(move || win::run(evt_tx, rx, ready_tx))
+        .spawn(move || win::run(evt_tx, rx, ready_tx, initial))
         .ok()?;
     match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
         Ok(true) => Some(TrayHandle { tx }),
@@ -51,7 +59,10 @@ pub fn spawn(evt_tx: Sender<crate::logic::AppEvt>) -> Option<TrayHandle> {
 }
 
 #[cfg(not(windows))]
-pub fn spawn(_evt_tx: Sender<crate::logic::AppEvt>) -> Option<TrayHandle> {
+pub fn spawn(
+    _evt_tx: Sender<crate::logic::AppEvt>,
+    _initial: TrayState,
+) -> Option<TrayHandle> {
     None
 }
 
@@ -103,6 +114,7 @@ mod win {
         evt_tx: Sender<AppEvt>,
         rx: Receiver<Cmd>,
         ready_tx: Sender<bool>,
+        initial: TrayState,
     ) {
         unsafe {
             let Ok(hinst) = GetModuleHandleW(None) else {
@@ -142,29 +154,48 @@ mod win {
                 }
             };
 
-            let mut init = TrayState::default();
-            init.tip = "clipx".into();
-            init.pause_label = "暂停采集".into();
-            init.clear_label = "清空历史".into();
-            init.about_label = "关于 clipx".into();
-            let hicon = make_icon(&init.icon, init.icon_w, init.icon_h).unwrap_or_default();
+            // 首帧图标来自逻辑层（已按批量模式上色 + 叠 F/L 字母）。
+            // 拿不到（资产缺失/解码失败）时退回内置的青色剪贴板，
+            // 绝不能让 NIM_ADD 挂一个空图标——那正是「托盘没图标」的成因。
+            let (hicon, icon_src) = match make_icon(&initial.icon, initial.icon_w, initial.icon_h) {
+                Some(h) => (h, "asset"),
+                None => (fallback_icon().unwrap_or_default(), "fallback"),
+            };
+            if hicon.is_invalid() {
+                crate::win_popup::write_data_log("tray.log", "icon build failed (empty HICON)");
+            }
+            let tip = truncate_tip(if initial.tip.is_empty() {
+                "clipx"
+            } else {
+                &initial.tip
+            });
+            // 下面 `initial` 会被移进 Shared，日志里要用的字段先取出来。
+            let (icon_w, icon_h) = (initial.icon_w, initial.icon_h);
 
             let shared = Box::into_raw(Box::new(Shared {
                 evt_tx,
-                state: Mutex::new(init),
+                state: Mutex::new(initial),
                 hwnd,
                 hicon: Mutex::new(hicon),
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared as isize);
 
             let mut nid = notify_data(hwnd, hicon, "clipx");
+            nid.szTip = tip;
             if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 crate::win_popup::write_data_log("tray.log", "NIM_ADD failed");
                 let _ = ready_tx.send(false);
                 return;
             }
-            crate::win_popup::write_data_log("tray.log", "NIM_ADD ok");
-            let _ = ready_tx.send(true);
+            crate::win_popup::write_data_log(
+                "tray.log",
+                &format!(
+                    "NIM_ADD ok icon={}x{} src={}",
+                    icon_w, icon_h, icon_src
+                ),
+            );
+            // 图标真画出来才算 ready：空 HICON 时 NIM_ADD 也返回 true。
+            let _ = ready_tx.send(!hicon.is_invalid());
 
             loop {
                 // 状态更新优先（不阻塞消息泵）
@@ -355,5 +386,55 @@ mod win {
         let _ = DeleteObject(HGDIOBJ(mask.0));
         let _ = DeleteObject(HGDIOBJ(color.0));
         icon
+    }
+
+    /// 内置兜底图标：资产解码失败 / 逻辑层还没推首帧时用。
+    ///
+    /// 托盘图标**绝不能为空**：`NIM_ADD` 挂空 HICON 会注册成功但托盘里什么都不画
+    /// （右键菜单照样能弹）——2026-12-13 用户报的「托盘没有图标」就是这个。
+    /// 形状对齐 `assets/tray.png`：青色剪贴板 + 浅色夹子，64×64（与资产同画布）。
+    unsafe fn fallback_icon() -> Option<HICON> {
+        const S: i32 = 64;
+        const MAIN: [u8; 4] = [19, 148, 147, 255];
+        const BAR: [u8; 4] = [181, 232, 231, 255];
+        const PAPER: [u8; 4] = [248, 250, 250, 255];
+        let mut rgba = vec![0u8; (S * S * 4) as usize];
+        let mut put = |x: i32, y: i32, c: [u8; 4]| {
+            if !(0..S).contains(&x) || !(0..S).contains(&y) {
+                return;
+            }
+            let i = ((y * S + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&c);
+        };
+        // 主体：圆角剪贴板（外圈主色）。
+        for y in 6..58 {
+            for x in 10..54 {
+                // 2px 圆角：四角各切掉一个直角三角形。
+                let cx = (x - 10).min(53 - x);
+                let cy = (y - 6).min(57 - y);
+                if cx + cy < 2 {
+                    continue;
+                }
+                put(x, y, MAIN);
+            }
+        }
+        // 纸面：内部浅色，留出主色边框。
+        for y in 16..52 {
+            for x in 16..48 {
+                put(x, y, PAPER);
+            }
+        }
+        // 顶部夹子：实体块 + 中心浅色开口，16px 下仍能看出「剪贴板」。
+        for y in 2..12 {
+            for x in 22..42 {
+                put(x, y, BAR);
+            }
+        }
+        for y in 5..9 {
+            for x in 27..37 {
+                put(x, y, MAIN);
+            }
+        }
+        make_icon(&rgba, S as u32, S as u32)
     }
 }

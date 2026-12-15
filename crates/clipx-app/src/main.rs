@@ -6,14 +6,18 @@ mod bw_pack;
 mod explorer_quickfind;
 mod explorer_shell;
 mod filejump;
+mod edit;
+mod gesture;
 mod hello;
 mod inline;
 mod keyboard_hook;
+mod keymap;
 mod legacy_wpf;
 mod link_meta;
 mod sys_notify;
 mod logic;
 mod mouse_hook;
+mod modifier;
 #[cfg(feature = "ocr-rapid")]
 mod ocr_pack;
 mod paste;
@@ -21,6 +25,7 @@ mod plugin;
 mod plugin_win;
 mod policy;
 mod preview_rendition;
+mod queue_hud;
 mod settings;
 mod settings_win;
 mod section;
@@ -42,6 +47,7 @@ mod gpui_filejump;
 mod gpui_float;
 mod gpui_quickfind;
 mod gpui_inline;
+mod gpui_queue_hud;
 mod gpui_vaultkey;
 mod gpui_vaultfill;
 mod gpui_settings;
@@ -89,6 +95,9 @@ pub enum HotkeyKind {
 #[derive(Debug, Clone)]
 pub struct HotkeySet {
     pub entries: Vec<(Hotkey, HotkeyKind)>,
+    /// 「替换系统 Win+V」：为真时除了拦截，**还尝试把 Win+V 注册成自己的热键**。
+    /// 系统让出（`DisabledHotkeys` 生效 / 历史已关）时就能走注册路径：不吞键、不注入。
+    pub replace_win_v: bool,
 }
 
 pub fn hotkeys_from_settings(s: &settings::Settings) -> HotkeySet {
@@ -104,7 +113,10 @@ pub fn hotkeys_from_settings(s: &settings::Settings) -> HotkeySet {
     if s.replace_win_v {
         // Win+V 由键盘钩子拦截并注入 Win KeyUp，不再 RegisterHotKey（避免闪开始菜单）
     }
-    HotkeySet { entries }
+    HotkeySet {
+        entries,
+        replace_win_v: s.replace_win_v,
+    }
 }
 
 /// 虚键码 → global-hotkey Code（常用全集；Caps 修饰/生僻键返回 None 跳过）。
@@ -412,7 +424,12 @@ fn main() -> Result<()> {
     let (evt_tx, evt_rx) = mpsc::channel::<AppEvt>();
 
 
-    let tray = crate::tray::spawn(evt_tx.clone());
+    // 首帧就带图标：托盘线程 NIM_ADD 时 hIcon 为空会「注册成功但托盘里不画」，
+    // 右键菜单照常能弹（用户 2026-12-13 报的正是这个形态）。
+    let tray = crate::tray::spawn(
+        evt_tx.clone(),
+        crate::logic::initial_tray_state(&settings),
+    );
 
     // OCR 队列：启动回填（迁移图片补做）由 worker 自驱批量拉取；
     // 新图片实时入队，完成/失败一个条目即通知刷新
@@ -935,13 +952,27 @@ fn main() -> Result<()> {
     std::thread::Builder::new()
         .name("clipx-hook-watchdog".into())
         .spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            // 诊断时可把周期缩短（`CLIPX_WATCHDOG_MS=1000`，仅自检用）。
+            let period = std::env::var("CLIPX_WATCHDOG_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| *v >= 200)
+                .unwrap_or(30_000);
+            std::thread::sleep(std::time::Duration::from_millis(period));
             if QUIT_FLAG.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
             crate::keyboard_hook::reinstall();
             crate::mouse_hook::reinstall();
             crate::keyboard_hook::heal_stuck_modifiers();
+            crate::win_popup::append_debug_log(
+                "hotkey_debug.log",
+                &format!(
+                    "watchdog kbd_hits={} {}",
+                    crate::keyboard_hook::hook_hits(),
+                    crate::mouse_hook::diag()
+                ),
+            );
         })
         .ok();
 
@@ -1046,6 +1077,10 @@ fn spawn_hotkey(
                     };
                     if let Err(e) = manager.register(key) {
                         eprintln!("注册 {} 失败: {e}", hk.display());
+                        #[cfg(windows)]
+                        if matches!(kind, HotkeyKind::Clip) {
+                            crate::keyboard_hook::set_clip_hotkey_registered(false);
+                        }
                         failed.push(hk.display());
                         #[cfg(windows)]
                         crate::win_popup::append_debug_log(
@@ -1054,12 +1089,46 @@ fn spawn_hotkey(
                         );
                     } else {
                         ok += 1;
+                        // 主呼出热键注册成功 → 钩子不再自己匹配/吞它（见 translate 注释）。
+                        #[cfg(windows)]
+                        if matches!(kind, HotkeyKind::Clip) {
+                            crate::keyboard_hook::set_clip_hotkey_registered(true);
+                        }
                         table.push((key.id(), evt, key));
                         #[cfg(windows)]
                         crate::win_popup::append_debug_log(
                             "hotkey_debug.log",
                             &format!("register ok {kind:?} {} id={}", hk.display(), key.id()),
                         );
+                    }
+                }
+                // 「替换系统 Win+V」：尝试把 Win+V 注册成自己的全局热键。
+                // 成功 = 系统已让出（DisabledHotkeys / 历史已关）→ 走注册路径，不吞键、不注入。
+                if set.replace_win_v {
+                    let winv = HotKey::new(Some(Modifiers::SUPER), Code::KeyV);
+                    match manager.register(winv) {
+                        Ok(()) => {
+                            ok += 1;
+                            table.push((winv.id(), AppEvt::Toggle, winv));
+                            // 注册成功就不需要钩子再拦截/吞键了。
+                            #[cfg(windows)]
+                            crate::keyboard_hook::set_replace_win_v(false);
+                            #[cfg(windows)]
+                            crate::win_popup::append_debug_log(
+                                "hotkey_debug.log",
+                                &format!("register ok WinV id={}", winv.id()),
+                            );
+                        }
+                        Err(e) => {
+                            // 系统还占着 Win+V：回到钩子拦截（会吞 V 和 Win↑）。
+                            #[cfg(windows)]
+                            crate::keyboard_hook::set_replace_win_v(true);
+                            #[cfg(windows)]
+                            crate::win_popup::append_debug_log(
+                                "hotkey_debug.log",
+                                &format!("register FAIL WinV: {e}（继续用钩子拦截）"),
+                            );
+                        }
                     }
                 }
                 // 注册结果回投（用户改完快捷键立刻能看到「被占用」而不是干等）。

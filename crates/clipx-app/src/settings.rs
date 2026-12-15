@@ -380,6 +380,10 @@ pub struct Settings {
         alias = "BatchQueueAutoSwitchToNormalAfterQueueDone"
     )]
     pub batch_auto_off_when_empty: bool,
+    /// 队列 HUD：FIFO/LIFO 下在插入点右上角显示「剩余条数 + 下一条」小窗
+    /// （与行内补全同槽位、互斥；面板可见时不显示）。
+    #[serde(default = "default_true", alias = "BatchQueueHudEnabled")]
+    pub queue_hud_enabled: bool,
     /// clipx 默认双击才粘贴（用户明确要求单击只选中）；WPF 默认是单击粘贴。
     #[serde(default = "default_true", alias = "PasteRequiresDoubleClick")]
     pub paste_double_click: bool,
@@ -680,6 +684,7 @@ impl Settings {
             replace_win_v: false,
             batch_merge_text: true,
             batch_auto_off_when_empty: true,
+            queue_hud_enabled: true,
             paste_double_click: true,
             paste_touch_top: true,
             clear_history_on_exit: false,

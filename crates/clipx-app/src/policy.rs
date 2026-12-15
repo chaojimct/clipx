@@ -165,9 +165,122 @@ pub fn is_ocr_enabled() -> bool {
 /// 3. 与启动回补（读系统历史 `GetHistoryItemsAsync`）互斥：关了永远读空。
 /// 系统历史保持开启，两边共存（剪贴板监听是广播链多家可并存），钩子照样吞键，
 /// 原生面板不会弹出来所以没有冲突。
-pub fn apply_win_v_replace(_replace: bool) {
-    // 热键替换只走 keyboard_hook::set_replace_win_v 的钩子，此处不再动注册表。
+/// 开关「替换系统 Win+V」时，同步关闭/恢复 Windows 自带的剪贴板历史。
+///
+/// 旧版（`../clipboard` 的 Avalonia 版 `Services/SystemClipboardHelper.cs`）就是这么做的：
+/// 写 `HKCU\Software\Microsoft\Clipboard\EnableClipboardHistory`，开=0、关=1；
+/// 退出时在 `ReplaceSystemWinV` 为真时恢复为 1。不关掉的话系统那份历史和我们的面板
+/// 会互相抢同一个 Win+V。
+#[cfg(windows)]
+pub fn apply_win_v_replace(replace: bool) {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_DWORD, REG_OPTION_NON_VOLATILE,
+    };
+    const PATH: &str = "Software\\Microsoft\\Clipboard";
+    const NAME: &str = "EnableClipboardHistory";
+    unsafe {
+        let mut key = HKEY::default();
+        let sub = HSTRING::from(PATH);
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &sub,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let value: u32 = if replace { 0 } else { 1 };
+        let data = value.to_le_bytes();
+        let name = HSTRING::from(NAME);
+        let _ = RegSetValueExW(key, &name, None, REG_DWORD, Some(&data));
+        let _ = RegCloseKey(key);
+    }
+    // 再让 Explorer 让出 Win+V：DisabledHotkeys 里加 "V"（逗号分隔，保留已有的）。
+    // 注意：这个键由 Explorer 在**登录/重启资源管理器**时读取，改完要重启一次
+    // explorer.exe（或重新登录）才生效；生效后我们就能用 RegisterHotKey 接管。
+    unsafe {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+            HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+        const ADV: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+        const NAME: &str = "DisabledHotkeys";
+        let mut key = HKEY::default();
+        let sub = HSTRING::from(ADV);
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &sub,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let name = HSTRING::from(NAME);
+        let mut buf = vec![0u8; 512];
+        let mut len = buf.len() as u32;
+        let mut ty = Default::default();
+        let mut cur = String::new();
+        if RegQueryValueExW(
+            key,
+            &name,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok()
+        {
+            let n = (len as usize / 2).min(buf.len() / 2);
+            let u16s: Vec<u16> = buf[..n * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            cur = String::from_utf16_lossy(&u16s).trim_end_matches('\0').to_string();
+        }
+        let mut letters: Vec<String> = cur
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        letters.retain(|s| !s.eq_ignore_ascii_case("V"));
+        if replace {
+            letters.push("V".to_string());
+        }
+        let joined = letters.join(",");
+        let wide: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = RegSetValueExW(
+            key,
+            &name,
+            None,
+            REG_SZ,
+            Some(std::slice::from_raw_parts(
+                wide.as_ptr() as *const u8,
+                wide.len() * 2,
+            )),
+        );
+        let _ = RegCloseKey(key);
+    }
 }
+
+#[cfg(not(windows))]
+pub fn apply_win_v_replace(_replace: bool) {}
 
 /// 退出恢复：不再动注册表（无须恢复；旧版本写 0 的由 `system_history` 一次性治愈）。
 pub fn restore_win_v_history() {}

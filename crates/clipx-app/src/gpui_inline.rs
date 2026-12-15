@@ -72,22 +72,27 @@ impl InlineFloat {
                 for op in ops {
                     match op {
                         InlineOp::Show { dark, glass, w, h, ax, ay, compact } => {
-                            let (x, y, _, _) = if compact {
+                            let (x, y, pw, ph) = if compact {
                                 crate::win_popup::inline_preview_rect(w, h, ax, ay)
                             } else {
                                 crate::win_popup::inline_rect(w, h, ax, ay)
                             };
+                            crate::queue_hud::set_inline_rect((x, y, x + pw, y + ph));
                             crate::gpui_float::show_float(raw, dark, glass, x, y, w, h);
                         }
                         InlineOp::Move { w, h, ax, ay, compact } => {
-                            let (x, y, _, _) = if compact {
+                            let (x, y, pw, ph) = if compact {
                                 crate::win_popup::inline_preview_rect(w, h, ax, ay)
                             } else {
                                 crate::win_popup::inline_rect(w, h, ax, ay)
                             };
+                            crate::queue_hud::set_inline_rect((x, y, x + pw, y + ph));
                             crate::gpui_float::move_float(raw, x, y, w, h);
                         }
-                        InlineOp::Hide => crate::gpui_float::hide_float(raw),
+                        InlineOp::Hide => {
+                            crate::queue_hud::clear_inline_rect();
+                            crate::gpui_float::hide_float(raw);
+                        }
                     }
                 }
             }

@@ -101,6 +101,127 @@ pub(crate) fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
 #[cfg(not(windows))]
 pub(crate) fn move_float(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
+/// 「素窗」显示：不带亚克力/系统阴影，窗口区域裁成圆角胶囊。
+///
+/// 给队列 HUD 这种**小尺寸**浮窗用（2026-12-14 现场）：
+/// - `apply_window_acrylic` 会给整窗铺一层材质，小窗上会溢出一条灰带；
+/// - DWM 还会给 topmost 窗画系统阴影，22px 高的胶囊下面拖着一条长影子。
+/// 这里关掉非客户区渲染（阴影/边框）并把窗口 region 裁成胶囊形状，
+/// 视觉上只剩 GPUI 自己画的那一枚圆角胶囊（含半透明）。
+#[cfg(windows)]
+pub(crate) fn show_float_plain(raw: isize, dark: bool, x: i32, y: i32, w: f32, h: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+        ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOSIZE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let drop = (0x00C0_0000i32)
+            | (0x0004_0000i32)
+            | (0x0008_0000i32)
+            | (0x0002_0000i32)
+            | (0x0001_0000i32);
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !drop);
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add = (WS_EX_TOOLWINDOW.0
+            | WS_EX_TOPMOST.0
+            | WS_EX_NOREDIRECTIONBITMAP.0
+            | WS_EX_NOACTIVATE.0) as isize;
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (cur | add) & !(WS_EX_APPWINDOW.0 as isize),
+        );
+        let dark_attr: u32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &dark_attr as *const _ as *const _,
+            std::mem::size_of_val(&dark_attr) as u32,
+        );
+        // DWMWA_NCRENDERING_POLICY = 2；DWMNCRP_DISABLED = 1：不画系统阴影/边框。
+        let nc: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(2),
+            &nc as *const _ as *const _,
+            std::mem::size_of_val(&nc) as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+        crate::win_popup::resize_hwnd(raw, w, h);
+        apply_pill_region(hwnd, w, h, x, y);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn show_float_plain(_raw: isize, _dark: bool, _x: i32, _y: i32, _w: f32, _h: f32) {}
+
+/// 素窗移动/换尺寸（宽度随角标位数变），同步重算胶囊 region。
+#[cfg(windows)]
+pub(crate) fn move_float_plain(raw: isize, x: i32, y: i32, w: f32, h: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+    };
+    if raw == 0 {
+        return;
+    }
+    crate::win_popup::resize_hwnd(raw, w, h);
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        apply_pill_region(hwnd, w, h, x, y);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn move_float_plain(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
+
+/// 把窗口裁成胶囊（圆角 = 半高）。region 交给系统管理，不手动 DeleteObject。
+#[cfg(windows)]
+fn apply_pill_region(
+    hwnd: windows::Win32::Foundation::HWND,
+    w: f32,
+    h: f32,
+    ax: i32,
+    ay: i32,
+) {
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    let (_work, (sx, sy)) = crate::win_popup::monitor_work_and_dpi(ax, ay);
+    let pw = ((w as f64 * sx).round() as i32).max(1);
+    let ph = ((h as f64 * sy).round() as i32).max(1);
+    let radius = ((7.0 * sy).round() as i32).clamp(2, ph.max(2));
+    unsafe {
+        let region = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, radius, radius);
+        let _ = SetWindowRgn(hwnd, Some(region), true);
+    }
+}
+
 /// 文档窗（设置/密码库）外观：去标题栏 + DWM 圆角 + 亚克力。
 #[cfg(windows)]
 pub(crate) fn style_document(raw: isize, dark: bool, glass: bool) {

@@ -373,6 +373,21 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
             HwndOp::Invalidate { .. } => "hwnd.invalidate",
             HwndOp::PlacePreview { .. } => "hwnd.place_preview",
         };
+        // 显隐类操作留诊断（只在 CLIPX_DEBUG 下写盘）：句柄对不上/隐藏无效时,
+        // 「点外部不关窗」只能从这里看出到底动了哪个 HWND。
+        let raw_of = |op: &HwndOp| match op {
+            HwndOp::Show { raw }
+            | HwndOp::SlideIn { raw }
+            | HwndOp::Hide { raw } => Some(*raw),
+            _ => None,
+        };
+        let op_raw = raw_of(&op);
+        if let Some(raw) = op_raw {
+            crate::win_popup::append_debug_log(
+                "hwnd_ops.log",
+                &format!("{label} before {}", crate::win_popup::hwnd_summary(raw)),
+            );
+        }
         match op {
             HwndOp::Place { raw, w, h, x, y } => {
                 crate::win_popup::place_hwnd(raw, w, h, x, y);
@@ -390,6 +405,12 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
                 w,
                 h,
             } => place_preview_beside(main, preview, w, h),
+        }
+        if let Some(raw) = op_raw {
+            crate::win_popup::append_debug_log(
+                "hwnd_ops.log",
+                &format!("{label} after {}", crate::win_popup::hwnd_summary(raw)),
+            );
         }
         slow_span(label, started);
     }
@@ -415,6 +436,9 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // 账号填充下拉：独立通道。
     let (vtx, vrx) = mpsc::channel();
     let _ = crate::vault_fill::install_sender(vtx);
+    // 队列 HUD：独立通道（与行内补全同槽位、互斥，但窗口各开一个）。
+    let (htx, hrx) = mpsc::channel();
+    let _ = crate::queue_hud::install_queue_hud_sender(htx);
     // 统一设置窗：独立通道。
     let (stx, srx) = mpsc::channel();
     let _ = crate::plugin_win::install_sender(stx);
@@ -426,7 +450,7 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     }
     std::thread::Builder::new()
         .name("clipx-gpui".into())
-        .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, srx, drx, evt_tx))
+        .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, hrx, srx, drx, evt_tx))
         .context("GPUI 线程启动失败")?;
     Ok(())
 }
@@ -439,6 +463,7 @@ fn run_loop(
     irx: mpsc::Receiver<crate::inline::InlineMsg>,
     krx: mpsc::Receiver<crate::vault_key::VaultKeyMsg>,
     vrx: mpsc::Receiver<crate::vault_fill::FillMsg>,
+    hrx: mpsc::Receiver<crate::queue_hud::QueueHudMsg>,
     srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
     drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
@@ -603,6 +628,39 @@ fn run_loop(
                 })
             }) {
                 eprintln!("clipx: GPUI 行内补全打开失败: {err}");
+            }
+            // ---- 队列 HUD：常驻隐藏，与行内补全共用插入点槽位（互斥） ----
+            let hud_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(
+                        px(crate::queue_hud::QUEUE_HUD_W),
+                        px(crate::queue_hud::QUEUE_HUD_H),
+                    ),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let hud_rx = Arc::new(Mutex::new(hrx));
+            let hud_evt = evt_tx.clone();
+            if let Err(err) = gpui_kit::open_window(hud_options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::gpui_queue_hud::QueueHudFloat::new(window, cx, hud_rx, hud_evt)
+                })
+            }) {
+                eprintln!("clipx: GPUI 队列 HUD 打开失败: {err}");
             }
             // ---- 密码库行内钥匙：常驻隐藏 ----
             let key_options = WindowOptions {
@@ -2230,6 +2288,11 @@ impl Popup {
         if self.frame.search_text.is_empty() {
             return div().h(px(0.)).flex_shrink_0().into_any_element();
         }
+        // `Ctrl+A` 的整串选中没有逐字符光标模型（见 docs/KEYMAP.md §5），
+        // 所以选中态只能画成「整条搜索框变成选中色 + 主色描边」：
+        // 不做这个反馈，用户按了 Ctrl+A 屏幕上一个像素都不变，只能靠「接着打字被替换」
+        // 去猜自己选没选中——那就是本次要修的体验问题本身。
+        let picked = self.frame.query_sel;
         div()
             .h(px(40.))
             .px(px(10.))
@@ -2240,9 +2303,17 @@ impl Popup {
                 div()
                     .w_full()
                     .rounded(px(8.))
-                    .bg(paint(pal.surface))
+                    .bg(if picked {
+                        rgba_hex(pal.mode, if pal.dark { 0x38 } else { 0x24 })
+                    } else {
+                        paint(pal.surface)
+                    })
                     .border_1()
-                    .border_color(rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x66 }))
+                    .border_color(if picked {
+                        rgba_hex(pal.mode, 0xCC)
+                    } else {
+                        rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x66 })
+                    })
                     .px(px(2.))
                     .child(
                         Input::new(&self.search)
@@ -3047,23 +3118,39 @@ fn row_view(
                 // 线程的 `GetKeyState`，不激活的弹窗收不到键盘消息，Alt+` 呼出时按着的
                 // Alt 会一直粘在鼠标事件里 —— 之后每次点击都被当成 Alt+点击，双击粘贴
                 // 变成入队、还把 batch_mode 自动切成 FIFO（现场 2026-12-11）。
-                // Alt+左键：入队/出队，不粘贴、不关窗。
-                let alt = crate::keyboard_hook::alt_click_active();
-                if alt {
+                //
+                // 入队手势（R5）：「功能键还按着」= Alt+左键，或呼出键（Alt/Win）没松。
+                // 判定只走 `keyboard_hook::row_click_enqueues` → `modifier::held_in`
+                // （docs/INTERACTIONS.md §4 的唯一仲裁），这里不再自己拼条件。
+                let enqueue_gesture = crate::keyboard_hook::row_click_enqueues();
+                if enqueue_gesture {
+                    let t0 = std::time::Instant::now();
                     #[cfg(windows)]
                     crate::win_popup::write_data_log(
                         "mode_debug.log",
                         &format!(
-                            "row-alt-click i={pos} ev_alt={} alt_click={alt} latch_alt={} phys_alt={} click={}",
+                            "row-gesture i={pos} ev_alt={} click={} {}",
                             event.modifiers.alt,
-                            crate::keyboard_hook::alt_down(),
-                            crate::keyboard_hook::alt_physically_down(),
-                            event.click_count
+                            event.click_count,
+                            crate::keyboard_hook::modifier_debug()
                         ),
                     );
                     entity.update(cx, |this, _| {
-                        this.send(AppEvt::RowAltToggle(pos as i32));
+                        this.send(AppEvt::RowQueueGesture {
+                            idx: pos as i32,
+                            held: enqueue_gesture,
+                        });
                     });
+                    #[cfg(windows)]
+                    if t0.elapsed().as_millis() > 5 {
+                        crate::win_popup::write_data_log(
+                            "perf_click.log",
+                            &format!(
+                                "gpui row-alt i={pos} handler={:.1}ms",
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            ),
+                        );
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -4823,7 +4910,7 @@ const HELP_LINES: &[&str] = &[
     "Tab 筛选类型 · 主键+Tab 仅看短语",
     "a-z 拼音搜索 · Space/中键 预览",
     "Shift+↑↓ / Shift+单击 连选 · Ctrl+单击 加减",
-    "Del×2 删除 · Alt 菜单",
+    "Del×2 删除 · Alt/按住呼出键+单击 入队",
     "Esc 关菜单/预览/搜索/面板",
 ];
 
@@ -4948,22 +5035,26 @@ fn tile_view(
                 // 线程的 `GetKeyState`，不激活的弹窗收不到键盘消息，Alt+` 呼出时按着的
                 // Alt 会一直粘在鼠标事件里 —— 之后每次点击都被当成 Alt+点击，双击粘贴
                 // 变成入队、还把 batch_mode 自动切成 FIFO（现场 2026-12-11）。
-                // Alt+左键：入队/出队，不粘贴、不关窗。
-                let alt = crate::keyboard_hook::alt_click_active();
-                if alt {
+                //
+                // 入队手势同主列表：判定只走 `keyboard_hook::row_click_enqueues`
+                // → `modifier::held_in`（docs/INTERACTIONS.md §4 的唯一仲裁）。
+                let enqueue_gesture = crate::keyboard_hook::row_click_enqueues();
+                if enqueue_gesture {
                     #[cfg(windows)]
                     crate::win_popup::write_data_log(
                         "mode_debug.log",
                         &format!(
-                            "row-alt-click i={pos} ev_alt={} alt_click={alt} latch_alt={} phys_alt={} click={}",
+                            "row-gesture tile i={pos} ev_alt={} click={} {}",
                             event.modifiers.alt,
-                            crate::keyboard_hook::alt_down(),
-                            crate::keyboard_hook::alt_physically_down(),
-                            event.click_count
+                            event.click_count,
+                            crate::keyboard_hook::modifier_debug()
                         ),
                     );
                     entity.update(cx, |this, _| {
-                        this.send(AppEvt::RowAltToggle(pos as i32));
+                        this.send(AppEvt::RowQueueGesture {
+                            idx: pos as i32,
+                            held: enqueue_gesture,
+                        });
                     });
                     cx.stop_propagation();
                     return;
@@ -6099,7 +6190,7 @@ fn image_key(data: &logic::ImageData) -> usize {
     }
 }
 
-fn raster(data: &logic::ImageData) -> Option<Arc<RenderImage>> {
+pub(crate) fn raster(data: &logic::ImageData) -> Option<Arc<RenderImage>> {
     let w = data.width();
     let h = data.height();
     if w == 0 || h == 0 {

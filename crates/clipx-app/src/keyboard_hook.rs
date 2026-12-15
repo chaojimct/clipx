@@ -29,6 +29,19 @@ pub enum KeyEvt {
     PreviewToggle,
     /// Ctrl+P：切换选中条目置顶/收藏
     PinToggle,
+    // ===== 搜索框编辑（不需要光标位置的那部分，见 `docs/KEYMAP.md` §5）=====
+    /// Ctrl+A：整串选中（之后的输入/退格替换整串）
+    QuerySelectAll,
+    /// Ctrl+Z：撤销上一次查询改动
+    QueryUndo,
+    /// Ctrl+Y：重做
+    QueryRedo,
+    /// Ctrl+X：复制整串并清空
+    QueryCut,
+    /// Ctrl+V：把剪贴板文本压成一行塞进搜索框（替换整串）
+    QueryPaste,
+    /// Ctrl+Backspace：删掉尾部一个词
+    QueryBackspaceWord,
     /// Menu 键（VK_APPS）：打开选中条目的上下文菜单
     Menu,
     /// 设置窗口热键录制：原始虚键码 + 按下瞬间的修饰键快照
@@ -227,7 +240,18 @@ static PAGE_DN_VK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 
 /// 替换系统 Win+V：钩子拦截并注入 Win KeyUp。
 static REPLACE_WIN_V: AtomicBool = AtomicBool::new(false);
-static WIN_V_INTERCEPTED: AtomicBool = AtomicBool::new(false);
+/// Win 键接管闩：我们**吞掉了真实 Win↓**，系统从未收到这次按下（Win+V 专用路径）。
+///
+/// 老实现只吞 V 和 Win↑，再补一发合成 Win↑ 收尾 —— 但 Shell 判「Win 单按」
+/// 看的是它自己的输入队列，注入的 Ctrl/F24 到底算不算「组合里的别的键」并不稳定，
+/// 于是「第一次能切、第二次松 Win 直接弹开始菜单」（2026-12-15 用户现场）。
+/// 改成从 Win↓ 就开始接管：Win+V 场景下系统**什么也没收到**，无从弹菜单；
+/// 不是 Win+V（单按 Win / Win+别的键）时再把 Win↓ 补回去交还系统。
+static WIN_TAKEN: AtomicBool = AtomicBool::new(false);
+/// 本次接管期间是否已经处理过 V（老 `WIN_V_INTERCEPTED` 的语义：同轮重复 V = 轮选）。
+static WIN_USED: AtomicBool = AtomicBool::new(false);
+/// 接管开始时刻（ms）。钩子漏掉 Win↑ 时用它兜底，避免 Win 键永久失联。
+static WIN_TAKEN_AT: AtomicU64 = AtomicU64::new(0);
 /// 弹窗钉住或点外不关时，Explorer 前台按键放行。
 #[allow(dead_code)]
 static EXPLORER_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
@@ -249,12 +273,6 @@ static CTRL_HELD: AtomicBool = AtomicBool::new(false);
 /// 被吞的事件不进系统输入队列 → GetAsyncKeyState 状态不更新 → 后续键读到"Alt 未按"，
 /// 呼出热键 Alt+` 匹配失败、` 落进搜索框（实测 bug）。
 static ALT_HELD: AtomicBool = AtomicBool::new(false);
-/// 会话内「可见后重新按下过 Alt」：Alt+点击入队的唯一有效来源。
-///
-/// 呼出热键就是 Alt+`：即使记账位被清干净，只要系统侧 keyup 丢过一次，
-/// 旧会话的 Alt 按下仍可能残留在记账/物理态里 —— 那是「呼出修饰键」，
-/// 不是用户想入队的 Alt。每次 show 清零，只有可见期间新按下的 Alt 才置位。
-static ALT_CLICK_OK: AtomicBool = AtomicBool::new(false);
 static WIN_HELD: AtomicBool = AtomicBool::new(false);
 /// 呼出时若修饰键仍按着，必须先松开再按下，鼠标多选才生效。
 static SHIFT_CLICK_OK: AtomicBool = AtomicBool::new(true);
@@ -263,12 +281,42 @@ static CTRL_CLICK_OK: AtomicBool = AtomicBool::new(true);
 /// Alt+` / Ctrl+` 呼出后手指还按着修饰键时，GetAsyncKeyState 仍报 down，
 /// ctrl_or_alt_or_win_down 恒真 → translate 全 None → 可见分支又不吞 → 键穿透前台。
 static IGNORE_PHYS_MOD: AtomicU32 = AtomicU32::new(0);
+/// 真实按住功能键的次数（每次非注入的 Alt/Win keydown +1）。
+///
+/// 用来判断「吞掉抬起之后，用户有没有再按一次」：
+/// **不能**用 `GetAsyncKeyState` —— LL 钩子在系统更新键态之前回调，吞掉的 keyup
+/// 会让物理态一直是 down，按物理态判会把正常断链的补发也跳过，导致功能键永远卡住
+/// （2026-12-14 现场：Win/Alt 被“模拟按住”，之后每个键都变成组合键）。
+static MOD_DOWN_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 主呼出热键（Clip）是否已由 RegisterHotKey 注册成功。
+///
+/// 注册成功时**钩子绝不能再匹配/吞它**：
+/// - 吞掉会阻止 WM_HOTKEY 到达（RegisterHotKey 的键被 LL 钩子吞掉就不再触发）；
+/// - 吞掉还会带来「补合成抬起」的一整套注入 → Ctrl/Alt/Win 卡住、开始菜单乱弹。
+/// RegisterHotKey 的组合本身不会被宿主当 Alt 单击，所以断链也是多余的。
+static CLIP_HOTKEY_REGISTERED: AtomicBool = AtomicBool::new(false);
 
+pub fn set_clip_hotkey_registered(v: bool) {
+    CLIP_HOTKEY_REGISTERED.store(v, Ordering::SeqCst);
+}
+
+pub fn clip_hotkey_registered() -> bool {
+    CLIP_HOTKEY_REGISTERED.load(Ordering::SeqCst)
+}
+
+/// WM_HOTKEY 路径下「按住功能键再按热键」= 轮选：武装轮选会话。
+pub fn arm_cycle_from_hotkey() {
+    CYCLE_ARMED.store(true, Ordering::SeqCst);
+    CYCLE_COMBO_MOD.store(CLIP_MOD.load(Ordering::SeqCst), Ordering::SeqCst);
+}
+/// 诊断快照：最近一次呼出键（CLIP_VK）按下时的判定现场。
+/// bit0 可见 / bit1 已按下 / bit2 drop / bit3 被吞 / bit4-7 mods /
+/// bit8-11 ignore / bit12-15 记账位 / bit16 命中热键 / bit17 轮选。
+/// 钩子回调里只写原子量，不写盘（由逻辑线程经 `modifier_debug` 落日志）。
+static CLIPVK_TRACE: AtomicU32 = AtomicU32::new(0);
 pub fn arm_click_modifiers() {
     SHIFT_CLICK_OK.store(!SHIFT_HELD.load(Ordering::SeqCst), Ordering::SeqCst);
     CTRL_CLICK_OK.store(!CTRL_HELD.load(Ordering::SeqCst), Ordering::SeqCst);
-    // 呼出会话开始：只认「可见后新按下」的 Alt 作为入队修饰键。
-    ALT_CLICK_OK.store(false, Ordering::SeqCst);
 }
 
 pub fn click_shift() -> bool {
@@ -279,29 +327,72 @@ pub fn click_ctrl() -> bool {
     CTRL_HELD.load(Ordering::SeqCst) && CTRL_CLICK_OK.load(Ordering::SeqCst)
 }
 
-/// Alt 是否处于按下（只读自记账位；鼠标点击时判断 Alt+点击入队）。
-pub fn alt_down() -> bool {
-    ALT_HELD.load(Ordering::SeqCst)
+/// 记账位拼成掩码（`settings::MOD_*` 位）。
+pub fn latch_mask() -> u32 {
+    let mut m = 0u32;
+    if CTRL_HELD.load(Ordering::SeqCst) {
+        m |= crate::settings::MOD_CONTROL;
+    }
+    if ALT_HELD.load(Ordering::SeqCst) {
+        m |= crate::settings::MOD_ALT;
+    }
+    if SHIFT_HELD.load(Ordering::SeqCst) {
+        m |= crate::settings::MOD_SHIFT;
+    }
+    // Win 有第三种真相：接管期间真实 Win↓ 被我们吞掉了，系统/物理态都是「抬起」，
+    // 但手指确实按着（`docs/INTERACTIONS.md` §4 的「被吞掉的 down」）。
+    if WIN_HELD.load(Ordering::SeqCst) || win_taken() {
+        m |= crate::settings::MOD_WIN;
+    }
+    m
 }
 
-/// Alt+点击入队是否成立：**按住 Alt** 且 **本次可见会话里新按下过 Alt**。
-///
-/// 后者排除「呼出热键的 Alt」残留（Alt+` 呼出后即使 keyup 被丢，
-/// 调用方也不会把每一次普通点击误判成入队）。
-pub fn alt_click_active() -> bool {
-    ALT_HELD.load(Ordering::SeqCst) && ALT_CLICK_OK.load(Ordering::SeqCst)
+/// Win 键此刻是否处于「我们接管着」的状态（真实 Win↓ 已吞、Win↑ 还没来）。
+pub fn win_taken() -> bool {
+    WIN_TAKEN.load(Ordering::SeqCst)
 }
 
-/// 诊断用：Alt 的**物理**按下态（GetAsyncKeyState）。
-/// 弹窗可见时 Alt↓ 可能被钩子吞掉，物理态不一定可靠；只用于日志对照。
+/// 物理态拼成掩码（`settings::MOD_*` 位）。非 Windows 恒 0。
 #[cfg(windows)]
-pub fn alt_physically_down() -> bool {
-    platform::alt_physically_down()
+pub fn phys_mask() -> u32 {
+    platform::phys_mask()
 }
 
 #[cfg(not(windows))]
-pub fn alt_physically_down() -> bool {
-    false
+pub fn phys_mask() -> u32 {
+    0
+}
+
+/// 呼出用的修饰键（Alt / Win）此刻是否**还按在手里**：按住它点行 = 入队。
+///
+/// 唯一判定在 `modifier::held_in`（docs/INTERACTIONS.md §4）：
+///
+/// ```text
+/// 可见会话 && 本次会话没见过它抬起 && (记账按着 || 物理按着)
+/// ```
+///
+/// 为什么三条都要：
+/// - Alt+` 呼出时手指还按着 Alt —— 那一发 Alt↓ 发生在 show 之前，show 路径
+///   （`release_hotkey_modifiers`）会清记账，只剩物理态；只查记账就永远不入队
+///   （2026-12-14 现场）；
+/// - 面板可见时 Alt↓ 会被钩子吞掉 → 物理态读成 up，只剩记账；只查物理态同样漏；
+/// - 真实 Alt↑ 被吞掉 / 注入失败时物理态会永远粘在 down，只有「见过真实抬起」
+///   能把结论拉回「已松开」，否则每次点击都变入队（2026-12-11「双击变入队」）。
+///
+/// 隐藏态（`modifier` 会话未开）恒 false，所以只有「弹窗可见 + 点行」有意义。
+pub fn summon_modifier_held() -> bool {
+    crate::modifier::held_any(crate::settings::MOD_ALT | crate::settings::MOD_WIN, latch_mask(), phys_mask())
+}
+
+/// 行点击是否走「入队 / 出队」手势（R5）：功能键还按着。
+///
+/// 用户的肌肉记忆是 `Alt+`` 呼出后不松 Alt、连点几行直接进 FIFO 队列
+/// （角标逐个加）；`Win+V` 呼出后不松 Win 同款。判定只走
+/// `summon_modifier_held`（= `modifier` 的唯一仲裁）；**不要**用 GPUI 的
+/// `event.modifiers.alt` —— 那是宿主线程 `GetKeyState`，不激活的弹窗会把它粘住
+/// （2026-12-11 现场）。
+pub fn row_click_enqueues() -> bool {
+    summon_modifier_held()
 }
 
 fn note_modifier(vk: u32, down: bool, injected: bool) {
@@ -309,6 +400,9 @@ fn note_modifier(vk: u32, down: bool, injected: bool) {
     // 合成 keyup（release_hotkey_modifiers 的 SendInput）也不能清掉忽略位，
     // 否则它一清，紧随的真实 keydown 就把 Alt 卡在按下，后面的字全部失效。
     let ignore = IGNORE_PHYS_MOD.load(Ordering::SeqCst);
+    // 「功能键是否按着」的会话账本（见过真实抬起）交给唯一仲裁者维护。
+    // 必须放在各个 match 臂之前：它不看忽略位，吞键与否都要记。
+    crate::modifier::note_key(mod_bit_for_vk(vk), down, injected);
     match vk {
         0x10 | 0xA0 | 0xA1 => {
             if down {
@@ -340,15 +434,12 @@ fn note_modifier(vk: u32, down: bool, injected: bool) {
             if down {
                 if ignore & crate::settings::MOD_ALT == 0 {
                     ALT_HELD.store(true, Ordering::SeqCst);
-                    // 只有弹窗可见期间新按下的 Alt 才算点击修饰键；
-                    // 呼出热键那次 Alt↓ 发生在隐藏态，不能污染本次会话。
-                    if !injected && VISIBLE.load(Ordering::SeqCst) {
-                        ALT_CLICK_OK.store(true, Ordering::SeqCst);
+                    if !injected {
+                        MOD_DOWN_SEQ.fetch_add(1, Ordering::SeqCst);
                     }
                 }
             } else {
                 ALT_HELD.store(false, Ordering::SeqCst);
-                ALT_CLICK_OK.store(false, Ordering::SeqCst);
                 if !injected {
                     IGNORE_PHYS_MOD.fetch_and(!crate::settings::MOD_ALT, Ordering::SeqCst);
                 }
@@ -358,6 +449,9 @@ fn note_modifier(vk: u32, down: bool, injected: bool) {
             if down {
                 if ignore & crate::settings::MOD_WIN == 0 {
                     WIN_HELD.store(true, Ordering::SeqCst);
+                    if !injected {
+                        MOD_DOWN_SEQ.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             } else {
                 WIN_HELD.store(false, Ordering::SeqCst);
@@ -383,7 +477,6 @@ fn release_ignored_latches() {
     }
     if ignore & crate::settings::MOD_ALT != 0 {
         ALT_HELD.store(false, Ordering::SeqCst);
-        ALT_CLICK_OK.store(false, Ordering::SeqCst);
     }
     if ignore & crate::settings::MOD_SHIFT != 0 {
         SHIFT_HELD.store(false, Ordering::SeqCst);
@@ -397,7 +490,6 @@ fn release_ignored_latches() {
 fn clear_all_mod_latches() {
     CTRL_HELD.store(false, Ordering::SeqCst);
     ALT_HELD.store(false, Ordering::SeqCst);
-    ALT_CLICK_OK.store(false, Ordering::SeqCst);
     SHIFT_HELD.store(false, Ordering::SeqCst);
     WIN_HELD.store(false, Ordering::SeqCst);
     CTRL_CLICK_OK.store(true, Ordering::SeqCst);
@@ -413,7 +505,23 @@ pub fn arm_show_modifiers() {
     ignore_clip_mods_until_release();
     release_ignored_latches();
     clear_alt_tap_state();
+    // 会话起点：「见过功能键抬起」清零（呼出前就按着的情况交给物理态）。
+    // 账本在 modifier 里，与 set_visible(true) 的 begin_session 幂等。
+    crate::modifier::begin_session();
+    arm_summon_chord_cleanup();
 }
+
+/// 武装「呼出修饰键抬起断链」。只在呼出热键带 Alt/Win 时有意义。
+///
+/// 每次 show 重新计时：面板可见期间松手、以及「呼出后马上再按 Alt+` 关闭、
+/// 松开发生在隐藏之后」都能覆盖（WPF 在 show 与 hide 两处都武装，同款时限）。
+#[cfg(windows)]
+pub fn arm_summon_chord_cleanup() {
+    platform::arm_summon_chord_cleanup();
+}
+
+#[cfg(not(windows))]
+pub fn arm_summon_chord_cleanup() {}
 
 /// 物理态与记账位合并后，去掉仍在忽略窗口里的修饰键。
 pub fn masked_mods(ignore: u32, phys: u32, latch: u32) -> u32 {
@@ -451,7 +559,9 @@ fn paste_advance_arms(vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
 pub fn set_replace_win_v(v: bool) {
     REPLACE_WIN_V.store(v, Ordering::SeqCst);
     if !v {
-        WIN_V_INTERCEPTED.store(false, Ordering::SeqCst);
+        // 关掉替换时立刻放手：否则接管闩会把之后的 Win 键全吞掉（Win 键失联）。
+        WIN_TAKEN.store(false, Ordering::SeqCst);
+        WIN_USED.store(false, Ordering::SeqCst);
     }
 }
 
@@ -604,10 +714,77 @@ pub fn cycle_release_should_fire(combo_mod: u32, mods: u32, vk: u32) -> bool {
 }
 
 /// Win+V 路径的连打推进判定（纯函数，单测覆盖）：
-/// 同一轮 Win 按住期间重复按 V（repeat，`WIN_V_INTERCEPTED` 闩着）且面板可见
+/// 同一轮 Win 按住期间重复按 V（repeat，`WIN_USED` 闩着）且面板可见
 /// → 轮选下一条；首次 V（新 Win 会话）或面板不可见 → 保持原 WinV 语义。
 pub fn winv_cycle_advance(repeat: bool, visible: bool) -> bool {
     repeat && visible
+}
+
+/// Win 键接管的一次处置（对齐 `docs/INTERACTIONS.md` §8 的「从 Win↓ 开始接管」）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinTake {
+    /// 不归我们管，原样交给系统。
+    Pass,
+    /// 吞掉，不注入（系统始终不知道 Win 按过）。
+    Swallow,
+    /// 吞掉并补一对 Win↓/Win↑ 交还系统：用户单按 Win，开始菜单照常弹。
+    SwallowInjectTap,
+    /// 先补一发 Win↓，再把当前这个键放行：Win+其它键（Win+E/Tab/L）照常可用。
+    ReplayDownThenPass,
+    /// 吞掉，并且这是我们要处理的 Win+V（调用方继续判轮选/呼出）。
+    SwallowAsHotkey,
+}
+
+/// 接管状态机的唯一判定（纯函数，单测覆盖）。
+///
+/// 输入：当前键、事件方向、是否已在接管、接管期间是否已用过 V、接管是否已过期。
+/// 不变量：
+/// - 只有真实 Win↓ 能开启接管；
+/// - 接管期间 `pass_through`（非 V 的其它键）一定先把 Win↓ 补回去，Win 组合不失灵；
+/// - 用过 V 之后 Win↑ / V↑ 一律吞掉且不注入 —— 这是「松 Win 不弹开始菜单」的根；
+/// - 单按 Win（没用过 V）补一对 Win↓+Win↑，菜单行为不变。
+pub fn win_take_action(
+    vk: u32,
+    down: bool,
+    up: bool,
+    taken: bool,
+    used: bool,
+    stale: bool,
+) -> WinTake {
+    let is_win = vk == 0x5B || vk == 0x5C;
+    let is_v = vk == 0x56;
+    // 接管过期（钩子漏了 Win↑）：当作没在接管，并把这次 Win↓ 重新接管一遍，
+    // 这样「Win 卡死」最多卡一次、下一次按键就自愈。
+    let taken = taken && !stale;
+    if !taken {
+        return if down && is_win {
+            WinTake::Swallow
+        } else {
+            WinTake::Pass
+        };
+    }
+    if is_win && up {
+        return if used {
+            WinTake::Swallow
+        } else {
+            WinTake::SwallowInjectTap
+        };
+    }
+    if is_win {
+        // 按住不放的自动重复：已经接管着，继续吞，不重复注入。
+        return WinTake::Swallow;
+    }
+    if is_v {
+        // **每一次** V 的按下都要交给热键处理：首次 = 呼出/隐藏，重复 = 轮选下一条。
+        // `used` 只决定语义，不决定吞不吞 —— 这里如果写成「用过了就只吞」，
+        // 连点轮选整条会静默失效（2026-12-15 用户现场：呼出后按 V 不动）。
+        return if down {
+            WinTake::SwallowAsHotkey
+        } else {
+            WinTake::Swallow
+        };
+    }
+    WinTake::ReplayDownThenPass
 }
 
 /// 呼出热键的修饰键当前是否按着（自记账位；呼出瞬间快照用）。
@@ -617,20 +794,11 @@ pub fn clip_mod_satisfied() -> bool {
     if clip_mod == 0 {
         return false;
     }
-    let mut m = 0u32;
-    if CTRL_HELD.load(Ordering::SeqCst) {
-        m |= crate::settings::MOD_CONTROL;
-    }
-    if ALT_HELD.load(Ordering::SeqCst) {
-        m |= crate::settings::MOD_ALT;
-    }
-    if SHIFT_HELD.load(Ordering::SeqCst) {
-        m |= crate::settings::MOD_SHIFT;
-    }
-    if WIN_HELD.load(Ordering::SeqCst) {
-        m |= crate::settings::MOD_WIN;
-    }
-    (m & clip_mod) == clip_mod
+    // 记账 **和** 物理态取并集：show 路径会清记账（`release_hotkey_modifiers`），
+    // 呼出时手指按着的修饰键只剩物理态能证明；被钩子吞掉 keydown 的又只剩记账。
+    // 只看记账时，「Alt 一直没松、隐藏后再 Alt+` 呼出」会被判成「已松开」，
+    // 连点轮选整条失效（R2）。
+    ((latch_mask() | phys_mask()) & clip_mod) == clip_mod
 }
 
 /// 呼出键的自动重复要丢掉。忽略位还在（手指没松开呼出修饰键）
@@ -665,7 +833,7 @@ pub fn modifier_blocks_typing(ignore: u32, phys: u32, latch: u32) -> bool {
 /// 隐藏日志用：钩子回调里不写盘，逻辑线程读这个快照。
 pub fn modifier_debug() -> String {
     format!(
-        "ign={:X} alt={} ctrl={} sh={} win={} cyc={} vkdown={}",
+        "ign={:X} alt={} ctrl={} sh={} win={} cyc={} vkdown={} clipvk=0x{:X} {} held={}",
         IGNORE_PHYS_MOD.load(Ordering::SeqCst),
         ALT_HELD.load(Ordering::SeqCst) as u8,
         CTRL_HELD.load(Ordering::SeqCst) as u8,
@@ -673,6 +841,10 @@ pub fn modifier_debug() -> String {
         WIN_HELD.load(Ordering::SeqCst) as u8,
         CYCLE_MOD_RELEASED.load(Ordering::SeqCst) as u8,
         CLIP_VK_DOWN.load(Ordering::SeqCst) as u8,
+        CLIPVK_TRACE.load(Ordering::SeqCst),
+        // 唯一仲裁的账本快照（会话 / 本次会话见过真实抬起的族）+ 当前结论
+        crate::modifier::debug(),
+        summon_modifier_held() as u8,
     )
 }
 
@@ -764,6 +936,12 @@ pub fn set_visible(v: bool) {
         clear_alt_tap_state();
     }
     VISIBLE.store(v, Ordering::SeqCst);
+    // 键态会话开/关（`modifier::held` 的第一道门：隐藏态一律不算按着）。
+    if v {
+        crate::modifier::begin_session();
+    } else {
+        crate::modifier::end_session();
+    }
     if v {
         // 本次可见会话的起点（epoch 毫秒）：钩子据此判定"呼出后又点回外部"。
         // 只有呼出之后才点的外部点击，才算"用户回到了外部应用"（Explorer 分支才让路）；
@@ -873,7 +1051,7 @@ mod platform {
     use super::{
         inline_tab_evt, is_visible, qf_set_session, send, KeyEvt, ALT_HELD, QF_ACTIVE, QF_ENABLED,
         QF_FRAME, INLINE_ACCEPTABLE, INLINE_GHOST, FJ_PICKER, FJ_TYPE_PASSTHROUGH, REPLACE_WIN_V,
-        WIN_HELD, WIN_V_INTERCEPTED,
+        WIN_HELD, WIN_TAKEN, WIN_TAKEN_AT, WIN_USED, win_take_action, WinTake,
     };
 
     use std::sync::atomic::Ordering;
@@ -936,6 +1114,19 @@ mod platform {
     static LAST_F2_FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     static ALT_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static ALT_COMBO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// 「呼出热键的修饰键抬起要断链」的截止时刻（ms，进程单调钟）。
+    ///
+    /// 隐藏态按 Alt+` / Win+`：修饰键↓ 已放行给宿主（Hook 不知道这是热键前缀），
+    /// 主键↓ 被吞并呼出面板。此时若把真实修饰键↑ 也放过去，宿主只见过
+    /// **Alt↓ + Alt↑** 这一对 —— 与「用户单按 Alt」不可区分，DefWindowProc
+    /// 会发 `WM_SYSCOMMAND/SC_KEYMENU` 进入窗口菜单模式，聚焦离开输入框；
+    /// Win 同理会弹开始菜单（用户原话「修饰键穿透过去，导致焦点丢失」）。
+    ///
+    /// 修法对齐 WPF `InjectSyntheticHotkeyAltChordCleanup`：吞掉真实修饰键↑，
+    /// 先合成一对 Ctrl↓/Ctrl↑（宿主判定为组合，不再走单按语义），
+    /// 再合成修饰键↑ 复位系统键态。
+    static SUMMON_CHORD_CLEANUP_UNTIL_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     /// 粘贴键按下时武装，松开时消费。跨 KEYDOWN/KEYUP 记状态，见 `paste_advance_arms`。
     static PASTE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -979,14 +1170,32 @@ mod platform {
                 if kb.vkCode == super::CLIP_VK.load(Ordering::SeqCst) {
                     if up {
                         super::CLIP_VK_DOWN.store(false, Ordering::SeqCst);
-                    } else if !injected
-                        && super::summon_repeat_should_swallow(
-                            is_visible(),
-                            super::CLIP_VK_DOWN.swap(true, Ordering::SeqCst),
-                            super::summon_repeat_should_drop(),
-                        )
-                    {
-                        return LRESULT(1);
+                    } else {
+                        let vis = is_visible();
+                        let already = super::CLIP_VK_DOWN.swap(true, Ordering::SeqCst);
+                        let drop = super::summon_repeat_should_drop();
+                        let swallow = !injected
+                            && super::summon_repeat_should_swallow(vis, already, drop);
+                        {
+                            // 只写原子快照，供逻辑线程落日志（钩子里不写盘）。
+                            let phys = hotkey_modifiers();
+                            let mut bits = 0u32;
+                            if vis { bits |= 1; }
+                            if already { bits |= 2; }
+                            if drop { bits |= 4; }
+                            if swallow { bits |= 8; }
+                            bits |= (phys & 0xF) << 4;
+                            bits |= (super::IGNORE_PHYS_MOD.load(Ordering::SeqCst) & 0xF) << 8;
+                            let latch = (if super::ALT_HELD.load(Ordering::SeqCst) { 1u32 } else { 0 })
+                                | (if super::WIN_HELD.load(Ordering::SeqCst) { 2 } else { 0 })
+                                | (if super::CTRL_HELD.load(Ordering::SeqCst) { 4 } else { 0 })
+                                | (if super::SHIFT_HELD.load(Ordering::SeqCst) { 8 } else { 0 });
+                            bits |= (latch & 0xF) << 12;
+                            super::CLIPVK_TRACE.store(bits, Ordering::SeqCst);
+                        }
+                        if swallow {
+                            return LRESULT(1);
+                        }
                     }
                 }
             }
@@ -1009,6 +1218,61 @@ mod platform {
             }
             if intercept_win_v(kb, down, up) {
                 return LRESULT(1);
+            }
+        }
+        // 呼出热键的修饰键（Alt/Win）↑：吞掉并「断链」（为什么要合成 Ctrl 见
+        // `SUMMON_CHORD_CLEANUP_UNTIL_MS` 的长注释）。放在可见性门之外，
+        // 松手晚于面板隐藏时同样要收尾；也必须早于 `handle_alt_up`
+        //（呼出时的 Alt 从没武装过单击菜单，交给那边只会放行给宿主）。
+        if code == 0 && (wparam.0 == WM_KEYUP || wparam.0 == WM_SYSKEYUP) {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let mods = super::CLIP_MOD.load(Ordering::SeqCst);
+            // 不按 `LLKHF_INJECTED` 一律跳过：输入法/热键软件常把热键合成后再投递，
+            // 那种路径同样会「宿主只收到修饰键↓/↑」。只认自家清理键的标记位防止自触发。
+            let summon_mod = (matches!(kb.vkCode, 0x12 | 0xA4 | 0xA5)
+                && mods & crate::settings::MOD_ALT != 0)
+                || (matches!(kb.vkCode, 0x5B | 0x5C)
+                    && mods & crate::settings::MOD_WIN != 0);
+            if summon_mod && kb.dwExtraInfo != CHORD_CLEANUP_MAGIC {
+                if chord_cleanup_should_fire(
+                    chord_cleanup_pending(),
+                    ALT_ARMED.load(Ordering::SeqCst),
+                ) {
+                    // 连打轮选 + 松手粘贴必须赶在断链之前：
+                    // 断链会吞掉这一发真实 Alt/Win↑ 并补发合成抬起，
+                    // 下面的「可见态 keyup」分支就再也看不到它了 ——
+                    // 症状正是「切到下一个之后松手不粘贴」（2026-12-14 现场）。
+                    let mut cycle_release = false;
+                    if is_visible()
+                        && kb.flags & LLKHF_INJECTED == KBDLLHOOKSTRUCT_FLAGS(0)
+                        && crate::gesture::release_should_paste(
+                            true,
+                            super::CYCLE_ARMED.load(Ordering::SeqCst),
+                        )
+                        && super::cycle_release_should_fire(
+                            super::CYCLE_COMBO_MOD.load(Ordering::SeqCst),
+                            hotkey_modifiers(),
+                            kb.vkCode,
+                        )
+                    {
+                        super::CYCLE_ARMED.store(false, Ordering::SeqCst);
+                        send(KeyEvt::CycleRelease);
+                        cycle_release = true;
+                    }
+                    clear_chord_cleanup();
+                    // LLKHF_EXTENDED(0x01)：右 Alt 区别于左 Alt 的扩展位。
+                    let _ = cycle_release;
+                    inject_chord_cleanup(
+                        kb.vkCode,
+                        kb.flags.0 & 0x01 != 0,
+                        super::MOD_DOWN_SEQ.load(Ordering::SeqCst),
+                    );
+                    return LRESULT(1);
+                }
+                // 用户重新按过 Alt（单击菜单）或已超时：陈旧标志清掉，别留给下一次。
+                if chord_cleanup_pending() {
+                    clear_chord_cleanup();
+                }
             }
         }
         // 批量推进：**按下**时武装（此刻修饰键状态还能读到），**松开**时只看武装位。
@@ -1115,7 +1379,14 @@ mod platform {
                 } else if !is_modifier_vk(kb.vkCode) {
                     // 系统截图键放行给系统：PrtSc / Win+Shift+S / Win+PrtSc。
                     // 弹窗可见时这些键 translate 不认识，旧逻辑一律吞，导致无法截图。
-                    if super::is_system_screenshot_key(kb.vkCode) {
+                    //
+                    // 系统级组合同理必须放行（`keymap::pass_through_combo`）：
+                    // 面板可见时把 Alt+Tab / Alt+Space / Alt+F4 / Win+任意 吞掉，
+                    // 用户连切窗口、关窗口都做不到——2026-12-15 的 `unhandled-combo`
+                    // 日志里 Alt+Tab(0x9)、Alt+Space(0x20) 就是这么被吞的。
+                    if super::is_system_screenshot_key(kb.vkCode)
+                        || crate::keymap::pass_through_combo(hotkey_modifiers(), kb.vkCode)
+                    {
                         // fall through 到 CallNextHookEx
                     } else {
                         // translate 拒收（含幽灵修饰导致 None）也要吞，否则穿透前台。
@@ -1203,7 +1474,10 @@ mod platform {
                 // 修饰键抬起本身不吞，继续往下走（Alt↑ 仍由 handle_alt_up 认领）。
                 // 必须用 hotkey_modifiers：current_modifiers 会把仍按着的呼出 Alt 抹掉，
                 // 连点 ` 的抬起会被看成组合已破，第二次按下马上粘贴。
-                if super::CYCLE_ARMED.load(Ordering::SeqCst)
+                if crate::gesture::release_should_paste(
+                    is_visible(),
+                    super::CYCLE_ARMED.load(Ordering::SeqCst),
+                )
                     && super::cycle_release_should_fire(
                         super::CYCLE_COMBO_MOD.load(Ordering::SeqCst),
                         hotkey_modifiers(),
@@ -1233,129 +1507,183 @@ mod platform {
         CallNextHookEx(handle, code, wparam, lparam)
     }
 
+    /// Win 键接管的唯一入口（`docs/INTERACTIONS.md` §8 第 4 条「从 Win↓ 就开始接管」）。
+    ///
+    /// 为什么不是老写法（只吞 V + Win↑，再用合成 Win↑ 收尾）：Shell 判「Win 单按」
+    /// 看的是它自己的输入队列，注入的 Ctrl / F24 到底算不算「组合里的那个别的键」
+    /// 不稳定 —— 用户现场就是「第一次 Win+V 连点正常，第二次松 Win 直接弹开始菜单」
+    /// （2026-12-15）。现在真实 Win↓ 也吞掉，Win+V 场景系统**根本没有这次按下**，
+    /// 不存在「按下期间没有别的键」这个判定，也就弹不出菜单，更不会留下卡住的 Win。
+    ///
+    /// 代价与补偿：接管期间非 V 的键要能用（Win+E / Win+Tab / Win+L），
+    /// 所以遇到别的键就先补一发 Win↓ 再把该键放行；单按 Win 补一对 Win↓+Win↑
+    /// 交还系统（开始菜单照常）。判定全在 [`win_take_action`] 里，有单测。
     unsafe fn intercept_win_v(kb: &KBDLLHOOKSTRUCT, down: bool, up: bool) -> bool {
         if !REPLACE_WIN_V.load(Ordering::SeqCst) {
             return false;
         }
         if kb.flags & LLKHF_INJECTED != KBDLLHOOKSTRUCT_FLAGS(0) {
+            // 我们自己补的 Win↓/Win↑、别的工具注入的键都不参与接管。
             return false;
         }
-        if down && kb.vkCode == 0x56 {
-            let win = key_down(VK_LWIN) || key_down(VK_RWIN);
-            let ctrl = key_down(VK_CONTROL);
+        let vk = kb.vkCode;
+        let taken = WIN_TAKEN.load(Ordering::SeqCst);
+        let used = WIN_USED.load(Ordering::SeqCst);
+        let stale = taken && now_ms().saturating_sub(WIN_TAKEN_AT.load(Ordering::SeqCst)) > 8_000;
+        if stale {
+            // 钩子漏掉了真实 Win↑（线程卡过、钩子被重装）。接管超时后必须**当作
+            // 没在接管**，否则用户下一次普通按键会走 `ReplayDownThenPass` 补一发
+            // 幽灵 Win↓ —— 之后所有键都变 Win 组合，比漏一次按键糟得多。
+            WIN_TAKEN.store(false, Ordering::SeqCst);
+            WIN_USED.store(false, Ordering::SeqCst);
+            WIN_HELD.store(false, Ordering::SeqCst);
             crate::win_popup::append_debug_log(
                 "winv_debug.log",
-                &format!(
-                    "down vk=V win={win} ctrl={ctrl} phys_win={} latch_win={} alt={} -> {}",
-                    key_down(VK_LWIN) || key_down(VK_RWIN),
-                    WIN_HELD.load(Ordering::SeqCst),
-                    key_down(VK_MENU) || ALT_HELD.load(Ordering::SeqCst),
-                    if win && !ctrl { "INTERCEPT" } else { "passthru" },
-                ),
+                &format!("take-stale vk=0x{vk:X} -> 放弃接管（漏了 Win↑）"),
             );
-            if win && !ctrl {
-                // swap 取旧值 = 这轮 Win 按下后是否已按过 V（Win 抬起才清零）。
-                let repeat = WIN_V_INTERCEPTED.swap(true, Ordering::SeqCst);
-                // 连打轮选（issue #5，对齐 translate 的热键路径）：
-                // 同一轮 Win 按住期间重复 V 且面板可见 = 轮选下一条，不隐藏；
-                // 首次 V 保持原 WinV 语义（呼出/隐藏切换）。
+        }
+        let action = win_take_action(vk, down, up, taken, used, stale);
+        if action == WinTake::Pass {
+            return false;
+        }
+        let ext = kb.flags.0 & 0x01 != 0; // LLKHF_EXTENDED
+        crate::win_popup::append_debug_log(
+            "winv_debug.log",
+            &format!(
+                "take vk=0x{vk:X} down={down} up={up} taken={} used={} -> {action:?}",
+                taken && !stale,
+                used,
+            ),
+        );
+        match action {
+            WinTake::Pass => false,
+            WinTake::Swallow => {
+                if down && (vk == 0x5B || vk == 0x5C) {
+                    // 开启接管：记账时间戳，V 还没来，用过的标记先清空。
+                    // 已经在接管里（自动重复/过期重来）不动 `WIN_USED`——
+                    // 否则「按住 Win 连点 V」中间夹一次重复会把轮选记成首次 V。
+                    if !taken {
+                        WIN_USED.store(false, Ordering::SeqCst);
+                    }
+                    WIN_TAKEN.store(true, Ordering::SeqCst);
+                    WIN_TAKEN_AT.store(now_ms(), Ordering::SeqCst);
+                } else if up && (vk == 0x5B || vk == 0x5C) {
+                    // 用过 V：吞掉 Win↑ 且**什么都不注入**——系统没有那次按下，
+                    // 不需要收尾，也不会弹开始菜单（本次修复的核心）。
+                    WIN_TAKEN.store(false, Ordering::SeqCst);
+                    WIN_USED.store(false, Ordering::SeqCst);
+                    clear_chord_cleanup();
+                    // 连打轮选松手粘贴（issue #5）：Win 抬起 = 松手，逻辑层粘贴当前
+                    // 选中并关窗。必须在本函数返回前发——这个 keyup 被吞了，走不到
+                    // 下面通用的抬起块。
+                    if super::CYCLE_ARMED.load(Ordering::SeqCst)
+                        && super::cycle_release_should_fire(
+                            super::CYCLE_COMBO_MOD.load(Ordering::SeqCst),
+                            hotkey_modifiers(),
+                            vk,
+                        )
+                    {
+                        super::CYCLE_ARMED.store(false, Ordering::SeqCst);
+                        send(KeyEvt::CycleRelease);
+                    }
+                }
+                true
+            }
+            WinTake::SwallowInjectTap => {
+                // 单按 Win：把这对 Win↓/Win↑ 补回去，开始菜单/系统行为保持原样。
+                WIN_TAKEN.store(false, Ordering::SeqCst);
+                WIN_USED.store(false, Ordering::SeqCst);
+                clear_chord_cleanup();
+                inject_win_tap(vk, ext);
+                true
+            }
+            WinTake::ReplayDownThenPass => {
+                // Win+别的键：先补 Win↓ 让系统恢复「Win 按着」，再把当前键放行。
+                // 之后 Win↑ 会由系统正常收到，接管到此结束。
+                WIN_TAKEN.store(false, Ordering::SeqCst);
+                WIN_USED.store(false, Ordering::SeqCst);
+                inject_win_down(vk, ext);
+                false
+            }
+            WinTake::SwallowAsHotkey => {
+                // 这轮第一个 V：真正的 Win+V 动作。重复 V 且面板可见 = 轮选。
+                WIN_USED.store(true, Ordering::SeqCst);
+                let repeat = used;
+                let win = true; // 走的是接管路径 ⇒ Win 名义上按着（物理态被吞，不可读）
+                let ctrl = key_down(VK_CONTROL);
+                crate::win_popup::append_debug_log(
+                    "winv_debug.log",
+                    &format!(
+                        "down vk=V win={win} ctrl={ctrl} phys_win={} latch_win={} alt={} -> INTERCEPT",
+                        key_down(VK_LWIN) || key_down(VK_RWIN),
+                        WIN_HELD.load(Ordering::SeqCst),
+                        key_down(VK_MENU) || ALT_HELD.load(Ordering::SeqCst),
+                    ),
+                );
                 if super::winv_cycle_advance(repeat, is_visible()) {
                     super::CYCLE_ARMED.store(true, Ordering::SeqCst);
-                    super::CYCLE_COMBO_MOD.store(
-                        crate::settings::MOD_WIN,
-                        Ordering::SeqCst,
-                    );
+                    super::CYCLE_COMBO_MOD.store(crate::settings::MOD_WIN, Ordering::SeqCst);
                     send(KeyEvt::CycleNext);
                 } else {
                     send(KeyEvt::WinV);
                 }
-                return true;
+                true
             }
         }
-        if up && WIN_V_INTERCEPTED.load(Ordering::SeqCst) && (kb.vkCode == 0x5B || kb.vkCode == 0x5C)
-        {
-            WIN_V_INTERCEPTED.store(false, Ordering::SeqCst);
-            // 连打轮选松手粘贴（issue #5）：Win+V 轮选中 Win 抬起 = 松手，
-            // 上报 CycleRelease（逻辑层粘贴当前选中并关窗）。必须在吞键/注入
-            // 决策之前发——这个 keyup 不会走到下面的通用抬起块（本函数提前返回）。
-            if super::CYCLE_ARMED.load(Ordering::SeqCst)
-                && super::cycle_release_should_fire(
-                    super::CYCLE_COMBO_MOD.load(Ordering::SeqCst),
-                    hotkey_modifiers(),
-                    kb.vkCode,
-                )
-            {
-                super::CYCLE_ARMED.store(false, Ordering::SeqCst);
-                send(KeyEvt::CycleRelease);
-            }
-            // 开始菜单/搜索正开着（Shell 前台）——见 `inject_win_keyup_reset` 的长注释：
-            // **任何** Win keyup 到达系统都会被判「Win 单按」而切换开始菜单（把开着的关掉）。
-            // 所以这里唯一能保住菜单的办法是**让系统收不到 Win keyup**：吞掉它、也不注入
-            // 合成键。代价是系统认为 Win 仍按着（下次按 Win 可能需要按两下），已知并登记。
-            let shell_open = crate::win_popup::is_shell_foreground();
-            crate::win_popup::append_debug_log(
-                "winv_debug.log",
-                &format!(
-                    "up win vk=0x{:X} shell_open={shell_open} -> {}",
-                    kb.vkCode,
-                    if shell_open {
-                        "swallow-no-inject (keep start menu)"
-                    } else {
-                        "swallow+inject"
-                    },
-                ),
-            );
-            if shell_open {
-                return true;
-            }
-            inject_win_keyup_reset(kb.vkCode);
-            return true;
-        }
-        false
     }
 
-    /// Win+V 拦截收尾（**仅非 Shell 前台调用**）：合成一次 Win KeyUp 重置系统 Win 键状态。
-    ///
-    /// 2026-09-22 复盘：**任何** Win keyup 到达系统（无论放行真实事件、还是注入合成事件）
-    /// 都会被 Shell 判为「Win 单按」→ **切换开始菜单**。这就是用户报的
-    /// 「开始菜单开着时按 Win+V、松 Win 就把菜单收起来」的根因。
-    ///
-    /// - 开始菜单**开着**（Shell 前台，调用方已分流）：调用方**吞掉 Win up 且不注入**，
-    ///   系统收不到 → 菜单不动。代价：系统认为 Win 仍按着，下次按 Win 可能需按两下
-    ///   （已知登记，见 ROADMAP 遗留 #20）。
-    /// - 开始菜单**关着**：本函数注入一次合成 Win KeyUp，重置「Win 卡住」状态。
-    ///   此时若系统把它判成单按而弹出开始菜单，属预期内的边角（用户没开菜单，弹一下
-    ///   也能接受；此前用 Escape 顺手关掉它，但 Escape 会误伤目标应用，已移除）。
-    ///
-    /// **必须在独立线程做**：本函数在低级键盘钩子回调里，钩子有 ~300ms 硬超时，
-    /// 期间 sleep / SendInput 会卡住整个系统键盘（对齐 `18924c5` 把钩子搬专用线程的教训）。
-    fn inject_win_keyup_reset(vk: u32) {
+    /// 补一对 Win↓+Win↑ 交还系统（单按 Win = 弹开始菜单）。
+    /// 独立线程做：钩子回调里 SendInput/sleep 会卡整个系统键盘（`18924c5` 的教训）。
+    fn inject_win_tap(vk: u32, ext: bool) {
         let _ = std::thread::Builder::new()
-            .name("clipx-winv-reset".into())
+            .name("clipx-win-tap".into())
             .spawn(move || {
-                fn key(vk: VIRTUAL_KEY, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS) -> INPUT {
-                    let ki = KEYBDINPUT {
-                        wVk: vk,
-                        dwFlags: flags,
-                        ..Default::default()
-                    };
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 { ki },
-                    }
-                }
-                // 等一小会儿让系统处理完 V 抬起，再补 Win 抬起。
-                std::thread::sleep(std::time::Duration::from_millis(30));
                 let win = VIRTUAL_KEY(vk as u16);
-                let inputs = [key(win, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)];
-                crate::win_popup::append_debug_log(
-                    "winv_debug.log",
-                    &format!("inject_reset vk=0x{vk:X} seq=winU-only"),
-                );
+                let ext_flag = if ext {
+                    KEYEVENTF_EXTENDEDKEY
+                } else {
+                    windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
+                };
+                let inputs = [win_key(win, ext_flag), win_key(win, KEYEVENTF_KEYUP | ext_flag)];
                 unsafe {
                     let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
                 }
             });
+    }
+
+    /// 补一发 Win↓（Win+别的键的组合需要系统先认为 Win 按着）。
+    fn inject_win_down(vk: u32, ext: bool) {
+        let _ = std::thread::Builder::new()
+            .name("clipx-win-down".into())
+            .spawn(move || {
+                WIN_HELD.store(true, Ordering::SeqCst);
+                let ext_flag = if ext {
+                    KEYEVENTF_EXTENDEDKEY
+                } else {
+                    windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
+                };
+                unsafe {
+                    let _ = SendInput(
+                        &[win_key(VIRTUAL_KEY(vk as u16), ext_flag)],
+                        std::mem::size_of::<INPUT>() as i32,
+                    );
+                }
+            });
+    }
+
+    fn win_key(
+        vk: VIRTUAL_KEY,
+        flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS,
+    ) -> INPUT {
+        let ki = KEYBDINPUT {
+            wVk: vk,
+            dwFlags: flags,
+            ..Default::default()
+        };
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki },
+        }
     }
 
     fn swallow_edit_key(vk: u32) -> bool {
@@ -1389,7 +1717,6 @@ mod platform {
                 || (GetAsyncKeyState(0xA5) as u16) & 0x8000 != 0;
             if !alt {
                 super::ALT_HELD.store(false, Ordering::SeqCst);
-                super::ALT_CLICK_OK.store(false, Ordering::SeqCst);
                 ALT_ARMED.store(false, Ordering::SeqCst);
                 ALT_COMBO.store(false, Ordering::SeqCst);
                 super::IGNORE_PHYS_MOD.fetch_and(!crate::settings::MOD_ALT, Ordering::SeqCst);
@@ -1457,6 +1784,113 @@ mod platform {
         true
     }
 
+    /// 呼出修饰键断链的时限：覆盖「呼出后手指才松开」的正常节奏。
+    ///
+    /// 正常路径下这个标志只活到「呼出那一下修饰键抬起」；5s 只是兜底上限
+    ///（钩子换链/丢 keyup 时别让它永远留着）。
+    /// 别学 WPF 的 750ms：按住 Alt 读完列表再松手很常见，短窗口会让断链漏掉。
+    const SUMMON_CHORD_CLEANUP_MS: u64 = 5_000;
+    /// 断链注入事件的标记（`dwExtraInfo`）。用于区分「自己补的修饰键↑」和真实/
+    /// 第三方注入的 keyup，避免自触发；用字符串常量便于日志里认。
+    const CHORD_CLEANUP_MAGIC: usize = 0x434C_5058_414C_5431; // "CLPXALT1"
+
+    /// 呼出热键带 Alt/Win 时武装断链（`arm_show_modifiers` 每次 show 都调）。
+    pub fn arm_summon_chord_cleanup() {
+        let mods = super::CLIP_MOD.load(Ordering::SeqCst);
+        if mods & (crate::settings::MOD_ALT | crate::settings::MOD_WIN) == 0 {
+            return;
+        }
+        SUMMON_CHORD_CLEANUP_UNTIL_MS.store(
+            now_ms().saturating_add(SUMMON_CHORD_CLEANUP_MS),
+            Ordering::SeqCst,
+        );
+    }
+
+    fn chord_cleanup_pending() -> bool {
+        let until = SUMMON_CHORD_CLEANUP_UNTIL_MS.load(Ordering::SeqCst);
+        until != 0 && now_ms() <= until
+    }
+
+    fn clear_chord_cleanup() {
+        SUMMON_CHORD_CLEANUP_UNTIL_MS.store(0, Ordering::SeqCst);
+    }
+
+    /// 这一次真实修饰键↑ 要不要走「断链」：呼出前的修饰键从没武装过单击语义。
+    /// `ALT_ARMED` 只可能在面板可见期间被 `handle_alt_down` 置位（用户重新按下
+    /// Alt 想开菜单），那种抬起必须交给 `handle_alt_up`，不能被断链抢走。
+pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool {
+    // 热键已注册时不做断链：那条路径不再吞任何键，宿主也不会把 Alt 当单击。
+    pending && !alt_armed && !super::CLIP_HOTKEY_REGISTERED.load(Ordering::SeqCst)
+}
+
+    /// 吞掉真实修饰键↑ 之后的收尾：合成 Ctrl↓/Ctrl↑ + 修饰键↑。
+    ///
+    /// 不在钩子回调里 `SendInput`：LL 钩子有 ~300ms 硬超时，超时会被系统静默摘钩
+    /// （`18924c5` 的教训）。开独立线程，真实 keyup 已被吞，顺序可控。
+    fn inject_chord_cleanup(vk: u32, extended: bool, down_seq: u64) {
+        let _ = std::thread::Builder::new()
+            .name("clipx-alt-chord".into())
+            .spawn(move || {
+                fn key(
+                    vk: u16,
+                    flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS,
+                ) -> INPUT {
+                    let ki = KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        dwFlags: flags,
+                        dwExtraInfo: CHORD_CLEANUP_MAGIC,
+                        ..Default::default()
+                    };
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 { ki },
+                    }
+                }
+                use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_EXTENDEDKEY;
+                let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { Default::default() };
+                // 真实 keyup 已被吞掉，这里只需保证「Ctrl 在一对修饰键事件之间」。
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                let up_flags = windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP | ext;
+                // 用户可能已经**重新按下**同一个修饰键（连点 Alt+` 的常见节奏）。
+                // 判据必须是「吞掉之后有没有新的真实 keydown」，不能读物理态：
+                // 钩子回调发生在系统更新键态之前，被吞掉的 keyup 会让物理态一直是 down。
+                let pressed_again = super::MOD_DOWN_SEQ.load(Ordering::SeqCst) != down_seq;
+                let mut buf: Vec<INPUT> = Vec::with_capacity(3);
+                buf.push(key(0x11, Default::default()));
+                buf.push(key(
+                    0x11,
+                    windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,
+                ));
+                if crate::modifier::chord_injection(pressed_again)
+                    == crate::modifier::ChordInjection::CtrlPairThenUp
+                {
+                    buf.push(key(vk as u16, up_flags));
+                }
+                let inputs = buf;
+                crate::win_popup::append_debug_log(
+                    "hotkey_debug.log",
+                    &format!(
+                        "chord cleanup vk=0x{vk:X} seq=ctrlD/ctrlU/{}",
+                        if pressed_again { "skip-up(re-pressed)" } else { "up" }
+                    ),
+                );
+                unsafe {
+                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                }
+                // 尾巴再补一发 Ctrl↑：注入的按键偶尔会被第三方钩子/键盘软件吃掉一发，
+                // 结果就是用户看到「Ctrl 卡住、Ctrl+A 不生效」（2026-12-14 现场）。
+                // 重复的 keyup 是幂等的，补上不影响任何语义。
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                let tail = [key(
+                    0x11,
+                    windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,
+                )];
+                unsafe {
+                    let _ = SendInput(&tail, std::mem::size_of::<INPUT>() as i32);
+                }
+            });
+    }
+
     /// 清 Alt 单击菜单的会话内状态（`set_visible` 在显隐切换时调用）。
     ///
     /// 吞键的不变量是「吞了 keydown 就必须吞对应的 keyup」，否则系统键位状态
@@ -1517,60 +1951,86 @@ mod platform {
                 let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
             }
         }
+        /// Win 的扩展位按左右分：0x5C 是右 Win（EXT），0x5B 是左 Win（无 EXT）。
+        /// 统一带/不带 EXT 都会让另一只在系统里停在按下态。
+        fn release_win() {
+            let ups: Vec<INPUT> = [0x5Bu16, 0x5C]
+                .iter()
+                .copied()
+                .filter(|&vk| phys_down(vk))
+                .map(|vk| keyup(vk, vk == 0x5C))
+                .collect();
+            if ups.is_empty() {
+                return;
+            }
+            unsafe {
+                let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
         let shell_fg = crate::win_popup::is_shell_foreground();
         let ignore = super::IGNORE_PHYS_MOD.load(Ordering::SeqCst);
         // Ctrl：物理按下 + 记账松开 → 注入 keyup；反向 → 清位。
         // 忽略窗口内不注入，见 should_inject_stuck_modifier。
         let ctrl_phys = phys_down(0x11) || phys_down(0xA2) || phys_down(0xA3);
-        if super::should_inject_stuck_modifier(
-            ignore,
-            crate::settings::MOD_CONTROL,
+        match crate::modifier::heal_action(
             ctrl_phys,
             super::CTRL_HELD.load(Ordering::SeqCst),
+            ignore & crate::settings::MOD_CONTROL == 0,
         ) {
-            release(&[0x11, 0xA2, 0xA3], false);
-        } else if !ctrl_phys && super::CTRL_HELD.swap(false, Ordering::SeqCst) {
-            super::CTRL_CLICK_OK.store(true, Ordering::SeqCst);
+            crate::modifier::HealAction::InjectUp => release(&[0x11, 0xA2, 0xA3], false),
+            crate::modifier::HealAction::ClearLatch => {
+                super::CTRL_HELD.store(false, Ordering::SeqCst);
+                super::CTRL_CLICK_OK.store(true, Ordering::SeqCst);
+            }
+            crate::modifier::HealAction::None => {}
         }
         // Alt：同上（Alt↑ 被吞是 v0.10.10 前的实测路径，见 `set_visible` 注释）。
         let alt_phys = phys_down(0x12) || phys_down(0xA4) || phys_down(0xA5);
-        if super::should_inject_stuck_modifier(
-            ignore,
-            crate::settings::MOD_ALT,
+        match crate::modifier::heal_action(
             alt_phys,
             super::ALT_HELD.load(Ordering::SeqCst),
+            ignore & crate::settings::MOD_ALT == 0,
         ) {
-            release(&[0x12, 0xA4, 0xA5], false);
-        } else if !alt_phys && super::ALT_HELD.swap(false, Ordering::SeqCst) {
-            // ALT_HELD 卡在按下时 Alt+` 呼出仍能匹配（修饰位并集反而凑齐），
-            // 症状比 Ctrl/Win 轻，但其余热键匹配（Ctrl+G 等）会被幽灵 Alt 破坏。
+            crate::modifier::HealAction::InjectUp => release(&[0x12, 0xA4, 0xA5], false),
+            crate::modifier::HealAction::ClearLatch => {
+                super::ALT_HELD.store(false, Ordering::SeqCst);
+            }
+            crate::modifier::HealAction::None => {}
         }
         // Win：Shell 前台不注入（会切开始菜单）；记账位方向照清。
-        let win_phys = phys_down(0x5B) || phys_down(0x5C);
-        if !shell_fg
-            && super::should_inject_stuck_modifier(
-                ignore,
-                crate::settings::MOD_WIN,
+        //
+        // 接管期间（`WIN_TAKEN`，真实 Win↓ 被我们吞掉）这里**必须整体跳过**：
+        // 物理态读不到按下的 Win，heal 会以为「记账说按下、系统说抬起」→ 清掉
+        // `WIN_HELD`（于是 Win 按住的手势失效），甚至注入一发 Win↑ —— 那正是
+        // 「松 Win 弹开始菜单」的老病根。接管状态由 `intercept_win_v` 自己收尾。
+        if !super::win_taken() {
+            let win_phys = phys_down(0x5B) || phys_down(0x5C);
+            match crate::modifier::heal_action(
                 win_phys,
                 super::WIN_HELD.load(Ordering::SeqCst),
-            )
-        {
-            release(&[0x5B, 0x5C], true);
-        } else if !win_phys && super::WIN_HELD.swap(false, Ordering::SeqCst) {
-            // 清位即可；PT 闩锁见下，一并按物理态收敛。
+                !shell_fg && ignore & crate::settings::MOD_WIN == 0,
+            ) {
+                crate::modifier::HealAction::InjectUp => release_win(),
+                crate::modifier::HealAction::ClearLatch => {
+                    super::WIN_HELD.store(false, Ordering::SeqCst);
+                }
+                crate::modifier::HealAction::None => {}
+            }
         }
         // Shift：物理按下 + 记账松开 → 注入 keyup（否则字符翻译全变大写、
         // Enter 被 ShiftEnter 抢走）；反向 → 清位 + CLICK_OK 复位。
         let shift_phys = phys_down(0x10) || phys_down(0xA0) || phys_down(0xA1);
-        if super::should_inject_stuck_modifier(
-            ignore,
-            crate::settings::MOD_SHIFT,
+        match crate::modifier::heal_action(
             shift_phys,
             super::SHIFT_HELD.load(Ordering::SeqCst),
+            ignore & crate::settings::MOD_SHIFT == 0,
         ) {
-            release(&[0x10, 0xA0, 0xA1], false);
-        } else if !shift_phys && super::SHIFT_HELD.swap(false, Ordering::SeqCst) {
-            super::SHIFT_CLICK_OK.store(true, Ordering::SeqCst);
+            crate::modifier::HealAction::InjectUp => release(&[0x10, 0xA0, 0xA1], false),
+            crate::modifier::HealAction::ClearLatch => {
+                super::SHIFT_HELD.store(false, Ordering::SeqCst);
+                super::SHIFT_CLICK_OK.store(true, Ordering::SeqCst);
+            }
+            crate::modifier::HealAction::None => {}
         }
         // 按键穿透闩锁同步收敛到物理态（启用穿透时卡位会静默漏键给前台应用）。
         for vk in [0x11u32, 0x12, 0x10, 0x5B] {
@@ -1613,7 +2073,6 @@ mod platform {
         }
         if ignore & crate::settings::MOD_ALT != 0 {
             super::ALT_HELD.store(false, Ordering::SeqCst);
-            super::ALT_CLICK_OK.store(false, Ordering::SeqCst);
         }
         if ignore & crate::settings::MOD_SHIFT != 0 {
             super::SHIFT_HELD.store(false, Ordering::SeqCst);
@@ -2079,8 +2538,38 @@ mod platform {
         }
     }
 
-    pub fn alt_physically_down() -> bool {
-        unsafe { key_down(VK_MENU) }
+    /// 修饰键物理按下态 → `settings::MOD_*` 掩码。
+    ///
+    /// 左右键都要查（0xA4/0xA5 是左右 Alt，0x5B/0x5C 是左右 Win）：
+    /// `GetAsyncKeyState` 对通配码（0x12/0x5B）在部分键盘布局/注入场景下不更新，
+    /// 只查通配码会把「右 Alt 按着」读成没按。
+    pub fn phys_mask() -> u32 {
+        use crate::settings::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+        let mut m = 0u32;
+        unsafe {
+            if key_down(VK_CONTROL)
+                || (GetAsyncKeyState(0xA2) as u16) & 0x8000 != 0
+                || (GetAsyncKeyState(0xA3) as u16) & 0x8000 != 0
+            {
+                m |= MOD_CONTROL;
+            }
+            if key_down(VK_MENU)
+                || (GetAsyncKeyState(0xA4) as u16) & 0x8000 != 0
+                || (GetAsyncKeyState(0xA5) as u16) & 0x8000 != 0
+            {
+                m |= MOD_ALT;
+            }
+            if key_down(VK_SHIFT)
+                || (GetAsyncKeyState(0xA0) as u16) & 0x8000 != 0
+                || (GetAsyncKeyState(0xA1) as u16) & 0x8000 != 0
+            {
+                m |= MOD_SHIFT;
+            }
+            if key_down(VK_LWIN) || key_down(VK_RWIN) {
+                m |= MOD_WIN;
+            }
+        }
+        m
     }
 
     unsafe fn key_down(vk: VIRTUAL_KEY) -> bool {
@@ -2214,7 +2703,12 @@ mod platform {
             {
                 m |= MOD_SHIFT;
             }
-            if key_down(VK_LWIN) || key_down(VK_RWIN) || super::WIN_HELD.load(Ordering::SeqCst)
+            // 接管期间真实 Win↓ 被吞了，`key_down(VK_LWIN)` 读不到 → 补上 `win_taken()`，
+            // 否则「Win 按着」在面板路由/轮选判定里会突然变假。
+            if key_down(VK_LWIN)
+                || key_down(VK_RWIN)
+                || super::WIN_HELD.load(Ordering::SeqCst)
+                || super::win_taken()
             {
                 m |= MOD_WIN;
             }
@@ -2223,197 +2717,157 @@ mod platform {
         }
     }
 
+    /// 面板键路由用的「面板功能键是否按着」——**不是**手势判定，二者问题不同：
+    /// 这里要盖掉忽略窗口（§4 的 Q2：呼出后 Alt 还没真正抬起时，箭头/回车仍按
+    /// 单键语义走），手势那边故意不盖（按住 Alt 点行 = 入队）。
+    /// 手势判定只允许 `super::summon_modifier_held`。
     fn panel_down() -> bool {
-        unsafe {
-            let ignore = super::IGNORE_PHYS_MOD.load(Ordering::SeqCst);
-            match crate::policy::panel_vk() {
-                0x12 => {
-                    ignore & crate::settings::MOD_ALT == 0
-                        && (key_down(VK_MENU) || super::ALT_HELD.load(Ordering::SeqCst))
-                }
-                0x5B => {
-                    ignore & crate::settings::MOD_WIN == 0
-                        && (key_down(VK_LWIN)
-                            || key_down(VK_RWIN)
-                            || super::WIN_HELD.load(Ordering::SeqCst))
-                }
-                0x14 => (GetAsyncKeyState(0x14 as i32) as u16) & 0x8000 != 0,
-                _ => {
-                    ignore & crate::settings::MOD_CONTROL == 0
-                        && (key_down(VK_CONTROL) || super::CTRL_HELD.load(Ordering::SeqCst))
-                }
-            }
+        let vk = crate::policy::panel_vk();
+        if vk == 0x14 {
+            // CapsLock 没有「按着」语义，只看物理态。
+            return unsafe { (GetAsyncKeyState(0x14 as i32) as u16) & 0x8000 != 0 };
         }
+        let bit = match super::mod_bit_for_vk(vk) {
+            0 => crate::settings::MOD_CONTROL,
+            b => b,
+        };
+        let ignore = super::IGNORE_PHYS_MOD.load(Ordering::SeqCst);
+        if ignore & bit != 0 {
+            return false;
+        }
+        super::masked_mods(ignore, super::phys_mask(), super::latch_mask()) & bit != 0
     }
 
     /// 返回 None = 不拦截（修饰键本身 / 修饰键组合 / 不支持的键）。
-    fn translate(vk: u32, scan: u32) -> Option<KeyEvt> {
-        // 呼出热键必须先于「Ctrl 组合放行」：否则带 Ctrl 的呼出键会进搜索框。
-        // 用 hotkey_modifiers 而不是 current_modifiers：后者会把仍按着的呼出 Alt 抹掉，
-        // 按住 Alt 再按呼出键就匹配不到，轮选和松手粘贴全断（v0.10.25）。
+    /// 上一次记录过的「无绑定组合」，用于去重（见 [`note_unhandled_combo`]）。
+static LAST_UNHANDLED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 记一条「带修饰键但没有绑定」的组合。
+///
+/// 为什么需要它：面板可见时这类键**会被吞掉**（不能漏给前台，否则字打进别人窗口），
+/// 于是用户感知就是「按了没反应」，而日志里一片空白——没法定位到底按了什么。
+/// 去重后每个组合一生只写一行，不会把钩子拖进磁盘 IO（LL 钩子有 ~300ms 硬超时）。
+fn note_unhandled_combo(mods: u32, vk: u32) {
+    // 修饰键自己的按下/抬起必然落在这里（记账先于路由更新，看起来就是「Alt+Alt」），
+    // 它们是放行的、不是被吞的，记进来只会把真正的信号淹掉。
+    if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+        return;
+    }
+    let key = ((mods & 0xFFFF) << 16) | (vk & 0xFFFF);
+    if LAST_UNHANDLED.swap(key, Ordering::Relaxed) == key {
+        return;
+    }
+    crate::win_popup::append_debug_log(
+        "mode_debug.log",
+        &format!("unhandled-combo mods=0x{mods:X} vk=0x{vk:X}（无绑定 → 面板可见时被吞）"),
+    );
+}
+
+fn translate(vk: u32, scan: u32) -> Option<KeyEvt> {
+        // 绑定表在 `keymap.rs`：顺序即优先级，纯函数可单测。
+        // 这里只做三件事：拼快照、落地呼出热键的副作用、跑尾巴（导航键/字符翻译）。
         let mods = hotkey_modifiers();
-        let clip = crate::settings::Hotkey::new(
-            super::CLIP_MOD.load(Ordering::SeqCst),
-            super::CLIP_VK.load(Ordering::SeqCst),
-        );
-        let fj = crate::settings::Hotkey::new(
-            super::FJ_MOD.load(Ordering::SeqCst),
-            super::FJ_VK.load(Ordering::SeqCst),
-        );
-        let batch = crate::settings::Hotkey::new(
-            super::BATCH_MOD.load(Ordering::SeqCst),
-            super::BATCH_VK.load(Ordering::SeqCst),
-        );
-        // CapsLock 物理按下会进 current_modifiers，RegisterHotKey 不认它，匹配时去掉。
+        // CapsLock 物理按下会进修饰键快照，RegisterHotKey 不认它，匹配时去掉：
+        // 两条口径各试一次，抹掉 CapsLock 的那次作为兜底。
         let mods_hot = mods & !crate::settings::MOD_CAPS;
-        if clip.matches(mods, vk) || clip.matches(mods_hot, vk) {
-            // 连打轮选（issue #5）：修饰键自上次热键按下/呼出后没松过 →
-            // 重复热键 = 选中下一条（不隐藏）；松开过 → 沿用老语义 Toggle（隐藏）。
-            // 无修饰热键没有可松的键，一律走 Toggle（见 clip_combo_broken 注释）。
-            let held = super::CLIP_MOD.load(Ordering::SeqCst) != 0
-                && !super::CYCLE_MOD_RELEASED.load(Ordering::SeqCst);
-            // 本次按下即消费（下一次之前松没松开，由 keyup 记账决定）。
-            super::CYCLE_MOD_RELEASED.store(false, Ordering::SeqCst);
-            if held {
-                super::CYCLE_ARMED.store(true, Ordering::SeqCst);
-                super::CYCLE_COMBO_MOD.store(
-                    super::CLIP_MOD.load(Ordering::SeqCst),
-                    Ordering::SeqCst,
-                );
-                if ALT_ARMED.load(Ordering::SeqCst) {
-                    ALT_COMBO.store(true, Ordering::SeqCst);
-                }
-                return Some(KeyEvt::CycleNext);
-            }
-            return Some(KeyEvt::Toggle);
-        }
-        if fj.matches(mods, vk) || fj.matches(mods_hot, vk) {
-            return Some(KeyEvt::FileJumpHotkey);
-        }
-        if batch.matches(mods, vk) || batch.matches(mods_hot, vk) {
-            return Some(KeyEvt::BatchHotkey);
-        }
-        // Alt+1/2/3：vault 行分字段填充（用户名/密码/TOTP）。
-        // Alt+回车：vault 行显式全填（Enter 语义随打开路径，这个不随）。
-        // 只认裸 Alt（Ctrl/Shift/Win 组合走各自语义，如 Alt+Shift 切换输入法）。
-        // translate 只在面板可见时被咨询（隐藏时走全局热键/观察通道），
-        // 所以这里天然只在快选打开时生效，不影响日常 Alt+数字 / 浏览器全屏。
-        // 密码库关着时不认（列表里也不会有 vault 行）。
-        if super::VAULT_ENABLED.load(Ordering::SeqCst) && alt_only_down() {
-            match vk {
-                0x31 => return Some(KeyEvt::VaultField(1)),
-                0x32 => return Some(KeyEvt::VaultField(2)),
-                0x33 => return Some(KeyEvt::VaultField(3)),
-                0x0D => return Some(KeyEvt::VaultAuto),
-                _ => {}
-            }
-        }
-        // Vault 自动填充（默认 Ctrl+Alt+L）：放三主热键之后、单键语义之前。
-        // 注意与上面的 Toggle 语义不同：面板可见时按它 = 关窗（见逻辑层），
-        // 这里只管识别上报，不管可见性（与 FJ/Batch 同 pattern）。
-        // 密码库关着时不认（逻辑层 VaultShow 同样会拒收，双保险）。
-        if super::VAULT_ENABLED.load(Ordering::SeqCst)
-            && (crate::settings::Hotkey::new(
+        let keys = crate::keymap::Keys {
+            clip: crate::settings::Hotkey::new(
+                super::CLIP_MOD.load(Ordering::SeqCst),
+                super::CLIP_VK.load(Ordering::SeqCst),
+            ),
+            file_jump: crate::settings::Hotkey::new(
+                super::FJ_MOD.load(Ordering::SeqCst),
+                super::FJ_VK.load(Ordering::SeqCst),
+            ),
+            batch: crate::settings::Hotkey::new(
+                super::BATCH_MOD.load(Ordering::SeqCst),
+                super::BATCH_VK.load(Ordering::SeqCst),
+            ),
+            vault: crate::settings::Hotkey::new(
                 super::VAULT_MOD.load(Ordering::SeqCst),
                 super::VAULT_VK.load(Ordering::SeqCst),
-            )
-            .matches(mods, vk)
-                || crate::settings::Hotkey::new(
-                    super::VAULT_MOD.load(Ordering::SeqCst),
-                    super::VAULT_VK.load(Ordering::SeqCst),
-                )
-                .matches(mods_hot, vk))
-        {
-            return Some(KeyEvt::VaultHotkey);
+            ),
+            page_up: crate::settings::Hotkey::new(
+                super::PAGE_UP_MOD.load(Ordering::SeqCst),
+                super::PAGE_UP_VK.load(Ordering::SeqCst),
+            ),
+            page_down: crate::settings::Hotkey::new(
+                super::PAGE_DN_MOD.load(Ordering::SeqCst),
+                super::PAGE_DN_VK.load(Ordering::SeqCst),
+            ),
+        };
+        let flags = crate::keymap::Flags {
+            vault_enabled: super::VAULT_ENABLED.load(Ordering::SeqCst),
+            alt_only: alt_only_down(),
+            ctrl_only: ctrl_only_down(),
+            shift: shift_down(),
+            shift_only: shift_down() && !ctrl_or_alt_or_win_down(),
+            panel_down: panel_down(),
+            // 搜索框真的在吃键：不是文件跳转面板、不是条目/短语编辑浮层。
+            //（密码库对话框在调用方就分流了，到不了这里。）
+            input_active: !FJ_PICKER.load(Ordering::SeqCst) && super::edit_mode() == 0,
+        };
+        let mut decision = crate::keymap::route(&keys, mods, vk, &flags);
+        if matches!(decision, crate::keymap::Decision::Fallback) && mods_hot != mods {
+            decision = crate::keymap::route(&keys, mods_hot, vk, &flags);
         }
-        // Ctrl+P：切换选中条目置顶（仅 Ctrl，无 Alt/Win，避免吞掉系统组合）
-        if ctrl_only_down() && vk == 0x50 {
-            return Some(KeyEvt::PinToggle);
-        }
-        // Ctrl+Space：切换预览（不受搜索态限制——搜索中 Space 被当分词符，
-        // 预览只能靠这个组合触发）
-        if ctrl_only_down() && vk == 0x20 {
-            return Some(KeyEvt::PreviewToggle);
-        }
-        // 面板主键组合（WPF PanelModifierKey）：m+N 快贴、m+Tab 短语过滤。
-        // 注意：主键=Ctrl 时 Ctrl+P 上已优先；此处处理数字与 Tab。
-        if panel_down() {
-            match vk {
-                0x30..=0x39 => return Some(KeyEvt::QuickNum((vk - 0x30) as u8)),
-                0x60..=0x69 => return Some(KeyEvt::QuickNum((vk - 0x60) as u8)),
-                0x09 => return Some(KeyEvt::QuickTab),
-                _ => {}
-            }
-        }
-        // 自定义翻页（默认同 WPF：Ctrl+- / Ctrl+=），须在修饰键放行之前匹配。
-        if crate::settings::Hotkey::new(
-            super::PAGE_UP_MOD.load(Ordering::SeqCst),
-            super::PAGE_UP_VK.load(Ordering::SeqCst),
-        )
-        .matches(mods, vk)
-        {
-            return Some(KeyEvt::PgUp);
-        }
-        if crate::settings::Hotkey::new(
-            super::PAGE_DN_MOD.load(Ordering::SeqCst),
-            super::PAGE_DN_VK.load(Ordering::SeqCst),
-        )
-        .matches(mods, vk)
-        {
-            return Some(KeyEvt::PgDn);
-        }
-        if vk == VK_RETURN.0 as u32 && ctrl_only_down() {
-            return Some(KeyEvt::CtrlEnter);
-        }
-        // Ctrl+C：裸 Ctrl 才认（Shift/Alt 组合走各自语义）；上报但不吞，
-        // 调用方按上下文决定吞/放（预览选区复制 vs TextInput 原生复制）。
-        if vk == 0x43 && ctrl_only_down() && !shift_down() {
-            return Some(KeyEvt::CtrlC);
-        }
-        unsafe {
-            if vk == VK_RETURN.0 as u32
-                && shift_down()
-                && !key_down(VK_CONTROL)
-                && !key_down(VK_MENU)
-            {
-                return Some(KeyEvt::ShiftEnter);
-            }
-            if shift_down() && !key_down(VK_CONTROL) && !key_down(VK_MENU) {
-                if vk == VK_UP.0 as u32 {
-                    return Some(KeyEvt::ShiftUp);
+        match decision {
+            crate::keymap::Decision::Summon => {
+                super::CLIPVK_TRACE.fetch_or(1 << 16, Ordering::SeqCst);
+                // 连打轮选（issue #5）：修饰键自上次热键按下/呼出后没松过 →
+                // 重复热键 = 选中下一条（不隐藏）；松开过 → 沿用老语义 Toggle（隐藏）。
+                // 无修饰热键没有可松的键，一律走 Toggle（见 clip_combo_broken 注释）。
+                let held = crate::gesture::hotkey_press(
+                    super::CLIP_MOD.load(Ordering::SeqCst) != 0,
+                    super::CYCLE_MOD_RELEASED.load(Ordering::SeqCst),
+                ) == crate::gesture::Press::Cycle;
+                // 本次按下即消费（下一次之前松没松开，由 keyup 记账决定）。
+                super::CYCLE_MOD_RELEASED.store(false, Ordering::SeqCst);
+                if held {
+                    super::CLIPVK_TRACE.fetch_or(1 << 17, Ordering::SeqCst);
+                    super::CYCLE_ARMED.store(true, Ordering::SeqCst);
+                    super::CYCLE_COMBO_MOD.store(
+                        super::CLIP_MOD.load(Ordering::SeqCst),
+                        Ordering::SeqCst,
+                    );
+                    if ALT_ARMED.load(Ordering::SeqCst) {
+                        ALT_COMBO.store(true, Ordering::SeqCst);
+                    }
+                    return Some(KeyEvt::CycleNext);
                 }
-                if vk == VK_DOWN.0 as u32 {
-                    return Some(KeyEvt::ShiftDown);
+                return Some(KeyEvt::Toggle);
+            }
+            crate::keymap::Decision::Emit(evt) | crate::keymap::Decision::EmitPass(evt) => {
+                Some(evt)
+            }
+            crate::keymap::Decision::Fallback => {
+                // 带 Ctrl/Alt/Win 又没有绑定：不认（调用方决定吞不吞）。
+                if ctrl_or_alt_or_win_down() {
+                    note_unhandled_combo(mods, vk);
+                    return None;
+                }
+                let shifted = shift_down();
+                let vk = VIRTUAL_KEY(vk as u16);
+                match vk {
+                    VK_BACK => Some(KeyEvt::Backspace),
+                    VK_RETURN => Some(KeyEvt::Enter),
+                    VK_ESCAPE => Some(KeyEvt::Esc),
+                    VK_DELETE => Some(KeyEvt::Delete),
+                    VK_HOME => Some(KeyEvt::Home),
+                    VK_END => Some(KeyEvt::End),
+                    VK_PRIOR => Some(KeyEvt::PgUp),
+                    VK_NEXT => Some(KeyEvt::PgDn),
+                    VK_UP => Some(KeyEvt::Up),
+                    VK_DOWN => Some(KeyEvt::Down),
+                    VK_LEFT => Some(KeyEvt::Left),
+                    VK_RIGHT => Some(KeyEvt::Right),
+                    VK_TAB => Some(KeyEvt::Tab),
+                    _ if vk.0 == 0x20 => Some(KeyEvt::Space),
+                    // Menu 键（VK_APPS）：对选中条目打开上下文菜单
+                    _ if vk.0 == 0x5D => Some(KeyEvt::Menu),
+                    _ => char_from_vk(vk.0, scan as u16, shifted),
                 }
             }
-        }
-        // Ctrl+Shift+V：队列一次性合并粘贴（必须在「修饰键一律放行」之前判）。
-        if vk == 0x56 && shift_down() && ctrl_only_down() {
-            return Some(KeyEvt::PasteQueueAll);
-        }
-        if ctrl_or_alt_or_win_down() {
-            return None;
-        }
-        let shifted = shift_down();
-        let vk = VIRTUAL_KEY(vk as u16);
-        match vk {
-            VK_BACK => Some(KeyEvt::Backspace),
-            VK_RETURN => Some(KeyEvt::Enter),
-            VK_ESCAPE => Some(KeyEvt::Esc),
-            VK_DELETE => Some(KeyEvt::Delete),
-            VK_HOME => Some(KeyEvt::Home),
-            VK_END => Some(KeyEvt::End),
-            VK_PRIOR => Some(KeyEvt::PgUp),
-            VK_NEXT => Some(KeyEvt::PgDn),
-            VK_UP => Some(KeyEvt::Up),
-            VK_DOWN => Some(KeyEvt::Down),
-            VK_LEFT => Some(KeyEvt::Left),
-            VK_RIGHT => Some(KeyEvt::Right),
-            VK_TAB => Some(KeyEvt::Tab),
-            _ if vk.0 == 0x20 => Some(KeyEvt::Space),
-            // Menu 键（VK_APPS）：对选中条目打开上下文菜单
-            _ if vk.0 == 0x5D => Some(KeyEvt::Menu),
-            _ => char_from_vk(vk.0, scan as u16, shifted),
         }
     }
 
@@ -2768,6 +3222,18 @@ mod platform {
             assert!(!handle_alt_up(0x12));
             crate::keyboard_hook::set_visible(false);
         }
+
+        /// 呼出 Alt 断链只处理「呼出时按着的那个 Alt」。
+        ///
+        /// 可见期间用户重新按下 Alt（`handle_alt_down` 置 `ALT_ARMED`）是明确的
+        /// 「单击 Alt 开菜单」，抬起必须交给 `handle_alt_up`，不能被断链吞掉改发 Ctrl；
+        /// 标志过期（没在 750ms 内松手）也不能再吞，否则之后每次 Alt 都会被断链。
+        #[test]
+        fn chord_cleanup_only_fires_for_summon_modifier() {
+            assert!(chord_cleanup_should_fire(true, false));
+            assert!(!chord_cleanup_should_fire(true, true));
+            assert!(!chord_cleanup_should_fire(false, false));
+        }
     }
 }
 
@@ -2943,6 +3409,15 @@ mod tests {
     }
 
     #[test]
+    fn queue_gesture_has_a_single_entry_point() {
+        // 手势判定的真值表在 `modifier::tests`（那边是纯函数，逐条锁）。
+        // 这里只锁「只有一个入口」：逻辑层与 GPUI 都不许自己拼条件，
+        // 所以 `row_click_enqueues` 必须与唯一仲裁给出同一个结论。
+        // 不碰会话全局态：本文件其它测试也在并发改它。
+        assert_eq!(row_click_enqueues(), summon_modifier_held());
+    }
+
+    #[test]
     fn clip_combo_broken_marks_modifier_release() {
         use crate::settings::{MOD_ALT, MOD_SHIFT, MOD_WIN};
         // 按着 = 未破；松开 = 破；多余修饰键不影响判定
@@ -3005,6 +3480,66 @@ mod tests {
         // 面板已隐藏（如松手粘贴后残按）→ 不轮选
         assert!(!winv_cycle_advance(true, false));
         assert!(!winv_cycle_advance(false, false));
+    }
+
+    const WIN_L: u32 = 0x5B;
+    const V: u32 = 0x56;
+
+    #[test]
+    fn win_take_only_starts_on_real_win_down() {
+        // 没在接管：Win↓ 才开启接管，别的键一律放行。
+        assert_eq!(win_take_action(WIN_L, true, false, false, false, false), WinTake::Swallow);
+        assert_eq!(win_take_action(V, true, false, false, false, false), WinTake::Pass);
+        assert_eq!(win_take_action(0x45, true, false, false, false, false), WinTake::Pass);
+        // Win↑ 没接管过 → 放行（正常 Win 抬起不该被我们碰）。
+        assert_eq!(win_take_action(WIN_L, false, true, false, false, false), WinTake::Pass);
+    }
+
+    #[test]
+    fn win_v_then_release_swallows_everything() {
+        // 接管 + 用过 V：Win↑ 吞掉、**不注入**（不弹开始菜单），V 的 up 也吞。
+        assert_eq!(win_take_action(V, true, false, true, false, false), WinTake::SwallowAsHotkey);
+        assert_eq!(win_take_action(V, false, true, true, true, false), WinTake::Swallow);
+        assert_eq!(win_take_action(WIN_L, false, true, true, true, false), WinTake::Swallow);
+    }
+
+    #[test]
+    fn every_v_down_reaches_the_hotkey_handler() {
+        // 连点轮选：第二次、第三次 V 的按下**也必须**进热键处理（`used` 只改语义，
+        // 不改「要不要处理」）。写成「用过了就只吞」会让轮选静默失效。
+        assert_eq!(win_take_action(V, true, false, true, true, false), WinTake::SwallowAsHotkey);
+        assert_eq!(win_take_action(V, true, false, true, true, false), WinTake::SwallowAsHotkey);
+        // 只有 V 的抬起是纯吞。
+        assert_eq!(win_take_action(V, false, true, true, true, false), WinTake::Swallow);
+    }
+
+    #[test]
+    fn plain_win_tap_is_handed_back() {
+        // 接管但没用过 V = 单按 Win：补一对 Win↓/Win↑，开始菜单照常。
+        assert_eq!(win_take_action(WIN_L, false, true, true, false, false), WinTake::SwallowInjectTap);
+        // 按住不放的自动重复：继续吞，不重复注入。
+        assert_eq!(win_take_action(WIN_L, true, false, true, false, false), WinTake::Swallow);
+    }
+
+    #[test]
+    fn win_plus_other_key_replays_win_down() {
+        // Win+E / Win+Tab / Win+L：先补 Win↓ 再把键放行，组合不失灵。
+        assert_eq!(
+            win_take_action(0x45, true, false, true, false, false),
+            WinTake::ReplayDownThenPass
+        );
+        assert_eq!(
+            win_take_action(0x09, true, false, true, true, false),
+            WinTake::ReplayDownThenPass
+        );
+    }
+
+    #[test]
+    fn stale_takeover_never_traps_the_win_key() {
+        // 钩子漏掉 Win↑（接管过期）：再按 Win 重新接管，不会把 Win 键永久吞掉。
+        assert_eq!(win_take_action(WIN_L, true, false, true, true, true), WinTake::Swallow);
+        // 过期期间的其它键也不该被我们吞。
+        assert_eq!(win_take_action(0x45, true, false, true, true, true), WinTake::Pass);
     }
 
     #[test]

@@ -55,19 +55,46 @@ mod platform {
 
     static HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+    /// 诊断计数：LL 鼠标钩子回调次数 / 最近一次外点判定（`CLIPX_DEBUG` 下由
+    /// 看门狗落盘）。「点外面不关窗」要先分清是钩子没回调、还是判定成内部。
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// 0 = 未判定，1 = 落在弹窗内部（含预览/FileJump），2 = 判成外部并投递 Hide。
+    static LAST_DECISION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static LAST_POPUP: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static LAST_PREVIEW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static LAST_FJ: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    /// 判成外部并投递 Hide 的累计次数 + 最近一次落点（(y<<32)|(x as u32)）。
+    static OUTSIDE_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_OUTSIDE_PT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// 最近一次外部判定时 `WindowFromPoint` 命中的窗口（区分「误判成自家 GPUI 窗」）。
+    static LAST_HIT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
     /// 钩子**专用线程** id（同 keyboard_hook::HOOK_TID：LL 钩子回调超时会被
     /// 系统静默摘钩，不能装在 Slint UI 线程；2026-09-22 随键盘钩子一并搬迁）。
     static HOOK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     fn cursor_inside(hwnd: HWND) -> bool {
         unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+            // **不可见窗口必须先排除**：GPUI 的 FileJump/预览窗自启动就常驻（只是
+            // `ShowWindow(SW_HIDE)`），`GetWindowRect` 照样返回它们上次的矩形 ——
+            // 那块矩形常常覆盖大半个屏幕。若只按矩形判「内部」，点哪里都算点在
+            // FileJump 上，`AppEvt::Hide` 永远发不出去（2026-12-13 用户报的
+            // 「点剪贴板外面不隐藏」就是这个）。顺带把已销毁的句柄也一起挡掉。
+            if hwnd.0.is_null()
+                || !IsWindow(Some(hwnd)).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+            {
+                return false;
+            }
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_err() {
-                return true; // 拿不到矩形时保守视为内部，避免误关
+                // 可见窗拿不到矩形极罕见；判成外部比永久不关更符合直觉。
+                return false;
             }
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_err() {
-                return true;
+                return false;
             }
             pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom
         }
@@ -91,6 +118,7 @@ mod platform {
             if hit.0.is_null() {
                 return false;
             }
+            LAST_HIT.store(hit.0 as isize, Ordering::Relaxed);
             if hit.0 as isize == popup {
                 return true;
             }
@@ -110,6 +138,7 @@ mod platform {
     }
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        HITS.fetch_add(1, Ordering::Relaxed);
         if code == 0 && (wparam.0 == WM_LBUTTONDOWN || wparam.0 == WM_RBUTTONDOWN) {
             // 不在 LL 鼠标钩子里写盘。写日志一旦卡住超过系统超时，钩子会被静默摘掉。
             {
@@ -125,13 +154,27 @@ mod platform {
                 let inside_popup = popup != 0 && cursor_hits_popup(popup);
                 let inside_preview = preview != 0 && cursor_hits_popup(preview);
                 let inside_fj = fj != 0 && cursor_inside(HWND(fj as *mut _));
+                LAST_POPUP.store(popup, Ordering::Relaxed);
+                LAST_PREVIEW.store(preview, Ordering::Relaxed);
+                LAST_FJ.store(fj, Ordering::Relaxed);
                 if fj != 0 {
                     crate::keyboard_hook::fj_note_click(inside_fj);
                 }
                 if !inside_popup && !inside_preview && !inside_fj && !crate::win_popup::is_resizing() {
+                    LAST_DECISION.store(2, Ordering::Relaxed);
+                    OUTSIDE_SENDS.fetch_add(1, Ordering::Relaxed);
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        LAST_OUTSIDE_PT.store(
+                            ((pt.y as u32 as u64) << 32) | (pt.x as u32 as u64),
+                            Ordering::Relaxed,
+                        );
+                    }
                     if let Some(tx) = SENDER.lock().unwrap().as_ref() {
                         let _ = tx.send(());
                     }
+                } else {
+                    LAST_DECISION.store(1, Ordering::Relaxed);
                 }
             }
         }
@@ -242,10 +285,60 @@ mod platform {
             }
         }
     }
+
+    /// 诊断快照（`CLIPX_DEBUG` 下由看门狗写盘）。
+    pub fn diag() -> String {
+        let pt = LAST_OUTSIDE_PT.load(Ordering::Relaxed);
+        let hit = LAST_HIT.load(Ordering::Relaxed);
+        let hit_info = if hit == 0 {
+            "none".to_string()
+        } else {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetClassNameW, IsWindowVisible,
+            };
+            let h = HWND(hit as *mut _);
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(h, &mut class) } as usize;
+            let name = String::from_utf16_lossy(&class[..n.min(class.len())]);
+            unsafe {
+                format!(
+                    "{:#x} own={} vis={} class={}",
+                    hit,
+                    crate::win_popup::window_is_own_process(hit),
+                    IsWindowVisible(h).as_bool(),
+                    name
+                )
+            }
+        };
+        format!(
+            "mouse_hits={} decision={} sends={} pt=({},{}) hit=[{}] popup={:#x} preview={:#x} fj={:#x}",
+            HITS.load(Ordering::Relaxed),
+            match LAST_DECISION.load(Ordering::Relaxed) {
+                1 => "inside",
+                2 => "outside->Hide",
+                _ => "none",
+            },
+            OUTSIDE_SENDS.load(Ordering::Relaxed),
+            pt as u32 as i32,
+            (pt >> 32) as u32 as i32,
+            hit_info,
+            LAST_POPUP.load(Ordering::Relaxed),
+            LAST_PREVIEW.load(Ordering::Relaxed),
+            LAST_FJ.load(Ordering::Relaxed),
+        )
+    }
 }
 
 #[cfg(windows)]
 pub use platform::{install, uninstall};
+
+#[cfg(windows)]
+pub use platform::diag;
+
+#[cfg(not(windows))]
+pub fn diag() -> String {
+    String::new()
+}
 
 /// 同 keyboard_hook::reinstall（钩子已搬专用线程，本函数保留为看门狗兜底）。
 /// 看门狗每 30 秒都进来。活钩子先卸再装会空一截，这段时间点外部关不了窗。

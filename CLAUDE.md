@@ -209,6 +209,18 @@ FileJump 与 Everything 已单进程吸收（M4–M5 + 对齐 WPF）；Windows �
     模式被误切到 FIFO 后，双击会静默变成入队，用户只会说「没法粘贴」。
     入队只认 Alt+点击；Alt 门闩用「本次可见会话里新按下过 Alt」（`ALT_CLICK_OK`），
     呼出热键的 Alt 不算。模式切换来源见 `Data/mode_debug.log`。
+    **呼出键按住 + 单击 = 入队**（用户的肌肉记忆）：Alt+` 呼出后不松 Alt、
+    或 Win+V 呼出后不松 Win，连点几行就是「连续入队」（角标逐个加，
+    Off 时自动切 FIFO）。
+    **判定只有一个入口**：`keyboard_hook::row_click_enqueues()` →
+    `modifier::held_any`（公式与理由见 `docs/INTERACTIONS.md` §4）：
+    `可见会话 && 本次会话没见过它真实抬起 && (记账按着 || 物理按着)`。
+    点击那一刻算好，随 `AppEvt::RowQueueGesture { idx, held }` 投递，逻辑层不重算。
+    **依然不能**用 `event.modifiers.alt`——宿主线程 `GetKeyState` 会粘住，
+    那是 2026-12-11「双击变入队」的根因。
+    **不要**再加 `ALT_CLICK_OK` 那类「可见后新按下过 Alt」的补丁位：它把
+    「呼出时按着的 Alt」排除了（手势消失），又和记账/物理态各说一套（12-14 现场
+    「Alt+点击永远不入队」）。`up_seen` 已经覆盖它想要的「排除旧会话残留」。
 11. **GPUI 行内高亮（pre/hit/post）必须横排：容器要 `.flex()`。**
     现象（2026-12-11）：过滤结果每行先单独显示搜索词、正文再换一行，固定行高
     再把 sub 行裁掉（截图里一排排空白缺口）。根因是 `Div` 默认块级，
@@ -510,6 +522,45 @@ clipx.exe --no-instance-lock --vault-fill-demo empty --snapshot C:/tmp/vfill_emp
 - `payload_search` 的行数应与 `entries` 一致（触发器漏挂/漏回填会静默少行 → 检索莫名丢结果，
   但**预览/高亮仍正常**，因为那条路走内存侧 `text_matches_query`）。
 
+## 托盘 / 热键 / 鼠标钩子的三个静默失效（2026-12-13）
+
+1. **托盘 `NIM_ADD` 的 `hIcon` 绝不能为空。**
+   空 HICON 时 `Shell_NotifyIconW(NIM_ADD)` **返回成功**、右键菜单照常能弹，
+   但托盘里什么都不画 —— 用户只会说「没有图标，但右键正常」。原生 Win32 托盘
+   上线时 `TrayState::default()` 的 `icon` 是空 Vec，`make_icon` 返回 None，
+   于是首帧就挂了个空图标，而启动路径一次 `refresh_tray` 都没调过。
+   现在 `tray::spawn(evt_tx, initial)` 必须收**带图标**的首帧状态
+   （`logic::initial_tray_state`，配色/字母与 `refresh_tray` 同源），资产失败还有
+   内置剪贴板兜底；`Data/tray.log` 的 `NIM_ADD ok icon=64x64 src=asset|fallback`
+   是唯一能确认「真画出来」的痕迹（`src=fallback` 说明资产路径坏了）。
+
+2. **呼出热键的修饰键抬起必须「断链」，否则宿主当单按处理。**
+   隐藏态 Alt+`：Alt↓ 已放行给宿主（钩子事先不知道这是热键前缀），`↓ 被吞并
+   呼出面板；若再把真实 Alt↑ 放过去，宿主只见过 Alt↓+Alt↑ 这一对 →
+   DefWindowProc 发 `SC_KEYMENU` 进窗口菜单模式，**焦点离开输入框**。
+   Win 的组合同理会弹开始菜单（Win+V 拦截收尾只补一发合成 Win↑ 就是）。
+   正确做法（对齐 WPF）：吞掉那一下真实修饰键↑，先合成 **Ctrl↓/Ctrl↑**
+   再补修饰键↑ —— 宿主判定为组合，系统键态也复位。细节：
+   - 只在「呼出后第一次修饰键抬起」生效，`SUMMON_CHORD_CLEANUP_UNTIL_MS` 兜底 5s；
+     别抄 WPF 的 750ms，按住 Alt 读完列表再松手很常见。
+   - 面板可见期间新按的 Alt（单击开菜单）走 `ALT_ARMED`，优先级高于断链。
+   - 注入事件带 `dwExtraInfo` 标记（`CHORD_CLEANUP_MAGIC`）防自触发；**不要**
+     一律跳过 `LLKHF_INJECTED`，输入法/热键软件合成热键同样需要断链。
+   - Win 的扩展位按左右分：0x5C 带 `KEYEVENTF_EXTENDEDKEY`、0x5B 不带。
+     旧代码 `release(&[0x5B, 0x5C], true)` 只补「右 Win↑」，左 Win 永远停在
+     按下态（下次按 Win 要按两下）。
+
+3. **鼠标「点外部隐藏」判内部时，必须先排除不可见窗口。**
+   GPUI 的 FileJump/预览窗自启动就常驻（只是 `ShowWindow(SW_HIDE)`），
+   `GetWindowRect` 仍返回上次的矩形（常覆盖大半屏）。`cursor_inside` 若只按矩形
+   判内部，点哪里都算点在 FileJump 上，`AppEvt::Hide` 永远发不出去 ——
+   现要求 `IsWindow` + `IsWindowVisible` 都成立才看矩形，`GetWindowRect` 失败
+   一律判外部（旧的「保守视为内部」会变成永久关不掉）。
+   排查入口：`CLIPX_DEBUG=1` 后看 `Data/hotkey_debug.log` 的看门狗快照
+   （`mouse_hits/decision/hit=[hwnd own vis class]`）与 `Data/hwnd_ops.log`
+   （每次显隐的目标 HWND is/vis/rect/class）；`CLIPX_WATCHDOG_MS` 可把 30s
+   看门狗缩短到秒级，省得等。
+
 ## 数据位置约定
 
 - 便携模式（默认）：exe 同级 `Data/`（clipx.db + settings.json）
@@ -537,4 +588,3 @@ clipx.exe --no-instance-lock --vault-fill-demo empty --snapshot C:/tmp/vfill_emp
   vault 条目顶到剪贴板列表（2026-12-11 现场）。
 - 排查：`Get-Process bw` + `Get-NetTCPConnection -State Listen` 看 8087–8099；
   `http://127.0.0.1:<port>/status` 可看 daemon 自报的账号/状态。
-

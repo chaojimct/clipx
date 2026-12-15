@@ -3190,9 +3190,11 @@ fn inline_popup_rect(
     let pw = ((logical_w as f64 * scale_x).round() as i32).max(1);
     let ph = ((logical_h as f64 * scale_y).round() as i32).max(1);
     let (wl, wt, wr, wb) = work;
-    // 默认站上方（光标上方 8px 起往上摆）。
+    // 默认站上方（光标上方 8px 起往上摆），再整体上抬 `HUD_LIFT`：
+    // 队列胶囊与补全卡片共用这个抬升量，两者才始终一个高度（2026-12-14 用户要求）。
+    let lift = (crate::queue_hud::HUD_LIFT as f64 * scale_y).round() as i32;
     let mut x = ax;
-    let mut y = ay - 8 - ph;
+    let mut y = ay - 8 - ph - lift;
     let mut side = "above";
     if y < wt {
         // 上方不够，被挤到下方。
@@ -3393,8 +3395,10 @@ pub fn inline_preview_rect(
     let ph = ((logical_h as f64 * sy).round() as i32).max(1);
     let (wl, wt, wr, wb) = work;
     let gap = (16.0 * sx).round() as i32;
+    // 与展开态同一套抬升（见 inline_popup_rect）：卡片整体上移，胶囊跟着走。
+    let lift = (crate::queue_hud::HUD_LIFT as f64 * sy).round() as i32;
     let mut x = ax + gap;
-    let mut y = ay - 8 - ph;
+    let mut y = ay - 8 - ph - lift;
     let mut side = "above-right";
     if x + pw > wr {
         x = ax - pw - gap;
@@ -3442,6 +3446,98 @@ pub fn inline_preview_rect(
     _logical_h: f32,
     _ax: i32,
     _ay: i32,
+) -> (i32, i32, i32, i32) {
+    (0, 0, 1, 1)
+}
+
+/// 队列 HUD 的落位：**抬到插入点所在文本行的上方**，不是压在行内。
+///
+/// 为什么不直接复用 `inline_preview_rect`：那个偏移（`ay - 8 - ph`）是按行内卡片
+/// （32/92 高、贴行上沿）调的；HUD 只有 22 高，实测会压在文字行上（2026-12-14 现场）。
+/// 这里在同样的锚点基础上多抬一行文本高度，保证胶囊整个落在文字上方；
+/// 屏幕顶端放不下就翻到插入点下方。
+#[cfg(windows)]
+pub fn queue_hud_rect(
+    logical_w: f32,
+    logical_h: f32,
+    ax: i32,
+    ay: i32,
+) -> (i32, i32, i32, i32) {
+    let (work, (sx, sy)) = monitor_work_and_dpi(ax, ay);
+    let pw = ((logical_w as f64 * sx).round() as i32).max(1);
+    let ph = ((logical_h as f64 * sy).round() as i32).max(1);
+    let (wl, wt, wr, wb) = work;
+    let gap = (10.0 * sx).round() as i32;
+    // 和「补全卡片位」用同一公式：光标上方 8px 起、再整体上抬 HUD_LIFT。
+    // 这样补全卡片出现/消失时，胶囊只是平移，不会跳高度。
+    let lift = (crate::queue_hud::HUD_LIFT as f64 * sy).round() as i32;
+    let mut x = ax + gap;
+    let mut y = ay - 8 - ph - lift;
+    if x + pw > wr {
+        x = ax - pw - gap;
+    }
+    if x < wl {
+        x = wl;
+    }
+    if y < wt {
+        y = ay + 6;
+    }
+    if y + ph > wb {
+        y = (wb - ph).max(wt);
+    }
+    (x, y, pw, ph)
+}
+
+#[cfg(not(windows))]
+pub fn queue_hud_rect(
+    _logical_w: f32,
+    _logical_h: f32,
+    _ax: i32,
+    _ay: i32,
+) -> (i32, i32, i32, i32) {
+    (0, 0, 1, 1)
+}
+
+/// 贴到另一个浮窗（行内补全）的**右侧、上下居中**。
+///
+/// 右侧放不下就翻到它左侧；仍放不下再钳进工作区。
+#[cfg(windows)]
+pub fn queue_hud_rect_beside(
+    beside: (i32, i32, i32, i32),
+    logical_w: f32,
+    logical_h: f32,
+) -> (i32, i32, i32, i32) {
+    let (bl, bt, br, bb) = beside;
+    let (work, (sx, sy)) = monitor_work_and_dpi(bl, bt);
+    let pw = ((logical_w as f64 * sx).round() as i32).max(1);
+    let ph = ((logical_h as f64 * sy).round() as i32).max(1);
+    let (wl, wt, wr, wb) = work;
+    let gap = (8.0 * sx).round() as i32;
+    // 和补全卡片**同一高度**：卡片本身已经贴在插入点上方，这里不能再叠加
+    // `HUD_LIFT`，否则两者一高一低（2026-12-14 现场）。
+    // 44px 抬升只用于「没有补全卡片、胶囊单独显示」的场景。
+    let mut x = br + gap;
+    let mut y = bt + ((bb - bt - ph) / 2);
+    if x + pw > wr {
+        x = bl - pw - gap;
+    }
+    if x < wl {
+        x = wl;
+    }
+    if y + ph > wb {
+        y = (wb - ph).max(wt);
+    }
+    if y < wt {
+        y = wt;
+    }
+    (x, y, pw, ph)
+}
+
+#[cfg(not(windows))]
+pub fn queue_hud_rect_beside(
+    _beside: (i32, i32, i32, i32),
+    _logical_w: f32,
+    _logical_h: f32,
 ) -> (i32, i32, i32, i32) {
     (0, 0, 1, 1)
 }
@@ -3805,6 +3901,40 @@ pub fn window_is_own_process(hwnd: isize) -> bool {
         GetWindowThreadProcessId(windows::Win32::Foundation::HWND(hwnd as *mut _), Some(&mut pid));
         pid != 0 && pid == GetCurrentProcessId()
     }
+}
+
+/// 诊断摘要：句柄是否有效/可见/矩形/类名。`CLIPX_DEBUG` 下的显隐日志用。
+#[cfg(windows)]
+pub fn hwnd_summary(raw: isize) -> String {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowRect, IsWindow, IsWindowVisible,
+    };
+    if raw == 0 {
+        return "raw=0".into();
+    }
+    let hwnd = HWND(raw as *mut _);
+    unsafe {
+        let mut rect = RECT::default();
+        let rect_ok = GetWindowRect(hwnd, &mut rect).is_ok();
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        format!(
+            "raw={raw:#x} is={} vis={} rect_ok={rect_ok} rect=({},{},{},{}) class={}",
+            IsWindow(Some(hwnd)).as_bool(),
+            IsWindowVisible(hwnd).as_bool(),
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            String::from_utf16_lossy(&class[..n.min(class.len())]),
+        )
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hwnd_summary(_raw: isize) -> String {
+    String::new()
 }
 
 #[cfg(not(windows))]
