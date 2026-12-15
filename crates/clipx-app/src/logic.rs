@@ -15695,6 +15695,21 @@ mod tests {
     }
 
     #[test]
+    fn list_limit_honors_configured_cap_without_legacy_2000_ceiling() {
+        // 回归：list_limit 曾硬钳到 2000，导致用户把 max_items 调到 20000 后
+        // 列表/搜索仍只取前 2000 条。现在必须透传设置，仅在共享硬顶/下限处收敛。
+        let mut s = crate::settings::Settings::default();
+        s.max_items = 20_000;
+        assert_eq!(list_limit(&s), 20_000);
+
+        s.max_items = crate::settings::MAX_ITEMS_HARD_CAP + 1;
+        assert_eq!(list_limit(&s), crate::settings::MAX_ITEMS_HARD_CAP);
+
+        s.max_items = 1;
+        assert_eq!(list_limit(&s), 10);
+    }
+
+    #[test]
     fn cfg_text_parses_and_rejects_like_save() {        // 合法即收，非法/越界原值不动（旧保存校验同口径）。
         let mut s = crate::settings::Settings::default();
         assert!(cfg_text_apply(&mut s, "max_items", "123"));
