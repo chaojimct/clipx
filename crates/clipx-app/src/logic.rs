@@ -9342,7 +9342,10 @@ fn item_by_id(state: &State, deps: &LogicDeps, id: ItemId) -> Option<ListItem> {
 }
 
 fn list_limit(s: &Settings) -> i64 {
-    s.max_items.clamp(10, 2000)
+    // 必须与 Settings::normalize/validate 的硬顶一致；此前这里误钳到 2000，
+    // 导致用户把 max_items 调大后，面板与搜索仍只取前 2000 条。
+    s.max_items
+        .clamp(10, crate::settings::MAX_ITEMS_HARD_CAP)
 }
 
 fn popup_w(s: &Settings) -> f32 {

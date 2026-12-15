@@ -246,6 +246,11 @@ pub fn ocr_engine_options() -> &'static [&'static str] {
         &["auto", "media"]
     }
 }
+/// 总记录数的统一硬顶（设置归一化、保存校验、列表/搜索取数共用）。
+/// 实际保留与加载条数由用户的 `max_items` 决定；图片大 blob 另有独立上限。
+/// 取 100_000 是为了在「近乎不限」与全量会话搜索/内存组行的线性开销之间留保护。
+pub const MAX_ITEMS_HARD_CAP: i64 = 100_000;
+
 fn default_max_items() -> i64 {
     2000
 }
@@ -771,7 +776,7 @@ impl Settings {
 
     /// 非法值归一（WPF `Normalize` 语义；保存前也会调）。
     pub fn normalize(&mut self) {
-        self.max_items = self.max_items.clamp(10, 100_000);
+        self.max_items = self.max_items.clamp(10, MAX_ITEMS_HARD_CAP);
         self.max_image_items = self.max_image_items.clamp(0, 5000);
         self.preview_max_lines = self.preview_max_lines.clamp(1, 10);
         self.popup_width = finite_or(self.popup_width, default_popup_w()).clamp(280.0, 1200.0);
@@ -863,8 +868,8 @@ impl Settings {
     /// 调用方展示全部错误并拒存。
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
-        if !(10..=100_000).contains(&self.max_items) {
-            errs.push("最大记录数须在 10~100000".to_string());
+        if !(10..=MAX_ITEMS_HARD_CAP).contains(&self.max_items) {
+            errs.push(format!("最大记录数须在 10~{MAX_ITEMS_HARD_CAP}"));
         }
         if !(0..=5000).contains(&self.max_image_items) {
             errs.push("最大图片条数须在 0~5000（0=不限制）".to_string());
