@@ -473,24 +473,7 @@ fn note_modifier(vk: u32, down: bool, injected: bool) {
 /// 呼出后：在热键修饰键真正抬起前，忽略它们的物理按下态。
 pub fn ignore_clip_mods_until_release() {
     let mods = CLIP_MOD.load(Ordering::SeqCst);
-    IGNORE_PHYS_MOD.store(
-        ignore_after_show(mods, phys_mask() | latch_mask()),
-        Ordering::SeqCst,
-    );
-}
-
-/// 呼出时要设的忽略位：**只覆盖此刻真的按着的修饰键**。
-///
-/// 忽略窗口的清空条件是「那个键真实抬起」。快按快抬（`Alt+`` 打得很利索，
-/// 抬起比 show 落地还早）时若按 `CLIP_MOD` 全额设窗口，就再没有事件来清它：
-/// 残留窗口让下一次真实 Alt↓ 既不写记账（`note_modifier` 见忽略位就跳过 ALT_HELD），
-/// 也不武装单击语义（`handle_alt_down` 见忽略位直接放行）——
-/// 症状正是「呼出后第一次裸点 Alt 没反应，第二次才出菜单」（2026-12-15 现场）。
-///
-/// 反过来不能只看物理态：面板可见时呼出的 Alt↓ 是**被我们吞掉的**，
-/// 系统侧读成 up，只有记账位能证明它还按着。两者取并集再裁剪。
-pub fn ignore_after_show(clip_mod: u32, held: u32) -> u32 {
-    clip_mod & held
+    IGNORE_PHYS_MOD.store(mods, Ordering::SeqCst);
 }
 
 fn release_ignored_latches() {
@@ -1910,25 +1893,6 @@ mod platform {
         fn clipvk_trace_bit_layout() {
             assert_eq!(clipvk_trace_bits(false, false, false, false, 0, 0, 0), 0);
             assert_eq!(clipvk_trace_bits(true, true, true, true, 1, 2, 3), 0x321F);
-        }
-
-        /// 忽略窗口只盖「此刻真按着」的修饰键。宽一档会留下没人清的残留窗口，
-        /// 症状是「呼出后第一次裸点 Alt 没反应」（2026-12-15 现场）。
-        #[test]
-        fn ignore_window_only_covers_held_modifiers() {
-            use crate::keyboard_hook::ignore_after_show;
-            use crate::settings::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
-            // 快按快抬：呼出时手已经松开 → 不留任何忽略位。
-            assert_eq!(ignore_after_show(MOD_ALT, 0), 0);
-            // 按住不放（物理或记账任一能证明）→ 照常忽略。
-            assert_eq!(ignore_after_show(MOD_ALT, MOD_ALT), MOD_ALT);
-            // 只裁剪呼出组合里的那些键，别的修饰键不受影响。
-            assert_eq!(
-                ignore_after_show(MOD_ALT, MOD_ALT | MOD_CONTROL | MOD_SHIFT),
-                MOD_ALT
-            );
-            // 呼出是无修饰热键：永远没有忽略窗口。
-            assert_eq!(ignore_after_show(0, MOD_ALT), 0);
         }
     }
 
