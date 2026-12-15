@@ -1487,6 +1487,50 @@ mod keyset_paging_tests {
     }
 
     #[test]
+    #[ignore = "能力探针：仅用于阶段三方案选型时手动运行"]
+    fn probe_fts5_trigram_support() {
+        // 方案 §8 前置：bundled SQLite 的 FTS5 是否带 trigram 分词器（需 >= 3.34）。
+        // 不支持就只能走「拼音音节切分 FTS 列」的备用方案。
+        let c = Connection::open_in_memory().unwrap();
+        let ver: String = c
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        let has_fts5: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_compile_options WHERE compile_options LIKE '%FTS5%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let trigram = c.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(body, tokenize='trigram');",
+        );
+        eprintln!(
+            "sqlite={ver} fts5_compile_opts={has_fts5} trigram={}",
+            if trigram.is_ok() { "ok" } else { "unavailable" }
+        );
+        // 若 trigram 可用，再量一次中文子串命中是否真的走索引（< 3 字符会失效）。
+        if trigram.is_ok() {
+            c.execute_batch(
+                "INSERT INTO t(rowid, body) VALUES (1, '你好世界 剪贴板管理器 中文检索测试'),
+                 (2, '普通文本 hello world'), (3, '另一个包含剪贴板的关键词');",
+            )
+            .unwrap();
+            let hit: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM t WHERE t MATCH '剪贴板'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(-1);
+            let two_chars: i64 = c
+                .query_row("SELECT COUNT(*) FROM t WHERE t MATCH '贴板'", [], |r| r.get(0))
+                .unwrap_or(-1);
+            eprintln!("trigram match 剪贴板={hit} 两字词贴板={two_chars}");
+        }
+    }
+
+    #[test]
     fn cursor_codec_roundtrip() {
         let c = ListCursor {
             pinned: true,

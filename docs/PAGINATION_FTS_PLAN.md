@@ -161,6 +161,25 @@ app 侧改造必须覆盖的耦合点（grep 符号定位）：
 - 拼音归一/多 token 交集/英文前缀/深搜语义必须与 `handle_search` 现有实现逐条等价，
   并用现有搜索测试集兜底后再替换；`SearchSession` 瘦身与搜索分页同 PR，避免两套缓存。
 
+### 8.1 实测结论（2026-12-16，Py3.13 sqlite 3.53.1 / bundled 3.53.2）
+
+**探针 `probe_fts5_trigram_support`（`#[ignore]`）**：bundled SQLite 3.53.2，FTS5 已编入，
+`tokenize='trigram'` 可用；但 trigram 按 3 字符切词，**两字中文词 `MATCH '贴板'` 召回为 0**
+（`MATCH '剪贴板'` 命中正常）。结论：trigram 不能单独替代 LIKE，必须做
+「≥3 字符 token 走 FTS、1~2 字符 token 回退 LIKE」的混合召回，否则中文两字搜索会静默漏条。
+
+**LIKE 全扫耗时（与 `handle_search` 同形 SQL：preview/pinyin_blob/(深搜 full_text/ocr) OR + LIMIT 600）：**
+
+| 库规模 | lite（仅 payload_search） | deep（join payloads） |
+| --- | --- | --- |
+| 真库 2490 条 | 1.1~1.4 ms | 2.2~2.5 ms |
+| 合成 10 万条（49.7 MB，全文本） | ~31 ms | ~85~101 ms |
+
+`EXPLAIN QUERY PLAN` 为 `SCAN e` + 两条 PK LEFT-JOIN + `USE TEMP B-TREE FOR ORDER BY`——
+FTS 分支是 `OR ... IN (SELECT ... MATCH)`，**不能缩小扫描范围**，只增加召回通道。
+10 万条时深搜每键 ~90ms，是阶段三要解决的对象；数千条量级（当前真库）不是瓶颈。
+benchmark 脚本在 agent 工作区 `bench_search_100k.py` / `bench_search_real.py`。
+
 ## 9. 无人值守边界说明
 
 阶段二的下标/键盘/粘贴回归无法仅靠单元测试与编译完全覆盖，因此未在无真机确认前
