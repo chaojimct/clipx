@@ -22,12 +22,13 @@
 //!
 //! 为什么不能只看物理态：吞掉的 keyup 让系统永远认为 Alt 按着，于是每次点击都
 //! 变成入队、每次打字都被当组合键（2026-12-11「双击变入队」/ 12-14「全键失效」）。
-//! 为什么不能只看记账：呼出瞬间 `release_hotkey_modifiers` 会清记账，手指却还
-//! 按着（2026-12-14 现场：Alt+点击永远不入队）。
+//! 为什么不能只看记录位：`show` 路径曾经会清记账（手指却还按着），
+//! 2026-12-14 现场表现为「Alt+点击永远不入队」。现在 `show` **不再清记账**
+//! （2026-12-15 收敛），记账只由真实 keydown/keyup 写，两边口径一致。
 //!
-//! 注意这与「打字/热键匹配」是**不同的问题**：那一边要盖掉忽略窗口
-//! （`masked_mods`：呼出修饰键在真正抬起前不算进组合），手势这边故意不盖——
-//! 「按住 Alt 呼出后不松手、连点几行 = 连续入队」正是要认这个键。
+//! 注意这与「打字/热键匹配」用的是同一份掩码 `masked_mods`（物理 ∪ 记账）：
+//! 曾经那里多一层「呼出忽略窗口」，与手势判定方向相反，制造了整串互相打补丁的
+//! bug（详见 `keyboard_hook` 顶部注释）。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -109,7 +110,18 @@ pub enum HealAction {
 pub fn heal_action(physical: bool, latch: bool, inject_allowed: bool) -> HealAction {
     match (physical, latch) {
         (true, false) if inject_allowed => HealAction::InjectUp,
-        (false, true) => HealAction::ClearLatch,
+        // `(false, true) → ClearLatch` 这一条已经删掉（2026-12-15）。
+        //
+        // 它的依据是「物理态说松开、记账说按着 → 记账卡住了」。但物理态对
+        // **我们吞掉的**键、以及**钩子回调刚结束时**（`GetAsyncKeyState` 还没更新）
+        // 都报 up —— 于是它每次都在真实 Alt↓ 之后紧跟着把记账抹掉。
+        // 环记录的原样（`mod_r7`）：
+        //     alt↓ lat=0 phy=0; 清记账 lat=1 phy=0; ... `落字符`
+        // 抹掉之后 `` ` `` 匹配不到 Alt+` 就变成了字符打进搜索框。
+        //
+        // 记账只由真实 keydown/keyup 写，抬起一定会来（`note_modifier` 在判定吞不吞
+        // 之前跑）；真丢了 keyup，会话结束时 `set_visible(false)` 会整体清零。
+        // 宁可在极少数情况下留一个「按着」的假象，也不能逐次抹掉真相。
         _ => HealAction::None,
     }
 }
@@ -242,7 +254,9 @@ mod tests {
     fn heal_both_directions() {
         assert_eq!(heal_action(true, false, true), HealAction::InjectUp);
         assert_eq!(heal_action(true, false, false), HealAction::None);
-        assert_eq!(heal_action(false, true, true), HealAction::ClearLatch);
+        // 物理说松开、记账说按着 → **什么都不做**：物理态对被吞掉/刚回调的键说谎，
+        // 照它清账会把「按住 Alt 点 `」的真相抹掉（2026-12-15 现场）。
+        assert_eq!(heal_action(false, true, true), HealAction::None);
         assert_eq!(heal_action(true, true, true), HealAction::None);
         assert_eq!(heal_action(false, false, true), HealAction::None);
     }

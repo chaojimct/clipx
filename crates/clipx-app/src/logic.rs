@@ -2863,24 +2863,19 @@ fn handle(
                 return;
             }
             state.last_toggle_at = Some(now);
-            // 面板已经开着、功能键此刻真按着 → 用户要的是轮选，不是收起。
+            // 可见时这一下是「轮选」还是「收起」，输入侧已按 R2 判完，这里不许翻案：
+            // 钩子 `translate` 用 `gesture::hotkey_press(has_mod, CYCLE_MOD_RELEASED)`
+            // 读「功能键自上一次热键后松没松开」——没松发 `KeyEvt::CycleNext`（在
+            // `handle_key_event` 里走 `cycle_advance`），松开过发 `KeyEvt::Toggle`。
             //
-            // 钩子的 `CYCLE_MOD_RELEASED` 只能回答「自上次热键后松开过没有」：
-            // 呼出时松了 Alt、随后重新按住 Alt 再点 `` ` ``，它已是 true → 判 Toggle
-            // → 面板被收起（2026-12-15 现场「按住 Alt 连点 ` 不切换」）。
-            // 唯一仲裁 `summon_modifier_held()` 能看见「现在按着」，这一刀补上。
-            // 重复投递（WM_HOTKEY 与钩子同发）由上面那条去抖挡住：轮选那路会写
-            // `last_cycle_at`，同一次按下的后到 Toggle 到不了这里。
-            if state.visible && !state.fj.visible && keyboard_hook::summon_modifier_held() {
-                #[cfg(windows)]
-                crate::win_popup::append_debug_log(
-                    "hotkey_debug.log",
-                    &format!("toggle-as-cycle items={} {}", state.items.len(), keyboard_hook::modifier_debug()),
-                );
-                keyboard_hook::arm_cycle_from_hotkey();
-                cycle_advance(state, deps);
-                return;
-            }
+            // 旧实现在此用 `summon_modifier_held()`（功能键**此刻**按没按着）把 Toggle
+            // 升级成轮选。但「完全松开后重新按 Alt+`」的新按压里 Alt 必然按着，于是
+            // R1 的收起被误判成轮选 + 武装松手粘贴（2026-12-15 现场：呼出后完全松开，
+            // 再按 Alt+` 变成选中下一条并在松 Alt 时粘贴）。「现在按着」回答不了
+            // 「这是不是同一轮没中断的连打」，历史问题只能由 `CYCLE_MOD_RELEASED` 回答。
+            //
+            // WM_HOTKEY 在面板可见时已由 main.rs 直接吞掉（钩子吞键 + `is_visible()`
+            // 双保险），到不了这里；tray 等非键盘来源也不会按着功能键。
             if state.fj.visible {
                 fj_hide(state, deps);
             }
@@ -3397,7 +3392,7 @@ fn handle(
         }
         AppEvt::MenuClose => {
             if state.menu_open {
-                state.menu_open = false;
+                close_menu(state, "ui-menu-close");
                 push_ui(state);
             }
         }
@@ -4894,12 +4889,21 @@ fn handle_key(
         handle_phrase_edit_key(k, state, deps);
         return;
     }
-    // 菜单打开期间：↑↓ 高亮、Enter 执行、Esc/Alt 关闭（对齐 WPF 右键/批量菜单键盘）。
+    // 菜单打开期间：↑↓ 高亮、Enter 执行、Esc 关闭。
+    //
+    // `AltTap` **不再关菜单**。它曾经和 Esc 并列，结果是：裸点 Alt 出菜单后，
+    // 紧接着的第二次裸点（用户以为第一下没反应，习惯性再点一次）会在 ~240ms
+    // 后把菜单关掉 —— 现场日志 `menu-open` → `frame menu=true` → `menu-close
+    // why=menu-key-esc-alt`。Alt 的语义统一成「出上下文菜单」，关只能用 Esc
+    // 或点别处（`AppEvt::MenuClose`）。
     if state.menu_open {
         match k {
-            KeyEvt::Esc | KeyEvt::AltTap => {
-                state.menu_open = false;
+            KeyEvt::Esc => {
+                close_menu(state, "menu-key-esc");
                 push_ui(state);
+            }
+            KeyEvt::AltTap => {
+                // 已经开着：什么都不做，别抖。
             }
             KeyEvt::Up => {
                 let n = state.menu_rows_cache.len();
@@ -4917,10 +4921,10 @@ fn handle_key(
             }
             KeyEvt::Enter => {
                 if let Some(action) = menu_action_at(state, state.menu_hl) {
-                    state.menu_open = false;
+                    close_menu(state, "menu-key-enter-action");
                     menu_action(action, state, deps, clipboard);
                 } else {
-                    state.menu_open = false;
+                    close_menu(state, "menu-key-enter-noop");
                     push_ui(state);
                 }
             }
@@ -6957,8 +6961,9 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
     // 显隐时 reinstall 的无钩间隙丢 keyup）：不修的话本次会话所有普通键
     // 都被判成修饰组合放行给前台应用 —— 用户看到「所有按键监听失效」。
     keyboard_hook::heal_stuck_modifiers();
-    // 热键修饰键可能还按着：清空记账，忽略物理态到真正 keyup（Alt+` 呼出路径）。
-    // 这里不注入 keyup。注入会让系统补一发 keydown，第二次呼出后记账停在 Alt 按下。
+    // 只清单击/组合的武装位与穿透闩锁；**不动修饰键记账** —— 记账只由真实
+    // keydown/keyup 写，show 时清它会让「按住 Alt 连点 `」的第二次判定看不见 Alt
+    // （物理态又被我们自己吞了），轮选退化成 Toggle、` 落进搜索框。
     keyboard_hook::release_hotkey_modifiers();
     // 同 hide_popup：上一会话残留的「Alt 已用于点选」不能跨会话，见 hide_popup 注释。
     state.alt_click_used = false;
@@ -6968,6 +6973,12 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
         crate::win_popup::append_debug_log(
             "hotkey_debug.log",
             &format!("show {}", keyboard_hook::modifier_debug()),
+        );
+        // 修饰键事件环：谁按下/放开、哪一下被吞、谁清了记账、` 是否落成字符。
+        // 钩子里只能写原子，落盘在这里做。
+        crate::win_popup::append_debug_log(
+            "hotkey_debug.log",
+            &format!("mod-ring(show) {}", keyboard_hook::drain_mod_ring()),
         );
     }
     let mut bundle = ui_bundle(state);
@@ -7511,6 +7522,11 @@ fn hide_popup(state: &mut State) {
                 keyboard_hook::hook_hits(),
                 keyboard_hook::modifier_debug(),
             ),
+        );
+        // 会话结束前把修饰键事件环落盘（含 `` ` `` 是否落成字符）。
+        crate::win_popup::append_debug_log(
+            "hotkey_debug.log",
+            &format!("mod-ring(hide) {}", keyboard_hook::drain_mod_ring()),
         );
     }
     crate::keyboard_hook::reinstall();
@@ -9668,6 +9684,21 @@ pub(crate) fn parse_menu_action(s: &str) -> Option<MenuAction> {
     })
 }
 
+/// 菜单关闭的**唯一出口**。`why` 只用于诊断（谁关的、是不是被重复投递的
+/// AltTap 关掉的），行为上等价于 `menu_open = false`。
+///
+/// 之前 `menu_open = false` 散在 5 处，菜单「开了又自己没了」时无从判断；
+/// 尤其菜单打开期间到达的 `AltTap` 会走菜单分支直接关掉，那条路径在
+/// `KeyEvt::AltTap` 的落地日志之前就 `return` 了 —— 日志里看着像凭空消失。
+fn close_menu(state: &mut State, why: &str) {
+    if !state.menu_open {
+        return;
+    }
+    state.menu_open = false;
+    #[cfg(windows)]
+    crate::win_popup::append_debug_log("hotkey_debug.log", &format!("menu-close why={why}"));
+}
+
 /// 右键菜单动作（menu_index 行；菜单已在 UI 侧关闭，这里只管状态与数据）
 fn menu_action(
     action: MenuAction,
@@ -9676,7 +9707,7 @@ fn menu_action(
     clipboard: Option<&ClipboardContext>,
 ) {
     let idx = state.menu_index.max(0) as usize;
-    state.menu_open = false;
+    close_menu(state, "menu-action-fired");
     if matches!(action, MenuAction::BatchAll) {
         batch_flush_all(state, deps, clipboard);
         return;

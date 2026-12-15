@@ -29,11 +29,13 @@
                                  ▼
                             Shown·Idle  ←──────────────┐
               hotkey↓(功能键仍按着) │                     │ 功能键 up（没轮选过）
-                                 ▼                     │ → 关闭，不粘贴
+                                 ▼                     │ 留在 Idle：不粘贴、不关窗（R3）
                             Shown·Cycling ─────────────┘
-                                  │ 功能键 up
+                                  │ 功能键 up（轮选过）
                                   ▼
                         粘贴选中项 → Hidden（R3）
+
+        Idle 停留期间再次按下完整热键（功能键松开后的新按压）→ Hidden（R1 Toggle）
 ```
 
 会话字段（一次 Shown 会话内有效，`Hidden` 时全部清零）：
@@ -55,6 +57,13 @@
 - `Shown` 且功能键**从未松开**时，再按呼出键 → 选中下一条（到末尾回第一条），**不关闭**。
 - 轮选期间 `cycled = true`。
 - 自动重复（按住呼出键不放产生的 repeat）必须**不算**新的轮选，也不能触发关闭。
+- 功能键一旦松开，本轮连选即结束。面板按 R3 停留在 `Shown·Idle` 时，**再次按下完整
+  热键属于一次新的按压**，按 R1 处理：可见即**收起**（Toggle），不得再判成轮选或在
+  松手时粘贴。要继续连选，应在呼出后不松功能键连续点按呼出键。
+- 「是否轮选」的唯一裁决是输入侧的 `gesture::hotkey_press(has_mod, released_since_last)`
+  （历史位 `CYCLE_MOD_RELEASED`）：没松 → `CycleNext`，松开过 → `Toggle`。逻辑层
+  **禁止**再用「功能键此刻是否按着」把 `Toggle` 升级成轮选——松开后的新按压里功能键
+  同样按着，那会把收起误判成轮选 + 松手粘贴。
 
 ### R3 松手粘贴
 - `Shown·Cycling` + 功能键抬起 → 粘贴当前选中项 → 关窗。
@@ -269,15 +278,18 @@ held = 可见会话 session && !up_seen && (latch || physical)
 - **Win+V 改为「从 Win↓ 接管」**（§8.2）：删掉 `WIN_V_INTERCEPTED` 与
   `inject_win_keyup_reset`（那套「吞 Win↑ 再补合成 Win↑ + Ctrl/F24」的注入收尾），
   真实 `Win↓` 也归我们，Win+V 场景系统零感知 → 松 Win 不再弹开始菜单。
+- **删掉 `AppEvt::Toggle` 里「可见 + 功能键此刻按着就升级为轮选」的第二套判定**
+  （连同 `arm_cycle_from_hotkey`）。R2 只由钩子 `gesture::hotkey_press` +
+  `CYCLE_MOD_RELEASED` 裁决，`CycleNext` 与 `Toggle` 是两个已定性的事件；面板可见时
+  WM_HOTKEY 在 `main.rs` 直接吞掉（钩子吞键 + `is_visible()` 双保险），该升级分支
+  只会给钩子的正确 `Toggle` 翻案——症状是「完全松开后再按 Alt+` 不收起，反而选中
+  下一条并在松 Alt 时粘贴」。有源码守卫测试锁其不得复活。
 
 未做（下一步）：
 
 - R2/R3 的 `CYCLE_MOD_RELEASED` / `CYCLE_ARMED` / `CYCLE_COMBO_MOD` 仍是独立记账
   （它们回答的是"上次热键之后松没松开"这种**历史**问题，与"现在按没按着"不同），
   但三者的写入点仍散在钩子三处，可以合并成 `modifier` 里的一个 `cycle` 小状态机；
-- `logic::AppEvt::Toggle` 里的 WM_HOTKEY 轮选分支基本不可达（钩子吞键后
-  WM_HOTKEY 不产生，见 `keyboard_hook.rs` 的 `CLIP_HOTKEY_REGISTERED` 注释），
-  留作观察，等 §6 手测确认后再删；
 - 列表行与磁贴行仍是两份 55 行点击处理（判定已统一，逐字重复还在）。
 
 ---
