@@ -94,3 +94,56 @@ OR (pinned = :cp AND (
 2. logic+UI：浏览分页接入与加载触发（feature 可回退到旧一次性加载）。
 3. 搜索分页 + FTS/拼音索引下推 + SearchSession 瘦身。
 4. CHANGELOG 与设置项文案（若暴露页大小/无限滚动开关）。
+
+## 7. 阶段二接线锚点（续作清单，按当前 main 行号，会漂移，以符号为准）
+
+存储侧已就绪：`Store::list_page(page_size, kind, source, cursor) -> ListPage`
+（`ListPage{items,next_cursor,has_more}`，游标 `ListCursor=(pinned,created_ms,id)`），
+含 `Cmd::ListPage` 分发与单测；旧 `list_recent/search_ex` 未改。
+
+app 侧改造必须覆盖的耦合点（grep 符号定位）：
+
+- 状态：`State.items`（`Vec<ListItem>`）、`first_visible: usize`、`selected`、
+  `row_base`；新增仅用于“空查询 + 时间序”浏览态的分页游标/`has_more/loading/epoch`。
+  融合排序（`idx_entries_fusion`，按 use_count）与 FIFO ASC 不要复用 DESC 游标，
+  按 §3.2 单独处理或暂时回退全量。
+- 首屏与刷新：列表组行函数（`search_rows`/`rebuild` 一带，内部调
+  `list_limit` + `store.search_ex`，空查询即浏览）。浏览首页改 `list_page`；
+  搜索/过滤/source/深搜/短语仍走 `search_ex`，切换即 `epoch+1` 并清空分页状态。
+- 触底加载两个来源：
+  1. `AppEvt::ListScrolled(approx)`（约 `logic.rs:4397`）更新 `first_visible` 后，
+     用 `row_window` 同口径判断 `end >= items.len()-OVERSCAN` 且 `has_more && !loading`，
+     同步拉下一页并按 `id` 去重 append；append 不改变既有下标与 `first_visible`。
+  2. `move_selection`（约 `5286`）/PageDown（约 `9430` 的 page 滚动）逼近末尾时
+     先加载再移动，避免选中越界。
+- 变更失效：删除、清空、置顶、`Touch/MarkUsed`、新插入实时到达、`refresh`（约 `7472`）、
+  模式/过滤切换都会改变排序或长度；深页浏览时按 §3.3 不中间插入，回顶或主动刷新时
+  用当前过滤条件重置到首页。
+- 选中身份：异步/追加返回后一律以稳定 `entry_id` 校正 `selected`，不要用追加前缓存的
+  显示下标跨 await/跨页定位；`follow_selection` 的鼠标点选抑制窗口保持不变。
+- 缩略图：`request_window_thumbs/ensure_window_thumbs` 已按 `row_window` 懒加载且
+  LRU 320，append 后自然覆盖新窗口，无需预取整页 blob。
+- frame 边界：`Frame` 仍可携带当前已加载 `items` 与 `first_visible`；UI
+  （`gpui_popup.rs` uniform_list）长度随 append 增长即可，滚轮量化/吸附基于实测 pitch，
+  与条目总数无关。若后续做旧页回收（真窗口化），则必须额外引入顶部占位高度与
+  “稳定 id→窗口偏移”映射，并重新核对 `row_base`、显示序号 1–9、点击 `pos→id`、
+  Alt 轮选与批量队列——这是风险最高的一步，建议独立 PR 并人工真机回归。
+
+建议顺序：先只做“浏览态触底 append（不回收旧页）”并保持 `list_limit` 大上限作为
+回退开关；验证键盘/滚轮/点选/Alt 轮选/删除无回归后，再评估是否需要旧页回收。
+当前真实库约 2.5k 条、预览均长几十字节、最近查询毫秒级，append 方案足以把首屏与
+首查成本降到单页；旧页回收仅在十万级且常驻内存敏感时才有必要。
+
+## 8. 阶段三搜索下推的前置验证
+
+- 先在 `clipx-store` 用 `examples/perf_suite.rs` 或只读真实库 benchmark：
+  `payload_search` 窄表 LIKE（现状，2~3ms/数千行）在 10 万行的耗时；
+  bundled SQLite 是否提供 FTS5 `trigram` tokenizer（`SELECT sqlite_version()` 与
+  `CREATE VIRTUAL TABLE ... USING fts5(..., tokenize='trigram')` 探针）。
+- 拼音归一/多 token 交集/英文前缀/深搜语义必须与 `handle_search` 现有实现逐条等价，
+  并用现有搜索测试集兜底后再替换；`SearchSession` 瘦身与搜索分页同 PR，避免两套缓存。
+
+## 9. 无人值守边界说明
+
+阶段二的下标/键盘/粘贴回归无法仅靠单元测试与编译完全覆盖，因此未在无真机确认前
+切换默认数据路径；已交付的存储分页 API 与本清单是可直接续作、可回退的稳定增量。
