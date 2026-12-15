@@ -136,6 +136,13 @@ enum Cmd {
         limit: i64,
         reply: mpsc::Sender<Vec<EntryMeta>>,
     },
+    ListPage {
+        page_size: i64,
+        kind: Option<EntryKind>,
+        source: Option<String>,
+        cursor: Option<String>,
+        reply: mpsc::Sender<ListPage>,
+    },
     ListThumbs {
         limit: i64,
         reply: mpsc::Sender<Vec<(i64, ThumbRow)>>,
@@ -311,6 +318,21 @@ impl Store {
                         Cmd::ListRecent { limit, reply } => {
                             let _ = reply.send(handle_list(&conn, limit));
                         }
+                        Cmd::ListPage {
+                            page_size,
+                            kind,
+                            source,
+                            cursor,
+                            reply,
+                        } => {
+                            let _ = reply.send(handle_list_page(
+                                &conn,
+                                page_size,
+                                kind,
+                                source.as_deref(),
+                                cursor.as_deref(),
+                            ));
+                        }
                         Cmd::ListThumbs { limit, reply } => {
                             let _ = reply.send(handle_list_thumbs(&conn, limit));
                         }
@@ -464,6 +486,32 @@ impl Store {
         let (reply, rx) = mpsc::channel();
         if self.tx.send(Cmd::ListRecent { limit, reply }).is_err() {
             return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    /// 时间序 keyset 分页：首页传 `cursor=None`，之后回传上一页的 `next_cursor`。
+    /// 过滤口径与空查询搜索一致；供无限滚动/增量加载使用，避免一次性载入全部历史。
+    pub fn list_page(
+        &self,
+        page_size: i64,
+        kind: Option<EntryKind>,
+        source: Option<&str>,
+        cursor: Option<&str>,
+    ) -> ListPage {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(Cmd::ListPage {
+                page_size,
+                kind,
+                source: source.map(String::from),
+                cursor: cursor.map(String::from),
+                reply,
+            })
+            .is_err()
+        {
+            return ListPage::default();
         }
         rx.recv().unwrap_or_default()
     }
@@ -1068,6 +1116,218 @@ fn handle_list(conn: &Connection, limit: i64) -> Vec<EntryMeta> {
         ),
         params![limit],
     )
+}
+
+/// 时间序分页游标：定位“上一页最后一条”，按 `(pinned, created_ms, id)` 字典序续取。
+///
+/// 排序固定为 `pinned DESC, created_ms DESC, id DESC`；`id` 是同毫秒批量写入时的
+/// 唯一收尾键，避免仅用时间戳导致翻页重复/跳行。对前端是不透明字符串（`p:t:id`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListCursor {
+    pub pinned: bool,
+    pub created_ms: i64,
+    pub id: i64,
+}
+
+impl ListCursor {
+    fn encode(&self) -> String {
+        format!("{}:{}:{}", self.pinned as i64, self.created_ms, self.id)
+    }
+
+    fn decode(s: &str) -> Option<Self> {
+        let mut it = s.split(':');
+        let p = it.next()?.parse::<i64>().ok()?;
+        let t = it.next()?.parse::<i64>().ok()?;
+        let id = it.next()?.parse::<i64>().ok()?;
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            pinned: p != 0,
+            created_ms: t,
+            id,
+        })
+    }
+
+    fn from_meta(m: &EntryMeta) -> Self {
+        Self {
+            pinned: m.pinned,
+            created_ms: m.created_ms,
+            id: m.id,
+        }
+    }
+}
+
+/// 一页元数据；`next_cursor` 仅在后面还有行时存在，可直接回传给下一次查询。
+#[derive(Debug, Clone, Default)]
+pub struct ListPage {
+    pub items: Vec<EntryMeta>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+/// 时间序 keyset 分页查询（浏览主列表）。
+///
+/// 过滤口径与 [`handle_search`] 的空查询分支一致：`kind=None` 不过滤；
+/// `kind=Some(Text)` 时按既有约定同时包含普通文本(0)与富文本(3)。
+/// `cursor=None` 表示首页。每页内部多取 1 条判断是否还有下一页。
+fn handle_list_page(
+    conn: &Connection,
+    page_size: i64,
+    kind: Option<EntryKind>,
+    source: Option<&str>,
+    cursor: Option<&str>,
+) -> ListPage {
+    let page_size = page_size.clamp(1, 500);
+    let cursor = cursor.and_then(ListCursor::decode);
+
+    let mut sql = format!("SELECT {META_COLS} FROM entries WHERE 1=1");
+    let mut args: Vec<Value> = Vec::new();
+
+    if let Some(k) = kind {
+        let k = k.as_i64();
+        sql.push_str(" AND (? = 0 AND kind IN (0, 3) OR kind = ?)");
+        args.push(Value::Integer(k));
+        args.push(Value::Integer(k));
+    }
+    if let Some(src) = source.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND COALESCE(source_app, '') = ?");
+        args.push(Value::Text(src.to_string()));
+    }
+    if let Some(c) = cursor {
+        // DESC 字典序里“严格排在游标之后”的行：pinned 更小，或同 pinned 下时间更小，
+        // 或时间也相同时 id 更小。
+        sql.push_str(
+            " AND (pinned < ? OR (pinned = ? AND ( \
+                created_ms < ? OR (created_ms = ? AND id < ?))))",
+        );
+        let p = c.pinned as i64;
+        args.extend([
+            Value::Integer(p),
+            Value::Integer(p),
+            Value::Integer(c.created_ms),
+            Value::Integer(c.created_ms),
+            Value::Integer(c.id),
+        ]);
+    }
+
+    sql.push_str(
+        " ORDER BY pinned DESC, created_ms DESC, id DESC LIMIT ?",
+    );
+    args.push(Value::Integer(page_size + 1));
+
+    let mut rows = select_metas(conn, &sql, params_from_iter(args));
+    let has_more = rows.len() as i64 > page_size;
+    if has_more {
+        rows.truncate(page_size as usize);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|m| ListCursor::from_meta(m).encode())
+    } else {
+        None
+    };
+
+    ListPage {
+        items: rows,
+        next_cursor,
+        has_more,
+    }
+}
+
+#[cfg(test)]
+mod keyset_paging_tests {
+    use super::*;
+
+    fn mem_db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE entries (
+                id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, preview TEXT NOT NULL,
+                content_hash TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                ocr_state INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL,
+                source_app TEXT NOT NULL DEFAULT '', use_count INTEGER NOT NULL DEFAULT 0,
+                last_used_ms INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+        c
+    }
+
+    fn insert(c: &Connection, id: i64, pinned: i64, ms: i64, src: &str) {
+        c.execute(
+            "INSERT INTO entries (id,kind,preview,content_hash,pinned,created_ms,source_app)
+             VALUES (?1,0,'p',?2,?3,?4,?5)",
+            params![id, format!("h{id}"), pinned, ms, src],
+        )
+        .unwrap();
+    }
+
+    fn walk(c: &Connection, size: i64, source: Option<&str>) -> Vec<i64> {
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        for _ in 0..1000 {
+            let page = handle_list_page(c, size, None, source, cursor.as_deref());
+            ids.extend(page.items.iter().map(|m| m.id));
+            if !page.has_more {
+                assert!(page.next_cursor.is_none(), "末页不应给游标");
+                break;
+            }
+            let next = page.next_cursor.expect("has_more 时必须有游标");
+            cursor = Some(next);
+        }
+        ids
+    }
+
+    #[test]
+    fn cursor_codec_roundtrip() {
+        let c = ListCursor {
+            pinned: true,
+            created_ms: 123,
+            id: 456,
+        };
+        let s = c.encode();
+        assert_eq!(ListCursor::decode(&s), Some(c));
+        assert_eq!(ListCursor::decode("bad"), None);
+        assert_eq!(ListCursor::decode("1:2"), None);
+    }
+
+    #[test]
+    fn pages_are_stable_and_match_full_order() {
+        let c = mem_db();
+        // 20 条普通行；其中刻意制造同毫秒组，验证 id 收尾 tiebreak。
+        for i in 1..=20i64 {
+            let ms = if i >= 10 && i <= 12 { 9000 } else { 1000 + i };
+            insert(&c, i, 0, ms, "");
+        }
+        // 置顶行：pinned 优先于时间，置顶内部仍按时间/id 倒序。
+        insert(&c, 100, 1, 5000, "");
+        insert(&c, 101, 1, 1000, "");
+
+        let full = handle_list_page(&c, 500, None, None, None);
+        assert!(!full.has_more);
+        let expected: Vec<i64> = full.items.iter().map(|m| m.id).collect();
+        assert_eq!(expected.len(), 22);
+        // 置顶两条按 created DESC：100(5000) 然后 101(1000)。
+        assert_eq!(&expected[..2], &[100, 101]);
+
+        let paged = walk(&c, 5, None);
+        assert_eq!(paged, expected, "逐页拼接必须与单次全量顺序一致");
+        assert_eq!(paged.iter().collect::<std::collections::HashSet<_>>().len(), 22);
+    }
+
+    #[test]
+    fn source_filter_paginates_without_leak() {
+        let c = mem_db();
+        for i in 0..12i64 {
+            let src = if i < 7 { "x.exe" } else { "y.exe" };
+            insert(&c, i + 1, 0, 1000 + i, src);
+        }
+        let ids = walk(&c, 3, Some("x.exe"));
+        assert_eq!(ids.len(), 7);
+        let all = handle_list_page(&c, 500, None, Some("x.exe"), None);
+        assert!(all.items.iter().all(|m| m.source_app == "x.exe"));
+        let expected: Vec<i64> = all.items.iter().map(|m| m.id).collect();
+        assert_eq!(ids, expected);
+    }
 }
 
 fn handle_list_thumbs(conn: &Connection, limit: i64) -> Vec<(i64, ThumbRow)> {
