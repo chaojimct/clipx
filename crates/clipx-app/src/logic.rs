@@ -9501,6 +9501,16 @@ fn open_menu(state: &mut State, deps: &LogicDeps, idx: usize, keyboard: bool, ba
     state.menu_hl = 0;
     state.menu_keyboard_pending = keyboard;
     state.menu_rows_cache = build_menu_rows(state, deps);
+    // 菜单的落地现场：开是开了，但 GPUI 那边画不画得出来要对着帧日志核。
+    #[cfg(windows)]
+    crate::win_popup::append_debug_log(
+        "hotkey_debug.log",
+        &format!(
+            "menu-open idx={idx} keyboard={keyboard} batch={batch} rows={} items={}",
+            state.menu_rows_cache.len(),
+            state.items.len()
+        ),
+    );
 }
 
 fn is_well_formed_json(text: &str) -> bool {

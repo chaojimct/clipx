@@ -1365,10 +1365,13 @@ impl Popup {
                 crate::win_popup::append_debug_log(
                     "hotkey_debug.log",
                     &format!(
-                        "frame picked_rows={} sig>0={} changed={picked_changed} sel={}",
+                        "frame picked_rows={} sig>0={} changed={picked_changed} sel={} menu={} mrows={} queue={}",
                         frame.rows.iter().filter(|r| r.picked).count(),
                         picked_sig != 0,
-                        frame.selected
+                        frame.selected,
+                        frame.menu_visible,
+                        frame.menu_rows.len(),
+                        frame.rows.iter().filter(|r| r.queue_pos > 0).count()
                     ),
                 );
                 // 每次呼出都把视口钉回 first_visible。只比上一帧的话，上次会话留下的滚动位置会把首行顶出去。
