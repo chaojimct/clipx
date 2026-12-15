@@ -2835,12 +2835,19 @@ fn handle(
 ) {
     match evt {
         AppEvt::Toggle => {
-            // 按住连发去抖（WM_HOTKEY 在按住期间按 typematic 速率重发）。
+            // 同一次物理按下会**两路投递**：钩子 `translate`（Toggle / CycleNext）
+            // 和 RegisterHotKey 的 `WM_HOTKEY`（Toggle）。谁后到谁就是重复投递，
+            // 必须丢掉。2026-12-15 现场：两路相隔 600ms，200ms 去抖完全罩不住，
+            // 于是「呼出」被处理了两次 —— 第二次落在可见态，被下面那条
+            // 「功能键还按着 = 轮选」判成轮选 → 选中下一条 + 武装松手粘贴，
+            // 用户看到的就是「再按一次该隐藏，却轮选并粘贴了」。
             let now = std::time::Instant::now();
-            let debounced = state
-                .last_toggle_at
-                .map(|t| now.duration_since(t) < Duration::from_millis(200))
-                .unwrap_or(false);
+            let recent = |t: Option<std::time::Instant>| {
+                t.map(|t| now.duration_since(t) < Duration::from_millis(200))
+                    .unwrap_or(false)
+            };
+            // 轮选也算一次投递：钩子发 CycleNext、WM_HOTKEY 发 Toggle，是同一次按下。
+            let debounced = recent(state.last_toggle_at) || recent(state.last_cycle_at);
             #[cfg(windows)]
             crate::win_popup::append_debug_log(
                 "hotkey_debug.log",
@@ -2853,14 +2860,6 @@ fn handle(
                 ),
             );
             if debounced {
-                return;
-            }
-            // 热键已注册（WM_HOTKEY 路径）：面板已开 + 功能键还按着 → 这是连点轮选，
-            // 不是"再按一次关闭"。旧实现在这里直接 hide，用户看到的就是
-            // 「按住 Alt 连点，第二次把面板关了」。
-            if state.visible && keyboard_hook::summon_modifier_held() {
-                keyboard_hook::arm_cycle_from_hotkey();
-                cycle_advance(state, deps);
                 return;
             }
             state.last_toggle_at = Some(now);
