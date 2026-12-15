@@ -176,6 +176,8 @@ static PREVIEW_LOGICAL_W: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(PREVIEW_FLOAT_W.to_bits());
 /// 主窗与预览之间的物理像素缝（再按 DPI 也差不多这个量级，肉眼是一条空气缝）。
 const PREVIEW_GAP_PX: i32 = 10;
+/// 预览宽度补间时长（毫秒）。对齐 OD 稿预览滑入 190ms 一档。
+const PREVIEW_WIDTH_ANIM_MS: u64 = 190;
 
 /// 延后到 GPUI update 之外执行的 Win32 窗操作。
 #[derive(Clone)]
@@ -1049,7 +1051,7 @@ impl Popup {
                     let mut preview_sync = None;
                     let _ = cx.update_window(preview_handle, |_, window, cx| {
                         entity.update(cx, |preview, cx| {
-                            preview.apply(snap, window);
+                            preview.apply(snap, window, cx);
                             cx.notify();
                             preview_ops.extend(preview.take_hwnd_ops());
                             preview_sync = preview.take_logical_sync();
@@ -3205,10 +3207,18 @@ fn row_view(
                 .relative()
                 .overflow_hidden()
                 .when(selected && !pending, |this| {
-                    // 设计稿：左侧强调条 + 轻 tint，避免整行实心填色。
-                    this.bg(rgba_hex(pal.mode, if pal.dark { 0x28 } else { 0x18 }))
-                        .border_1()
-                        .border_color(rgba_hex(pal.accent_ink, 0x40))
+                    // OD 定稿：选中是近白（深色为 white 8%）浮卡 + 一圈 accent
+                    // 细内描边，而不是整行灌满模式色；模式色只留给左条/序号/分组点。
+                    this.bg(if pal.dark {
+                        rgba_hex(0xFFFFFF, 0x14)
+                    } else {
+                        rgba_hex(0xFFFFFF, 0xF2)
+                    })
+                    .border_1()
+                    .border_color(rgba_hex(
+                        pal.accent_ink,
+                        if pal.dark { 0x55 } else { 0x4D },
+                    ))
                 })
                 .when(pending, |this| {
                     this.bg(if pal.dark {
@@ -3230,14 +3240,15 @@ fn row_view(
                         .hover(|style| style.bg(rgba_hex(pal.hover, 0xAA)))
                 })
                 .when(selected, |this| {
+                    // OD：左条距左 3、上下各留 10，2.5 宽、2 圆角。
                     this.child(
                         div()
                             .absolute()
-                            .left(px(0.))
-                            .top(px(8.))
+                            .left(px(3.))
+                            .top(px(10.))
                             .w(px(2.5))
                             .h(px((row_h - 20.).max(8.)))
-                            .rounded_r(px(2.))
+                            .rounded(px(2.))
                             .bg(paint(pal.accent_ink)),
                     )
                 })
@@ -3629,7 +3640,16 @@ struct PreviewFloat {
     /// 用户拖左缘定下的宽；None 则按内容比例自适应。
     user_w: Option<f32>,
     /// 当前已提交的逻辑宽（跟 HWND / PREVIEW_LOGICAL_W 对齐）。
+    /// 宽度补间期间它是插值中的显示宽，而不是最终目标宽。
     cur_w: f32,
+    /// 宽度补间：from→to、起点、时长、代数。换代/拖拽/隐藏即作废旧动画任务。
+    anim_from: f32,
+    anim_to: f32,
+    anim_started: std::time::Instant,
+    width_anim_gen: u64,
+    width_animating: bool,
+    /// 预览自身 HWND（首次 present 拿到后缓存），动画帧在 GPUI update 外直接 Place。
+    hwnd_raw: isize,
     /// 左缘拖宽：(起点屏幕 X, 起点宽度)。
     resize_drag: Option<(i32, f32)>,
     /// 主窗旁可用宽度上限：屏幕放不下时收窄，绝不压到主弹窗上。
@@ -3692,6 +3712,12 @@ impl PreviewFloat {
             main_hwnd: 0,
             user_w: None,
             cur_w: PREVIEW_FLOAT_W,
+            anim_from: PREVIEW_FLOAT_W,
+            anim_to: PREVIEW_FLOAT_W,
+            anim_started: std::time::Instant::now(),
+            width_anim_gen: 0,
+            width_animating: false,
+            hwnd_raw: 0,
             resize_drag: None,
             width_cap: None,
             img_zoom: 1.0,
@@ -3750,7 +3776,7 @@ impl PreviewFloat {
         }
     }
 
-    fn apply(&mut self, snap: PreviewSnap, window: &mut Window) {
+    fn apply(&mut self, snap: PreviewSnap, window: &mut Window, cx: &mut Context<Self>) {
         let _span = std::time::Instant::now();
         let was = self.active && self.visible;
         self.active = snap.active;
@@ -3810,14 +3836,28 @@ impl PreviewFloat {
         if now_visible != was {
             note_event(if now_visible { "preview.on" } else { "preview.off" });
         }
-        self.present(window, snap.main_hwnd, snap.follow_main, !was && snap.active);
+        self.present(
+            window,
+            cx,
+            snap.main_hwnd,
+            snap.follow_main,
+            !was && snap.active,
+        );
         slow_span("preview.present", present_span);
         slow_span("preview.apply", _span);
     }
 
-    fn present(&mut self, window: &mut Window, main_hwnd: isize, follow: bool, reveal: bool) {
+    fn present(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        main_hwnd: isize,
+        follow: bool,
+        reveal: bool,
+    ) {
         if !self.active {
             self.pending_show = false;
+            self.cancel_width_anim();
             if self.visible {
                 if let Some(raw) = hwnd_raw(window) {
                     self.hwnd_ops.push(HwndOp::Hide { raw });
@@ -3841,31 +3881,136 @@ impl PreviewFloat {
         }
         // 先量主窗两侧还有多少地方：放不下就收窄预览，别让它盖到列表上。
         self.width_cap = preview_width_cap(main_hwnd);
-        let w = self.desired_width();
+        let target = self.desired_width();
         // 与主弹窗同高；物理高度在 place_preview_beside 里按主 HWND 再钉一次。
         let h = self.main_h.max(240.0);
         let Some(raw) = hwnd_raw(window) else {
             return;
         };
-        let size_changed = (w - self.cur_w).abs() >= 1.0;
-        if follow || !self.visible || size_changed {
-            self.hwnd_ops.push(HwndOp::PlacePreview {
-                main: main_hwnd,
-                preview: raw,
-                w,
-                h,
-            });
-        } else {
-            // 只改尺寸，位置继续贴着（拖主窗时 drag_move 会重放）。
-            crate::mouse_hook::PREVIEW_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+        self.hwnd_raw = raw;
+
+        // 宽度补间只在「已可见、非首次揭示、非用户拖左缘」时进行：
+        // 首次揭示必须一次到位（避免先窄后宽），拖拽跟手不能有插值滞后。
+        let dragging = self.resize_drag.is_some();
+        let animate_ok = self.visible && !reveal && !dragging && main_hwnd != 0;
+        let target_changed = (target - self.anim_to).abs() >= 0.5;
+        if !animate_ok {
+            self.cancel_width_anim();
+            self.anim_to = target;
+            self.cur_w = target;
+        } else if target_changed || (!self.width_animating && (target - self.cur_w).abs() >= 1.0) {
+            if (target - self.cur_w).abs() >= 1.0 {
+                // 切换条目导致理想宽度变化（图片比例 / 链接卡 / 文本）：平滑补到新宽。
+                self.start_width_anim(target, cx);
+            } else {
+                self.cancel_width_anim();
+                self.anim_to = target;
+                self.cur_w = target;
+            }
         }
-        self.cur_w = w;
+
+        // follow 目前恒为 true（预览始终贴主窗），位置/宽度每帧钉一次；
+        // 补间期间 cur_w 是插值宽，动画任务也会在帧间逐帧 PlacePreview。
+        let w = self.cur_w;
+        self.hwnd_ops.push(HwndOp::PlacePreview {
+            main: main_hwnd,
+            preview: raw,
+            w,
+            h,
+        });
         PREVIEW_LOGICAL_W.store(w.to_bits(), std::sync::atomic::Ordering::SeqCst);
         self.pending_logical_sync = Some((w, h));
         self.visible = true;
         if reveal {
             self.pending_show = false;
             self.hwnd_ops.push(HwndOp::Show { raw });
+        }
+    }
+
+    /// 作废旧的宽度补间任务（代数 +1）。拖拽、隐藏、首次揭示时调用。
+    fn cancel_width_anim(&mut self) {
+        self.width_anim_gen = self.width_anim_gen.wrapping_add(1);
+        self.width_animating = false;
+    }
+
+    /// 从当前显示宽补间到 `to`。动画在后台执行器上按 ~vsync 节奏推进，
+    /// 每帧只产出一个 PlacePreview；Win32 调用一律在 GPUI update 外执行，
+    /// 避免 WM_MOVE/WM_SIZE 同步重入 AsyncApp（与主消息泵同一约束）。
+    fn start_width_anim(&mut self, to: f32, cx: &mut Context<Self>) {
+        self.anim_from = self.cur_w;
+        self.anim_to = to;
+        self.anim_started = std::time::Instant::now();
+        self.width_animating = (to - self.cur_w).abs() >= 1.0;
+        self.width_anim_gen = self.width_anim_gen.wrapping_add(1);
+        if !self.width_animating {
+            self.cur_w = to;
+            return;
+        }
+        let gen = self.width_anim_gen;
+        let entity = cx.entity();
+        cx.spawn(async move |_this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let mut op: Option<HwndOp> = None;
+                let alive = entity.update(cx, |p, cx| {
+                    if p.width_anim_gen != gen || !p.width_animating {
+                        return false;
+                    }
+                    op = p.advance_width(std::time::Instant::now());
+                    // 让 GPUI 内容按插值宽度重新布局（文本换行/图片视口）。
+                    cx.notify();
+                    true
+                });
+                if let Some(op) = op {
+                    run_hwnd_ops(vec![op]);
+                }
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 推进一帧宽度补间，返回这一帧要落到预览 HWND 的 Place 操作。
+    fn advance_width(&mut self, now: std::time::Instant) -> Option<HwndOp> {
+        let t = ((now.duration_since(self.anim_started).as_secs_f64() * 1000.0)
+            / PREVIEW_WIDTH_ANIM_MS as f64)
+            .clamp(0.0, 1.0);
+        // easeOutQuint：起步快、收尾柔，宽度跟随选中切换时不拖泥带水。
+        let e = 1.0 - (1.0 - t).powi(5);
+        self.cur_w = if t >= 1.0 {
+            self.anim_to
+        } else {
+            self.anim_from + (self.anim_to - self.anim_from) * e as f32
+        };
+        PREVIEW_LOGICAL_W
+            .store(self.cur_w.to_bits(), std::sync::atomic::Ordering::SeqCst);
+        if t >= 1.0 {
+            self.width_animating = false;
+        }
+        let raw = self.hwnd_raw;
+        let main = self.main_hwnd;
+        if raw == 0 || main == 0 {
+            return None;
+        }
+        Some(HwndOp::PlacePreview {
+            main,
+            preview: raw,
+            w: self.cur_w,
+            h: self.main_h.max(240.0),
+        })
+    }
+
+    /// 内容布局宽度：补间中跟随插值宽（实时 reflow），否则直接用目标宽，
+    /// 避免首次出现时按旧宽换行再跳。
+    fn layout_width(&self) -> f32 {
+        if self.width_animating {
+            self.cur_w
+        } else {
+            self.desired_width()
         }
     }
 }
@@ -3900,7 +4045,8 @@ impl Render for PreviewFloat {
         let file_images = self.file_images.clone();
         let file_image_idx = self.file_image_idx;
         let show_gallery = gallery.len() > 1 || file_images.len() > 1;
-        let preview_w = self.desired_width();
+        // 宽度补间期间按插值宽布局，文本/图片视口才会随窗口平滑 reflow。
+        let preview_w = self.layout_width();
         let max_w = (preview_w - 36.0).max(160.0);
         // 预留表头/元信息/底栏/缩略图条。
         let max_h = (self.main_h - if show_gallery { 190.0 } else { 120.0 }).clamp(100.0, 620.0);
@@ -3945,7 +4091,7 @@ impl Render for PreviewFloat {
                 }
                 this.user_w = Some(nw);
                 let main = this.main_hwnd;
-                this.present(window, main, true, false);
+                this.present(window, cx, main, true, false);
                 // 拖拽中立刻落 HWND，不等下一轮 PopupMsg。
                 let ops = this.take_hwnd_ops();
                 let _ = this.take_logical_sync();
@@ -5269,7 +5415,9 @@ fn vault_chip(
         .id("clipx-vault")
         .h(px(28.))
         .px(px(10.))
-        .rounded(px(14.))
+        // 与同高的搜索/操作按钮一致用 8；14 是胶囊值（=高度一半），
+        // 放在一排 5~8 圆角的控件里会显得过圆、违和（2026-12-15 标注）。
+        .rounded(px(8.))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -5380,7 +5528,8 @@ fn mode_switch(
         .relative()
         .h(px(24.))
         .w(px(PAD * 2.0 + SEG * 3.0))
-        .rounded(px(12.))
+        // 与同高的筛选按钮（h24 / r7）对齐，不用 12 的全胶囊。
+        .rounded(px(7.))
         .flex_shrink_0()
         .bg(rgba_hex(pal.surface, if pal.dark { 0x88 } else { 0xD0 }))
         .border_1()
@@ -5393,7 +5542,8 @@ fn mode_switch(
                 .top(px(PAD))
                 .h(px(21.))
                 .w(px(SEG))
-                .rounded(px(10.))
+                // 内半径 = 外圆角 7 - 内缩 PAD 1.5，滑块与轨道同心。
+                .rounded(px(5.5))
                 .bg(paint(thumb_color))
                 .with_animation(
                     ("clipx-mode-slide", gen),
