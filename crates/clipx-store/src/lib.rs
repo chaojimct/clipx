@@ -7,7 +7,7 @@ use std::thread;
 
 pub mod wpf;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE entries (
@@ -27,6 +27,10 @@ CREATE INDEX idx_entries_order ON entries(pinned DESC, created_ms DESC);
 -- 融合排序预排（v10）：pinned/use/created，与 handle_search 的 ORDER BY 对齐，
 -- 使规划器走索引顺序扫描 + LIMIT 早停，避免全量 filesort。
 CREATE INDEX idx_entries_fusion ON entries(pinned DESC, use_count DESC, created_ms DESC);
+-- 时间序 keyset 翻页（v12）：把 id 补进索引尾部，使
+-- `pinned DESC, created_ms DESC, id DESC` 的游标查找与排序完全走索引顺序，
+-- 深页不再靠扫描+临时排序（idx_entries_order 缺 id，同毫秒多行时会退化）。
+CREATE INDEX idx_entries_time_id ON entries(pinned DESC, created_ms DESC, id DESC);
 
 CREATE TABLE payloads (
     entry_id        INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
@@ -891,6 +895,19 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 [],
             )?;
         }
+        // v11 → v12 时间序 keyset 翻页索引（见 SCHEMA_SQL 同名索引注释）。
+        // 纯加索引，不动数据；大库上是一次性 O(n) 建索引，之后每次翻页受益。
+        let has_time_id: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_entries_time_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_time_id == 0 {
+            conn.execute(
+                "CREATE INDEX idx_entries_time_id ON entries(pinned DESC, created_ms DESC, id DESC)",
+                [],
+            )?;
+        }
         // FTS 重建 + 全量拼音重算只在 v1/v2 → v3 那次结构变更时需要（pinyin_blob 是那次加的）。
         // 后续各版都不再触碰 FTS：避免每次升级都付「重建 7000 行 + 逐行重算拼音」的代价 ——
         // 对 111MB 的生产库是秒级，而且这段跑在 `Store::open` 的同步路径上 = 启动卡住。
@@ -1195,17 +1212,15 @@ fn handle_list_page(
         args.push(Value::Text(src.to_string()));
     }
     if let Some(c) = cursor {
-        // DESC 字典序里“严格排在游标之后”的行：pinned 更小，或同 pinned 下时间更小，
-        // 或时间也相同时 id 更小。
-        sql.push_str(
-            " AND (pinned < ? OR (pinned = ? AND ( \
-                created_ms < ? OR (created_ms = ? AND id < ?))))",
-        );
-        let p = c.pinned as i64;
+        // DESC 字典序里“严格排在游标之后”的行 = 三元组字典序更小。
+        //
+        // 必须写成行值比较 `(pinned, created_ms, id) < (?,?,?)`，不能展开成等价的
+        // `pinned < ? OR (pinned = ? AND (...))`：后者 SQLite 无法转成索引 seek，
+        // 只会 `SCAN ... USING INDEX` 从索引头部逐行过滤，代价随深度线性上升
+        //（10 万行实测：OR 形式深页 6.3ms，行值形式 0.023ms，差 271 倍）。
+        sql.push_str(" AND (pinned, created_ms, id) < (?, ?, ?)");
         args.extend([
-            Value::Integer(p),
-            Value::Integer(p),
-            Value::Integer(c.created_ms),
+            Value::Integer(c.pinned as i64),
             Value::Integer(c.created_ms),
             Value::Integer(c.id),
         ]);
@@ -1275,6 +1290,200 @@ mod keyset_paging_tests {
             cursor = Some(next);
         }
         ids
+    }
+
+    #[test]
+    fn time_id_index_exists_for_new_and_migrated_dbs() {
+        // 新建库：SCHEMA_SQL 必须自带 v12 索引。
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA_SQL).unwrap();
+        let count = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_entries_time_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(&c), 1, "新建库缺 idx_entries_time_id");
+
+        // 老库（v11 形态、无该索引）：重开必须由 migrate 补建，且不误碰数据。
+        c.execute_batch("DROP INDEX idx_entries_time_id; PRAGMA user_version = 11;")
+            .unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(count(&c), 1, "v11 → v12 未补建时间序索引");
+        let version: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn deep_page_sql_seeks_instead_of_scanning() {
+        // 深页翻页的正确性由 walk / 等价性测试兜底；这里钉住“别退化”：
+        // 游标谓词必须是索引 seek（SEARCH），一旦有人改回 OR 展开式就会变成
+        // 从索引头开始的 SCAN，代价随翻页深度线性上升。
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA_SQL).unwrap();
+        for i in 1..=50i64 {
+            c.execute(
+                "INSERT INTO entries (id,kind,preview,content_hash,pinned,created_ms,source_app)
+                 VALUES (?1,0,'p',?2,0,?3,'')",
+                params![i, format!("h{i}"), i * 100],
+            )
+            .unwrap();
+        }
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT {META_COLS} FROM entries WHERE 1=1 \
+             AND (pinned, created_ms, id) < (0, 9000000, 9000000) \
+             ORDER BY pinned DESC, created_ms DESC, id DESC LIMIT 201"
+        );
+        let plan: Vec<String> = {
+            let mut stmt = c.prepare(&sql).unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+        let joined = plan.join(" | ");
+        let upper = joined.to_uppercase();
+        assert!(
+            upper.contains("SEARCH"),
+            "深页游标未走索引 seek，实际计划: {joined}"
+        );
+        assert!(
+            joined.contains("idx_entries_time_id"),
+            "深页游标未使用 v12 时间序索引，实际计划: {joined}"
+        );
+        assert!(
+            !upper.contains("TEMP B-TREE"),
+            "深页翻页出现临时排序: {joined}"
+        );
+    }
+
+    #[test]
+    fn row_value_cursor_matches_legacy_or_predicate() {
+        // 行值谓词是为了性能才替换掉 OR 展开式的，语义必须逐页完全一致。
+        // 这里同一份数据分别用两种谓词翻页，比对每一页的 id 序列。
+        // 确定性 LCG：测试要可复现，不为这个引入 rand 依赖。
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |lo: i64, hi: i64| -> i64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let span = (hi - lo + 1).max(1) as u64;
+            lo + ((seed >> 33) % span) as i64
+        };
+        let c = mem_db();
+        // 制造同毫秒组 + 置顶混杂，覆盖 tiebreak 与分区边界。
+        let mut ms = 1_000i64;
+        for i in 1..=120i64 {
+            if i % 3 != 0 {
+                ms += 1;
+            }
+            let pinned = if i % 17 == 0 { 1 } else { 0 };
+            insert(&c, i, pinned, ms, if i % 2 == 0 { "a" } else { "b" });
+        }
+
+        let or_sql = format!(
+            "SELECT {META_COLS} FROM entries WHERE 1=1 AND (pinned < ? OR (pinned = ? AND \
+             (created_ms < ? OR (created_ms = ? AND id < ?)))) \
+             ORDER BY pinned DESC, created_ms DESC, id DESC LIMIT ?"
+        );
+        let rv_sql = format!(
+            "SELECT {META_COLS} FROM entries WHERE 1=1 AND (pinned, created_ms, id) < (?, ?, ?) \
+             ORDER BY pinned DESC, created_ms DESC, id DESC LIMIT ?"
+        );
+
+        for _ in 0..60 {
+            let size = next(1, 9);
+            let p = next(0, 1);
+            let t = next(1_000, 1_060);
+            let i = next(0, 125);
+            let a = select_metas(
+                &c,
+                &or_sql,
+                params![p, p, t, t, i, size + 1],
+            );
+            let b = select_metas(&c, &rv_sql, params![p, t, i, size + 1]);
+            assert_eq!(
+                a.iter().map(|m| m.id).collect::<Vec<_>>(),
+                b.iter().map(|m| m.id).collect::<Vec<_>>(),
+                "游标 (pinned={p}, created_ms={t}, id={i}) size={size} 下两条语句结果不同"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "手动冒烟：需 CLIPX_PROBE_DB 指向真实库副本"]
+    fn probe_real_db_migration() {
+        // 目的：在**生产形态**的库副本上跑一遍真实迁移 + 真实翻页，而不是只靠内存单元测试。
+        // 用法（务必指向副本，别指向 Data/clipx.db 本体）：
+        //   $env:CLIPX_PROBE_DB='C:\tmp\clipx_copy.db'
+        //   cargo test -p clipx-store -- --ignored probe_real_db_migration --nocapture
+        let Ok(raw) = std::env::var("CLIPX_PROBE_DB") else {
+            eprintln!("未设置 CLIPX_PROBE_DB，跳过真实库冒烟");
+            return;
+        };
+        let path = std::path::PathBuf::from(raw);
+        let (n_before, v_before) = {
+            let c = Connection::open(&path).expect("打不开副本");
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+                .unwrap();
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            (n, v)
+        };
+        eprintln!("迁移前: version={v_before} entries={n_before}");
+
+        let store = Store::open(&path, StoreLimits::default()).expect("Store::open + 迁移失败");
+
+        // 翻页能连续走完，且不重复不丢行。
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        for _ in 0..1000 {
+            let page = store.list_page(200, None, None, cursor.as_deref());
+            seen.extend(page.items.iter().map(|m| m.id));
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        let mut uniq = seen.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), seen.len(), "翻页返回了重复条目");
+
+        let (n_after, v_after) = {
+            let c = Connection::open(&path).expect("迁移后打不开副本");
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+                .unwrap();
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            let idx: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_entries_time_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx, 1, "迁移后缺 idx_entries_time_id");
+            (n, v)
+        };
+        eprintln!(
+            "迁移后: version={v_after} entries={n_after} 翻页拿到={} 条",
+            seen.len()
+        );
+        assert_eq!(v_after, SCHEMA_VERSION);
+        assert_eq!(n_before, n_after, "迁移改动了条目数");
+        assert!(
+            seen.len() <= n_after as usize,
+            "翻页条数超过库内条数（含短语/过滤退化？）"
+        );
     }
 
     #[test]

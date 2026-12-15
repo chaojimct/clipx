@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **性能：列表 keyset 翻页深页提速（schema v12 + 行值游标）。** 新增 `idx_entries_time_id(pinned DESC, created_ms DESC, id DESC)`，并把游标谓词从等价的 `pinned < ? OR (pinned = ? AND (...))` 改写为行值比较 `(pinned, created_ms, id) < (?, ?, ?)`：前者 SQLite 无法转成索引 seek，只能从索引头 `SCAN` 过滤，代价随翻页深度线性上升；改写后计划变为 `SEARCH ... USING INDEX idx_entries_time_id`。10 万行实测深页（第 99 998 条起）6.32 ms → 0.02 ms。两种谓词的逐页结果由随机化等价测试比对，`EXPLAIN QUERY PLAN` 断言防止改回 OR 展开式。真实库（2481 条 / 110MB）建索引 4.2 ms，迁移无数据触碰。
+
 - **视觉：主列表细滚动条对齐 OD 稿。** rows / tiles 共用的虚拟列表接入 gpui-base 滚动条（`ScrollbarHandle` 已为 `UniformListScrollHandle` 实现，拖拽、轨道翻页、滚轮唤起、idle 淡出均由组件处理）：9px 透明命中轨道、5px 圆角 thumb 留 3px 内边距，浅色 `#788492` / 深色 `#9FB0C0` 三态透明度，hover/active 几何一致不跳宽；内容不超长时自动隐藏，右缘轨道外不拦截行点击。
 
 - **修复：鼠标滚轮「滚过一条又回弹一点」与半行点击闪烁。** Windows 滚轮按系统文本行高换算（本机 3 行/格 ≈ 78px），与列表真实槽高（56px）不成整数倍，旧版停手后最近邻吸附会产生 ±12~24px 的反向修正。现鼠标刻度滚轮改为按条目量化行走：保留系统速度的条目余数跨格累积、凑整才推进，目标沿滚动方向单调，并在同一事件帧覆盖 GPUI 内置像素位移（绘制前生效，不可见、不回拉）；到顶/到底清余数，消除边界越界振荡。精密触控板仍保留原生惯性与停后整行吸附。鼠标点选条目后的短时间内跳过键盘式 reveal 对齐，停在半行点击不再瞬间掰正闪烁；键盘改选、翻页、呼出会立即解除该抑制。

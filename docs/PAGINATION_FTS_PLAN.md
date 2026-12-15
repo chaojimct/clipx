@@ -33,11 +33,24 @@
 - “取游标之后”的行（DESC 字典序严格更小）：
 
 ```sql
-pinned < :cp
-OR (pinned = :cp AND (
-      created_ms < :ct
-      OR (created_ms = :ct AND id < :ci)))
+(pinned, created_ms, id) < (:cp, :ct, :ci)
 ```
+
+- **必须用行值比较，不能展开成等价的 OR 形式。** 早期实现写的是
+  `pinned < ? OR (pinned = ? AND (created_ms < ? OR (created_ms = ? AND id < ?)))`，
+  语义完全一致，但 SQLite 无法把它转成索引 seek，计划是
+  `SCAN entries USING INDEX ...`，从索引头逐行过滤，代价随翻页深度线性增长。
+  10 万行实测（bundled SQLite）：
+
+  | 深度 | OR 展开式 | 行值比较 |
+  | --- | --- | --- |
+  | 0 | 0.18 ms | 0.36 ms |
+  | 10 000 | 1.25 ms | 0.17 ms |
+  | 50 000 | 2.92 ms | 0.18 ms |
+  | 99 998 | 6.32 ms | **0.02 ms** |
+
+  行值形式首屏略慢（全表范围无上界），深页恒定 O(log n)，越深收益越大。
+  正确性由 `row_value_cursor_matches_legacy_or_predicate` 逐页比对兜底。
 
 - 每页 `PAGE_SIZE`（建议 200，约 20+ 屏，减少往返），SQL `LIMIT PAGE_SIZE+1` 判 `has_more`；多取的一条不返回，仅用于生成下一页游标。
 - 过滤条件（kind/source）与空查询分支保持完全一致；置顶分区天然由 `pinned DESC` 覆盖，翻页跨置顶/非置顶边界由同一谓词处理。
@@ -71,6 +84,11 @@ OR (pinned = :cp AND (
 - `Cmd::ListPage { kind, source, order, cursor, limit, reply }` 与 `Store::list_page(..) -> ListPage<EntryMeta>`。
 - 旧 `list_recent/search_ex("")` 保留到 logic 切换完成并验证后再删除，降低一次性回滚成本。
 - 迁移：`SCHEMA_VERSION 11 -> 12`，补 `idx_entries_time_id(pinned DESC, created_ms DESC, id DESC)`（SQLite 可直接以 `id` 收尾扩展；旧索引保留给融合排序）。
+
+  **v12 已完成**（`feat(store)` 系列提交）。实测注意点：光加索引不够。只有把游标谓词改成行值比较后，
+  计划才从 `SCAN ... FOR LAST TERM OF ORDER BY + TEMP B-TREE` 变成
+  `SEARCH ... USING INDEX idx_entries_time_id`；单加索引仍是顺序扫描（10 万行深页 6.15ms，与无索引的 7.52ms 差别不大）。
+  在真实库副本（2481 条 / 109.6MB）上 `CREATE INDEX` 耗时 4.2 ms，可放心放在 `Store::open` 的同步迁移路径。
 
 ## 4. 阶段二：搜索下推与搜索会话瘦身
 
