@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **重构：主列表改为 keyset 分页（浏览态按需加载）。** 空查询的默认列表不再一呼出就按 `max_items` 整取，而是先用 `Store::list_page` 取 200 条，滚动接近末尾、键盘 ↓/Shift+↓ 逼近末尾或 PageDown 贴尾时再取下一页，按 `entry_id` 去重后接在历史段末尾（短语行仍留在最后、vault 建议行仍在最前）。只追加不回收，`first_visible`、显示序号 1–9、点击换算、Alt 轮选与批量队列的既有下标语义完全不变。删除/置顶等非重置刷新会把分页补齐到刷新前的深度，不会跳回第一页；`max_items` 仍是「最多显示」上限，页头在还有未取行时显示 `共 N+ 项`。搜索、软过滤、队列视图与批量队列非空时保持原整取路径（融合排序与结果再筛不能套时间序游标）。
+
 - **性能：列表 keyset 翻页深页提速（schema v12 + 行值游标）。** 新增 `idx_entries_time_id(pinned DESC, created_ms DESC, id DESC)`，并把游标谓词从等价的 `pinned < ? OR (pinned = ? AND (...))` 改写为行值比较 `(pinned, created_ms, id) < (?, ?, ?)`：前者 SQLite 无法转成索引 seek，只能从索引头 `SCAN` 过滤，代价随翻页深度线性上升；改写后计划变为 `SEARCH ... USING INDEX idx_entries_time_id`。10 万行实测深页（第 99 998 条起）6.32 ms → 0.02 ms。两种谓词的逐页结果由随机化等价测试比对，`EXPLAIN QUERY PLAN` 断言防止改回 OR 展开式。真实库（2481 条 / 110MB）建索引 4.2 ms，迁移无数据触碰。
 
 - **视觉：主列表细滚动条对齐 OD 稿。** rows / tiles 共用的虚拟列表接入 gpui-base 滚动条（`ScrollbarHandle` 已为 `UniformListScrollHandle` 实现，拖拽、轨道翻页、滚轮唤起、idle 淡出均由组件处理）：9px 透明命中轨道、5px 圆角 thumb 留 3px 内边距，浅色 `#788492` / 深色 `#9FB0C0` 三态透明度，hover/active 几何一致不跳宽；内容不超长时自动隐藏，右缘轨道外不拦截行点击。

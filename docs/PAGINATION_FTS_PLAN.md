@@ -165,3 +165,69 @@ app 侧改造必须覆盖的耦合点（grep 符号定位）：
 
 阶段二的下标/键盘/粘贴回归无法仅靠单元测试与编译完全覆盖，因此未在无真机确认前
 切换默认数据路径；已交付的存储分页 API 与本清单是可直接续作、可回退的稳定增量。
+
+## 10. 阶段二落地（浏览态分页已接入 logic）
+
+已按 §7 建议实现「只追加、不回收旧页」的浏览分页，**未改动 UI 与任何下标语义**。
+
+### 10.1 状态与开关
+
+- `BrowsePaging { active, next_cursor, has_more, db_start, db_end }`，挂在 `State.browse`。
+- `BROWSE_PAGE_SIZE = 200`。
+- 开关 `browse_paging_wanted(query, soft_filter, queue_view, batch_empty)`：
+  仅「空查询 + 无软过滤 + 无队列视图 + 批量队列空」走分页。以下仍走旧整取路径：
+  非空查询（融合排序 + 会话增量，语义不同）、软过滤（结果上再筛，分页会漏行）、
+  队列视图/批量队列非空（队列元素可能指着深页，必须整取）。
+- 每次 `merge_list_items` 入口先把 `state.browse` 归零：密码库前缀 / 短语视图 / 搜索
+  这些早退分支绝不能带着上一次的 `active`，否则续页会把历史行插进不相关的列表。
+- 空查询的列表布局：`[vault 建议行][历史 DB 行][快捷短语行]`。`db_start/db_end`
+  记录历史段区间，续页 `splice` 到 `db_end`（**不是** `push` 到末尾，否则短语行会
+  夹在历史中间）。vault 建议行是在 `out.insert(0, ..)` 插进去的，计数取自
+  `out.len()` 增量。
+
+### 10.2 触发点
+
+| 来源 | 位置 | 行为 |
+| --- | --- | --- |
+| 滚动 | `AppEvt::ListScrolled` | 更新 `first_visible` 后，若 `browse_tail_reached(first_visible, vis, len)` 则 `load_more_browse`；真的变长才 `push_ui` |
+| 键盘 ↓/Shift+↓ | `move_selection` | `selected + delta >= len - 1` 且非 wrap → 先 `load_more_browse` 再算落点；`loaded_more` 时强制 `push_ui`（否则预览开启走 `push_selection_only`，rows 不刷新） |
+| PageDown | `scroll_page` | 落点贴尾时先补页，再按新 `n` 计算 `first_visible`/选中 |
+| 深度保持 | `refresh(reset=false)` | 记住刷新前 `items.len()`，重建首页后循环补页到同一深度；否则深页按 Del 会退回第一页 |
+| 重置 | `show_popup` / `refresh(reset=true)` / `tray_clear_flow` | 走 `merge_list_items` 重建，回到第 1 页 |
+
+`browse_tail_reached` 用与 `row_window` 同口径的 overscan（`ROW_OVERSCAN = 16`）。
+
+### 10.3 max_items 语义
+
+`load_more_browse` 每次只请求 `min(max_items - 已加载, 200)` 行；补到上限立即把
+`has_more/next_cursor` 清掉。因此「最多显示 max_items 条」与旧版一致，
+只是从「一次读满」变成「按滚动逐页读」。
+
+页头 `item_count` 在 `active && has_more` 时显示 `共 N+ 项`，避免把已加载的 200
+说成总数。
+
+### 10.4 明确的已知行为差异（待真机确认是否可接受）
+
+1. **Alt+`` 轮选（wrap）** 只在已加载范围内循环：滚到 200 条时最后一条会回到第 0 条，
+   而不是继续往库里加载。`cycle_advance` 走 `move_selection(wrap=true)`，预取条件
+   显式排除了 wrap（循环语义本身就没有「末尾」）。若用户要求轮选也遍历全部历史，
+   需要单独设计：轮选逼近末尾时同步补页、全部加载完才回到 0。
+2. **End 键**跳到已加载最后一条，不是库里最后一条。
+3. `batch_queue` 非空时自动退回整取（此时列表可能瞬间从 400 变成全部），
+   退出批量模式后下一次 `refresh` 恢复分页。
+4. 未做旧页回收：滚过的页留在 `state.items` 里（上限仍是 `max_items`）。
+
+### 10.5 自动化验证覆盖（`logic.rs::tests`）
+
+- `browse_paging_wanted` 四种排除条件。
+- `browse_tail_reached` 边界（含短列表 / 空列表）。
+- `splice_browse_page`：去重、插在历史段末尾、短语行保持最后、cut 越界夹紧。
+- `browse_paging_end_to_end_with_real_store`：真 Store 临时库 450 条 →
+  `refresh` 首屏 200 → `ListScrolled(190)` 400 → `ListScrolled(390)` 450 且
+  `has_more=false` → id 无重无漏 → `refresh(false)` 保深度与选中 → `refresh(true)` 回单页。
+- `browse_paging_stops_at_max_items_cap`：`max_items=250` 时第二页只补到 250 并收尾。
+- `keyboard_crosses_page_boundary_and_page_down_prefetches`：↓ 跨页落点 200、PageDown
+  贴尾续页。
+
+**仍需真机确认**：滚轮/触控板在续页瞬间的手感（append 后 `rows` 变长是否引起跳动）、
+半行点选防跳是否仍生效、Alt 轮选在边界的行为、粘贴目标是否就是点中的那条。
