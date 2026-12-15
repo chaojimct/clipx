@@ -2298,6 +2298,32 @@ impl Popup {
         // 不做这个反馈，用户按了 Ctrl+A 屏幕上一个像素都不变，只能靠「接着打字被替换」
         // 去猜自己选没选中——那就是本次要修的体验问题本身。
         let picked = self.frame.query_sel;
+        let focused = self.search_focused;
+        // OD 聚焦规格：聚焦时字段抬到卡片白底 + accent 细边，外圈再套 2px 软环。
+        // 不依赖 box-shadow（本 gpui 版本未使用、合成行为不确定）：用恒为 2px 的
+        // padding 环容器铺低 alpha accent 等价外扩环。padding 恒定，聚焦/失焦切换
+        // 不会让输入框尺寸或文字位置跳动，只是环色与字段底色变化。
+        let ring_a: u8 = if picked {
+            if pal.dark { 0x33 } else { 0x29 }
+        } else if focused {
+            if pal.dark { 0x2E } else { 0x1F }
+        } else {
+            0x00
+        };
+        let field_bg = if picked {
+            rgba_hex(pal.mode, if pal.dark { 0x38 } else { 0x24 })
+        } else if focused {
+            paint(pal.card)
+        } else {
+            paint(pal.surface)
+        };
+        let field_border = if picked {
+            rgba_hex(pal.mode, 0xCC)
+        } else if focused {
+            rgba_hex(pal.mode, if pal.dark { 0x80 } else { 0x66 })
+        } else {
+            rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x66 })
+        };
         div()
             .h(px(40.))
             .px(px(10.))
@@ -2307,25 +2333,24 @@ impl Popup {
             .child(
                 div()
                     .w_full()
-                    .rounded(px(8.))
-                    .bg(if picked {
-                        rgba_hex(pal.mode, if pal.dark { 0x38 } else { 0x24 })
-                    } else {
-                        paint(pal.surface)
-                    })
-                    .border_1()
-                    .border_color(if picked {
-                        rgba_hex(pal.mode, 0xCC)
-                    } else {
-                        rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x66 })
-                    })
-                    .px(px(2.))
+                    .rounded(px(10.))
+                    .p(px(2.))
+                    .bg(rgba_hex(pal.mode, ring_a))
                     .child(
-                        Input::new(&self.search)
-                            .appearance(false)
-                            .cleanable(true)
-                            .h(px(30.))
-                            .w_full(),
+                        div()
+                            .w_full()
+                            .rounded(px(8.))
+                            .bg(field_bg)
+                            .border_1()
+                            .border_color(field_border)
+                            .px(px(2.))
+                            .child(
+                                Input::new(&self.search)
+                                    .appearance(false)
+                                    .cleanable(true)
+                                    .h(px(30.))
+                                    .w_full(),
+                            ),
                     ),
             )
             .into_any_element()
