@@ -3475,9 +3475,9 @@ fn handle(
                 batch_advance(state, deps, clipboard);
                 return;
             }
-            // Ctrl+Shift+V：队列一次性合并粘贴（弹窗可见时才处理）。
+            // Ctrl+Shift+V：队列一次性批量粘贴。面板可见或队列监听中（全局隐藏态）都处理。
             if matches!(k, KeyEvt::PasteQueueAll) {
-                if state.visible {
+                if state.visible || !state.batch_queue.is_empty() {
                     paste_queue_all(state, deps, clipboard);
                 }
                 return;
@@ -9069,8 +9069,7 @@ fn batch_enqueue(
     queue_hud_sync(state);
 }
 
-/// Ctrl+Shift+V：把队列按消费顺序交给通用多选粘贴链路。
-/// 队列**不清空**（用户手动清），方便重复粘贴。
+/// Ctrl+Shift+V：把队列按消费顺序交给通用多选粘贴链路；成功写入/发送后这些条目出队。
 fn paste_queue_all(
     state: &mut State,
     deps: &LogicDeps,
@@ -9080,6 +9079,14 @@ fn paste_queue_all(
         notify(state, deps, "队列是空的：Alt+点击 先加几条");
         return;
     }
+    // 隐藏态全局触发时，foreground_at_show 可能还是上一次弹窗的目标；
+    // LL 钩子不会激活 clipx 窗口，此时当前前台就是粘贴目标。
+    if !state.visible {
+        #[cfg(windows)]
+        {
+            state.foreground_at_show = crate::win_popup::foreground_hwnd();
+        }
+    }
     let mode = state.settings.batch_mode.clone();
     let ordered_ids = consumption_queue_ids(&mode, &state.batch_queue);
     let entries = entries_by_ids(state, deps, &ordered_ids);
@@ -9088,8 +9095,27 @@ fn paste_queue_all(
         return;
     }
     let count = entries.len();
+    let pasted_ids: Vec<ItemId> = entries.iter().map(|(id, _)| *id).collect();
+    #[cfg(windows)]
+    crate::win_popup::write_data_log(
+        "batch_paste.log",
+        &format!(
+            "manual-all start mode={mode} queued={} resolved={count} visible={} target={}",
+            state.batch_queue.len(),
+            state.visible,
+            state.foreground_at_show
+        ),
+    );
     if paste_ordered(state, deps, clipboard, &entries, count > 1) {
-        notify(state, deps, format!("已按顺序粘贴 {count} 条"));
+        dequeue_pasted_ids(state, deps, &pasted_ids);
+        notify(state, deps, format!("已按顺序粘贴并出队 {count} 条"));
+    } else {
+        #[cfg(windows)]
+        crate::win_popup::write_data_log(
+            "batch_paste.log",
+            &format!("manual-all failed mode={mode} count={count}，队列保留"),
+        );
+        notify_error(state, deps, "批量粘贴失败，队列已保留");
     }
 }
 
@@ -9418,6 +9444,38 @@ fn sync_batch_watch(state: &State) {
     crate::keyboard_hook::set_batch_watch(
         state.settings.batch_mode != "Off" && !state.batch_queue.is_empty(),
     );
+}
+
+/// 手动回车 / Ctrl+Shift+V / 菜单全贴成功后，把已粘贴 ID 从队列移除。
+///
+/// 只按 ID 精确移除；Ctrl 多选里混入的非队列普通条目不会影响队列。空队列后的
+/// 自动退出、托盘、HUD 和列表刷新口径与自动 `BatchAdvance` 保持一致。
+fn dequeue_pasted_ids(state: &mut State, deps: &LogicDeps, pasted: &[ItemId]) {
+    if pasted.is_empty() {
+        return;
+    }
+    remove_queue_ids(&mut state.batch_queue, pasted);
+
+    if state.batch_queue.is_empty() {
+        if state.settings.batch_auto_off_when_empty && !state.settings.batch_pinned {
+            state.settings.batch_mode = "Off".to_string();
+            let _ = crate::settings::save(&deps.settings_path, &state.settings);
+        }
+        refresh_tray(state, deps);
+    }
+
+    sync_batch_watch(state);
+    if state.visible {
+        refresh(state, deps, false);
+    }
+    queue_hud_sync(state);
+}
+
+fn remove_queue_ids(queue: &mut Vec<ItemId>, removed: &[ItemId]) {
+    if removed.is_empty() {
+        return;
+    }
+    queue.retain(|id| !removed.contains(id));
 }
 
 fn item_by_id(state: &State, deps: &LogicDeps, id: ItemId) -> Option<ListItem> {
@@ -14403,15 +14461,18 @@ fn handle_enter_paste(
         ) {
             let entries = entries_by_ids(state, deps, &ids);
             if !entries.is_empty() {
+                let pasted_ids: Vec<ItemId> = entries.iter().map(|(id, _)| *id).collect();
                 // 单条不额外追加换行，保持与普通单条 Enter/Ctrl+Enter 一致。
                 let append_separators = with_newlines && entries.len() > 1;
-                paste_ordered(
+                if paste_ordered(
                     state,
                     deps,
                     clipboard,
                     &entries,
                     append_separators,
-                );
+                ) {
+                    dequeue_pasted_ids(state, deps, &pasted_ids);
+                }
                 return;
             }
         }
@@ -15355,14 +15416,8 @@ fn batch_flush_all(
     if !paste_ordered(state, deps, clipboard, &ids, false) {
         return;
     }
-    state.batch_queue.clear();
-    // 钉住模式下清空队列不自动回普通（模式常驻）。
-    if state.settings.batch_auto_off_when_empty && !state.settings.batch_pinned {
-        state.settings.batch_mode = "Off".to_string();
-        let _ = crate::settings::save(&deps.settings_path, &state.settings);
-    }
-    sync_batch_watch(state);
-    refresh_tray(state, deps);
+    let pasted_ids: Vec<ItemId> = ids.iter().map(|(id, _)| *id).collect();
+    dequeue_pasted_ids(state, deps, &pasted_ids);
 }
 
 fn batch_enqueue_latest(
@@ -17123,6 +17178,21 @@ mod tests {
             queue_enter_plan("Fifo", &[], &[Db(9)], false, true),
             QueueEnterPlan::Fallback
         );
+    }
+
+    #[test]
+    fn manual_queue_paste_removes_only_pasted_ids() {
+        use ItemId::Db;
+        let mut queue = vec![Db(2), Db(4), Db(1), Db(8)];
+        remove_queue_ids(&mut queue, &[Db(4), Db(1)]);
+        assert_eq!(queue, vec![Db(2), Db(8)]);
+
+        // 普通多选里的非队列 ID 不影响队列。
+        remove_queue_ids(&mut queue, &[Db(99), Db(2)]);
+        assert_eq!(queue, vec![Db(8)]);
+
+        remove_queue_ids(&mut queue, &[Db(8)]);
+        assert!(queue.is_empty());
     }
 
     // ===== 托盘图标：模式配色 + F/L 字母 =====

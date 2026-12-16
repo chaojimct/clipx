@@ -593,8 +593,11 @@ fn is_paste_key(vk: u32) -> bool {
     vk == 0x56 || vk == 0x2D
 }
 
-/// 该键**按下**时是否应武装一次批量推进：Ctrl+V（无 Alt）或 Shift+Insert（无 Ctrl，
-/// 避免和 Ctrl+Shift+Insert 冲突）。
+/// 该键**按下**时是否应武装一次批量推进：裸 Ctrl+V（无 Alt/Shift）或
+/// Shift+Insert（无 Ctrl，避免和 Ctrl+Shift+Insert 冲突）。
+///
+/// Ctrl+Shift+V 是显式「整队粘贴」手势，不能在松 V 时再触发一次队首推进，
+/// 否则整队粘贴后会额外写/贴下一条，表现为批量粘贴被最后一项覆盖。
 ///
 /// 为什么必须放在 KEYDOWN 判：旧实现在 KEYUP 时现读修饰键。用户把 Ctrl 比 V 先松开
 /// （连着快按时很常见，两次松键的先后由硬件顺序决定）→ 那一瞬间读到「Ctrl 未按」→
@@ -602,10 +605,22 @@ fn is_paste_key(vk: u32) -> bool {
 /// 改成按下时武装、松开时只看武装位，松键顺序就无关了。
 fn paste_advance_arms(vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
     match vk {
-        0x56 => ctrl && !alt,
+        0x56 => ctrl && !alt && !shift,
         0x2D => shift && !ctrl,
         _ => false,
     }
+}
+
+/// 面板隐藏时只放行全局呼出键；队列监听中额外允许 Ctrl+Shift+V 整队粘贴。
+fn hidden_global_event_allowed(evt: &KeyEvt, batch_watch: bool) -> bool {
+    matches!(
+        evt,
+        KeyEvt::Toggle
+            | KeyEvt::CycleNext
+            | KeyEvt::FileJumpHotkey
+            | KeyEvt::BatchHotkey
+            | KeyEvt::VaultHotkey
+    ) || (batch_watch && matches!(evt, KeyEvt::PasteQueueAll))
 }
 
 pub fn set_replace_win_v(v: bool) {
@@ -1466,15 +1481,11 @@ mod platform {
     /// 就只有这条路径还能呼出。不是热键就给下一条，让观察者拿到这个键。
     fn rung_hidden_hotkey(_s: &Snap, kb: &KBDLLHOOKSTRUCT) -> Option<Act> {
         let evt = translate(kb.vkCode, kb.scanCode)?;
-        let summon = matches!(
-            evt,
-            KeyEvt::Toggle
-                | KeyEvt::CycleNext
-                | KeyEvt::FileJumpHotkey
-                | KeyEvt::BatchHotkey
-                | KeyEvt::VaultHotkey
+        let allowed = super::hidden_global_event_allowed(
+            &evt,
+            super::BATCH_WATCH.load(Ordering::SeqCst),
         );
-        summon.then_some(Act::Emit(evt))
+        allowed.then_some(Act::Emit(evt))
     }
 
     /// 三个常驻观察者：填充（密码库）→ 快查 → 行内补全。
@@ -4028,6 +4039,8 @@ mod tests {
         assert!(paste_advance_arms(0x56, true, false, false));
         // Ctrl+Alt+V（AltGr 之类）：不武装
         assert!(!paste_advance_arms(0x56, true, true, false));
+        // Ctrl+Shift+V：整队粘贴快捷键，不武装单次 Ctrl+V 出队。
+        assert!(!paste_advance_arms(0x56, true, false, true));
         // 裸 V / Shift+V：不武装 —— 在目标输入框里打一个 `v` 绝不能推进队列
         assert!(!paste_advance_arms(0x56, false, false, false));
         assert!(!paste_advance_arms(0x56, false, false, true));
@@ -4040,6 +4053,17 @@ mod tests {
         assert!(is_paste_key(0x56));
         assert!(is_paste_key(0x2D));
         assert!(!is_paste_key(0x43));
+    }
+
+    #[test]
+    fn hidden_ctrl_shift_v_requires_active_queue_watch() {
+        assert!(hidden_global_event_allowed(&KeyEvt::Toggle, false));
+        assert!(!hidden_global_event_allowed(
+            &KeyEvt::PasteQueueAll,
+            false
+        ));
+        assert!(hidden_global_event_allowed(&KeyEvt::PasteQueueAll, true));
+        assert!(!hidden_global_event_allowed(&KeyEvt::Enter, true));
     }
 
     #[test]
