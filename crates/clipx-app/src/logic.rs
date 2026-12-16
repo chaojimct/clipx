@@ -7598,8 +7598,13 @@ fn refresh(
     }
     let t_merge = t0.elapsed().as_secs_f64() * 1000.0;
     // 去重/触顶可能删掉旧 id，队列里失效项对齐 WPF Deduplicate* 出队。
+    // 分页窗口里未加载的深页只是占位槽，不能当成“已删除”；删除校验只在整取
+    // （browse 未激活）时用完整 items 做。分页态的失效 Db 条目由实际粘贴/解析路径兜底。
+    let paged = state.browse.active;
     state.batch_queue.retain(|id| {
-        matches!(id, ItemId::Ext(..)) || state.items.iter().any(|m| m.id == *id)
+        matches!(id, ItemId::Ext(..))
+            || paged
+            || state.items.iter().any(|m| m.id == *id)
     });
     if reset_selection {
         select_single(state, 0);
@@ -9226,8 +9231,12 @@ fn reorder_queue_first(state: &State, out: &mut Vec<ListItem>) {
 ///    `sel_set` 现算，点一下只要重推一帧。
 fn push_after_queue_change(state: &mut State, focus: Option<ItemId>) {
     // 去重/触顶可能删掉旧 id：队列里的失效项对齐 WPF Deduplicate* 出队。
+    // 分页窗口里未加载槽位不是删除证据，不能按当前已加载 items 清掉深页队列。
+    let paged = state.browse.active;
     state.batch_queue.retain(|id| {
-        matches!(id, ItemId::Ext(..)) || state.items.iter().any(|m| m.id == *id)
+        matches!(id, ItemId::Ext(..))
+            || paged
+            || state.items.iter().any(|m| m.id == *id)
     });
     // 选中跟到这次点击的条目（顺序没动，按 id 找与旧下标等价，但更稳）。
     match focus.and_then(|id| state.items.iter().position(|m| m.id == id)) {
@@ -9496,14 +9505,13 @@ fn row_window(first_visible: usize, vis: usize, len: usize) -> (usize, usize) {
 /// 只有「空查询 + 时间序浏览」这一条路分页：
 /// - 非空查询（搜索）走融合排序 + 会话增量，语义完全不同，不套时间序游标；
 /// - 软过滤（code/link/color）是在已取结果上再筛，分页取一页再筛会漏行；
-/// - 队列视图 / 批量队列非空时，队列里可能指着很深的行，必须一次取全（旧行为）。
-fn browse_paging_wanted(
-    query: &str,
-    soft_filter: Option<&str>,
-    queue_view: bool,
-    batch_empty: bool,
-) -> bool {
-    query.trim().is_empty() && soft_filter.is_none() && !queue_view && batch_empty
+/// - 队列视图按 `batch_queue` 的顺序组装，需要完整结果集做 id→行映射，仍走旧整取路径。
+///
+/// 注意：仅队列**非空**但用户仍在普通浏览列表时不禁分页。队列成员是 ID 集合，
+/// 行内角标/入队手势都按 ID 现算；深页队列条目的内容解析走 `item_by_id`，
+/// 不能因为队列里可能有深页就把整个浏览列表退回全量。
+fn browse_paging_wanted(query: &str, soft_filter: Option<&str>, queue_view: bool) -> bool {
+    query.trim().is_empty() && soft_filter.is_none() && !queue_view
 }
 
 /// 确保历史段槽位 `[from_slot, to_slot)` 落在已加载区间内（滚动 / 翻页 / 键盘 / 点击共用）。
@@ -13792,14 +13800,10 @@ fn merge_list_items(state: &mut State, deps: &LogicDeps) -> Vec<ListItem> {
     };
     let mut hist: Vec<ListItem>;
     let mut rows: Vec<SessionRow>;
-    // 浏览态分页：只有「空查询 + 无软过滤/队列」这种纯时间序浏览才走 list_page；
-    // 搜索、软过滤、队列视图保持旧的一次性整取（语义不变，改动面最小）。
-    let paged = browse_paging_wanted(
-        &state.query,
-        state.soft_filter,
-        state.queue_view,
-        state.batch_queue.is_empty(),
-    );
+    // 浏览态分页：只有「空查询 + 无软过滤/非队列视图」这种纯时间序浏览才走 list_page；
+    // 搜索、软过滤、队列视图保持旧的一次性整取（语义不同，改动面最小）。
+    // 普通浏览时 batch_queue 非空不影响分页：角标只按 ID 匹配，队列内容按需解析。
+    let paged = browse_paging_wanted(&state.query, state.soft_filter, state.queue_view);
     if paged {
         // 窗口模型：总槽位 = min(DB 总行数, max_items)。首屏只把前 200 个槽位取实，
         // 其余先放占位行——列表总高/滚动条/End/Alt 轮选全按总量走，滚到哪填到哪。
@@ -15489,16 +15493,15 @@ mod tests {
 
     #[test]
     fn browse_paging_only_for_plain_time_order() {
-        // 空查询 + 无软过滤 + 无队列视图 + 队列空 → 分页。
-        assert!(browse_paging_wanted("", None, false, true));
-        assert!(browse_paging_wanted("   ", None, false, true));
+        // 空查询 + 无软过滤 + 非队列视图 → 分页；普通浏览时队列非空也不退回全量。
+        assert!(browse_paging_wanted("", None, false));
+        assert!(browse_paging_wanted("   ", None, false));
         // 有查询词：走搜索/融合排序，不套时间序游标。
-        assert!(!browse_paging_wanted("abc", None, false, true));
+        assert!(!browse_paging_wanted("abc", None, false));
         // 软过滤是在已取结果上再筛：只取一页会把命中行漏在后面的页里。
-        assert!(!browse_paging_wanted("", Some("code"), false, true));
-        // 队列视图 / 批量队列非空：队列元素可能指着很深的行，必须整取。
-        assert!(!browse_paging_wanted("", None, true, true));
-        assert!(!browse_paging_wanted("", None, false, false));
+        assert!(!browse_paging_wanted("", Some("code"), false));
+        // 队列视图要按队列顺序组装，仍需完整结果映射。
+        assert!(!browse_paging_wanted("", None, true));
     }
 
     #[test]
@@ -15669,6 +15672,60 @@ mod tests {
         // End 键：末条是占位槽位 → 先取实再选（现在语义是「库末条」）。
         handle_key(KeyEvt::End, &mut state, &deps, None);
         assert!(!is_placeholder(&state.items[state.selected]), "End 后选中项必须是真实行");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_browse_keeps_deep_batch_queue_ids() {
+        // FIFO/LIFO 队列里可以有尚未加载的深页条目；分页刷新不能把占位槽当成删除，
+        // 也不能因为队列非空就退回一次性整取。
+        let (dir, deps, mut state, _keep) = paging_fixture("batch-deep", 2000, 450);
+        let deep_id = deps
+            .store
+            .list_page_at(400, 1, None, None)
+            .items
+            .first()
+            .map(|m| m.id)
+            .expect("deep row");
+        state.settings.batch_mode = "Fifo".to_string();
+        state.batch_queue = vec![ItemId::Db(deep_id)];
+
+        refresh(&mut state, &deps, true);
+
+        assert!(state.browse.active, "普通浏览（非队列视图）应继续走分页");
+        assert_eq!(state.browse.total, 450);
+        assert_eq!(state.browse.loaded(), 200);
+        assert_eq!(state.batch_queue, vec![ItemId::Db(deep_id)]);
+
+        // 入队后的局部清理路径同样不能按“当前未加载”误删。
+        push_after_queue_change(&mut state, None);
+        assert_eq!(state.batch_queue, vec![ItemId::Db(deep_id)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle_advance_crosses_page_and_wraps_full_window() {
+        let (dir, deps, mut state, _keep) = paging_fixture("cycle", 2000, 450);
+        refresh(&mut state, &deps, true);
+        state.visible = true;
+
+        select_single(&mut state, 199);
+        state.last_cycle_at = None;
+        cycle_advance(&mut state, &deps);
+        assert_eq!(state.selected, 200, "Alt 连打应跨进下一页");
+        assert_eq!(state.browse.loaded(), 400);
+        assert!(!is_placeholder(&state.items[200]));
+
+        // 到全库末条后再轮选：按总量窗口回到第 0 槽，而不是已加载高水位。
+        fill_browse_range(&mut state, &deps, 449, 450);
+        select_single(&mut state, 449);
+        state.last_cycle_at = None;
+        cycle_advance(&mut state, &deps);
+        assert_eq!(state.selected, 0);
+        assert!(!is_placeholder(&state.items[0]));
+        assert!(state.cycle_active);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

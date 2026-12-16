@@ -16,6 +16,30 @@ pub static FJ_HWND: AtomicIsize = AtomicIsize::new(0);
 type HideSender = std::sync::mpsc::Sender<()>;
 static SENDER: std::sync::Mutex<Option<HideSender>> = std::sync::Mutex::new(None);
 
+/// 浮窗可见时允许跳过钩子链的鼠标消息。
+///
+/// 只覆盖按键 down/up/dblclk：真机定位到的 300ms 阻塞发生在点击链上。
+/// 移动、滚轮等高频事件继续调用 `CallNextHookEx`，尽量保留鼠标高亮、
+/// 远程控制、宏工具等第三方钩子的原有能力，把短路影响限制在“点击瞬间”。
+const SHORT_CIRCUIT_MOUSE_MESSAGES: &[u32] = &[
+    0x0201, // WM_LBUTTONDOWN
+    0x0202, // WM_LBUTTONUP
+    0x0203, // WM_LBUTTONDBLCLK
+    0x0204, // WM_RBUTTONDOWN
+    0x0205, // WM_RBUTTONUP
+    0x0206, // WM_RBUTTONDBLCLK
+    0x0207, // WM_MBUTTONDOWN
+    0x0208, // WM_MBUTTONUP
+    0x0209, // WM_MBUTTONDBLCLK
+    0x020B, // WM_XBUTTONDOWN
+    0x020C, // WM_XBUTTONUP
+    0x020D, // WM_XBUTTONDBLCLK
+];
+
+pub(crate) fn should_skip_hook_chain(message: u32, any_window_shown: bool) -> bool {
+    any_window_shown && SHORT_CIRCUIT_MOUSE_MESSAGES.contains(&message)
+}
+
 /// 上次左键点起时的（前台窗口，落点，距今）：caret 全 miss 的宿主
 /// （Qt 自绘之类）里，用户必然先点输入框聚焦再打字，落点即插入点。
 /// 比「此刻鼠标在哪」准：打字时鼠标可能早已移开。
@@ -240,12 +264,13 @@ mod platform {
                 }
             }
         }
-        // 浮窗可见期间不调用 CallNextHookEx：实测全局鼠标钩子链里有第三方钩子
-        // 会把点击阻塞约 300ms（CallNextHookEx 实测卡了 312ms），只在呼出后的
-        // 第一下点击发作。WH_MOUSE_LL 返回 0 仍会把消息送达目标窗口，只是跳过
-        // 链中其余钩子；浮窗隐藏后立即恢复调用链。配合呼出时 promote() 把本钩子
-        // 重装到链头，确保事件先到本钩子，不被链中更新的钩子先拦住。
-        if code == 0 && any_window_shown() {
+        // 浮窗可见期间，只对点击类消息跳过 CallNextHookEx：实测全局鼠标钩子链里有
+        // 第三方钩子会把点击阻塞约 300ms（CallNextHookEx 实测卡了 312ms），只在呼出后
+        // 的第一下点击发作。WH_MOUSE_LL 返回 0 仍会把消息送达目标窗口，只是跳过链中
+        // 其余钩子；移动/滚轮等消息继续下传，减少对其它鼠标工具的影响。浮窗隐藏后
+        // 立即恢复完整调用链。配合呼出时 promote() 把本钩子重装到链头，确保点击事件
+        // 先到本钩子，不被链中更新的钩子先拦住。
+        if code == 0 && super::should_skip_hook_chain(wparam.0 as u32, any_window_shown()) {
             return LRESULT(0);
         }
         let hhk = HOOK.load(Ordering::SeqCst);
@@ -412,3 +437,22 @@ mod fallback {
 
 #[cfg(not(windows))]
 pub use fallback::install;
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_hook_chain;
+
+    #[test]
+    fn only_click_messages_skip_chain_while_popup_shown() {
+        assert!(should_skip_hook_chain(0x0201, true));
+        assert!(should_skip_hook_chain(0x0202, true));
+        assert!(should_skip_hook_chain(0x0205, true));
+
+        // 鼠标移动 / 滚轮即使在浮窗可见时也继续交给钩子链。
+        assert!(!should_skip_hook_chain(0x0200, true)); // WM_MOUSEMOVE
+        assert!(!should_skip_hook_chain(0x020A, true)); // WM_MOUSEWHEEL
+
+        // 浮窗隐藏后所有事件恢复正常链式传递。
+        assert!(!should_skip_hook_chain(0x0201, false));
+    }
+}

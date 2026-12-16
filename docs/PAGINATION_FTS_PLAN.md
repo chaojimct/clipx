@@ -225,16 +225,20 @@ benchmark 脚本在 agent 工作区 `bench_search_100k.py` / `bench_search_real.
 页头 `item_count` 在 `active && has_more` 时显示 `共 N+ 项`，避免把已加载的 200
 说成总数。
 
-### 10.4 明确的已知行为差异（待真机确认是否可接受）
+### 10.4 明确的已知行为差异（2026-12-16 更新）
 
-1. **Alt+`` 轮选（wrap）** 只在已加载范围内循环：滚到 200 条时最后一条会回到第 0 条，
-   而不是继续往库里加载。`cycle_advance` 走 `move_selection(wrap=true)`，预取条件
-   显式排除了 wrap（循环语义本身就没有「末尾」）。若用户要求轮选也遍历全部历史，
-   需要单独设计：轮选逼近末尾时同步补页、全部加载完才回到 0。
-2. **End 键**跳到已加载最后一条，不是库里最后一条。
-3. `batch_queue` 非空时自动退回整取（此时列表可能瞬间从 400 变成全部），
-   退出批量模式后下一次 `refresh` 恢复分页。
-4. 未做旧页回收：滚过的页留在 `state.items` 里（上限仍是 `max_items`）。
+1. **Alt+`` 轮选（wrap）** 已按总量窗口循环：落点经过 `fill_browse_range`，
+   跨页会同步取实，到达全库末槽后回到第 0 槽；由
+   `cycle_advance_crosses_page_and_wraps_full_window` 锁定。
+2. **End 键**跳到总量窗口的最后一槽，并先把末页取实；由
+   `keyboard_crosses_page_boundary_and_page_down_prefetches` 锁定。
+3. **FIFO/LIFO 队列非空不再逼普通列表整取**：队列成员是 ID 集合，普通浏览仍走分页；
+   分页态不能按“当前已加载行”清理队列，否则深页 ID 会被误删。只有显式队列视图
+   （按入队顺序组装）仍走整取/ID 映射；由 `paged_browse_keeps_deep_batch_queue_ids` 锁定。
+4. 未做旧页回收：滚过的页留在 `state.items` 里（上限仍是 `max_items`）。当前默认
+   上限约数千条轻量 meta，占位槽已解决总高/滚动条问题；在没有内存实测压力前，
+   滑动回收会牵动选中、预览、多选和队列保活，暂不引入。若调大 `max_items` 或
+   meta 变重，再按“保留视口+overscan+选中/预览，其余重置为占位”的窗口方案做。
 
 ### 10.5 自动化验证覆盖（`logic.rs::tests`）
 

@@ -846,6 +846,20 @@ pub fn append_pos_log(line: &str) {
     write_data_log("pos_debug.log", line);
 }
 
+/// 日志超过 `max_bytes` 时轮转成同名 `.old.log`；旧轮转文件直接覆盖。
+/// 返回是否发生了轮转。失败一律忽略（日志不能反过来影响主流程）。
+pub fn rotate_file_if_oversized(path: &std::path::Path, max_bytes: u64) -> bool {
+    let oversized = std::fs::metadata(path)
+        .map(|m| m.len() > max_bytes)
+        .unwrap_or(false);
+    if !oversized {
+        return false;
+    }
+    let old = path.with_extension("old.log");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(path, old).is_ok()
+}
+
 /// 通用诊断日志：exe 旁 `Data/{file}`（>512KB 轮转一次），失败一律忽略。
 /// 须设环境变量 `CLIPX_DEBUG=1` 才写盘（钩子心跳默认关闭，避免日用刷盘）。
 #[cfg(windows)]
@@ -875,9 +889,7 @@ pub fn write_data_log(file: &str, line: &str) {
     path.push("Data");
     let _ = std::fs::create_dir_all(&path);
     path.push(file);
-    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 512 * 1024 {
-        let _ = std::fs::rename(&path, path.with_extension("old.log"));
-    }
+    rotate_file_if_oversized(&path, 512 * 1024);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -4632,6 +4644,32 @@ mod tests {
         // 双击判定只认这个值，不认 400ms 硬编码（2026-10-29）。
         let ms = double_click_interval_ms();
         assert!((200..=5000).contains(&ms), "系统双击时间异常: {ms}");
+    }
+
+    #[test]
+    fn log_rotation_moves_oversized_file_to_old_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipx-log-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panic.log");
+        std::fs::write(&path, vec![b'x'; 2048]).unwrap();
+
+        assert!(rotate_file_if_oversized(&path, 1024));
+        assert!(!path.exists());
+        assert!(dir.join("panic.old.log").exists());
+
+        // 未超阈值不轮转。
+        std::fs::write(&path, b"small").unwrap();
+        assert!(!rotate_file_if_oversized(&path, 1024));
+        assert!(path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

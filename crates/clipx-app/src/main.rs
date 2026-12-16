@@ -99,6 +99,13 @@ pub struct HotkeySet {
     pub replace_win_v: bool,
 }
 
+/// 一次热键注册失败。`retry` 非空表示可能是被其它程序临时占用，可稍后自动重试；
+/// `None` 表示组合本身无法注册（如只含 CapsLock），重试不会改变结果。
+struct HotkeyRegistrationFailure {
+    label: String,
+    retry: Option<(Hotkey, HotkeyKind)>,
+}
+
 pub fn hotkeys_from_settings(s: &settings::Settings) -> HotkeySet {
     let mut entries = vec![
         (s.hotkey, HotkeyKind::Clip),
@@ -248,6 +255,8 @@ fn main() -> Result<()> {
                 let _ = std::fs::create_dir_all(dir);
             }
             use std::io::Write;
+            // panic.log 含完整 backtrace，单次崩溃可能上百 KB；超过 1MB 只保留一份 .old。
+            crate::win_popup::rotate_file_if_oversized(&path, 1024 * 1024);
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1019,13 +1028,70 @@ fn spawn_hotkey(
             // id → (目标事件, 注册句柄)。
             let mut table: Vec<(u32, AppEvt, HotKey)> = Vec::new();
 
-            let register_all = |set: &HotkeySet, table: &mut Vec<(u32, AppEvt, HotKey)>| {
+            // 单个普通热键注册；成功时同步键盘钩子的“已由 RegisterHotKey 接管”状态。
+            let register_entry = |hk: &Hotkey,
+                                  kind: HotkeyKind,
+                                  table: &mut Vec<(u32, AppEvt, HotKey)>|
+             -> std::result::Result<(), String> {
+                let (Some(mods), Some(code)) =
+                    (hotkey_modifiers(hk.modifiers), vk_to_code(hk.key))
+                else {
+                    #[cfg(windows)]
+                    crate::win_popup::append_debug_log(
+                        "hotkey_debug.log",
+                        &format!("register skip {kind:?} {}", hk.display()),
+                    );
+                    return Err(hk.display());
+                };
+                let key = HotKey::new(Some(mods), code);
+                let evt = match kind {
+                    HotkeyKind::Clip => AppEvt::Toggle,
+                    HotkeyKind::FileJump => AppEvt::PluginEvt {
+                        plugin: crate::plugin::FILEJUMP_ID,
+                        payload: crate::plugin::PluginPayload::FjToggle,
+                    },
+                    HotkeyKind::Batch => AppEvt::BatchCycle,
+                    HotkeyKind::Vault => AppEvt::VaultShow,
+                };
+                match manager.register(key) {
+                    Ok(()) => {
+                        #[cfg(windows)]
+                        if matches!(kind, HotkeyKind::Clip) {
+                            crate::keyboard_hook::set_clip_hotkey_registered(true);
+                        }
+                        table.push((key.id(), evt, key));
+                        #[cfg(windows)]
+                        crate::win_popup::append_debug_log(
+                            "hotkey_debug.log",
+                            &format!("register ok {kind:?} {} id={}", hk.display(), key.id()),
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("注册 {} 失败: {e}", hk.display());
+                        #[cfg(windows)]
+                        if matches!(kind, HotkeyKind::Clip) {
+                            crate::keyboard_hook::set_clip_hotkey_registered(false);
+                        }
+                        #[cfg(windows)]
+                        crate::win_popup::append_debug_log(
+                            "hotkey_debug.log",
+                            &format!("register FAIL {kind:?} {}: {e}", hk.display()),
+                        );
+                        Err(hk.display())
+                    }
+                }
+            };
+
+            let register_all = |set: &HotkeySet,
+                                table: &mut Vec<(u32, AppEvt, HotKey)>|
+             -> (usize, Vec<HotkeyRegistrationFailure>) {
                 for (_, _, hk) in table.drain(..).collect::<Vec<_>>() {
                     let _ = manager.unregister(hk);
                 }
                 // 注册结果回投给逻辑线程：冲突时用户能被告知，而不是「按了没反应」。
                 let mut ok = 0usize;
-                let mut failed: Vec<String> = Vec::new();
+                let mut failures: Vec<HotkeyRegistrationFailure> = Vec::new();
                 // 兼容键（M0 起肌肉记忆，非 WPF 项，恒注册）。
                 use global_hotkey::hotkey::{Code, Modifiers};
                 let compat = HotKey::new(
@@ -1037,53 +1103,14 @@ fn spawn_hotkey(
                     ok += 1;
                 }
                 for (hk, kind) in &set.entries {
-                    let (Some(mods), Some(code)) =
-                        (hotkey_modifiers(hk.modifiers), vk_to_code(hk.key))
-                    else {
-                        eprintln!("跳过不可注册热键: {}", hk.display());
-                        failed.push(hk.display());
-                        #[cfg(windows)]
-                        crate::win_popup::append_debug_log(
-                            "hotkey_debug.log",
-                            &format!("register skip {kind:?} {}", hk.display()),
-                        );
-                        continue;
-                    };
-                    let key = HotKey::new(Some(mods), code);
-                    let evt = match kind {
-                        HotkeyKind::Clip => AppEvt::Toggle,
-                        HotkeyKind::FileJump => AppEvt::PluginEvt {
-                            plugin: crate::plugin::FILEJUMP_ID,
-                            payload: crate::plugin::PluginPayload::FjToggle,
-                        },
-                        HotkeyKind::Batch => AppEvt::BatchCycle,
-                        HotkeyKind::Vault => AppEvt::VaultShow,
-                    };
-                    if let Err(e) = manager.register(key) {
-                        eprintln!("注册 {} 失败: {e}", hk.display());
-                        #[cfg(windows)]
-                        if matches!(kind, HotkeyKind::Clip) {
-                            crate::keyboard_hook::set_clip_hotkey_registered(false);
+                    match register_entry(hk, *kind, table) {
+                        Ok(()) => ok += 1,
+                        Err(label) => {
+                            let retry = (hotkey_modifiers(hk.modifiers).is_some()
+                                && vk_to_code(hk.key).is_some())
+                            .then(|| (hk.clone(), *kind));
+                            failures.push(HotkeyRegistrationFailure { label, retry });
                         }
-                        failed.push(hk.display());
-                        #[cfg(windows)]
-                        crate::win_popup::append_debug_log(
-                            "hotkey_debug.log",
-                            &format!("register FAIL {kind:?} {}: {e}", hk.display()),
-                        );
-                    } else {
-                        ok += 1;
-                        // 主呼出热键注册成功 → 钩子不再自己匹配/吞它（见 translate 注释）。
-                        #[cfg(windows)]
-                        if matches!(kind, HotkeyKind::Clip) {
-                            crate::keyboard_hook::set_clip_hotkey_registered(true);
-                        }
-                        table.push((key.id(), evt, key));
-                        #[cfg(windows)]
-                        crate::win_popup::append_debug_log(
-                            "hotkey_debug.log",
-                            &format!("register ok {kind:?} {} id={}", hk.display(), key.id()),
-                        );
                     }
                 }
                 // 「替换系统 Win+V」：尝试把 Win+V 注册成自己的全局热键。
@@ -1115,10 +1142,24 @@ fn spawn_hotkey(
                         }
                     }
                 }
-                // 注册结果回投（用户改完快捷键立刻能看到「被占用」而不是干等）。
-                let _ = evt_tx.send(AppEvt::HotkeyReport { ok, failed });
+                (ok, failures)
             };
-            register_all(&initial, &mut table);
+
+            let failure_labels = |failures: &[HotkeyRegistrationFailure]| {
+                failures.iter().map(|f| f.label.clone()).collect::<Vec<_>>()
+            };
+            let (initial_ok, initial_failures) = register_all(&initial, &mut table);
+            let _ = evt_tx.send(AppEvt::HotkeyReport {
+                ok: initial_ok,
+                failed: failure_labels(&initial_failures),
+            });
+            #[cfg(windows)]
+            let mut retry_failures: Vec<(Hotkey, HotkeyKind)> = initial_failures
+                .into_iter()
+                .filter_map(|f| f.retry)
+                .collect();
+            #[cfg(windows)]
+            let mut last_retry = std::time::Instant::now();
 
             let fire = |id: u32, table: &[(u32, AppEvt, HotKey)], evt_tx: &mpsc::Sender<AppEvt>| {
                 // 排除应用前台时全局热键不触发。
@@ -1180,7 +1221,40 @@ fn spawn_hotkey(
                         pending = Some(s);
                     }
                     if let Some(s) = pending {
-                        register_all(&s, &mut table);
+                        let (ok, failures) = register_all(&s, &mut table);
+                        let _ = evt_tx.send(AppEvt::HotkeyReport {
+                            ok,
+                            failed: failure_labels(&failures),
+                        });
+                        retry_failures =
+                            failures.into_iter().filter_map(|f| f.retry).collect();
+                        last_retry = std::time::Instant::now();
+                    }
+                    // 冲突程序可能在 clipx 之后退出：只重试仍可恢复的失败项，
+                    // 不卸载/重注册已经成功的热键。状态没变就不重复弹 toast。
+                    if !retry_failures.is_empty()
+                        && last_retry.elapsed() >= std::time::Duration::from_secs(3)
+                    {
+                        last_retry = std::time::Instant::now();
+                        let before = retry_failures.len();
+                        let mut still_failed = Vec::with_capacity(before);
+                        for (hk, kind) in retry_failures.drain(..) {
+                            if register_entry(&hk, kind, &mut table).is_err() {
+                                still_failed.push((hk, kind));
+                            }
+                        }
+                        let recovered = before - still_failed.len();
+                        retry_failures = still_failed;
+                        if recovered > 0 {
+                            let labels = retry_failures
+                                .iter()
+                                .map(|(hk, _)| hk.display())
+                                .collect::<Vec<_>>();
+                            let _ = evt_tx.send(AppEvt::HotkeyReport {
+                                ok: recovered,
+                                failed: labels,
+                            });
+                        }
                     }
                 }
             }
@@ -1199,7 +1273,11 @@ fn spawn_hotkey(
                         pending = Some(s);
                     }
                     if let Some(s) = pending {
-                        register_all(&s, &mut table);
+                        let (ok, failures) = register_all(&s, &mut table);
+                        let _ = evt_tx.send(AppEvt::HotkeyReport {
+                            ok,
+                            failed: failure_labels(&failures),
+                        });
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }

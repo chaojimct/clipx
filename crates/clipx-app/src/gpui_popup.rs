@@ -6770,6 +6770,26 @@ mod raster_color_tests {
         rgba_to_bgra(&mut px);
         assert_eq!(px, vec![30, 10, 200, 255, 3, 2, 1, 0]);
     }
+
+    #[test]
+    fn notch_wheel_does_not_request_frame_outside_paint_phase() {
+        // 回归 2026-12-15 panic：滚轮事件里直接 request_animation_frame 会触发
+        // “method can only be called during request_layout, prepaint, or paint”。
+        // 输入事件只能 cx.notify()，由渲染帧内的补间循环续帧。
+        let src = include_str!("gpui_popup.rs");
+        let start = src.find("fn handle_notch_wheel").expect("handler exists");
+        let rest = &src[start..];
+        let end = rest
+            .find("\n    fn ")
+            .map(|i| start + i)
+            .unwrap_or(src.len());
+        let body = &src[start..end];
+        assert!(
+            !body.contains(".request_animation_frame("),
+            "wheel input handler must not request animation frames directly"
+        );
+        assert!(body.contains("cx.notify()"));
+    }
 }
 
 pub(crate) fn paint(hex: u32) -> Hsla {
