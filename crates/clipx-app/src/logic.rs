@@ -13081,15 +13081,14 @@ fn inline_guarded(state: &State) -> bool {
     true
 }
 
-/// 输入法组字判定：IMM composition 与 UIA active composition 任一命中即可。
+/// 输入法组字/CJK 输入避让判定。
 ///
-/// 行内补全在组字期间整体让路：不查询/移动光标浮层、不抢 Tab/方向/回车/Esc。
-/// 这样可避免在 TSF/IMM composition 进行中 AttachThreadInput、UIA 取光标或
-/// 合成按键，把输入法候选状态和目标编辑器 selection 搅乱。
+/// UIA active composition 是通用信号；Firefox/zen 的 TSF 组字在 UIA/IMM 都可能
+/// 读不到，因此对 Gecko 前台 + CJK 键盘布局使用宿主级保守策略。这里不主动打开
+/// IMM context，避免跨线程读取/释放 HIMC 反过来打断 Firefox 组字。
 #[cfg(windows)]
 fn inline_ime_active() -> bool {
-    if crate::win_popup::imm_composing() {
-        crate::win_popup::write_data_log("inline_focus.log", "ime composing (imm), suppress");
+    if crate::win_popup::mozilla_cjk_input_active() {
         return true;
     }
     if crate::win_popup::uia_composing() {
@@ -13307,6 +13306,13 @@ fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
     // 中文/其他 IME 组字期间，拼音串属于输入法而不是 clipx 搜索词。
     // 不查询候选、不解析 caret、不显示浮层，从根上避免与 TSF/IMM 抢输入状态。
     if inline_ime_active() {
+        #[cfg(windows)]
+        if crate::win_popup::mozilla_cjk_input_active() {
+            crate::win_popup::write_data_log(
+                "inline_focus.log",
+                "ime yield: mozilla/gecko foreground with CJK keyboard layout",
+            );
+        }
         hide_inline(state, deps);
         state.inline_buffer.clear();
         queue_hud_sync(state);

@@ -1677,6 +1677,72 @@ fn is_chromium_fg() -> bool {
     unsafe { is_chromium_token(&hwnd_class_name(GetForegroundWindow())) }
 }
 
+/// Firefox/zen 等 Gecko 宿主的顶层窗口类。
+///
+/// 这类程序走 TSF，外部 IMM composition 经常读不到；但跨线程 `ImmGetContext`
+/// /`ImmReleaseContext` 与 caret 查询又可能干扰其组字状态，需要单独走保守路径。
+fn is_mozilla_window_class(class: &str) -> bool {
+    class
+        .to_ascii_lowercase()
+        .contains("mozillawindowclass")
+}
+
+#[cfg(windows)]
+pub fn is_mozilla_fg() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe { is_mozilla_window_class(&hwnd_class_name(GetForegroundWindow())) }
+}
+
+#[cfg(not(windows))]
+pub fn is_mozilla_fg() -> bool {
+    false
+}
+
+/// 键盘布局低 16 位语言 ID 是否为中/日/韩。
+///
+/// 这是不打开 IME context、不 AttachThreadInput 的轻量判定；用于 TSF 组字状态
+/// 无法从 UIA/IMM 读出的宿主（当前主要是 Firefox/zen）做输入避让。
+pub fn keyboard_lang_is_cjk(lang_id: u16) -> bool {
+    matches!(
+        lang_id,
+        0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x0411 | 0x0412
+    )
+}
+
+#[cfg(windows)]
+pub fn foreground_keyboard_lang() -> u16 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return 0;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid == 0 {
+            return 0;
+        }
+        let hkl = GetKeyboardLayout(tid);
+        (hkl.0 as usize & 0xFFFF) as u16
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_keyboard_lang() -> u16 {
+    0
+}
+
+#[cfg(windows)]
+pub fn mozilla_cjk_input_active() -> bool {
+    is_mozilla_fg() && keyboard_lang_is_cjk(foreground_keyboard_lang())
+}
+
+#[cfg(not(windows))]
+pub fn mozilla_cjk_input_active() -> bool {
+    false
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn push_render_widget(
     hwnd: windows::Win32::Foundation::HWND,
@@ -2328,6 +2394,7 @@ fn caret_screen_point_dbg_fresh_ex(
     let fg = foreground_hwnd();
     let wechat = is_wechat_fg();
     let chromium = is_chromium_fg();
+    let mozilla = is_mozilla_fg();
     let fg_rc = fg_rect();
     // TSF 光标信标：像素级精确的真 caret，**排在缓存之前**。
     // 曾经的顺序是「缓存 → 信标」，理由是缓存能绕开企业微信 1.9s 的慢链；
@@ -2355,8 +2422,9 @@ fn caret_screen_point_dbg_fresh_ex(
         }
     }
     timer.stamp("cached-fast");
-    // 微信/Qt：IMM 是真插入点。Electron 的 IMM/IME 常填整块输入框，必须后置且加尺寸过滤。
-    if !chromium {
+    // Firefox/zen 走 TSF：外部 IMM context 查询可能打断/重排组字，跳过 IMM caret，
+    // 直接使用不 AttachThreadInput 的 GUI caret；行内补全在 CJK 布局下还会整体不显示。
+    if !chromium && !mozilla {
         if let Some(p) = imm_caret_point() {
             if caret_point_usable(p.0, p.1, fg_rc, wechat) {
                 cache_caret(fg, p);
@@ -3169,68 +3237,6 @@ fn imm_caret_point() -> Option<(i32, i32)> {
         }
         out
     }
-}
-
-/// 目标线程是否正处于 IME 组字态。
-///
-/// 只读 IMM composition string，不写输入法状态。TSF 输入法在 IMM 兼容层
-/// 不可见时返回 false，调用方还需要 UIA active composition 兜底。
-#[cfg(windows)]
-pub fn imm_composing() -> bool {
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::Input::Ime::{
-        ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
-    };
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
-    };
-
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return false;
-        }
-        let tid = GetWindowThreadProcessId(fg, None);
-        if tid == 0 {
-            return false;
-        }
-        let current = GetCurrentThreadId();
-        let attached = AttachThreadInput(current, tid, true).as_bool();
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetGUIThreadInfo(tid, &mut info);
-        let focus = GetFocus();
-        let hwnds = [info.hwndCaret, info.hwndFocus, focus, fg];
-        let mut composing = false;
-        for hwnd in hwnds {
-            if hwnd.0.is_null() {
-                continue;
-            }
-            let himc = ImmGetContext(hwnd);
-            if himc.0.is_null() {
-                continue;
-            }
-            // 缓冲区传 None + 长度 0：返回 composition 字节数；0/负数按无组字处理。
-            let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
-            let _ = ImmReleaseContext(hwnd, himc);
-            if bytes > 0 {
-                composing = true;
-                break;
-            }
-        }
-        if attached {
-            let _ = AttachThreadInput(current, tid, false);
-        }
-        composing
-    }
-}
-
-#[cfg(not(windows))]
-pub fn imm_composing() -> bool {
-    false
 }
 
 /// 输入法候选窗预留高度：绝大多数输入法优先贴光标下方展示，
@@ -5062,6 +5068,24 @@ mod tests {
         // 水平居中于输入框
         let mid = (box_rc.0 + box_rc.2) / 2;
         assert!((x + pw / 2 - mid).abs() < 2, "x={x} mid={mid}");
+    }
+
+    #[test]
+    fn mozilla_window_class_matches_gecko_family() {
+        assert!(is_mozilla_window_class("MozillaWindowClass"));
+        assert!(is_mozilla_window_class("MozillaWindowClass_0"));
+        assert!(!is_mozilla_window_class("Chrome_WidgetWin_1"));
+        assert!(!is_mozilla_window_class(""));
+    }
+
+    #[test]
+    fn cjk_keyboard_languages_detected() {
+        assert!(keyboard_lang_is_cjk(0x0804));
+        assert!(keyboard_lang_is_cjk(0x0404));
+        assert!(keyboard_lang_is_cjk(0x0411));
+        assert!(keyboard_lang_is_cjk(0x0412));
+        assert!(!keyboard_lang_is_cjk(0x0409));
+        assert!(!keyboard_lang_is_cjk(0));
     }
 }
 /// FileJump 浮层的落点（逻辑尺寸 → 物理 rect）。

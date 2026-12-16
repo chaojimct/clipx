@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **修复：中文输入法组字到第 3 个字符左右时行内补全干扰输入（zen/Firefox 等应用）。** IME composition 期间不再把拼音当作 clipx 搜索词：不查询候选、不解析/移动插入点浮层、不显示补全卡；`Tab`、方向键、`Enter`、`Esc` 等已被钩子接管的键若检测到组字/候选窗，会把原键补放给输入法并收起 clipx 会话。组字检测同时使用 IMM composition string 与 UIA active composition，避免 TSF/IMM 单一路径漏检。
+- **修复：zen/Firefox 中文输入到第 3 个字符左右出现拼音串错乱。** 日志确认问题窗口为 `zen.exe / MozillaWindowClass`，输入线程语言为 `0x0804`，且旧路径恰好在行内补全阈值处跨线程查询 IMM/caret。Gecko 宿主改为 CJK 输入期间整体暂停行内补全会话：不查询候选、不解析 caret、不显示补全卡；caret 定位也跳过外部 IMM context，避免 `ImmGetContext/ImmReleaseContext` 与 TSF 组字互相干扰。其他宿主继续使用 UIA active composition 与导航键补放保护。
 
 - **修复：队列回车后尾随按键事件导致多贴/错贴最后一项，以及解析失败时误走单选兜底。** 队列指令解析为空时保留队列并提示，不再退回 `paste_selection` 贴最后高亮行；整队粘贴后的 Enter 自动重复/同键双路事件在短窗口内直接吞掉，避免清空队列后又把末行重新入队。Alt+点击入队统一走带去重的 `push_batch_queue`，并在 `batch_paste.log` / `mode_debug.log` 记录真实条目 ID、解析、粘贴与出队数量，便于继续定位真机时序。
 
