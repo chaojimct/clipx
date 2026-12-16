@@ -3647,7 +3647,7 @@ fn row_view(
                                 // 队列序号角标：统一由 queue_badge 画（小一号、细一档，
                                 // 外圈缺口随选中态换色）。
                                 .when(row.queue_pos > 0, |this| {
-                                    this.child(queue_badge(row.queue_pos, selected, pal))
+                                    this.child(queue_badge(row.queue_pos, pal))
                                 }),
                         )
                         .child(
@@ -5636,7 +5636,7 @@ fn tile_view(
                                 // 队列序号角标：统一由 queue_badge 画（小一号、细一档，
                                 // 外圈缺口随选中态换色）。
                                 .when(row.queue_pos > 0, |this| {
-                                    this.child(queue_badge(row.queue_pos, selected, pal))
+                                    this.child(queue_badge(row.queue_pos, pal))
                                 }),
                         )
                         .child(
@@ -5821,46 +5821,27 @@ fn mode_ink(main: u32, dark: bool) -> u32 {
     }
 }
 
-/// 行左上角「队列序号」角标：内圈主色实心圆角块（15×15、圆角 5）+ 白字，外圈用行底色
-/// 「咬」出 2px 缺口（外 19×19、圆角 7，与顶栏队列 chip 同档圆角，不再做成纯圆）。
-/// 两位数拉宽成 21×15 的圆角小胶囊；未选中行缺口用行灰、选中行用白，避免纯白圈像贴纸。
-fn queue_badge(qn: i32, selected: bool, pal: Pal) -> impl IntoElement {
+/// 行左上角「队列序号」角标：主色实心圆角块（15×15、圆角 5）+ 白字，不带外圈描边/
+/// 白色缺口环（用户要干净的直接贴标）。两位数拉宽成 21×15 的圆角小胶囊。
+fn queue_badge(qn: i32, pal: Pal) -> impl IntoElement {
     let two = qn >= 10;
     let iw = if two { 21.0 } else { 15.0 };
-    let ow = iw + 4.0;
-    let ring = if pal.dark {
-        0x1B2027
-    } else if selected {
-        0xFFFFFF
-    } else {
-        0xF6F8FA
-    };
     div()
         .absolute()
-        .left(px(-5.))
-        .top(px(-5.))
-        .w(px(ow))
-        .h(px(19.))
-        .rounded(px(7.))
-        .bg(rgba_hex(ring, 0xFF))
+        .left(px(-3.))
+        .top(px(-3.))
+        .w(px(iw))
+        .h(px(15.))
+        .rounded(px(5.))
+        .bg(paint(pal.mode))
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .w(px(iw))
-                .h(px(15.))
-                .rounded(px(5.))
-                .bg(paint(pal.mode))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(if two { 8.0 } else { 9.0 }))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(paint(0xFFFFFF))
-                .line_height(px(15.))
-                .child(qn.to_string()),
-        )
+        .text_size(px(if two { 8.0 } else { 9.0 }))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(paint(0xFFFFFF))
+        .line_height(px(15.))
+        .child(qn.to_string())
 }
 
 /// 一体 segmented switch：滑块在三段之间 ease 滑动。
