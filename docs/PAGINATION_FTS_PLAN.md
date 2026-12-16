@@ -250,3 +250,23 @@ benchmark 脚本在 agent 工作区 `bench_search_100k.py` / `bench_search_real.
 
 **仍需真机确认**：滚轮/触控板在续页瞬间的手感（append 后 `rows` 变长是否引起跳动）、
 半行点选防跳是否仍生效、Alt 轮选在边界的行为、粘贴目标是否就是点中的那条。
+
+## 11. 阶段二补：总量占位窗口（滚动条按总量 + 拖动跳页）
+
+§10 的「只追加」模型有两个体验问题：每补一页总高 +200 → 滚动条滑块当场变长变位；
+拖到底也只能到已加载末尾。改为**总量占位窗口**：
+
+- `state.items` 长度恒为总行数 = vault 建议行 + `min(库总行数, max_items)` + 短语行；
+  前 200 槽实、其余是占位行（`ItemId::Ext("ph", slot)`，行渲染成 `…`）。列表高度 / 滚动条 /
+  `first_visible` / `selected` / 序号 1–9 / `End` / Alt 轮选全部是绝对坐标，下标语义不变。
+- `fill_browse_range(state, deps, from, to)` 把落在未取区间的槽位取实：按绝对偏移
+  `Store::list_page_at(offset, 200)` 一次取整页，只写占位槽位不覆盖真实行。
+  触发点：`ListScrolled`（视口 + overscan）、`move_selection` 落点、`scroll_page` 落点、
+  `KeyEvt::End`、`handle_row_click`、`RowDoubleClicked`、带修饰键点击、中键预览、
+  `refresh(reset=false)` 重建后重取原屏与选中行。
+- 页头 `共 N 项` 是真实总数（不再有 `+`）；`固定 N 项` 由 `Store::list_count -> ListCounts{total,pinned}` 同口径查出。
+- 已知取舍：跳读会留下中间的占位空档（滚到那里再填），`loaded()` 只记连续高水位；
+  占位行在 UI 上就是一个 `…` 行（gpui 零改动）。旧页不回收。
+- 测试：`browse_window_total_height_includes_placeholders`、`fill_browse_range_only_touches_placeholders`、
+  `browse_paging_end_to_end_with_real_store`、`browse_paging_stops_at_max_items_cap`、
+  `keyboard_crosses_page_boundary_and_page_down_prefetches`（含 End）。

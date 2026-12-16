@@ -163,11 +163,11 @@ enum Cmd {
         cursor: Option<String>,
         reply: mpsc::Sender<ListPage>,
     },
-    /// 满足过滤条件的总行数（滚动条总高度 / 页头计数）。
+    /// 满足过滤条件的总行数 / 置顶数（滚动条总高度、页头计数）。
     ListCount {
         kind: Option<EntryKind>,
         source: Option<String>,
-        reply: mpsc::Sender<i64>,
+        reply: mpsc::Sender<ListCounts>,
     },
     ListThumbs {
         limit: i64,
@@ -630,8 +630,8 @@ impl Store {
         rx.recv().unwrap_or_default()
     }
 
-    /// 满足同一过滤口径的行数（`kind`/`source` 语义与 [`Store::list_page`] 相同）。
-    pub fn list_count(&self, kind: Option<EntryKind>, source: Option<&str>) -> i64 {
+    /// 满足同一过滤口径的行数 + 置顶数（`kind`/`source` 语义与 [`Store::list_page`] 相同）。
+    pub fn list_count(&self, kind: Option<EntryKind>, source: Option<&str>) -> ListCounts {
         let (reply, rx) = mpsc::channel();
         if self
             .tx
@@ -642,9 +642,9 @@ impl Store {
             })
             .is_err()
         {
-            return 0;
+            return ListCounts::default();
         }
-        rx.recv().unwrap_or(0)
+        rx.recv().unwrap_or_default()
     }
 
     /// 批量取缩略图（(entry_id, ThumbRow)）：列表刷新一次往返，
@@ -1396,15 +1396,30 @@ fn list_filter_sql(
     sql
 }
 
-fn handle_list_count(conn: &Connection, kind: Option<EntryKind>, source: Option<&str>) -> i64 {
+/// 过滤口径内的总行数与其中置顶的行数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListCounts {
+    pub total: i64,
+    pub pinned: i64,
+}
+
+fn handle_list_count(conn: &Connection, kind: Option<EntryKind>, source: Option<&str>) -> ListCounts {
     let mut args: Vec<Value> = Vec::new();
     let filter = list_filter_sql(kind, source, &mut args);
     conn.query_row(
-        &format!("SELECT COUNT(*) FROM entries WHERE 1=1{filter}"),
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN pinned <> 0 THEN 1 ELSE 0 END), 0)
+             FROM entries WHERE 1=1{filter}"
+        ),
         params_from_iter(args),
-        |r| r.get::<_, i64>(0),
+        |r| {
+            Ok(ListCounts {
+                total: r.get(0)?,
+                pinned: r.get(1)?,
+            })
+        },
     )
-    .unwrap_or(0)
+    .unwrap_or_default()
 }
 
 /// 绝对行号随机取页。`SELECT ... LIMIT ? OFFSET ?`，负 offset 当 0。
@@ -1575,14 +1590,21 @@ mod keyset_paging_tests {
             [],
         )
         .unwrap();
-        assert_eq!(handle_list_count(&c, None, None), 12);
+        assert_eq!(handle_list_count(&c, None, None).total, 12);
         // 文本口径含普通文本(0)与富文本(3)，与 handle_list_page 一致
-        assert_eq!(handle_list_count(&c, Some(EntryKind::Text), None), 11);
-        assert_eq!(handle_list_count(&c, Some(EntryKind::Image), None), 1);
-        assert_eq!(handle_list_count(&c, None, Some("a")), 7);
-        assert_eq!(handle_list_count(&c, Some(EntryKind::Text), Some("a")), 6);
+        assert_eq!(handle_list_count(&c, Some(EntryKind::Text), None).total, 11);
+        assert_eq!(handle_list_count(&c, Some(EntryKind::Image), None).total, 1);
+        let a_all = handle_list_count(&c, None, Some("a")); assert_eq!(a_all.total, 7); assert_eq!(a_all.pinned, 0);
+        assert_eq!(handle_list_count(&c, Some(EntryKind::Text), Some("a")).total, 6);
         // 空/空白 source 视作不过滤
-        assert_eq!(handle_list_count(&c, None, Some("  ")), 12);
+        assert_eq!(handle_list_count(&c, None, Some("  ")).total, 12);
+        // 置顶数随同一过滤口径统计（页头「固定 N 项」用）
+        insert(&c, 20, 1, 200, "a");
+        insert(&c, 21, 1, 210, "b");
+        let all = handle_list_count(&c, None, None);
+        assert_eq!((all.total, all.pinned), (14, 2));
+        let a = handle_list_count(&c, None, Some("a"));
+        assert_eq!((a.total, a.pinned), (8, 1));
     }
 
     #[test]

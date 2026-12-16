@@ -1849,32 +1849,63 @@ fn ui_legacy_id(item: &ListItem) -> i32 {
     match item.id {
         ItemId::Db(id) => id as i32,
         ItemId::Ext("phrases", n) => phrase_entry_id(n as usize) as i32,
+        // 占位行：每槽一个互不相同的负数 id（GPUI 行元素 id 不能撞）。
+        ItemId::Ext("ph", n) => -(1_500_000_000i64 + n as i64) as i32,
         ItemId::Ext(_, _) => 0,
     }
 }
 
-/// 浏览态单页条数：首屏与触底续页共用。200 条约 20+ 屏（视口 ~18 行），
+/// 浏览态单页条数：首屏、滚动补页、拖动跳页共用。200 条约 20+ 屏（视口 ~18 行），
 /// 足以摊薄一次往返，又不会像旧版那样一呼出就把 max_items 全量读进来。
 const BROWSE_PAGE_SIZE: i64 = 200;
 
-/// 浏览态分页（仅「空查询 + 时间序」走 list_page 逐页拼接）。
+/// 浏览态占位行：`state.items` 里「位置已知、内容还没取」的槽位。
+/// `Ext("ph", slot)` 的 slot = 该槽位在历史段里的 0 基偏移（= DB 的 OFFSET）。
+fn placeholder_item(slot: usize) -> ListItem {
+    ListItem {
+        id: ItemId::Ext("ph", slot as u64),
+        meta: EntryMeta {
+            id: -(slot as i64) - 1_000_000_000,
+            kind: EntryKind::Text,
+            preview: String::new(),
+            pinned: false,
+            created_ms: 0,
+            source_app: String::new(),
+            use_count: 0,
+            last_used_ms: 0,
+        },
+    }
+}
+
+/// 占位行判定。
+fn is_placeholder(it: &ListItem) -> bool {
+    matches!(it.id, ItemId::Ext("ph", _))
+}
+
+/// 浏览态滑动窗口（仅「空查询 + 时间序」走 list_page / list_page_at）。
 ///
-/// 只追加不回收：`state.items` 的下标语义、`first_visible`、显示序号 1–9、
-/// 点击位置换算、Alt 轮选与批量队列全部保持原样；旧页留在内存里，直到下一次
-/// 重置刷新（呼出/改查询/改过滤）才丢弃。
+/// `state.items` 的长度恒等于**总行数**（vault 建议行 + 历史段总槽位 + 快捷短语行）：
+/// 已取到的槽位放真实行，没取到的放占位行。这样列表总高度 = 真实总量，滚动条滑块、
+/// `End` 键、Alt 轮选、`first_visible` 都是绝对坐标，下标语义与整取版完全一致。
+/// 「拖动滚动条 / 滚到未取区间 / 键盘逼近」只负责把占位槽位填实（`fill_browse_range`）。
 #[derive(Default)]
 struct BrowsePaging {
-    /// 当前 `state.items` 的历史行是否来自分页拼接（false = 走旧的整取路径）。
+    /// 当前 `state.items` 的历史段是否走窗口模型（false = 走旧的整取路径）。
     active: bool,
-    /// 下一页游标；`has_more` 为假时恒为 None。
-    next_cursor: Option<String>,
-    /// 后端是否还有未加载的行。
-    has_more: bool,
-    /// 历史 DB 行在 `state.items` 里的区间 `[db_start, db_end)`：
-    /// 前面可能有 vault 建议行（插在 0），后面可能有快捷短语行。
-    /// 续页必须插在 `db_end` 而不是直接 push 到末尾，否则短语行会夹在历史中间。
+    /// 历史段在 `state.items` 里的起点（前面可能有 vault 建议行，插在 0）。
     db_start: usize,
-    db_end: usize,
+    /// 历史段里已填充到的绝对终点（不含）：`db_start..loaded_end` 都是真实行。
+    loaded_end: usize,
+    /// 历史段总槽位数 = min(DB 总行数, max_items)，含未加载占位。
+    total: usize,
+    /// 过滤口径下的置顶数（页头展示用，只查一次不逐行扫）。
+    pinned: usize,
+}
+
+impl BrowsePaging {
+    fn loaded(&self) -> usize {
+        self.loaded_end.saturating_sub(self.db_start).min(self.total)
+    }
 }
 
 struct State {
@@ -2814,6 +2845,10 @@ fn handle_row_click(
     if state.visible {
         // i 为切片相对号，还原全局行号。
         let idx = (state.row_base + i.max(0) as usize).min(state.items.len().saturating_sub(1));
+        // 点到占位槽位：先把那一槽取回来（换成真实行）再继续。
+        if fill_browse_range(state, deps, idx, idx + 1) {
+            push_ui(state);
+        }
         let is_double = !shift
             && !ctrl
             && state.last_click_idx == Some(idx)
@@ -3250,6 +3285,11 @@ fn handle(
             }
             let idx = (state.row_base + i.max(0) as usize)
                 .min(state.items.len().saturating_sub(1));
+            // 占位槽位：先把这一槽取回来再判手势（拿不到真实行就当作普通点击/忽略）。
+            fill_browse_range(state, deps, idx, idx + 1);
+            if state.items.get(idx).is_some_and(is_placeholder) {
+                return;
+            }
             let Some(item) = state.items.get(idx).cloned() else {
                 return;
             };
@@ -3353,8 +3393,13 @@ fn handle(
             if state.visible {
                 let idx = (state.row_base + i.max(0) as usize)
                     .min(state.items.len().saturating_sub(1));
-                // 双击是「贴这一条」：批量模式开着也直接粘贴（入队只认 Alt+点击）。
-                activate_item_paste(state, deps, clipboard, idx);
+                // 占位槽位双击：先取回真实行，取不回时不要拿占位行去粘贴。
+                if fill_browse_range(state, deps, idx, idx + 1) && !is_placeholder(&state.items[idx]) {
+                    activate_item_paste(state, deps, clipboard, idx);
+                } else if !is_placeholder(&state.items[idx]) {
+                    // 双击是「贴这一条」：批量模式开着也直接粘贴（入队只认 Alt+点击）。
+                    activate_item_paste(state, deps, clipboard, idx);
+                }
             }
         }
         AppEvt::FilterCycle => {
@@ -4412,6 +4457,7 @@ fn handle(
         AppEvt::MiddlePreview(i) => {
             if i >= 0 {
                 let idx = (state.row_base + i as usize).min(state.items.len().saturating_sub(1));
+                fill_browse_range(state, deps, idx, idx + 1);
                 select_single(state, idx);
                 if !state.preview_open {
                     toggle_preview(state, deps);
@@ -4430,12 +4476,14 @@ fn handle(
                 state.first_visible = approx;
                 clamp_first_visible(state);
             }
-            // 滚到已加载末尾附近：先补下一页（只 append，既有下标/选中不动），
-            // 再按新窗口要缩略图；列表确实变长了才重推一帧。
+            // 视口（含 overscan）落进未取区间（拖滚动条 / 甩动 / End）：把这一段槽位取实。
             let vis = visible_rows(state).max(1);
-            if browse_tail_reached(state.first_visible, vis, state.items.len())
-                && load_more_browse(state, deps)
-            {
+            if fill_browse_range(
+                state,
+                deps,
+                state.first_visible,
+                state.first_visible + vis + ROW_OVERSCAN,
+            ) {
                 push_ui(state);
             }
             request_window_thumbs(state, deps);
@@ -5307,6 +5355,9 @@ fn handle_key(
             push_ui(state);
         }
         KeyEvt::End => {
+            // 末条可能是未取槽位（窗口模型）：先取回来再选。
+            let last = state.items.len().saturating_sub(1);
+            fill_browse_range(state, deps, last, last + 1);
             select_single(state, state.items.len().saturating_sub(1));
             ensure_selection_visible(state);
             state.pending_delete = None;
@@ -5328,14 +5379,17 @@ fn move_selection(
     if state.items.is_empty() {
         return;
     }
-    // 向下逼近已加载末尾且后端还有页：先补一页再算落点，避免选中停在旧末尾。
-    // 轮选（wrap）是循环语义，回到 0 本来就是预期行为，不参与预取。
+    // 落点落在占位槽位（未取区间）：先把那一槽取回来再选，选中永远是真实行。
+    // fill 会顺带把整页（200 条）填实，所以滚到尾部的预取也由它完成。
     let mut loaded_more = false;
-    if delta > 0 && !wrap {
+    {
         let cur = state.selected as i64 + delta as i64;
-        if cur >= state.items.len() as i64 - 1 {
-            loaded_more = load_more_browse(state, deps);
-        }
+        let target = if wrap {
+            cur.rem_euclid(state.items.len() as i64) as usize
+        } else {
+            cur.clamp(0, state.items.len() as i64 - 1) as usize
+        };
+        loaded_more = fill_browse_range(state, deps, target, target + 1);
     }
     let len = state.items.len();
     if len == 0 {
@@ -7525,14 +7579,17 @@ fn refresh(
     // 本次刷新已覆盖最新 query，去抖标记同步清理。
     state.query_dirty_at = None;
     state.last_refresh_at = Some(std::time::Instant::now());
-    // 非重置刷新（删除/置顶/粘贴计数等）：记住刷新前已经露出的行数，
-    // 首页重建后把分页补齐到同一深度——否则在深页按一下 Del，列表会退回第一页。
-    let keep_depth = if reset_selection { 0 } else { state.items.len() };
+    // 非重置刷新（删除/置顶/粘贴计数等）：记住刷新前的深度与选中行，
+    // 重建（只剩首页实、其余占位）后把那一屏重新取实——否则深页按一下 Del，
+    // 整屏会变成占位行。重置刷新只看第一页。
+    let keep_first = if reset_selection { 0 } else { state.first_visible };
+    let keep_sel = if reset_selection { 0 } else { state.selected };
     state.items = merge_list_items(state, deps);
-    while state.browse.active && state.browse.has_more && state.items.len() < keep_depth {
-        if !load_more_browse(state, deps) {
-            break;
-        }
+    if state.browse.active && !state.items.is_empty() {
+        let vis = visible_rows(state).max(1);
+        let lo = keep_first.min(keep_sel).saturating_sub(ROW_OVERSCAN);
+        let hi = (keep_first.max(keep_sel) + vis + ROW_OVERSCAN).min(state.items.len());
+        fill_browse_range(state, deps, lo, hi);
     }
     let t_merge = t0.elapsed().as_secs_f64() * 1000.0;
     // 去重/触顶可能删掉旧 id，队列里失效项对齐 WPF Deduplicate* 出队。
@@ -9440,79 +9497,96 @@ fn browse_paging_wanted(
     query.trim().is_empty() && soft_filter.is_none() && !queue_view && batch_empty
 }
 
-/// 滚动/翻页位置是否已经进入「该补下一页」的尾部区间。
-/// 与 `row_window` 同口径的 overscan：预取窗口已经贴到当前已加载末尾时就补。
-fn browse_tail_reached(first_visible: usize, vis: usize, len: usize) -> bool {
-    len > 0 && first_visible.saturating_add(vis).saturating_add(ROW_OVERSCAN) >= len
-}
-
-/// 浏览态续页：按游标再取一页并插到历史段末尾（`state.items[db_end]`）。
+/// 确保历史段槽位 `[from_slot, to_slot)` 落在已加载区间内（滚动 / 翻页 / 键盘 / 点击共用）。
 ///
-/// 返回 true = 列表真的变长了，调用方需要重推一帧/重建 rows。
-/// 只增不改下标：已有下标、`first_visible`、`selected` 全部保持不动。
-fn load_more_browse(state: &mut State, deps: &LogicDeps) -> bool {
-    if !state.browse.active || !state.browse.has_more {
+/// 只填占位槽位（已加载的真实行不覆盖），按绝对偏移随机取页
+/// （`Store::list_page_at`，10 万行 offset 5e4 实测约 12ms）。总槽位数由
+/// `BrowsePaging::total`（= min(DB 行数, max_items)）决定，补到上限自然停。
+/// 返回 true = 至少有一个槽位从占位变成真实行（调用方需要重推 rows）。
+fn fill_browse_range(state: &mut State, deps: &LogicDeps, from_slot: usize, to_slot: usize) -> bool {
+    if !state.browse.active || state.browse.total == 0 {
         return false;
     }
-    // 与旧版「最多显示 max_items 条」同口径：到了硬顶就不再往后取。
-    let limit = list_limit(&state.settings).max(0) as usize;
-    let loaded = state.browse.db_end.saturating_sub(state.browse.db_start).min(limit);
-    if loaded >= limit {
-        state.browse.has_more = false;
-        state.browse.next_cursor = None;
+    let bs = state.browse.db_start;
+    let total = state.browse.total;
+    if bs >= state.items.len() {
         return false;
     }
-    let want = (limit - loaded).min(BROWSE_PAGE_SIZE as usize) as i64;
-    let page = deps.store.list_page(
-        want,
-        state.filter,
-        state.source_filter.as_deref(),
-        state.browse.next_cursor.as_deref(),
-    );
-    state.browse.has_more = page.has_more && page.next_cursor.is_some();
-    state.browse.next_cursor = page.next_cursor;
-    if page.items.is_empty() {
-        // 有游标却没数据（行被删/并发变化）：终止续页，别让每次滚动都空转。
-        state.browse.has_more = false;
-        state.browse.next_cursor = None;
+    let lo = from_slot.saturating_sub(bs).min(total);
+    let hi = to_slot.saturating_sub(bs).min(total);
+    if hi <= lo {
         return false;
     }
-    // 去重后插到历史段末尾（不是 push 到整个列表末尾——短语行挂在历史段后面）。
-    let at = state.browse.db_end.min(state.items.len());
-    let added = splice_browse_page(&mut state.items, at, page.items);
-    if added == 0 {
-        // 整页都是已加载过的行：游标已前移，下次触发再往前推（不会死循环）。
+    // 区间内全是真实行：零查询直接返回（滚动热路径上最常见）。
+    let any_placeholder = |items: &Vec<ListItem>, a: usize, b: usize| -> bool {
+        (a..b).any(|s| items.get(bs + s).is_some_and(is_placeholder))
+    };
+    if !any_placeholder(&state.items, lo, hi) {
         return false;
     }
-    state.browse.db_end = at + added;
-    // 刚好补到 max_items 上限：后面即使库里还有行也不再取了，标志立刻收尾，
-    // 否则页头会一直显示「N+」却怎么滚都不再变。
-    if state.browse.db_end.saturating_sub(state.browse.db_start) >= limit {
-        state.browse.has_more = false;
-        state.browse.next_cursor = None;
+    let mut changed = false;
+    let mut at = lo;
+    let mut short_at: Option<usize> = None;
+    while at < hi && at < total {
+        let chunk_end = (at + BROWSE_PAGE_SIZE as usize).min(hi).min(total);
+        if !any_placeholder(&state.items, at, chunk_end) {
+            at = chunk_end;
+            continue;
+        }
+        let want = (hi - at).max(BROWSE_PAGE_SIZE as usize).min(total - at).min(500) as i64;
+        let page = deps.store.list_page_at(
+            at as i64,
+            want,
+            state.filter,
+            state.source_filter.as_deref(),
+        );
+        let got = page.items.len();
+        for (k, meta) in page.items.into_iter().enumerate() {
+            let idx = bs + at + k;
+            if idx >= state.items.len() || !is_placeholder(&state.items[idx]) {
+                continue;
+            }
+            state.items[idx] = ListItem {
+                id: ItemId::Db(meta.id),
+                meta,
+            };
+            changed = true;
+        }
+        if got == 0 {
+            short_at = Some(at);
+            break;
+        }
+        at += got;
+        if got < want as usize {
+            // 库里实际行数比总槽位少（并发删除）：记下真实末尾，稍后收窄。
+            short_at = Some(at);
+            break;
+        }
     }
-    true
-}
-
-/// 续页结果并入历史段：跳过列表里已有的 id，插到 `at`（历史段的右端），返回新增条数。
-/// 纯函数，单独测：顺序稳定性（新行跟在旧行后面、短语行不被顶走）全靠它。
-fn splice_browse_page(items: &mut Vec<ListItem>, at: usize, incoming: Vec<EntryMeta>) -> usize {
-    let existing: std::collections::HashSet<ItemId> = items.iter().map(|m| m.id).collect();
-    let fresh: Vec<ListItem> = incoming
-        .into_iter()
-        .filter(|meta| !existing.contains(&ItemId::Db(meta.id)))
-        .map(|meta| ListItem {
-            id: ItemId::Db(meta.id),
-            meta,
-        })
-        .collect();
-    let added = fresh.len();
-    if added == 0 {
-        return 0;
+    if let Some(real_end) = short_at {
+        if real_end < state.browse.total {
+            // 把多出来的空槽位从 items 里摘掉，让总高与真实总数一致。
+            let excess = state.browse.total - real_end;
+            let from = bs + real_end;
+            let to = (from + excess).min(state.items.len());
+            let all_placeholder =
+                from < to && (from..to).all(|i| state.items.get(i).is_some_and(is_placeholder));
+            if all_placeholder {
+                state.items.drain(from..to);
+                state.browse.total = real_end;
+            }
+        }
     }
-    let at = at.min(items.len());
-    items.splice(at..at, fresh);
-    added
+    // 高水位：从 db_start 起的连续真实行数。
+    let mut contiguous = 0usize;
+    while contiguous < state.browse.total {
+        match state.items.get(bs + contiguous) {
+            Some(it) if !is_placeholder(it) => contiguous += 1,
+            _ => break,
+        }
+    }
+    state.browse.loaded_end = bs + contiguous;
+    changed
 }
 
 /// 当前列表可视行数（用于翻页夹紧首行）。
@@ -9575,15 +9649,12 @@ fn scroll_page(
         return;
     }
     if direction > 0 {
-        // PageDown 的落点已经贴近已加载末尾：先把下一页补上，
-        // 否则翻页会一直卡在当前这一页的底部。
+        // PageDown 落点可能直接落进未取区间（占位槽位）：先把落点那一屏取实。
         let vis = visible_rows(state).max(1);
         let len = state.items.len();
         let tentative = (state.first_visible as i32 + direction * page_step(state))
             .clamp(0, len.saturating_sub(vis) as i32) as usize;
-        if browse_tail_reached(tentative, vis, len) {
-            load_more_browse(state, deps);
-        }
+        fill_browse_range(state, deps, tentative, tentative + vis + ROW_OVERSCAN);
     }
     let n = state.items.len();
     if n == 0 {
@@ -10716,18 +10787,16 @@ fn ui_bundle(state: &mut State) -> UiBundle {
             if n == 0 {
                 String::new()
             } else {
-                // 分页浏览时这里只是「已加载」条数：还有未取的行就用 N+ 标出来，
-                // 别把 200 说成总共只有 200（滚动会继续加载）。
-                let more = if state.browse.active && state.browse.has_more {
-                    "+"
+                // 窗口模型下 items.len() 就是总行数（含未取槽位），页头直接报真实总数。
+                let pinned = if state.browse.active {
+                    state.browse.pinned
                 } else {
-                    ""
+                    state.items.iter().filter(|it| it.meta.pinned).count()
                 };
-                let pinned = state.items.iter().filter(|it| it.meta.pinned).count();
                 if pinned > 0 {
-                    format!("共 {n}{more} 项 · 固定 {pinned} 项")
+                    format!("共 {n} 项 · 固定 {pinned} 项")
                 } else {
-                    format!("共 {n}{more} 项")
+                    format!("共 {n} 项")
                 }
             }
         },
@@ -10905,6 +10974,28 @@ fn build_rows(
         .enumerate()
         .map(|(j, m)| {
             let i = base + j;
+            if is_placeholder(m) {
+                // 尚未取到的槽位：占位行（占高度、占序号，粘贴路径走不到它）。
+                return RowSource {
+                    id: ui_legacy_id(m),
+                    kind: 5,
+                    icon: "",
+                    index_label: visible_index_label(i, first_visible),
+                    preview: "…".to_string(),
+                    hit_pre: String::new(),
+                    hit: String::new(),
+                    hit_post: String::new(),
+                    sub: String::new(),
+                    time_ago: String::new(),
+                    thumb: ImageData::default(),
+                    has_thumb: false,
+                    idx: i as i32,
+                    picked: row_picked(current, sel_set, i),
+                    queue_pos: 0,
+                    current: false,
+                    pending_delete: false,
+                };
+            }
             let meta = &m.meta;
             // 角标一律表示「粘贴顺序」：
             // FIFO = 入队号；LIFO = 反显（最后追加的显示 1，它是下一条要贴的）。
@@ -13648,30 +13739,46 @@ fn merge_list_items(state: &mut State, deps: &LogicDeps) -> Vec<ListItem> {
         state.batch_queue.is_empty(),
     );
     if paged {
-        // 首屏：只取一页，其余由触底/键盘逼近尾部时再补（见 `load_more_browse`）。
-        let page = deps.store.list_page(
-            BROWSE_PAGE_SIZE,
-            state.filter,
-            state.source_filter.as_deref(),
-            None,
-        );
-        hist = page
-            .items
+        // 窗口模型：总槽位 = min(DB 总行数, max_items)。首屏只把前 200 个槽位取实，
+        // 其余先放占位行——列表总高/滚动条/End/Alt 轮选全按总量走，滚到哪填到哪。
+        let limit_n = list_limit(&state.settings).max(0) as usize;
+        let counts = deps.store.list_count(state.filter, state.source_filter.as_deref());
+        let total_db = (counts.total.max(0) as usize).min(limit_n);
+        let first_n = total_db.min(BROWSE_PAGE_SIZE as usize);
+        let page_items: Vec<EntryMeta> = if first_n > 0 {
+            deps.store
+                .list_page_at(
+                    0,
+                    first_n as i64,
+                    state.filter,
+                    state.source_filter.as_deref(),
+                )
+                .items
+        } else {
+            Vec::new()
+        };
+        let mut first: Vec<ListItem> = page_items
             .into_iter()
             .map(|meta| ListItem {
                 id: ItemId::Db(meta.id),
                 meta,
             })
             .collect();
+        let loaded = first.len().min(total_db);
+        first.truncate(loaded);
+        for slot in loaded..total_db {
+            first.push(placeholder_item(slot));
+        }
         state.browse = BrowsePaging {
             active: true,
-            has_more: page.has_more && page.next_cursor.is_some(),
-            next_cursor: page.next_cursor,
             db_start: 0,
-            db_end: hist.len(),
+            loaded_end: loaded,
+            total: total_db,
+            pinned: counts.pinned.max(0) as usize,
         };
+        hist = first;
         // 会话增量复用对空查询本就不成立（`session_reusable` 见空串直接 false）；
-        // 这里也不为「只加载了 200 行」伪造 complete，rows 留空即可。
+        // 这里也不为「只加载了前 200 行」伪造 complete，rows 留空即可。
         rows = Vec::new();
     } else if reuse {
         // 复用：旧缓存行直接过滤，lower/blob 零重算（listary #6 的全部意义）。
@@ -13758,7 +13865,7 @@ fn merge_list_items(state: &mut State, deps: &LogicDeps) -> Vec<ListItem> {
     if state.query.trim().is_empty() {
         // 空查询 = 默认列表：纯时间序（pinned → created_ms，SQL 已排好，对齐 WPF）。
         // 融合排序只用在"有明确意图"处：非空搜索、短语、filejump 跳转。
-        let n_hist = hist.len();
+        let _n_hist = hist.len();
         let mut out = hist;
         out.extend(phrases);
         // 不再把队列条目置顶重排：位置稳定，靠行内角标 + 队列视图看全局。
@@ -13770,8 +13877,9 @@ fn merge_list_items(state: &mut State, deps: &LogicDeps) -> Vec<ListItem> {
         // 得把真实区间记下来（否则会插到建议行/短语行中间）。
         if state.browse.active {
             let suggest = out.len().saturating_sub(before);
+            let loaded = state.browse.loaded();
             state.browse.db_start = suggest;
-            state.browse.db_end = suggest + n_hist;
+            state.browse.loaded_end = suggest + loaded;
         }
         out
     } else {
@@ -15331,171 +15439,91 @@ mod tests {
     }
 
     #[test]
-    fn browse_tail_triggers_with_the_same_overscan_as_row_window() {
-        // 200 行、可视 18、overscan 16：首行 166 时窗口已贴到末尾 → 该预取下一页。
-        assert!(browse_tail_reached(166, 18, 200));
-        // 上游早先一步：首行 165 还没到阈值。
-        assert!(!browse_tail_reached(165, 18, 200));
-        // 极短列表（比视口还短）：一进来就该续。
-        assert!(browse_tail_reached(0, 18, 5));
-        // 已加载未超出一屏但后端还有页：首行 0、可视 30、len 20 → 贴尾。
-        assert!(browse_tail_reached(0, 30, 20));
-        // 空列表不算「贴尾」（避免空列表反复触发续页）。
-        assert!(!browse_tail_reached(0, 18, 0));
+    fn browse_window_total_height_includes_placeholders() {
+        // 450 条库：刷新后 items.len() 就是总行数（列表总高 / 滚动条按总量算），
+        // 只有前 200 槽是真实行，其余是占位行。
+        let (dir, deps, mut state, _keep) = paging_fixture("layout", 2000, 450);
+        refresh(&mut state, &deps, true);
+        assert!(state.browse.active);
+        assert_eq!(state.items.len(), 450, "总槽位 = 库总行数，不是已加载数");
+        assert_eq!(state.browse.total, 450);
+        assert_eq!(state.browse.loaded(), 200, "首屏只填 200 槽");
+        assert!(state.items[..200].iter().all(|it| !is_placeholder(it)));
+        assert!(state.items[200..].iter().all(is_placeholder));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn splice_browse_page_appends_to_history_segment_and_keeps_phrases_last() {
-        // 列表形态：历史段在前、短语行挂在历史段后面（空查询的既有布局）。
-        let mut items = vec![item(30), item(20), pitem(0)];
-        // 续页返回 20（已存在，应去重）、10、5（新行）。
-        let incoming = vec![meta(20), meta(10), meta(5)];
-        let added = splice_browse_page(&mut items, 2, incoming);
-        assert_eq!(added, 2, "重复 id 不计入新增");
-        let ids: Vec<ItemId> = items.iter().map(|m| m.id).collect();
-        assert_eq!(
-            ids,
-            vec![
-                ItemId::Db(30),
-                ItemId::Db(20),
-                ItemId::Db(10),
-                ItemId::Db(5),
-                ItemId::Ext("phrases", 0),
-            ],
-            "新行必须插在历史段末尾，短语行仍留在最后"
-        );
-        // 全部重复：原列表一字不动，返回 0。
-        let before = items.clone();
-        let added = splice_browse_page(&mut items, 4, vec![meta(30), meta(10)]);
-        assert_eq!(added, 0);
-        assert_eq!(items.len(), before.len());
-        assert_eq!(items.last().unwrap().id, ItemId::Ext("phrases", 0));
+    fn fill_browse_range_only_touches_placeholders() {
+        let (dir, deps, mut state, _keep) = paging_fixture("fill", 2000, 450);
+        refresh(&mut state, &deps, true);
+        // 跳到中段（模拟拖滚动条）：只把落点那一槽取实，且顺带填满整页。
+        assert!(fill_browse_range(&mut state, &deps, 300, 301));
+        assert!(!is_placeholder(&state.items[300]), "落点槽位应变成真实行");
+        assert!(state.items[300..450].iter().all(|it| !is_placeholder(it)), "整页应一起填实");
+        // 已加载区间再来一次：零变化（滚动热路径上大量走这条早退）。
+        assert!(!fill_browse_range(&mut state, &deps, 300, 301));
+        // 重跑刷新回到「只有首页」：占位区重来、不重复不丢。
+        refresh(&mut state, &deps, true);
+        assert_eq!(state.browse.loaded(), 200);
+        assert!(state.items[200..].iter().all(is_placeholder));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn splice_browse_page_clamps_cut_index() {
-        // db_end 越界（列表被其他路径截短）时收到列表末尾，不 panic 也不丢行。
-        let mut items = vec![item(2), item(1)];
-        let added = splice_browse_page(&mut items, 99, vec![meta(0)]);
-        assert_eq!(added, 1);
-        let ids: Vec<ItemId> = items.iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec![ItemId::Db(2), ItemId::Db(1), ItemId::Db(0)]);
-    }
-
-    /// 端到端：真 Store（临时目录里的独立库）→ 首屏 200 → 触底续页 → 取完收尾，
-    /// 再验证非重置刷新保深度。不起 UI、不碰真实 `Data/clipx.db`。
+    /// 端到端：真 Store（临时目录里的独立库）→ 首屏 200 槽实 → 滚到哪填到哪 → 填满收尾，
+    /// 再验证非重置刷新保深度、重置刷新回首页。不起 UI、不碰真实 `Data/clipx.db`。
     #[test]
     fn browse_paging_end_to_end_with_real_store() {
-        use clipx_store::StoreLimits;
-        let dir = std::env::temp_dir().join(format!("clipx-paging-e2e-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("clipx.db");
-
-        let mut s = crate::settings::Settings::default();
-        s.max_items = 2000;
-        let store = Store::open(
-            &db,
-            StoreLimits {
-                max_items: 2000,
-                max_image_items: 150,
-            },
-        )
-        .unwrap();
-        // 450 条互不相同的文本：content_hash 各异，不会命中 Bump 去重。
-        for i in 0..450 {
-            let _ = store.insert(NewEntry::from_text(format!("paging-e2e-{i}")));
-        }
-
-        let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
-        let (hotkey_tx, _hotkey_rx) = std::sync::mpsc::channel();
-        let deps = LogicDeps {
-            store: store.clone(),
-            settings: s,
-            gate: ClipboardGate::new(),
-            evt_tx,
-            tray: None,
-            hotkey_tx,
-            settings_path: dir.join("settings.json"),
-        };
-        let (ptx, _prx) = std::sync::mpsc::channel();
-        let mut state = State::new(&deps, ptx);
-
+        let (dir, deps, mut state, _keep) = paging_fixture("e2e", 2000, 450);
         refresh(&mut state, &deps, true);
-        assert_eq!(state.items.len(), 200, "首屏只取一页，不再一次拉全量");
-        assert!(state.browse.active && state.browse.has_more);
+        assert_eq!(state.items.len(), 450);
+        assert_eq!(state.browse.loaded(), 200);
 
         state.visible = true; // 逻辑线程里由 show_popup 置位；测试直接给事件入口补上
         // 滚到本轮末尾附近：走 UI 同一个入口 AppEvt::ListScrolled。
         handle(AppEvt::ListScrolled(190), &mut state, &deps, None);
-        assert_eq!(state.items.len(), 400, "触底应续到第二页");
-
-        // 再滚到底：第三页只剩 50 条，取完 has_more 必须收起来。
+        assert_eq!(state.browse.loaded(), 390, "视口贴到未取区间应接着填下一页");
+        // 再滚到底：剩余 60 槽填满。
         handle(AppEvt::ListScrolled(390), &mut state, &deps, None);
-        assert_eq!(state.items.len(), 450, "末页补齐剩余条目");
-        assert!(!state.browse.has_more, "取完就不该再标 has_more");
+        assert_eq!(state.browse.loaded(), 450, "末页补齐剩余条目");
+        assert!(state.items.iter().all(|it| !is_placeholder(it)), "全部槽位已成真实行");
 
         // 不重复不丢：id 集合恰好是 450 个。
         let mut ids: Vec<i64> = state.items.iter().map(|m| m.meta.id).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 450, "续页出现重复或漏行");
+        assert_eq!(ids.len(), 450, "填页出现重复或漏行");
 
-        // 非重置刷新（删除/置顶后的那条路径）要保住当前浏览深度，不能跳回第一页。
+        // 非重置刷新（删除/置顶后的那条路径）要保住当前浏览深度，那块不能变回占位行。
         select_single(&mut state, 380);
         state.first_visible = 380;
         refresh(&mut state, &deps, false);
-        assert_eq!(state.items.len(), 450, "刷新后应补齐回原深度");
+        assert_eq!(state.items.len(), 450, "刷新后总行数不变");
         assert_eq!(state.selected, 380, "刷新不应改掉选中下标");
+        assert!(!is_placeholder(&state.items[380]), "刷新后选中的那一槽要重新取实");
+        assert!(!is_placeholder(&state.items[0]), "首页仍在");
 
-        // 重置刷新（改查询/呼出）则回到单页。
+        // 重置刷新（改查询/呼出）则回到单页可见。
         refresh(&mut state, &deps, true);
-        assert_eq!(state.items.len(), 200);
-        assert!(state.browse.has_more);
+        assert_eq!(state.browse.loaded(), 200);
+        assert!(!is_placeholder(&state.items[0]));
+        assert!(state.items[300..].iter().all(is_placeholder), "重置后深处回到占位");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// max_items 是「最多显示」而不是「每页能拿多少」：分页补到上限即停。
+    /// max_items 是「最多显示」而不是「每页能拿多少」：总槽位钳到上限即停。
     #[test]
     fn browse_paging_stops_at_max_items_cap() {
-        use clipx_store::StoreLimits;
-        let dir = std::env::temp_dir().join(format!("clipx-paging-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("clipx.db");
-        let mut s = crate::settings::Settings::default();
-        s.max_items = 250;
-        let store = Store::open(
-            &db,
-            StoreLimits {
-                max_items: 2000,
-                max_image_items: 150,
-            },
-        )
-        .unwrap();
-        for i in 0..450 {
-            let _ = store.insert(NewEntry::from_text(format!("paging-cap-{i}")));
-        }
-        let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
-        let (hotkey_tx, _hotkey_rx) = std::sync::mpsc::channel();
-        let deps = LogicDeps {
-            store: store.clone(),
-            settings: s,
-            gate: ClipboardGate::new(),
-            evt_tx,
-            tray: None,
-            hotkey_tx,
-            settings_path: dir.join("settings.json"),
-        };
-        let (ptx, _prx) = std::sync::mpsc::channel();
-        let mut state = State::new(&deps, ptx);
+        let (dir, deps, mut state, _keep) = paging_fixture("cap", 250, 450);
         refresh(&mut state, &deps, true);
-        assert_eq!(state.items.len(), 200);
-        state.visible = true; // 见上：ListScrolled 入口要求可见
+        assert_eq!(state.items.len(), 250, "总槽位钳到 max_items，不再往后取");
+        assert_eq!(state.browse.total, 250);
+        assert_eq!(state.browse.loaded(), 200);
+        state.visible = true;
         handle(AppEvt::ListScrolled(190), &mut state, &deps, None);
-        assert_eq!(state.items.len(), 250, "第二页只补到 max_items 上限");
-        assert!(!state.browse.has_more, "到上限后不再显示还有更多");
+        assert_eq!(state.browse.loaded(), 250, "第二页只补到 max_items 上限");
+        assert!(state.items.iter().all(|it| !is_placeholder(it)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15554,20 +15582,30 @@ mod tests {
         let (dir, deps, mut state, _keep) = paging_fixture("keys", 2000, 450);
         refresh(&mut state, &deps, true);
         state.visible = true;
-        assert_eq!(state.items.len(), 200);
+        assert_eq!(state.browse.loaded(), 200);
 
-        // 选中停在第一页最后一条，按 ↓：先续页再落点，不能卡在旧末尾。
+        // 选中停在首屏最后一条，按 ↓：落点是占位槽位 → 先取实再落点。
         select_single(&mut state, 199);
         move_selection(&mut state, &deps, 1, false, false);
-        assert_eq!(state.items.len(), 400, "↓ 逼近末尾时应先补下一页");
-        assert_eq!(state.selected, 200, "选中应落到下一页第一条");
+        assert_eq!(state.browse.loaded(), 400, "落进未取区间应把那一页填实");
+        assert_eq!(state.selected, 200, "选中应落到下一条（现在是真实行）");
+        assert!(!is_placeholder(&state.items[200]));
 
-        // PageDown 落点贴着已加载末尾：同样先补页，翻页不卡死在页底。
+        // PageDown 落点也在未取区间：翻页后窗口里的行必须都是真实行，不能停在占位上。
         select_single(&mut state, 398);
         state.first_visible = 388;
         scroll_page(&mut state, &deps, 1);
-        assert_eq!(state.items.len(), 450, "PageDown 贴尾时应续到末页");
-        assert!(!state.browse.has_more);
+        let vis = visible_rows(&state).max(1);
+        let end = (state.first_visible + vis + ROW_OVERSCAN).min(state.items.len());
+        assert!(
+            state.items[state.first_visible..end].iter().all(|it| !is_placeholder(it)),
+            "PageDown 后视口窗口内不应留占位行"
+        );
+        assert!(!is_placeholder(&state.items[state.selected]), "选中项必须是真实行");
+
+        // End 键：末条是占位槽位 → 先取实再选（现在语义是「库末条」）。
+        handle_key(KeyEvt::End, &mut state, &deps, None);
+        assert!(!is_placeholder(&state.items[state.selected]), "End 后选中项必须是真实行");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
