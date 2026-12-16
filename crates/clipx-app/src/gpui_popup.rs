@@ -5857,7 +5857,10 @@ fn mode_switch(
 ) -> impl IntoElement {
     // 顶栏空间紧：段宽/高度压紧，避免挡住「全部」与右侧图标组。
     const SEG: f32 = 38.0;
-    const PAD: f32 = 1.5;
+    // 轨道外框固定 24 高并带 1px 边框（border 算在宽高内）：
+    // 内区实际只有 w-2 × 22，滑块 20 高 + 上下各 1px、三段 114 宽 + 左右各 1px
+    // 刚好铺满；外宽多算这 2px 边框，否则滑块会被挤偏/裁掉半像素。
+    const PAD: f32 = 1.0;
     let idx = mode_idx(current);
     // 统一取色（对齐 Pal::new 的模式主色）：分段、队列胶囊、行角标三处同色。
     let main = match to.max(idx) {
@@ -5873,7 +5876,7 @@ fn mode_switch(
         .id("clipx-mode-switch")
         .relative()
         .h(px(24.))
-        .w(px(PAD * 2.0 + SEG * 3.0))
+        .w(px(PAD * 2.0 + SEG * 3.0 + 2.0))
         // 与同高的筛选按钮（h24 / r7）对齐，不用 12 的全胶囊。
         .rounded(px(7.))
         .flex_shrink_0()
@@ -5886,10 +5889,10 @@ fn mode_switch(
                 .id(("clipx-mode-thumb", gen))
                 .absolute()
                 .top(px(PAD))
-                .h(px(21.))
+                .h(px(20.))
                 .w(px(SEG))
-                // 内半径 = 外圆角 7 - 内缩 PAD 1.5，滑块与轨道同心。
-                .rounded(px(5.5))
+                // 内半径 = 外圆角 7 - 边框 1 - 内缩 PAD 1 = 5。
+                .rounded(px(5.))
                 // 柔光选中：不再整块灌饱和主色，改成主色淡底 + 同色细描边
                 // （对齐 VISUAL_SPEC 的 accent-soft 软底 + accent-line 描边语言）。
                 .bg(rgba_hex(main, soft_a))
@@ -5910,6 +5913,8 @@ fn mode_switch(
                 .inset_0()
                 .flex()
                 .items_center()
+                // 三段共 114 宽，内区 116 宽：居中后每段与滑块坐标严格重合。
+                .justify_center()
                 .children(labels.iter().enumerate().map(|(i, (label, value))| {
                     let on = i as u8 == idx;
                     let value = (*value).to_string();
@@ -5935,7 +5940,11 @@ fn mode_switch(
                         } else {
                             ink_secondary(pal)
                         })
-                        .child(*label)
+                        .child(
+                            // 字体墨迹重心比 line box 中心高 1px（中文/大写字母实测
+                            // 都偏上），下移 1px 做视觉居中，和滑块/轨道同心。
+                            div().relative().top(px(1.)).child(*label),
+                        )
                         .when(pinned_here, |this| {
                             // 钉住标识：文字正下方一条 10×2 的主色短横（像刻意画的
                             // 下划线，而不是白底上误落的一粒像素）。
