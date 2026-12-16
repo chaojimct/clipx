@@ -66,7 +66,7 @@
 1. **三主热键**（呼出 / 文件跳转 / 批量）——任何上下文都不能被吃；
 2. **密码库**：`Alt+1/2/3`、`Alt+Enter`（仅裸 Alt 且功能开启）、vault 热键；
 3. **Ctrl 家族**：`Ctrl+P` 置顶、`Ctrl+Space` 预览、`Ctrl+C`（上报但不吞）、
-   `Ctrl+Enter` 连贴、`Ctrl+Shift+V` 队列合并粘贴；
+   `Ctrl+Enter` 连贴（队列多选时按 FIFO/LIFO 消费序）、`Ctrl+Shift+V` 队列合并粘贴；
 4. **面板主键**：主键+数字快贴、主键+Tab 短语过滤；
 5. **自定义翻页**：默认 `Ctrl+-` / `Ctrl+=`；
 6. **裸 Shift**：`Shift+Enter`、`Shift+↑/↓`；

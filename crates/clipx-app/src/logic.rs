@@ -5035,8 +5035,8 @@ fn handle_key(
                 hide_popup(state);
             }
         }
-        KeyEvt::Enter => paste_selection(state, deps, clipboard, false),
-        KeyEvt::CtrlEnter => paste_selection(state, deps, clipboard, true),
+        KeyEvt::Enter => handle_enter_paste(state, deps, clipboard, false),
+        KeyEvt::CtrlEnter => handle_enter_paste(state, deps, clipboard, true),
         KeyEvt::ShiftEnter => paste_ocr(state, deps, clipboard, state.selected),
         KeyEvt::AltTap => {
             // 裸点 Alt 的落地现场：有没有到、有没有被上一会话的点选标记吃掉。
@@ -14402,6 +14402,72 @@ fn pinyin_starts_at_zero(preview: &str, q: &str) -> bool {
     }
 }
 
+fn handle_enter_paste(
+    state: &mut State,
+    deps: &LogicDeps,
+    clipboard: Option<&ClipboardContext>,
+    with_newlines: bool,
+) {
+    // 队列模式下的多选回车口径：
+    // - Ctrl+Enter：和普通多选一样一次粘贴全部，但顺序按 FIFO/LIFO 消费顺序；
+    // - Enter：只实际粘贴排序后的第一条，不把整组重新入队。
+    // 单选仍保留原有“回车入队/推进队列”的批量工作流，避免改变高频单条操作。
+    if state.settings.batch_mode != "Off" && state.sel_set.len() > 1 {
+        let idxs = selected_indices(state);
+        let entries: Vec<(ItemId, EntryKind)> = idxs
+            .iter()
+            .filter_map(|&i| state.items.get(i).map(|m| (m.id, m.meta.kind)))
+            .collect();
+        let ordered =
+            order_entries_by_queue(entries, &state.batch_queue, &state.settings.batch_mode);
+
+        if with_newlines {
+            paste_ordered(state, deps, clipboard, &ordered, true);
+        } else if let Some((first_id, _)) = ordered.first() {
+            if let Some(idx) = state.items.iter().position(|m| m.id == *first_id) {
+                activate_item_paste(state, deps, clipboard, idx);
+            }
+        }
+        return;
+    }
+
+    paste_selection(state, deps, clipboard, with_newlines);
+}
+
+/// 多选粘贴时按队列消费顺序排序。
+///
+/// 队列内部始终保存入队顺序；FIFO 从队首消费，LIFO 从队尾消费。选中集合里
+/// 不属于当前队列的条目保留原列表顺序，并稳定排在队列条目之后，避免漏贴。
+fn order_entries_by_queue(
+    entries: Vec<(ItemId, EntryKind)>,
+    queue: &[ItemId],
+    mode: &str,
+) -> Vec<(ItemId, EntryKind)> {
+    let consumption: Vec<ItemId> = if mode == "Lifo" {
+        queue.iter().rev().copied().collect()
+    } else {
+        queue.to_vec()
+    };
+
+    let mut ranked: Vec<(usize, usize, ItemId, EntryKind)> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(original_index, (id, kind))| {
+            let queue_rank = consumption
+                .iter()
+                .position(|qid| *qid == id)
+                .unwrap_or(usize::MAX);
+            (queue_rank, original_index, id, kind)
+        })
+        .collect();
+
+    ranked.sort_by_key(|(queue_rank, original_index, _, _)| (*queue_rank, *original_index));
+    ranked
+        .into_iter()
+        .map(|(_, _, id, kind)| (id, kind))
+        .collect()
+}
+
 fn paste_selection(
     state: &mut State,
     deps: &LogicDeps,
@@ -16923,6 +16989,43 @@ mod tests {
         );
         let singles = adjacent_paste_segs(&[(Db(9), Image)]);
         assert_eq!(singles, vec![PasteSeg::Single(Db(9), Image)]);
+    }
+
+    #[test]
+    fn queue_multi_paste_uses_fifo_lifo_consumption_order() {
+        use EntryKind::Text;
+        use ItemId::Db;
+
+        let selected = vec![
+            (Db(1), Text),
+            (Db(2), Text),
+            (Db(4), Text),
+        ];
+        // 队列只表示入队顺序；FIFO 从头消费，LIFO 从尾消费。
+        let queue = vec![Db(2), Db(4), Db(1)];
+
+        let fifo = order_entries_by_queue(selected.clone(), &queue, "Fifo");
+        assert_eq!(
+            fifo.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec![Db(2), Db(4), Db(1)]
+        );
+
+        let lifo = order_entries_by_queue(selected, &queue, "Lifo");
+        assert_eq!(
+            lifo.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec![Db(1), Db(4), Db(2)]
+        );
+
+        // 多选里混入未入队条目时，已入队部分按消费序，其余稳定保留列表顺序。
+        let mixed = vec![(Db(1), Text), (Db(2), Text), (Db(3), Text)];
+        let mixed_order = order_entries_by_queue(mixed, &[Db(2)], "Fifo");
+        assert_eq!(
+            mixed_order
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![Db(2), Db(1), Db(3)]
+        );
     }
 
     // ===== 托盘图标：模式配色 + F/L 字母 =====
