@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## v0.10.29 — 2026-12-16
+
 - **修复：zen/Firefox 中文输入到行内补全阈值后拼音串错乱，同时保留行内补全触发能力。** 日志确认问题窗口为 `zen.exe / MozillaWindowClass`，旧 caret 解析会在补全触发时跨线程访问 IMM。Gecko 宿主现在跳过外部 IMM caret/context 查询，使用不附加输入线程的 GUI caret 路径；不再按 CJK 布局或 IME 组字状态整体关闭补全卡片，Cursor/Electron 等宿主的既有触发行为也恢复。
 
 - **修复：队列回车后尾随按键事件导致多贴/错贴最后一项，以及解析失败时误走单选兜底。** 队列指令解析为空时保留队列并提示，不再退回 `paste_selection` 贴最后高亮行；整队粘贴后的 Enter 自动重复/同键双路事件在短窗口内直接吞掉，避免清空队列后又把末行重新入队。Alt+点击入队统一走带去重的 `push_batch_queue`，并在 `batch_paste.log` / `mode_debug.log` 记录真实条目 ID、解析、粘贴与出队数量，便于继续定位真机时序。
