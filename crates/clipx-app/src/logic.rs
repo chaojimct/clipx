@@ -3311,7 +3311,8 @@ fn handle(
             crate::win_popup::write_data_log(
                 "mode_debug.log",
                 &format!(
-                    "row-queue-gesture i={i} action={action:?} in_queue={in_queue} mode={} {}",
+                    "row-queue-gesture i={i} idx={idx} id={id:?} kind={:?} action={action:?} in_queue={in_queue} mode={} {}",
+                    item.meta.kind.as_i64(),
                     state.settings.batch_mode,
                     keyboard_hook::modifier_debug()
                 ),
@@ -3329,7 +3330,11 @@ fn handle(
             let t_switch = t0.elapsed().as_secs_f64() * 1000.0;
             // 入队/出队直接执行上面真值表算出的动作（R5）。
             match action {
-                crate::gesture::ClickAction::Enqueue => state.batch_queue.push(id),
+                crate::gesture::ClickAction::Enqueue => {
+                    // 统一走去重/移到队尾入口；即使未来手势真值表或事件重放发生变化，
+                    // 也不能把同一个 ID 重复塞进队列造成 113/234 式重复粘贴。
+                    push_batch_queue(&mut state.batch_queue, &state.settings.batch_mode, id);
+                }
                 crate::gesture::ClickAction::Dequeue => {
                     state.batch_queue.retain(|q| *q != id);
                 }
@@ -9454,7 +9459,19 @@ fn dequeue_pasted_ids(state: &mut State, deps: &LogicDeps, pasted: &[ItemId]) {
     if pasted.is_empty() {
         return;
     }
+    let before = state.batch_queue.len();
     remove_queue_ids(&mut state.batch_queue, pasted);
+    let removed = before.saturating_sub(state.batch_queue.len());
+    #[cfg(windows)]
+    crate::win_popup::write_data_log(
+        "batch_paste.log",
+        &format!(
+            "dequeue requested={} removed={removed} remain={} ids={}",
+            pasted.len(),
+            state.batch_queue.len(),
+            ids_brief(pasted)
+        ),
+    );
 
     if state.batch_queue.is_empty() {
         if state.settings.batch_auto_off_when_empty && !state.settings.batch_pinned {
@@ -14452,15 +14469,44 @@ fn handle_enter_paste(
             .filter_map(|&i| state.items.get(i).map(|m| m.id))
             .collect();
 
-        if let QueueEnterPlan::Paste(ids) = queue_enter_plan(
+        let plan = queue_enter_plan(
             &state.settings.batch_mode,
             &state.batch_queue,
             &selected_ids,
             multi_selected,
             with_newlines,
-        ) {
-            let entries = entries_by_ids(state, deps, &ids);
-            if !entries.is_empty() {
+        );
+
+        #[cfg(windows)]
+        crate::win_popup::write_data_log(
+            "batch_paste.log",
+            &format!(
+                "enter newline={with_newlines} mode={} queued={} selected={} multi={multi_selected} plan={}",
+                state.settings.batch_mode,
+                state.batch_queue.len(),
+                ids_brief(&selected_ids),
+                match &plan {
+                    QueueEnterPlan::Paste(ids) => format!("paste {}", ids_brief(ids)),
+                    QueueEnterPlan::Fallback => "fallback".to_string(),
+                }
+            ),
+        );
+
+        match plan {
+            QueueEnterPlan::Paste(ids) => {
+                let entries = entries_by_ids(state, deps, &ids);
+                if entries.is_empty() {
+                    // 队列指令解析失败时不能退回普通单选：否则用户看到的就是
+                    // “明明排的是 1/2/3，却贴了最后高亮行”。保留队列并提示。
+                    notify_error(state, deps, "队列条目暂时无法读取，请重试；队列已保留");
+                    #[cfg(windows)]
+                    crate::win_popup::write_data_log(
+                        "batch_paste.log",
+                        &format!("enter abort: no resolved entries for {}", ids_brief(&ids)),
+                    );
+                    return;
+                }
+
                 let pasted_ids: Vec<ItemId> = entries.iter().map(|(id, _)| *id).collect();
                 // 单条不额外追加换行，保持与普通单条 Enter/Ctrl+Enter 一致。
                 let append_separators = with_newlines && entries.len() > 1;
@@ -14471,14 +14517,60 @@ fn handle_enter_paste(
                     &entries,
                     append_separators,
                 ) {
+                    #[cfg(windows)]
+                    crate::win_popup::write_data_log(
+                        "batch_paste.log",
+                        &format!("enter pasted {}", ids_brief(&pasted_ids)),
+                    );
                     dequeue_pasted_ids(state, deps, &pasted_ids);
+                } else {
+                    #[cfg(windows)]
+                    crate::win_popup::write_data_log(
+                        "batch_paste.log",
+                        &format!("enter paste failed; queue retained: {}", ids_brief(&ids)),
+                    );
                 }
                 return;
+            }
+            QueueEnterPlan::Fallback => {
+                // 合成粘贴期间阻塞过逻辑线程，Enter 自动重复/同键双路事件可能在
+                // 整队出队后才到达。此时旧单选兜底会把最后点击项再入队/再贴一次，
+                // 表现为 113、234 或“总是多贴最后一项”。短窗口内直接吞掉尾随事件。
+                let now = std::time::Instant::now();
+                if enter_repeat_guard(state.last_paste_at, now) {
+                    #[cfg(windows)]
+                    crate::win_popup::write_data_log(
+                        "batch_paste.log",
+                        "enter fallback suppressed by recent-paste guard",
+                    );
+                    return;
+                }
             }
         }
     }
 
     paste_selection(state, deps, clipboard, with_newlines);
+}
+
+fn ids_brief(ids: &[ItemId]) -> String {
+    const LIMIT: usize = 32;
+    let shown: Vec<String> = ids
+        .iter()
+        .take(LIMIT)
+        .map(|id| format!("{id:?}"))
+        .collect();
+    if ids.len() > LIMIT {
+        format!("[{} ... +{}]", shown.join(","), ids.len() - LIMIT)
+    } else {
+        format!("[{}]", shown.join(","))
+    }
+}
+
+fn enter_repeat_guard(last_paste_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    // 与单条粘贴既有 350ms 防连贴窗口对齐，并覆盖粘贴函数尾部固定等待。
+    last_paste_at
+        .map(|t| now.duration_since(t) < Duration::from_millis(500))
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17178,6 +17270,17 @@ mod tests {
             queue_enter_plan("Fifo", &[], &[Db(9)], false, true),
             QueueEnterPlan::Fallback
         );
+
+        let pasted_at = std::time::Instant::now();
+        assert!(enter_repeat_guard(
+            Some(pasted_at),
+            pasted_at + Duration::from_millis(499)
+        ));
+        assert!(!enter_repeat_guard(
+            Some(pasted_at),
+            pasted_at + Duration::from_millis(501)
+        ));
+        assert!(!enter_repeat_guard(None, pasted_at));
     }
 
     #[test]
