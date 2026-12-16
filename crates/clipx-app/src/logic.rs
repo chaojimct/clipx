@@ -13081,12 +13081,17 @@ fn inline_guarded(state: &State) -> bool {
     true
 }
 
-/// 输入法组字判定：只认 UIA 活跃组字区间（候选窗确实打开了）。
-/// 只用在「钩子已吞键」的分支（导航/补全/Esc）：命中则把键原样重放回去，
-/// 再清场——组字期的键一个都不能吃。show 路径不压制（拼音时照常触发，
-/// 重叠走几何避让解决）。
+/// 输入法组字判定：IMM composition 与 UIA active composition 任一命中即可。
+///
+/// 行内补全在组字期间整体让路：不查询/移动光标浮层、不抢 Tab/方向/回车/Esc。
+/// 这样可避免在 TSF/IMM composition 进行中 AttachThreadInput、UIA 取光标或
+/// 合成按键，把输入法候选状态和目标编辑器 selection 搅乱。
 #[cfg(windows)]
 fn inline_ime_active() -> bool {
+    if crate::win_popup::imm_composing() {
+        crate::win_popup::write_data_log("inline_focus.log", "ime composing (imm), suppress");
+        return true;
+    }
     if crate::win_popup::uia_composing() {
         crate::win_popup::write_data_log("inline_focus.log", "ime composing (uia), suppress");
         return true;
@@ -13111,6 +13116,15 @@ fn handle_inline_key(
     match k {
         // ↓ 展开列表（ghost 状态下的「更多」入口）。
         KeyEvt::InlineExpand => {
+            if inline_ime_active() {
+                // 钩子已吞掉这一下 ↓；组字态它属于输入法候选导航，原样补放。
+                #[cfg(windows)]
+                crate::paste::send_vk_tap(0x28);
+                hide_inline(state, deps);
+                state.inline_buffer.clear();
+                queue_hud_sync(state);
+                return;
+            }
             if !state.inline_visible && !state.inline_items.is_empty() {
                 show_inline(state, deps);
             }
@@ -13190,6 +13204,15 @@ fn handle_inline_key(
             {
                 return;
             }
+            if inline_ime_active() {
+                // Tab 在组字态是输入法候选操作，不能走 clipx 补全替换。
+                #[cfg(windows)]
+                crate::paste::send_vk_tap(0x09);
+                hide_inline(state, deps);
+                state.inline_buffer.clear();
+                queue_hud_sync(state);
+                return;
+            }
             #[cfg(windows)]
             crate::win_popup::write_data_log(
                 "inline_focus.log",
@@ -13247,11 +13270,14 @@ fn handle_inline_key(
             state.inline_buffer.clear();
         }
         KeyEvt::InlineEsc => {
-            // 只关我们的行内窗，**不重放 Esc**：与输入法候选窗共存时，
-            // 第一次 Esc 先退我们的；窗已隐藏后下一次 Esc 自然放行，
-            // 由输入法取消组字 / 原程序处理（分层消费，2026-12-11 用户要求）。
+            // 组字中 Esc 先取消输入法候选/拼音串；钩子吞掉的 Esc 需补放。
+            if inline_ime_active() {
+                #[cfg(windows)]
+                crate::paste::send_vk_tap(0x1B);
+            }
             hide_inline(state, deps);
             state.inline_buffer.clear();
+            queue_hud_sync(state);
         }
         _ => {}
     }
@@ -13278,6 +13304,14 @@ fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
         state.inline_buffer.clear();
         return;
     }
+    // 中文/其他 IME 组字期间，拼音串属于输入法而不是 clipx 搜索词。
+    // 不查询候选、不解析 caret、不显示浮层，从根上避免与 TSF/IMM 抢输入状态。
+    if inline_ime_active() {
+        hide_inline(state, deps);
+        state.inline_buffer.clear();
+        queue_hud_sync(state);
+        return;
+    }
     let items = crate::inline::query_items(&deps.store, &state.settings, &state.inline_buffer);
     #[cfg(windows)]
     if items.is_empty()
@@ -13299,9 +13333,7 @@ fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
         }
         return;
     }
-    // 注意：组字中也不压制 show（用户明确要求拼音时照常触发，
-    // 重叠问题走几何避让解决）。组字期的按键保护只在下面的
-    // 导航/补全/Esc 分支里做（被吞掉的键原样重放回去）。
+    // 到达这里时已确认没有 IME 组字；英文直输/已提交文本才显示补全。
     state.inline_items = items;
     if !keep_selection {
         state.inline_selected = 0;

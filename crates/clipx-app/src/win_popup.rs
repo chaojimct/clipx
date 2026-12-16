@@ -3171,7 +3171,67 @@ fn imm_caret_point() -> Option<(i32, i32)> {
     }
 }
 
+/// 目标线程是否正处于 IME 组字态。
+///
+/// 只读 IMM composition string，不写输入法状态。TSF 输入法在 IMM 兼容层
+/// 不可见时返回 false，调用方还需要 UIA active composition 兜底。
+#[cfg(windows)]
+pub fn imm_composing() -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::Ime::{
+        ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
 
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid == 0 {
+            return false;
+        }
+        let current = GetCurrentThreadId();
+        let attached = AttachThreadInput(current, tid, true).as_bool();
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetGUIThreadInfo(tid, &mut info);
+        let focus = GetFocus();
+        let hwnds = [info.hwndCaret, info.hwndFocus, focus, fg];
+        let mut composing = false;
+        for hwnd in hwnds {
+            if hwnd.0.is_null() {
+                continue;
+            }
+            let himc = ImmGetContext(hwnd);
+            if himc.0.is_null() {
+                continue;
+            }
+            // 缓冲区传 None + 长度 0：返回 composition 字节数；0/负数按无组字处理。
+            let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+            let _ = ImmReleaseContext(hwnd, himc);
+            if bytes > 0 {
+                composing = true;
+                break;
+            }
+        }
+        if attached {
+            let _ = AttachThreadInput(current, tid, false);
+        }
+        composing
+    }
+}
+
+#[cfg(not(windows))]
+pub fn imm_composing() -> bool {
+    false
+}
 
 /// 输入法候选窗预留高度：绝大多数输入法优先贴光标下方展示，
 /// 放不下才翻到上方。行内小窗默认站光标上方；只有和候选窗撞到同一侧时，

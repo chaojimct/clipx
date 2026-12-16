@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **修复：中文输入法组字到第 3 个字符左右时行内补全干扰输入（zen/Firefox 等应用）。** IME composition 期间不再把拼音当作 clipx 搜索词：不查询候选、不解析/移动插入点浮层、不显示补全卡；`Tab`、方向键、`Enter`、`Esc` 等已被钩子接管的键若检测到组字/候选窗，会把原键补放给输入法并收起 clipx 会话。组字检测同时使用 IMM composition string 与 UIA active composition，避免 TSF/IMM 单一路径漏检。
+
 - **修复：队列回车后尾随按键事件导致多贴/错贴最后一项，以及解析失败时误走单选兜底。** 队列指令解析为空时保留队列并提示，不再退回 `paste_selection` 贴最后高亮行；整队粘贴后的 Enter 自动重复/同键双路事件在短窗口内直接吞掉，避免清空队列后又把末行重新入队。Alt+点击入队统一走带去重的 `push_batch_queue`，并在 `batch_paste.log` / `mode_debug.log` 记录真实条目 ID、解析、粘贴与出队数量，便于继续定位真机时序。
 
 - **修复：队列手动粘贴的出队与 `Ctrl+Shift+V` 失效。** 队列模式 `Enter`、`Ctrl+Enter`、`Ctrl+Shift+V` 和菜单“全部粘贴”成功后，会按本次实际粘贴的队列 ID 精确出队；写剪贴板/粘贴失败则保留队列。`Ctrl+Shift+V` 不再被单次 `Ctrl+V` 松键推进逻辑误判，避免整队粘贴后又额外推进/覆盖队首；面板隐藏但队列监听中也可直接触发，并使用当前前台窗口作为粘贴目标。
