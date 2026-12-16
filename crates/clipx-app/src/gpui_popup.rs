@@ -5399,7 +5399,7 @@ fn card_sheen(_pal: Pal) -> impl IntoElement {
 const HELP_LINES: &[&str] = &[
     "主键+N 快贴当前可见序号",
     "↑↓ 选择 · ←→ / PgUp/Dn 翻页 · Home/End 首尾",
-    "Enter 粘贴（多选=连贴/合并） · Ctrl+Enter 每条换行",
+    "Enter 粘贴（多选连贴；队列模式贴队首） · Ctrl+Enter 换行连贴/队列全贴",
     "Shift+Enter 粘贴图片 OCR 文字",
     "Tab 筛选类型 · 主键+Tab 仅看短语",
     "a-z 拼音搜索 · Space/中键 预览",

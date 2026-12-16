@@ -9069,7 +9069,7 @@ fn batch_enqueue(
     queue_hud_sync(state);
 }
 
-/// Ctrl+Shift+V：把队列按消费顺序拼成多行，一次写入并粘贴。
+/// Ctrl+Shift+V：把队列按消费顺序交给通用多选粘贴链路。
 /// 队列**不清空**（用户手动清），方便重复粘贴。
 fn paste_queue_all(
     state: &mut State,
@@ -9081,39 +9081,16 @@ fn paste_queue_all(
         return;
     }
     let mode = state.settings.batch_mode.clone();
-    let mut order: Vec<ItemId> = state.batch_queue.clone();
-    if mode == "Lifo" {
-        order.reverse();
-    }
-    let mut parts: Vec<String> = Vec::new();
-    for id in order {
-        if let Some(item) = item_by_id(state, deps, id) {
-            // 文本条目取全文；图片等无可粘文本时退回预览串（至少有名字/尺寸）。
-            let text = deps
-                .store
-                .get_text(item.meta.id)
-                .unwrap_or_else(|| item.meta.preview.clone());
-            if !text.is_empty() {
-                parts.push(text);
-            }
-        }
-    }
-    if parts.is_empty() {
-        notify(state, deps, "队列里的条目都没有可粘贴文本");
+    let ordered_ids = consumption_queue_ids(&mode, &state.batch_queue);
+    let entries = entries_by_ids(state, deps, &ordered_ids);
+    if entries.is_empty() {
+        notify(state, deps, "队列条目暂时无法读取，请重试");
         return;
     }
-    let joined = parts.join("\n");
-    let Some(ctx) = clipboard else {
-        return;
-    };
-    deps.gate.arm();
-    if paste::write_text(ctx, &joined).is_err() {
-        notify_error(state, deps, "写入剪贴板失败");
-        return;
+    let count = entries.len();
+    if paste_ordered(state, deps, clipboard, &entries, count > 1) {
+        notify(state, deps, format!("已按顺序粘贴 {count} 条"));
     }
-    hide_popup(state);
-    paste::send_paste(&state.settings.paste_mode);
-    notify(state, deps, format!("已按顺序粘贴 {} 条", parts.len()));
 }
 
 fn batch_advance(
@@ -14408,63 +14385,139 @@ fn handle_enter_paste(
     clipboard: Option<&ClipboardContext>,
     with_newlines: bool,
 ) {
-    // 队列模式下的多选回车口径：
-    // - Ctrl+Enter：和普通多选一样一次粘贴全部，但顺序按 FIFO/LIFO 消费顺序；
-    // - Enter：只实际粘贴排序后的第一条，不把整组重新入队。
-    // 单选仍保留原有“回车入队/推进队列”的批量工作流，避免改变高频单条操作。
-    if state.settings.batch_mode != "Off" && state.sel_set.len() > 1 {
-        let idxs = selected_indices(state);
-        let entries: Vec<(ItemId, EntryKind)> = idxs
+    // 队列模式的键盘口径不能依赖普通列表的 Ctrl/Shift 多选标记：用户用 Alt+点击
+    // 排好的是 batch_queue，sel_set 可能只有最后点击的一行。
+    if state.settings.batch_mode != "Off" {
+        let multi_selected = state.sel_set.len() > 1;
+        let selected_ids: Vec<ItemId> = selected_indices(state)
             .iter()
-            .filter_map(|&i| state.items.get(i).map(|m| (m.id, m.meta.kind)))
+            .filter_map(|&i| state.items.get(i).map(|m| m.id))
             .collect();
-        let ordered =
-            order_entries_by_queue(entries, &state.batch_queue, &state.settings.batch_mode);
 
-        if with_newlines {
-            paste_ordered(state, deps, clipboard, &ordered, true);
-        } else if let Some((first_id, _)) = ordered.first() {
-            if let Some(idx) = state.items.iter().position(|m| m.id == *first_id) {
-                activate_item_paste(state, deps, clipboard, idx);
+        if let QueueEnterPlan::Paste(ids) = queue_enter_plan(
+            &state.settings.batch_mode,
+            &state.batch_queue,
+            &selected_ids,
+            multi_selected,
+            with_newlines,
+        ) {
+            let entries = entries_by_ids(state, deps, &ids);
+            if !entries.is_empty() {
+                // 单条不额外追加换行，保持与普通单条 Enter/Ctrl+Enter 一致。
+                let append_separators = with_newlines && entries.len() > 1;
+                paste_ordered(
+                    state,
+                    deps,
+                    clipboard,
+                    &entries,
+                    append_separators,
+                );
+                return;
             }
         }
-        return;
     }
 
     paste_selection(state, deps, clipboard, with_newlines);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueEnterPlan {
+    Paste(Vec<ItemId>),
+    Fallback,
+}
+
+/// 队列模式 Enter / Ctrl+Enter 的纯决策核心。
+///
+/// - 显式多选时只贴选中子集，但顺序按队列消费序；
+/// - 没有多选标记时，Ctrl+Enter 贴整个队列，Enter 贴当前队首；
+/// - 队列空且不是多选时交回旧逻辑（单选 Enter = 入队/推进）。
+fn queue_enter_plan(
+    mode: &str,
+    queue: &[ItemId],
+    selected_ids: &[ItemId],
+    multi_selected: bool,
+    with_newlines: bool,
+) -> QueueEnterPlan {
+    if multi_selected && !selected_ids.is_empty() {
+        let ordered = order_ids_by_queue(selected_ids, queue, mode);
+        if with_newlines {
+            return QueueEnterPlan::Paste(ordered);
+        }
+        return ordered
+            .first()
+            .copied()
+            .map(|id| QueueEnterPlan::Paste(vec![id]))
+            .unwrap_or(QueueEnterPlan::Fallback);
+    }
+
+    if with_newlines {
+        if queue.is_empty() {
+            QueueEnterPlan::Fallback
+        } else {
+            QueueEnterPlan::Paste(consumption_queue_ids(mode, queue))
+        }
+    } else {
+        queue_next(mode, queue)
+            .map(|id| QueueEnterPlan::Paste(vec![id]))
+            .unwrap_or(QueueEnterPlan::Fallback)
+    }
+}
+
+fn consumption_queue_ids(mode: &str, queue: &[ItemId]) -> Vec<ItemId> {
+    if mode == "Lifo" {
+        queue.iter().rev().copied().collect()
+    } else {
+        queue.to_vec()
+    }
+}
+
+fn entries_by_ids(
+    state: &State,
+    deps: &LogicDeps,
+    ids: &[ItemId],
+) -> Vec<(ItemId, EntryKind)> {
+    ids.iter()
+        .filter_map(|id| item_by_id(state, deps, *id).map(|item| (item.id, item.meta.kind)))
+        .collect()
 }
 
 /// 多选粘贴时按队列消费顺序排序。
 ///
 /// 队列内部始终保存入队顺序；FIFO 从队首消费，LIFO 从队尾消费。选中集合里
 /// 不属于当前队列的条目保留原列表顺序，并稳定排在队列条目之后，避免漏贴。
+fn order_ids_by_queue(ids: &[ItemId], queue: &[ItemId], mode: &str) -> Vec<ItemId> {
+    let consumption = consumption_queue_ids(mode, queue);
+    let mut ranked: Vec<(usize, usize, ItemId)> = ids
+        .iter()
+        .enumerate()
+        .map(|(original_index, id)| {
+            let queue_rank = consumption
+                .iter()
+                .position(|qid| qid == id)
+                .unwrap_or(usize::MAX);
+            (queue_rank, original_index, *id)
+        })
+        .collect();
+
+    ranked.sort_by_key(|(queue_rank, original_index, _)| (*queue_rank, *original_index));
+    ranked.into_iter().map(|(_, _, id)| id).collect()
+}
+
 fn order_entries_by_queue(
     entries: Vec<(ItemId, EntryKind)>,
     queue: &[ItemId],
     mode: &str,
 ) -> Vec<(ItemId, EntryKind)> {
-    let consumption: Vec<ItemId> = if mode == "Lifo" {
-        queue.iter().rev().copied().collect()
-    } else {
-        queue.to_vec()
-    };
-
-    let mut ranked: Vec<(usize, usize, ItemId, EntryKind)> = entries
+    let ids: Vec<ItemId> = entries.iter().map(|(id, _)| *id).collect();
+    let ordered_ids = order_ids_by_queue(&ids, queue, mode);
+    ordered_ids
         .into_iter()
-        .enumerate()
-        .map(|(original_index, (id, kind))| {
-            let queue_rank = consumption
+        .filter_map(|id| {
+            entries
                 .iter()
-                .position(|qid| *qid == id)
-                .unwrap_or(usize::MAX);
-            (queue_rank, original_index, id, kind)
+                .find(|(entry_id, _)| *entry_id == id)
+                .copied()
         })
-        .collect();
-
-    ranked.sort_by_key(|(queue_rank, original_index, _, _)| (*queue_rank, *original_index));
-    ranked
-        .into_iter()
-        .map(|(_, _, id, kind)| (id, kind))
         .collect()
 }
 
@@ -15296,11 +15349,9 @@ fn batch_flush_all(
     if state.batch_queue.is_empty() {
         return;
     }
-    let ids: Vec<(ItemId, EntryKind)> = state
-        .batch_queue
-        .iter()
-        .filter_map(|id| item_by_id(state, deps, *id).map(|m| (m.id, m.meta.kind)))
-        .collect();
+    let mode = state.settings.batch_mode.clone();
+    let ordered_ids = consumption_queue_ids(&mode, &state.batch_queue);
+    let ids = entries_by_ids(state, deps, &ordered_ids);
     if !paste_ordered(state, deps, clipboard, &ids, false) {
         return;
     }
@@ -17025,6 +17076,52 @@ mod tests {
                 .map(|(id, _)| id)
                 .collect::<Vec<_>>(),
             vec![Db(2), Db(1), Db(3)]
+        );
+    }
+
+    #[test]
+    fn queue_enter_without_multi_markers_uses_whole_queue_or_head() {
+        use ItemId::Db;
+        let queue = vec![Db(2), Db(4), Db(1)];
+
+        // 排好队后没有 sel_set 多选标记：Ctrl+Enter 仍应贴整个队列。
+        assert_eq!(
+            queue_enter_plan("Fifo", &queue, &[Db(4)], false, true),
+            QueueEnterPlan::Paste(vec![Db(2), Db(4), Db(1)])
+        );
+        assert_eq!(
+            queue_enter_plan("Lifo", &queue, &[Db(4)], false, true),
+            QueueEnterPlan::Paste(vec![Db(1), Db(4), Db(2)])
+        );
+
+        // 直接 Enter 只贴当前消费顺序的第一条。
+        assert_eq!(
+            queue_enter_plan("Fifo", &queue, &[Db(4)], false, false),
+            QueueEnterPlan::Paste(vec![Db(2)])
+        );
+        assert_eq!(
+            queue_enter_plan("Lifo", &queue, &[Db(4)], false, false),
+            QueueEnterPlan::Paste(vec![Db(1)])
+        );
+
+        // 显式多选子集优先于整队；Enter 只取排序后的首项。
+        assert_eq!(
+            queue_enter_plan("Lifo", &queue, &[Db(2), Db(4)], true, true),
+            QueueEnterPlan::Paste(vec![Db(4), Db(2)])
+        );
+        assert_eq!(
+            queue_enter_plan("Lifo", &queue, &[Db(2), Db(4)], true, false),
+            QueueEnterPlan::Paste(vec![Db(4)])
+        );
+
+        // 空队列单选交回旧的入队逻辑，不能伪造粘贴。
+        assert_eq!(
+            queue_enter_plan("Fifo", &[], &[Db(9)], false, false),
+            QueueEnterPlan::Fallback
+        );
+        assert_eq!(
+            queue_enter_plan("Fifo", &[], &[Db(9)], false, true),
+            QueueEnterPlan::Fallback
         );
     }
 
