@@ -118,9 +118,16 @@ pub fn mode_letter(mode: &str) -> &'static str {
 /// - 行内补全会话活着（可见 / 收起态预览 / buffer 未清）→ 槽位让给补全卡片；
 /// - 队列空 / 模式 Off / 设置关 → 不显示。
 /// `popup_visible`：主弹窗可见时面板自带胶囊，HUD 不重复。
+/// `pinned`：双击分段钉住的模式——队列空（0 条）也常显，用来标示当前模式。
 /// 行内补全**不再互斥**（2026-12-14 用户要求：HUD 贴在补全卡片右侧、上下居中）。
-pub fn should_show(enabled: bool, mode: &str, count: usize, popup_visible: bool) -> bool {
-    enabled && mode != "Off" && count > 0 && !popup_visible
+pub fn should_show(
+    enabled: bool,
+    mode: &str,
+    count: usize,
+    popup_visible: bool,
+    pinned: bool,
+) -> bool {
+    enabled && mode != "Off" && !popup_visible && (count > 0 || pinned)
 }
 
 /// 锚点分支是否「可信」：来自插入点或稳定的输入框位置，而不是鼠标兜底。
@@ -146,14 +153,19 @@ mod tests {
     #[test]
     fn should_show_requires_queue_and_free_slot() {
         // 正常：开着、队列非空、面板隐藏、inline 不在。
-        assert!(should_show(true, "Fifo", 3, false));
-        assert!(should_show(true, "Lifo", 1, false));
-        // 设置关 / 模式 Off / 空队列：都不显示。
-        assert!(!should_show(false, "Fifo", 3, false));
-        assert!(!should_show(true, "Off", 3, false));
-        assert!(!should_show(true, "Fifo", 0, false));
+        assert!(should_show(true, "Fifo", 3, false, false));
+        assert!(should_show(true, "Lifo", 1, false, false));
+        // 设置关 / 模式 Off / 空队列（未钉住）：都不显示。
+        assert!(!should_show(false, "Fifo", 3, false, false));
+        assert!(!should_show(true, "Off", 3, false, false));
+        assert!(!should_show(true, "Fifo", 0, false, false));
         // 主弹窗可见：让位给面板里的胶囊。
-        assert!(!should_show(true, "Fifo", 3, true));
+        assert!(!should_show(true, "Fifo", 3, true, false));
+        // 钉住：0 条也常显；但弹窗可见 / 设置关时仍不显示。
+        assert!(should_show(true, "Fifo", 0, false, true));
+        assert!(should_show(true, "Lifo", 5, false, true));
+        assert!(!should_show(true, "Fifo", 0, true, true));
+        assert!(!should_show(false, "Fifo", 0, false, true));
     }
 
     #[test]

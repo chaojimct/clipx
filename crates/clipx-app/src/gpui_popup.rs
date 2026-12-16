@@ -880,6 +880,8 @@ struct Popup {
     notch: Option<NotchWheel>,
     /// 鼠标点选抑制 reveal：(被点中的全局条目 idx, 按下时刻)。
     pointer_pick: Option<(i32, std::time::Instant)>,
+    /// 顶栏模式分段最近一次单击（同段 400ms 内第二次 = 双击 → 钉住/取消钉住）。
+    mode_click: Option<(u8, std::time::Instant)>,
     evt_tx: mpsc::Sender<AppEvt>,
     search: Entity<InputState>,
     /// 与逻辑层查询串对齐过的文本。用来区分「钩子推过来的」和「搜索框自己清掉的」。
@@ -1132,6 +1134,7 @@ impl Popup {
             list_snap_gen: 0,
             notch: None,
             pointer_pick: None,
+            mode_click: None,
             evt_tx,
             search,
             search_seen: String::new(),
@@ -2476,6 +2479,7 @@ impl Popup {
                 self.mode_anim_from,
                 self.mode_anim_to,
                 self.mode_anim_gen,
+                self.frame.batch_pinned,
             ))
             .child(
                 div()
@@ -5895,6 +5899,7 @@ fn mode_switch(
     from: u8,
     to: u8,
     gen: u64,
+    pinned: bool,
 ) -> impl IntoElement {
     // 顶栏空间紧：段宽/高度压紧，避免挡住「全部」与右侧图标组。
     const SEG: f32 = 38.0;
@@ -5943,8 +5948,10 @@ fn mode_switch(
                     let on = i as u8 == idx;
                     let value = (*value).to_string();
                     let entity = entity.clone();
+                    let pinned_here = pinned && on && i > 0;
                     div()
                         .id(("clipx-mode-seg", i as u64))
+                        .relative()
                         .w(px(SEG))
                         .h_full()
                         .flex()
@@ -5963,11 +5970,38 @@ fn mode_switch(
                             ink_secondary(pal)
                         })
                         .child(*label)
+                        .when(pinned_here, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(2.5))
+                                    .left(px(SEG / 2.0 - 1.5))
+                                    .w(px(3.))
+                                    .h(px(3.))
+                                    .rounded(px(1.5))
+                                    .bg(paint(0xFFFFFF)),
+                            )
+                        })
                         .on_mouse_down(MouseButton::Left, {
                             let entity = entity.clone();
                             move |_, _, cx| {
                                 entity.update(cx, |this, _| {
-                                    this.send(AppEvt::BatchSet(value.clone()));
+                                    let now = std::time::Instant::now();
+                                    let dbl = matches!(
+                                        this.mode_click,
+                                        Some((last_i, t))
+                                            if last_i == i as u8
+                                                && now.duration_since(t)
+                                                    < std::time::Duration::from_millis(400)
+                                    );
+                                    this.mode_click = Some((i as u8, now));
+                                    if dbl && i > 0 {
+                                        // 双击 FIFO/LIFO：钉住 / 取消钉住（普通段不参与）。
+                                        this.mode_click = None;
+                                        this.send(AppEvt::BatchPin(value.clone()));
+                                    } else {
+                                        this.send(AppEvt::BatchSet(value.clone()));
+                                    }
                                 });
                                 cx.stop_propagation();
                             }

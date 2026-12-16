@@ -191,6 +191,8 @@ pub enum AppEvt {
     BatchCycle,
     /// 底栏模式三段点选：Off / Fifo / Lifo
     BatchSet(String),
+    /// 双击顶栏 FIFO/LIFO 分段：钉住 / 取消钉住该模式
+    BatchPin(String),
     /// 标题栏图钉：钉住弹窗
     PinWindow,
     /// 弹窗外观偏好即时切换并落盘：theme / material / layout / density / accent。
@@ -4212,6 +4214,9 @@ fn handle(
         }
         AppEvt::BatchSet(mode) => {
             apply_batch_set(state, deps, &mode);
+        }
+        AppEvt::BatchPin(mode) => {
+            apply_batch_pin(state, deps, &mode);
         }
         AppEvt::BatchMenu => {
             if state.visible {
@@ -8992,6 +8997,8 @@ const DEMO_QUEUE_LEN: usize = 3;
 fn cycle_batch_mode(state: &mut State, deps: &LogicDeps) {
     let before = state.settings.batch_mode.clone();
     state.settings.batch_mode = next_batch_mode(&state.settings.batch_mode).to_string();
+    // 循环切换模式 = 放弃钉住。
+    state.settings.batch_pinned = false;
     #[cfg(windows)]
     crate::win_popup::write_data_log(
         "mode_debug.log",
@@ -9126,7 +9133,7 @@ fn batch_advance(
         }
     }
     if state.batch_queue.is_empty() {
-        if state.settings.batch_auto_off_when_empty {
+        if state.settings.batch_auto_off_when_empty && !state.settings.batch_pinned {
             state.settings.batch_mode = "Off".to_string();
             let _ = crate::settings::save(&deps.settings_path, &state.settings);
         }
@@ -9255,11 +9262,13 @@ fn queue_hud_sync(state: &mut State) {
     // 用户要的是「Esc 或匹配不到、卡片消失后，队列 HUD 回到槽位」；buffer 在
     // 这两种情况下还留着前缀，用它会一直把 HUD 压住（2026-12-14 现场）。
     let count = state.batch_queue.len();
+    let pinned = state.settings.batch_pinned;
     let show = crate::queue_hud::should_show(
         state.settings.queue_hud_enabled,
         &state.settings.batch_mode,
         count,
         state.visible,
+        pinned,
     );
     if !show {
         queue_hud_hide_now(state);
@@ -9272,8 +9281,8 @@ fn queue_hud_sync(state: &mut State) {
     // 只有补全卡片此刻真的在显示，才贴到它右侧；否则回到插入点锚点。
     let right_of = inline_rect_if_shown(state);
     let sig = format!(
-        "{}|{}|{}|{}|{:?}",
-        state.settings.batch_mode, count, dark, glass, right_of
+        "{}|{}|{}|{}|{}|{:?}",
+        state.settings.batch_mode, pinned, count, dark, glass, right_of
     );
     if !newly && state.queue_hud_sig == sig {
         return;
@@ -10267,6 +10276,8 @@ pub(crate) struct PopupFrame {
     pub notify_style: String,
     /// 批次模式原值（Off/Fifo/Lifo）。界面按它上色，不能从带计数的文案里猜。
     pub batch_mode: String,
+    /// 顶栏 FIFO/LIFO 分段被双击钉住（常驻模式 + HUD 常显）。
+    pub batch_pinned: bool,
     /// 当前生效的是深色还是浅色（System 已在逻辑层判定完）。GPUI 不再写死深色。
     pub dark: bool,
     /// 设置里的主题原值：System / Dark / Light（外观菜单回显用）。
@@ -10349,6 +10360,7 @@ impl PopupFrame {
             list_width: 404.0,
             batch_label: String::new(),
             batch_mode: "Off".into(),
+            batch_pinned: false,
             queue_view: false,
             queue_count: 0,
             notify_style: "System".into(),
@@ -10527,6 +10539,7 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         queue_count: bundle.queue_count,
         notify_style: bundle.notify_style,
         batch_mode: bundle.batch_mode,
+        batch_pinned: bundle.batch_pinned,
         dark: bundle.dark,
         ui_theme: bundle.ui_theme,
         ui_material: bundle.ui_material,
@@ -10597,6 +10610,8 @@ struct UiBundle {
     list_width: f32,
     batch_label: String,
     batch_mode: String,
+    /// 顶栏 FIFO/LIFO 分段被双击钉住。
+    batch_pinned: bool,
     /// 队列视图开关 + 条目数（底栏胶囊用）。
     queue_view: bool,
     queue_count: i32,
@@ -10864,6 +10879,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
             "App".to_string()
         },
         batch_mode: state.settings.batch_mode.clone(),
+        batch_pinned: state.settings.batch_pinned,
         dark: match state.settings.theme.as_str() {
             "Light" => false,
             "Dark" => true,
@@ -11286,6 +11302,8 @@ fn apply_batch_set(
     if next == "Off" {
         state.batch_queue.clear();
     }
+    // 单击改模式 = 放弃钉住（钉住只属于双击选定的那个模式）。
+    state.settings.batch_pinned = false;
     let _ = crate::settings::save(&deps.settings_path, &state.settings);
     crate::settings_win::set_last_mode(&state.settings.batch_mode);
     sync_batch_watch(state);
@@ -11293,6 +11311,50 @@ fn apply_batch_set(
     if state.visible {
         push_ui(state);
     }
+    queue_hud_sync(state);
+}
+
+/// 双击分段的目标状态（纯函数便于单测）：返回 (模式, 是否钉住)；None = 非法请求（Off 不能钉）。
+/// 再双击当前已钉住的那一段 = 取消钉住（模式不变）。
+fn batch_pin_target(pinned: bool, current: &str, req: &str) -> Option<(&'static str, bool)> {
+    let next = match req {
+        "Fifo" | "FIFO" | "fifo" => "Fifo",
+        "Lifo" | "LIFO" | "lifo" => "Lifo",
+        _ => return None,
+    };
+    let unpin = pinned && current == next;
+    Some((next, !unpin))
+}
+
+/// 双击顶栏 FIFO/LIFO 分段：钉住该模式（模式常驻、HUD 0 条也常显）；再双击同一段取消。
+fn apply_batch_pin(state: &mut State, deps: &LogicDeps, req: &str) {
+    let Some((next, pinned)) =
+        batch_pin_target(state.settings.batch_pinned, &state.settings.batch_mode, req)
+    else {
+        return;
+    };
+    let before = format!(
+        "{} pinned={}",
+        state.settings.batch_mode, state.settings.batch_pinned
+    );
+    state.settings.batch_mode = next.to_string();
+    state.settings.batch_pinned = pinned;
+    #[cfg(windows)]
+    crate::win_popup::write_data_log(
+        "mode_debug.log",
+        &format!(
+            "batch-pin {before} -> {} pinned={} (request={req})",
+            state.settings.batch_mode, state.settings.batch_pinned
+        ),
+    );
+    let _ = crate::settings::save(&deps.settings_path, &state.settings);
+    crate::settings_win::set_last_mode(&state.settings.batch_mode);
+    sync_batch_watch(state);
+    refresh_tray(state, deps);
+    if state.visible {
+        push_ui(state);
+    }
+    queue_hud_sync(state);
 }
 
 /// 底栏胶囊文案：空队只显模式，有队带计数；非批量模式显「普通」。
@@ -15173,7 +15235,8 @@ fn batch_flush_all(
         return;
     }
     state.batch_queue.clear();
-    if state.settings.batch_auto_off_when_empty {
+    // 钉住模式下清空队列不自动回普通（模式常驻）。
+    if state.settings.batch_auto_off_when_empty && !state.settings.batch_pinned {
         state.settings.batch_mode = "Off".to_string();
         let _ = crate::settings::save(&deps.settings_path, &state.settings);
     }
@@ -16631,6 +16694,22 @@ mod tests {
     }
 
     // ===== 批次模式（FIFO / LIFO）：三态循环、入队顺序、去重移位、出队 =====
+
+    #[test]
+    fn batch_pin_target_toggles_only_the_pinned_mode() {
+        // 未钉住双击 FIFO/LIFO = 切到该模式并钉住；大小写宽容。
+        assert_eq!(batch_pin_target(false, "Off", "Fifo"), Some(("Fifo", true)));
+        assert_eq!(batch_pin_target(false, "Off", "LIFO"), Some(("Lifo", true)));
+        assert_eq!(batch_pin_target(true, "Fifo", "Lifo"), Some(("Lifo", true)));
+        // 再双击当前已钉住的同一段 = 取消钉住（模式保持）。
+        assert_eq!(batch_pin_target(true, "Fifo", "Fifo"), Some(("Fifo", false)));
+        assert_eq!(batch_pin_target(true, "Lifo", "lifo"), Some(("Lifo", false)));
+        // 已钉住 FIFO 但请求的是另一段：切过去并钉住新段，不是取消。
+        assert_eq!(batch_pin_target(true, "Fifo", "Lifo"), Some(("Lifo", true)));
+        // Off 不能钉。
+        assert_eq!(batch_pin_target(false, "Off", "Off"), None);
+        assert_eq!(batch_pin_target(true, "Fifo", "Off"), None);
+    }
 
     #[test]
     fn batch_mode_cycles_off_lifo_fifo() {

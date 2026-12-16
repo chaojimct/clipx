@@ -385,6 +385,10 @@ pub struct Settings {
         alias = "BatchQueueAutoSwitchToNormalAfterQueueDone"
     )]
     pub batch_auto_off_when_empty: bool,
+    /// 双击顶栏 FIFO/LIFO 分段「钉住」该模式：模式常驻（队列清空也不自动回普通），
+    /// 队列浮窗常显（0 条也显示当前模式）。
+    #[serde(default, alias = "BatchQueuePinned")]
+    pub batch_pinned: bool,
     /// 队列 HUD：FIFO/LIFO 下在插入点右上角显示「剩余条数 + 下一条」小窗
     /// （与行内补全同槽位、互斥；面板可见时不显示）。
     #[serde(default = "default_true", alias = "BatchQueueHudEnabled")]
@@ -689,6 +693,7 @@ impl Settings {
             replace_win_v: false,
             batch_merge_text: true,
             batch_auto_off_when_empty: true,
+            batch_pinned: false,
             queue_hud_enabled: true,
             paste_double_click: true,
             paste_touch_top: true,
@@ -823,6 +828,10 @@ impl Settings {
         if !["Off", "Fifo", "Lifo"].contains(&self.batch_mode.as_str()) {
             self.batch_mode = default_off();
         }
+        // 钉住只对两种队列模式有意义：普通模式下钉住标志自动失效。
+        if !matches!(self.batch_mode.as_str(), "Fifo" | "Lifo") {
+            self.batch_pinned = false;
+        }
         // OCR 引擎：非法值回自动（与 OcrEngineMode::parse 口径一致）。
         if !["auto", "media", "rapid"].contains(&self.ocr_engine.as_str()) {
             self.ocr_engine = default_auto();
@@ -956,6 +965,7 @@ mod tests {
         assert!(s.hide_on_click_outside);
         assert!(s.batch_merge_text);
         assert!(s.batch_auto_off_when_empty);
+        assert!(!s.batch_pinned, "钉住默认关闭");
         assert!(s.paste_touch_top);
         assert_eq!(s.explorer_quickfind_follow_mode, "Mouse");
     }
