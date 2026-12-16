@@ -178,9 +178,7 @@ held = 可见会话 session && !up_seen && (latch || physical)
 - HUD 内容：模式色胶囊 `F 3`（模式字母 + 剩余条数，99+ 封顶），
   半透明、无窗口阴影、区域裁成胶囊；左键点击 → 打开面板并直达队列视图。
 - 队列贴空、模式 Off、主面板可见、设置关闭 → HUD 立即隐藏。
-- **输入法优先**：检测到 IME 组字/候选窗，或在 Firefox/zen（`MozillaWindowClass`）等 TSF 宿主中使用 CJK 键盘布局时，行内补全会话整体让路——
-  不显示卡片、不查询 caret、不打开外部 IMM context；若 `Tab` / `↓` / `Enter` / `Esc` 已被钩子提前接管，逻辑层把原键
-  补放给 IME。只有非组字的英文直输、已提交文本，或 Gecko 宿主切到非 CJK 键盘布局时才进入行内搜索。
+- **输入法与 caret 兼容性**：行内补全不因拼音组字而整体禁用，避免 Cursor/Electron 等宿主失去触发能力；`Tab` / 方向键 / `Enter` 等会被钩子接管的键仍按既有组字检测补放。Firefox/zen（`MozillaWindowClass`）走 TSF，caret 定位跳过外部 IMM context 查询，避免跨线程打开/释放 HIMC 干扰组字。
 
 ---
 
@@ -202,7 +200,7 @@ held = 可见会话 session && !up_seen && (latch || physical)
 | 12 | 队列非空时在输入框打字触发补全 | HUD 在卡片右侧同高；补全消失后 HUD 回原位 |
 | 13 | 点其它窗口/无输入焦点 | HUD 消失，不跟鼠标 |
 | 14 | 队列清空 | HUD 立即消失 |
-| 15 | 中文 IME 组字时连续输入 `aliyun` 并按数字/空格/方向键选词 | 不弹 clipx 补全卡、不吞键、不丢拼音字母，候选窗正常工作 |
+| 15 | zen/Firefox 中文 IME 连续输入 `aliyun` 并按数字/空格/方向键选词 | 不丢拼音字母、不错段，候选窗正常；行内补全仍可被动显示 |
 
 ---
 

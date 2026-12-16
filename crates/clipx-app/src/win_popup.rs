@@ -1698,51 +1698,6 @@ pub fn is_mozilla_fg() -> bool {
     false
 }
 
-/// 键盘布局低 16 位语言 ID 是否为中/日/韩。
-///
-/// 这是不打开 IME context、不 AttachThreadInput 的轻量判定；用于 TSF 组字状态
-/// 无法从 UIA/IMM 读出的宿主（当前主要是 Firefox/zen）做输入避让。
-pub fn keyboard_lang_is_cjk(lang_id: u16) -> bool {
-    matches!(
-        lang_id,
-        0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x0411 | 0x0412
-    )
-}
-
-#[cfg(windows)]
-pub fn foreground_keyboard_lang() -> u16 {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return 0;
-        }
-        let tid = GetWindowThreadProcessId(fg, None);
-        if tid == 0 {
-            return 0;
-        }
-        let hkl = GetKeyboardLayout(tid);
-        (hkl.0 as usize & 0xFFFF) as u16
-    }
-}
-
-#[cfg(not(windows))]
-pub fn foreground_keyboard_lang() -> u16 {
-    0
-}
-
-#[cfg(windows)]
-pub fn mozilla_cjk_input_active() -> bool {
-    is_mozilla_fg() && keyboard_lang_is_cjk(foreground_keyboard_lang())
-}
-
-#[cfg(not(windows))]
-pub fn mozilla_cjk_input_active() -> bool {
-    false
-}
-
 #[cfg(windows)]
 unsafe extern "system" fn push_render_widget(
     hwnd: windows::Win32::Foundation::HWND,
@@ -5078,15 +5033,6 @@ mod tests {
         assert!(!is_mozilla_window_class(""));
     }
 
-    #[test]
-    fn cjk_keyboard_languages_detected() {
-        assert!(keyboard_lang_is_cjk(0x0804));
-        assert!(keyboard_lang_is_cjk(0x0404));
-        assert!(keyboard_lang_is_cjk(0x0411));
-        assert!(keyboard_lang_is_cjk(0x0412));
-        assert!(!keyboard_lang_is_cjk(0x0409));
-        assert!(!keyboard_lang_is_cjk(0));
-    }
 }
 /// FileJump 浮层的落点（逻辑尺寸 → 物理 rect）。
 ///
