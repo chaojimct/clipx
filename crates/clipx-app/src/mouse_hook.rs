@@ -150,6 +150,20 @@ mod platform {
         }
     }
 
+    /// 本进程任一浮窗（主弹窗/预览/FileJump）当前可见。
+    fn any_window_shown() -> bool {
+        let popup = POPUP_HWND.load(Ordering::SeqCst);
+        if popup != 0 && window_shown(popup) {
+            return true;
+        }
+        let preview = PREVIEW_HWND.load(Ordering::SeqCst);
+        if preview != 0 && window_shown(preview) {
+            return true;
+        }
+        let fj = FJ_HWND.load(Ordering::SeqCst);
+        fj != 0 && window_shown(fj)
+    }
+
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         HITS.fetch_add(1, Ordering::Relaxed);
         if code == 0 && (wparam.0 == WM_LBUTTONDOWN || wparam.0 == WM_RBUTTONDOWN) {
@@ -225,6 +239,14 @@ mod platform {
                     }
                 }
             }
+        }
+        // 浮窗可见期间不调用 CallNextHookEx：实测全局鼠标钩子链里有第三方钩子
+        // 会把点击阻塞约 300ms（CallNextHookEx 实测卡了 312ms），只在呼出后的
+        // 第一下点击发作。WH_MOUSE_LL 返回 0 仍会把消息送达目标窗口，只是跳过
+        // 链中其余钩子；浮窗隐藏后立即恢复调用链。配合呼出时 promote() 把本钩子
+        // 重装到链头，确保事件先到本钩子，不被链中更新的钩子先拦住。
+        if code == 0 && any_window_shown() {
+            return LRESULT(0);
         }
         let hhk = HOOK.load(Ordering::SeqCst);
         let handle = if hhk == 0 {
@@ -368,6 +390,18 @@ pub fn reinstall() {
 
 #[cfg(not(windows))]
 pub fn reinstall() {}
+
+/// 把鼠标钩子卸掉重装，让它排到 LL 钩子链头（后安装的钩子先回调）。
+/// 呼出浮窗前调用：只有本钩子在链头，「浮窗可见时跳过 CallNextHookEx」
+/// 才能保证鼠标事件不再经过其它可能阻塞的第三方全局钩子。
+#[cfg(windows)]
+pub fn promote() {
+    uninstall();
+    let _ = install();
+}
+
+#[cfg(not(windows))]
+pub fn promote() {}
 
 #[cfg(not(windows))]
 mod fallback {

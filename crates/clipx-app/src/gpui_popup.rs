@@ -7415,6 +7415,9 @@ fn show_hwnd_raw(raw: isize) {
         if raw == 0 {
             return;
         }
+        // 让本进程的鼠标钩子排在 LL 钩子链头：浮窗可见期间钩子会跳过链中其它
+        // 全局钩子（链里有第三方钩子会把呼出后的第一下点击阻塞约 300ms）。
+        crate::mouse_hook::promote();
         unsafe {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{

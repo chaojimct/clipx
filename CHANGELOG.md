@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **修复：Alt+` 呼出后保持 Alt 直接点击条目，第一下仍要卡约 300ms（全局鼠标钩子链被第三方钩子阻塞）。** 逐事件打点后确认：点击事件进入本进程鼠标钩子后，`CallNextHookEx` 被链中另一个全局鼠标钩子阻塞 312ms，窗口收到 `WM_LBUTTONDOWN` 时消息年龄已达 297ms；且切到微信前台同样复现，与前台程序或 GPUI 绘制无关。现在呼出浮窗时把本进程的 `WH_MOUSE_LL` 钩子卸掉重装到链头（后安装先回调，`mouse_hook::promote`），浮窗（主弹窗 / 预览 / FileJump）可见期间钩子完成自身判定后直接返回 0、不再调用 `CallNextHookEx`——按 Win32 语义返回 0 仍会把鼠标消息送达目标窗口，只是跳过链中其余钩子；浮窗隐藏后立即恢复调用链。实测呼出后第一下点击丝滑、无卡顿。
+
 - **修复：Alt+` 呼出后第一下 Alt+点击入队要卡一下（窗口可见即无限重绘吃满 UI 线程）。** `ClearRoot::prepare` 每帧调 `clear_window_fill` → `gpui-component::Theme::update`，而 `Theme::edit` 末尾无条件 `cx.refresh_windows()` 把所有窗口标脏，下一帧 Root 再跑 `prepare`，形成 65fps 空转重绘；弹窗可见时单个 UI 线程几乎被画帧吃满，第一次点击（尤其刚呼出后带鼠标移动时）要在消息队列里排 300ms+ 才被处理。现 `prepare` 不再更新主题，主题底色只在启动与 `Theme::change` 之后清一次（`Theme::update` 会重装不透明底）；实测弹窗可见静置 4s CPU 0.06s（修复前持续 ~65fps 重绘）。
 
 - **视觉：去掉行队列角标的外圈白色缺口环。** `queue_badge` 只保留主色实心圆角块（15×15、圆角 5、9px 半粗白字，两位数 21×15），直接贴在图标左上角（向左上各探出 3px），不再套 2px 外圈底色。
