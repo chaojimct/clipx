@@ -188,11 +188,12 @@ impl Render for ClearRoot {
 }
 
 impl gpui_kit::base::RootPlugin for ClearRoot {
-    fn prepare(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        // 只清主题底色。Accent/backdrop 的铺设放在 refresh_acrylic：那里会
-        // Transparent → SYSTEMBACKDROP=3 → clear_accent，顺序不能拆到每帧 prepare。
-        clear_window_fill(cx);
-    }
+    // 注意：prepare 在 Root 每次渲染都会跑。这里不能调 `clear_window_fill`——
+    // 它走 `Theme::update`，内部无条件 `cx.refresh_windows()`，会把窗口标脏，
+    // 下一帧 Root 再跑 prepare → 无限重绘（窗口可见时整条 UI 线程被 65fps 画帧占满，
+    // 第一次点击要排在消息队列后面等几百毫秒）。主题底色只在启动与 Theme::change
+    // 之后清一次即可，见 run_loop 与 apply() 的 Frame 分支。
+    fn prepare(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     fn style(&self, surface: &mut Stateful<Div>, _: &mut Window, cx: &mut App) {
         use gpui_kit::{Refineable as _, Styled as _};
