@@ -2494,34 +2494,33 @@ impl Popup {
                         this.child(
                             div()
                                 .id("clipx-queue-pill")
-                                // 一位数 20=正圆；两位数靠 min_w + px 撑成胶囊。
-                                .min_w(px(20.))
+                                // 与分段控件同一套「主色淡底 + 同色细边 + 主色字」语言；
+                                // 不再是白底蓝圈（像孤立的单选按钮）。两位数自动撑宽。
+                                .min_w(px(22.))
                                 .h(px(20.))
-                                .px(px(5.))
-                                .rounded(px(10.))
+                                .px(px(6.))
+                                .rounded(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
                                 .bg(if active {
                                     paint(pal.mode)
-                                } else if pal.dark {
-                                    rgba_hex(pal.mode, 0xE6)
                                 } else {
-                                    rgba_hex(0xFFFFFF, 0xF6)
+                                    rgba_hex(pal.mode, if pal.dark { 0x30 } else { 0x1F })
                                 })
                                 .border_1()
                                 .border_color(if active {
                                     rgba_hex(0xFFFFFF, 0x33)
                                 } else {
-                                    rgba_hex(pal.mode, if pal.dark { 0x00 } else { 0x99 })
+                                    rgba_hex(pal.mode, if pal.dark { 0x66 } else { 0x47 })
                                 })
                                 .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if active || pal.dark {
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if active {
                                     paint(0xFFFFFF)
                                 } else {
-                                    paint(pal.mode)
+                                    paint(mode_ink(pal.mode, pal.dark))
                                 })
                                 .child(format!("{n}"))
                                 .on_mouse_down(MouseButton::Left, move |event, _, cx| {
@@ -3644,46 +3643,10 @@ fn row_view(
                                 .relative()
                                 .flex_shrink_0()
                                 .child(row_icon(row.kind, thumb, selected, pal, &row.preview))
-                                // 队列角标回到图标左上角（位置不变），只把样式做细：
-                                // 浅色用白底 + 主色描边，深色用主色实心 + 白字。
+                                // 队列序号角标：统一由 queue_badge 画（小一号、细一档，
+                                // 外圈缺口随选中态换色）。
                                 .when(row.queue_pos > 0, |this| {
-                                    // 一位数 = 正圆；两位数加宽成同高的胶囊，
-                                    // 否则 22/23 这种会被 16px 的圆cut掉。
-                                    let qn = row.queue_pos;
-                                    let bw = if qn >= 10 { 22.0 } else { 16.0 };
-                                    this.child(
-                                        // 外圈用卡片底色「挖」出缺口当描边：
-                                        // 比 1px 边框的圆弧更圆，也不会有描边锯齿。
-                                        div()
-                                            .absolute()
-                                            .left(px(-6.))
-                                            .top(px(-6.))
-                                            .w(px(bw + 4.0))
-                                            .h(px(20.))
-                                            .rounded(px(10.))
-                                            .bg(rgba_hex(
-                                                if pal.dark { 0x1B2027 } else { 0xFFFFFF },
-                                                0xF2,
-                                            ))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                div()
-                                                    .w(px(bw))
-                                                    .h(px(16.))
-                                                    .rounded(px(8.))
-                                                    .bg(paint(pal.mode))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(if qn >= 10 { 9.0 } else { 9.5 }))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(paint(0xFFFFFF))
-                                                    .line_height(px(16.))
-                                                    .child(qn.to_string()),
-                                            ),
-                                    )
+                                    this.child(queue_badge(row.queue_pos, selected, pal))
                                 }),
                         )
                         .child(
@@ -5669,46 +5632,10 @@ fn tile_view(
                                 .relative()
                                 .flex_shrink_0()
                                 .child(row_icon(row.kind, thumb, selected, pal, &row.preview))
-                                // 队列角标回到图标左上角（位置不变），只把样式做细：
-                                // 浅色用白底 + 主色描边，深色用主色实心 + 白字。
+                                // 队列序号角标：统一由 queue_badge 画（小一号、细一档，
+                                // 外圈缺口随选中态换色）。
                                 .when(row.queue_pos > 0, |this| {
-                                    // 一位数 = 正圆；两位数加宽成同高的胶囊，
-                                    // 否则 22/23 这种会被 16px 的圆cut掉。
-                                    let qn = row.queue_pos;
-                                    let bw = if qn >= 10 { 22.0 } else { 16.0 };
-                                    this.child(
-                                        // 外圈用卡片底色「挖」出缺口当描边：
-                                        // 比 1px 边框的圆弧更圆，也不会有描边锯齿。
-                                        div()
-                                            .absolute()
-                                            .left(px(-6.))
-                                            .top(px(-6.))
-                                            .w(px(bw + 4.0))
-                                            .h(px(20.))
-                                            .rounded(px(10.))
-                                            .bg(rgba_hex(
-                                                if pal.dark { 0x1B2027 } else { 0xFFFFFF },
-                                                0xF2,
-                                            ))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                div()
-                                                    .w(px(bw))
-                                                    .h(px(16.))
-                                                    .rounded(px(8.))
-                                                    .bg(paint(pal.mode))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(if qn >= 10 { 9.0 } else { 9.5 }))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(paint(0xFFFFFF))
-                                                    .line_height(px(16.))
-                                                    .child(qn.to_string()),
-                                            ),
-                                    )
+                                    this.child(queue_badge(row.queue_pos, selected, pal))
                                 }),
                         )
                         .child(
@@ -5883,12 +5810,56 @@ fn mode_idx(mode: &str) -> u8 {
     }
 }
 
-fn mode_color_at(idx: u8, pal: Pal) -> u32 {
-    match idx {
-        1 => 0x0F6CBD,
-        2 => 0xD97706,
-        _ => pal.mode,
+/// 模式主色落在浅/深底上的「文字 / 前景」色：浅色压暗一档保证小字对比，
+/// 深色与白混亮（与 Pal::new 的 accent_ink 同一路数）。
+fn mode_ink(main: u32, dark: bool) -> u32 {
+    if dark {
+        mix_hex(0xFFFFFF, main, 62, 38)
+    } else {
+        darken_hex(main, 80)
     }
+}
+
+/// 行左上角「队列序号」角标：内圈主色实心圆 + 同高白字，外圈用行底色「咬」出 2px
+/// 缺口（比 1px 描边更圆、无锯齿）。尺寸比旧版小一号（内 14/外 18），两位数拉宽
+/// 成同高小胶囊；未选中行缺口用行灰、选中行用白，避免纯白圈像贴纸。
+fn queue_badge(qn: i32, selected: bool, pal: Pal) -> impl IntoElement {
+    let two = qn >= 10;
+    let iw = if two { 19.0 } else { 14.0 };
+    let ow = iw + 4.0;
+    let ring = if pal.dark {
+        0x1B2027
+    } else if selected {
+        0xFFFFFF
+    } else {
+        0xF6F8FA
+    };
+    div()
+        .absolute()
+        .left(px(-5.))
+        .top(px(-5.))
+        .w(px(ow))
+        .h(px(18.))
+        .rounded(px(9.))
+        .bg(rgba_hex(ring, 0xFF))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(iw))
+                .h(px(14.))
+                .rounded(px(7.))
+                .bg(paint(pal.mode))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(if two { 8.0 } else { 9.0 }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(paint(0xFFFFFF))
+                .line_height(px(14.))
+                .child(qn.to_string()),
+        )
 }
 
 /// 一体 segmented switch：滑块在三段之间 ease 滑动。
@@ -5905,7 +5876,15 @@ fn mode_switch(
     const SEG: f32 = 38.0;
     const PAD: f32 = 1.5;
     let idx = mode_idx(current);
-    let thumb_color = mode_color_at(to.max(idx), pal);
+    // 统一取色（对齐 Pal::new 的模式主色）：分段、队列胶囊、行角标三处同色。
+    let main = match to.max(idx) {
+        1 => 0x2563EB,
+        2 => 0xCA8A04,
+        _ => pal.mode,
+    };
+    let ink = mode_ink(main, pal.dark);
+    let soft_a: u8 = if pal.dark { 0x30 } else { 0x1F };
+    let line_a: u8 = if pal.dark { 0x66 } else { 0x47 };
     let labels: &[(&str, &str)] = &[("普通", "Off"), ("FIFO", "Fifo"), ("LIFO", "Lifo")];
     div()
         .id("clipx-mode-switch")
@@ -5928,7 +5907,11 @@ fn mode_switch(
                 .w(px(SEG))
                 // 内半径 = 外圆角 7 - 内缩 PAD 1.5，滑块与轨道同心。
                 .rounded(px(5.5))
-                .bg(paint(thumb_color))
+                // 柔光选中：不再整块灌饱和主色，改成主色淡底 + 同色细描边
+                // （对齐 VISUAL_SPEC 的 accent-soft 软底 + accent-line 描边语言）。
+                .bg(rgba_hex(main, soft_a))
+                .border_1()
+                .border_color(rgba_hex(main, line_a))
                 .with_animation(
                     ("clipx-mode-slide", gen),
                     Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
@@ -5958,28 +5941,30 @@ fn mode_switch(
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_size(px(10.))
+                        .text_size(px(10.5))
                         .font_weight(if on {
                             FontWeight::MEDIUM
                         } else {
                             FontWeight::NORMAL
                         })
                         .text_color(if on {
-                            paint(0xFFFFFF)
+                            paint(ink)
                         } else {
                             ink_secondary(pal)
                         })
                         .child(*label)
                         .when(pinned_here, |this| {
+                            // 钉住标识：文字正下方一条 10×2 的主色短横（像刻意画的
+                            // 下划线，而不是白底上误落的一粒像素）。
                             this.child(
                                 div()
                                     .absolute()
                                     .bottom(px(2.5))
-                                    .left(px(SEG / 2.0 - 1.5))
-                                    .w(px(3.))
-                                    .h(px(3.))
-                                    .rounded(px(1.5))
-                                    .bg(paint(0xFFFFFF)),
+                                    .left(px(SEG / 2.0 - 5.))
+                                    .w(px(10.))
+                                    .h(px(2.))
+                                    .rounded(px(1.))
+                                    .bg(paint(ink)),
                             )
                         })
                         .on_mouse_down(MouseButton::Left, {
