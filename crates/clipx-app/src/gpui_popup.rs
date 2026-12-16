@@ -3619,12 +3619,13 @@ fn row_view(
                         .hover(|style| style.bg(rgba_hex(pal.hover, 0xAA)))
                 })
                 .when(selected, |this| {
-                    // OD：左条距左 3、上下各留 10，2.5 宽、2 圆角。
+                    // 左条距左 3、2.5 宽、2 圆角；行卡片实际高 = row_h - 4（上下各 2 内边距），
+                    // 条高 row_h - 20，要上下居中就得 top = 8（旧值 10 会变成上 10 下 6）。
                     this.child(
                         div()
                             .absolute()
                             .left(px(3.))
-                            .top(px(10.))
+                            .top(px(8.))
                             .w(px(2.5))
                             .h(px((row_h - 20.).max(8.)))
                             .rounded(px(2.))
@@ -5820,12 +5821,12 @@ fn mode_ink(main: u32, dark: bool) -> u32 {
     }
 }
 
-/// 行左上角「队列序号」角标：内圈主色实心圆 + 同高白字，外圈用行底色「咬」出 2px
-/// 缺口（比 1px 描边更圆、无锯齿）。尺寸比旧版小一号（内 14/外 18），两位数拉宽
-/// 成同高小胶囊；未选中行缺口用行灰、选中行用白，避免纯白圈像贴纸。
+/// 行左上角「队列序号」角标：内圈主色实心圆角块（15×15、圆角 5）+ 白字，外圈用行底色
+/// 「咬」出 2px 缺口（外 19×19、圆角 7，与顶栏队列 chip 同档圆角，不再做成纯圆）。
+/// 两位数拉宽成 21×15 的圆角小胶囊；未选中行缺口用行灰、选中行用白，避免纯白圈像贴纸。
 fn queue_badge(qn: i32, selected: bool, pal: Pal) -> impl IntoElement {
     let two = qn >= 10;
-    let iw = if two { 19.0 } else { 14.0 };
+    let iw = if two { 21.0 } else { 15.0 };
     let ow = iw + 4.0;
     let ring = if pal.dark {
         0x1B2027
@@ -5839,8 +5840,8 @@ fn queue_badge(qn: i32, selected: bool, pal: Pal) -> impl IntoElement {
         .left(px(-5.))
         .top(px(-5.))
         .w(px(ow))
-        .h(px(18.))
-        .rounded(px(9.))
+        .h(px(19.))
+        .rounded(px(7.))
         .bg(rgba_hex(ring, 0xFF))
         .flex()
         .items_center()
@@ -5848,8 +5849,8 @@ fn queue_badge(qn: i32, selected: bool, pal: Pal) -> impl IntoElement {
         .child(
             div()
                 .w(px(iw))
-                .h(px(14.))
-                .rounded(px(7.))
+                .h(px(15.))
+                .rounded(px(5.))
                 .bg(paint(pal.mode))
                 .flex()
                 .items_center()
@@ -5857,7 +5858,7 @@ fn queue_badge(qn: i32, selected: bool, pal: Pal) -> impl IntoElement {
                 .text_size(px(if two { 8.0 } else { 9.0 }))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(paint(0xFFFFFF))
-                .line_height(px(14.))
+                .line_height(px(15.))
                 .child(qn.to_string()),
         )
 }
