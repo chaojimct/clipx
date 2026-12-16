@@ -147,6 +147,28 @@ enum Cmd {
         cursor: Option<String>,
         reply: mpsc::Sender<ListPage>,
     },
+    /// 时间序分页，但按绝对行号随机取（滚动条拖动跳转）。
+    ListPageAt {
+        offset: i64,
+        page_size: i64,
+        kind: Option<EntryKind>,
+        source: Option<String>,
+        reply: mpsc::Sender<ListPage>,
+    },
+    /// 向上补页：取严格排在游标**之前**（DESC 序更靠前）的一页。
+    ListPageBefore {
+        page_size: i64,
+        kind: Option<EntryKind>,
+        source: Option<String>,
+        cursor: Option<String>,
+        reply: mpsc::Sender<ListPage>,
+    },
+    /// 满足过滤条件的总行数（滚动条总高度 / 页头计数）。
+    ListCount {
+        kind: Option<EntryKind>,
+        source: Option<String>,
+        reply: mpsc::Sender<i64>,
+    },
     ListThumbs {
         limit: i64,
         reply: mpsc::Sender<Vec<(i64, ThumbRow)>>,
@@ -337,6 +359,39 @@ impl Store {
                                 cursor.as_deref(),
                             ));
                         }
+                        Cmd::ListPageAt {
+                            offset,
+                            page_size,
+                            kind,
+                            source,
+                            reply,
+                        } => {
+                            let _ = reply.send(handle_list_page_at(
+                                &conn,
+                                offset,
+                                page_size,
+                                kind,
+                                source.as_deref(),
+                            ));
+                        }
+                        Cmd::ListPageBefore {
+                            page_size,
+                            kind,
+                            source,
+                            cursor,
+                            reply,
+                        } => {
+                            let _ = reply.send(handle_list_page_before(
+                                &conn,
+                                page_size,
+                                kind,
+                                source.as_deref(),
+                                cursor.as_deref(),
+                            ));
+                        }
+                        Cmd::ListCount { kind, source, reply } => {
+                            let _ = reply.send(handle_list_count(&conn, kind, source.as_deref()));
+                        }
                         Cmd::ListThumbs { limit, reply } => {
                             let _ = reply.send(handle_list_thumbs(&conn, limit));
                         }
@@ -518,6 +573,78 @@ impl Store {
             return ListPage::default();
         }
         rx.recv().unwrap_or_default()
+    }
+
+    /// 按绝对行号随机取一页（滚动条拖动跳转用）。
+    ///
+    /// 走 `LIMIT ? OFFSET ?`，代价随 offset 线性增长但只扫索引：10 万行实测
+    /// offset 1e4 ≈ 1.9ms / 5e4 ≈ 11.7ms / 9.9e4 ≈ 22ms；数千行量级 < 1ms。
+    /// 只用于「跳到某处」，连续翻页仍走 [`Store::list_page`] 的 keyset。
+    pub fn list_page_at(
+        &self,
+        offset: i64,
+        page_size: i64,
+        kind: Option<EntryKind>,
+        source: Option<&str>,
+    ) -> ListPage {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(Cmd::ListPageAt {
+                offset,
+                page_size,
+                kind,
+                source: source.map(String::from),
+                reply,
+            })
+            .is_err()
+        {
+            return ListPage::default();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    /// 向上补页：取严格排在 `cursor` 前面的一页（返回顺序仍是 DESC，可直接插到
+    /// 已加载窗口头部）。`has_more` 表示上面还有更早的行。
+    pub fn list_page_before(
+        &self,
+        page_size: i64,
+        kind: Option<EntryKind>,
+        source: Option<&str>,
+        cursor: Option<&str>,
+    ) -> ListPage {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(Cmd::ListPageBefore {
+                page_size,
+                kind,
+                source: source.map(String::from),
+                cursor: cursor.map(String::from),
+                reply,
+            })
+            .is_err()
+        {
+            return ListPage::default();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    /// 满足同一过滤口径的行数（`kind`/`source` 语义与 [`Store::list_page`] 相同）。
+    pub fn list_count(&self, kind: Option<EntryKind>, source: Option<&str>) -> i64 {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(Cmd::ListCount {
+                kind,
+                source: source.map(String::from),
+                reply,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        rx.recv().unwrap_or(0)
     }
 
     /// 批量取缩略图（(entry_id, ThumbRow)）：列表刷新一次往返，
@@ -1249,6 +1376,118 @@ fn handle_list_page(
     }
 }
 
+/// `kind`/`source` 过滤片段，口径与 [`handle_list_page`] 完全一致（文本类含 0 与 3）。
+fn list_filter_sql(
+    kind: Option<EntryKind>,
+    source: Option<&str>,
+    args: &mut Vec<Value>,
+) -> String {
+    let mut sql = String::new();
+    if let Some(k) = kind {
+        let k = k.as_i64();
+        sql.push_str(" AND (? = 0 AND kind IN (0, 3) OR kind = ?)");
+        args.push(Value::Integer(k));
+        args.push(Value::Integer(k));
+    }
+    if let Some(src) = source.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND COALESCE(source_app, '') = ?");
+        args.push(Value::Text(src.to_string()));
+    }
+    sql
+}
+
+fn handle_list_count(conn: &Connection, kind: Option<EntryKind>, source: Option<&str>) -> i64 {
+    let mut args: Vec<Value> = Vec::new();
+    let filter = list_filter_sql(kind, source, &mut args);
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM entries WHERE 1=1{filter}"),
+        params_from_iter(args),
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+}
+
+/// 绝对行号随机取页。`SELECT ... LIMIT ? OFFSET ?`，负 offset 当 0。
+fn handle_list_page_at(
+    conn: &Connection,
+    offset: i64,
+    page_size: i64,
+    kind: Option<EntryKind>,
+    source: Option<&str>,
+) -> ListPage {
+    let page_size = page_size.clamp(1, 500);
+    let mut args: Vec<Value> = Vec::new();
+    let filter = list_filter_sql(kind, source, &mut args);
+    args.push(Value::Integer(page_size + 1));
+    args.push(Value::Integer(offset.max(0)));
+    let sql = format!(
+        "SELECT {META_COLS} FROM entries WHERE 1=1{filter}
+         ORDER BY pinned DESC, created_ms DESC, id DESC LIMIT ? OFFSET ?"
+    );
+    let mut rows = select_metas(conn, &sql, params_from_iter(args));
+    let has_more = rows.len() as i64 > page_size;
+    if has_more {
+        rows.truncate(page_size as usize);
+    }
+    // 这里同样给 next_cursor：调用方可以拿页尾继续 keyset 往下滑。
+    let next_cursor = if has_more {
+        rows.last().map(|m| ListCursor::from_meta(m).encode())
+    } else {
+        None
+    };
+    ListPage {
+        items: rows,
+        next_cursor,
+        has_more,
+    }
+}
+
+/// 向上补页：取 DESC 序里严格在游标之前的 `page_size` 行，仍按 DESC 返回。
+fn handle_list_page_before(
+    conn: &Connection,
+    page_size: i64,
+    kind: Option<EntryKind>,
+    source: Option<&str>,
+    cursor: Option<&str>,
+) -> ListPage {
+    let page_size = page_size.clamp(1, 500);
+    let Some(c) = cursor.and_then(ListCursor::decode) else {
+        // 没有游标就没有「上面」——返回空页且 has_more=false，避免调用方死循环。
+        return ListPage::default();
+    };
+    let mut args: Vec<Value> = Vec::new();
+    let filter = list_filter_sql(kind, source, &mut args);
+    args.extend([
+        Value::Integer(c.pinned as i64),
+        Value::Integer(c.created_ms),
+        Value::Integer(c.id),
+    ]);
+    args.push(Value::Integer(page_size + 1));
+    let sql = format!(
+        "SELECT {META_COLS} FROM entries WHERE 1=1{filter}
+           AND (pinned, created_ms, id) > (?, ?, ?)
+         ORDER BY pinned ASC, created_ms ASC, id ASC LIMIT ?"
+    );
+    let mut rows = select_metas(conn, &sql, params_from_iter(args));
+    let has_more = rows.len() as i64 > page_size;
+    if has_more {
+        rows.truncate(page_size as usize);
+    }
+    // 查询按 ASC 取「离游标最近的那批」，翻回 DESC 才是列表顺序（顶 → 底）。
+    rows.reverse();
+    // next_cursor 指本页第一行（即更靠上的边界），继续往上翻时回传它。
+    let next_cursor = if has_more {
+        rows.first().map(|m| ListCursor::from_meta(m).encode())
+    } else {
+        None
+    };
+    ListPage {
+        items: rows,
+        next_cursor,
+        has_more,
+    }
+}
+
 #[cfg(test)]
 mod keyset_paging_tests {
     use super::*;
@@ -1316,6 +1555,105 @@ mod keyset_paging_tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn list_count_respects_kind_and_source_filters() {
+        let c = mem_db();
+        for i in 1..=10i64 {
+            insert(&c, i, 0, i * 10, if i % 2 == 0 { "a" } else { "b" });
+        }
+        c.execute(
+            "INSERT INTO entries (id,kind,preview,content_hash,pinned,created_ms,source_app)
+             VALUES (11,1,'img','h11',0,110,'a')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO entries (id,kind,preview,content_hash,pinned,created_ms,source_app)
+             VALUES (12,3,'rich','h12',0,120,'a')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(handle_list_count(&c, None, None), 12);
+        // 文本口径含普通文本(0)与富文本(3)，与 handle_list_page 一致
+        assert_eq!(handle_list_count(&c, Some(EntryKind::Text), None), 11);
+        assert_eq!(handle_list_count(&c, Some(EntryKind::Image), None), 1);
+        assert_eq!(handle_list_count(&c, None, Some("a")), 7);
+        assert_eq!(handle_list_count(&c, Some(EntryKind::Text), Some("a")), 6);
+        // 空/空白 source 视作不过滤
+        assert_eq!(handle_list_count(&c, None, Some("  ")), 12);
+    }
+
+    #[test]
+    fn page_at_matches_keyset_walk_and_clamps_edges() {
+        let c = mem_db();
+        for i in 1..=95i64 {
+            insert(&c, i, if i % 17 == 0 { 1 } else { 0 }, (i % 7) * 100, "s");
+        }
+        let full = walk(&c, 20, None);
+        assert_eq!(full.len(), 95);
+        // 按 offset 逐页走：与 keyset 走出来的全序逐条相同
+        let mut got = Vec::new();
+        let mut off = 0i64;
+        loop {
+            let p = handle_list_page_at(&c, off, 20, None, None);
+            got.extend(p.items.iter().map(|m| m.id));
+            if !p.has_more {
+                assert!(p.next_cursor.is_none(), "末页不应给游标");
+                break;
+            }
+            assert!(p.next_cursor.is_some(), "has_more 时必须能给续页游标");
+            off += 20;
+        }
+        assert_eq!(got, full);
+        // 负 offset 当 0
+        let neg = handle_list_page_at(&c, -5, 20, None, None);
+        assert_eq!(
+            neg.items.iter().map(|m| m.id).collect::<Vec<_>>(),
+            full[..20].to_vec()
+        );
+        // 越界：空页 + has_more=false，不解引用空 vec
+        let tail = handle_list_page_at(&c, 500, 20, None, None);
+        assert!(tail.items.is_empty() && !tail.has_more && tail.next_cursor.is_none());
+        // 尾页不足一页
+        let last = handle_list_page_at(&c, 80, 20, None, None);
+        assert_eq!(last.items.len(), 15);
+        assert!(!last.has_more);
+    }
+
+    #[test]
+    fn page_before_walks_back_to_top_without_overlap() {
+        let c = mem_db();
+        for i in 1..=95i64 {
+            insert(&c, i, if i % 17 == 0 { 1 } else { 0 }, (i % 7) * 100, "s");
+        }
+        let full = walk(&c, 20, None);
+        // 从第 60 行开始向上翻：拼回去必须正好是 full[..60]，不重不漏
+        let start = handle_list_page_at(&c, 60, 20, None, None);
+        let mut top_cursor = ListCursor::from_meta(&start.items[0]).encode();
+        let mut pre: Vec<i64> = Vec::new();
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            assert!(guard < 50, "向上翻页未收敛");
+            let p = handle_list_page_before(&c, 20, None, None, Some(&top_cursor));
+            assert!(!p.items.is_empty(), "还有更早的行时不应返回空页");
+            pre.splice(0..0, p.items.iter().map(|m| m.id));
+            if !p.has_more {
+                break;
+            }
+            top_cursor = p.next_cursor.expect("has_more 时必须给向上的游标");
+        }
+        assert_eq!(pre, full[..60].to_vec());
+        // 无游标 / 非法游标：空页且不发散
+        let none = handle_list_page_before(&c, 20, None, None, None);
+        assert!(none.items.is_empty() && !none.has_more);
+        let bad = handle_list_page_before(&c, 20, None, None, Some("garbage"));
+        assert!(bad.items.is_empty() && !bad.has_more);
+        // 反向页同样吃 kind/source 过滤
+        let filtered = handle_list_page_before(&c, 20, None, Some("nope"), Some(&top_cursor));
+        assert!(filtered.items.is_empty() && !filtered.has_more);
     }
 
     #[test]
