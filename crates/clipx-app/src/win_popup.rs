@@ -3884,7 +3884,9 @@ pub fn inline_rect_beside_hud(
     logical_w: f32,
     logical_h: f32,
 ) -> (i32, i32, i32, i32) {
-    let (hl, ht, hr, hb) = hud;
+    // 入参是矩形 (x, y, w, h)（同 queue_hud_rect 返回值），先换算成边坐标。
+    let (hx, hy, hw, hh) = hud;
+    let (hl, ht, hr, hb) = (hx, hy, hx + hw, hy + hh);
     let (work, (sx, sy)) = monitor_work_and_dpi(hl, ht);
     let pw = ((logical_w as f64 * sx).round() as i32).max(1);
     let ph = ((logical_h as f64 * sy).round() as i32).max(1);
