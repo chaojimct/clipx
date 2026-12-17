@@ -424,6 +424,31 @@ fn measure_thread_caret(target_tid: u32, target_pid: u32) -> Option<(proto::Care
     None
 }
 
+/// 目标进程是否已有「热的」TSF 信标通道（32 位已注入缓存 / 64 位驻留钩子未过期）。
+/// 逻辑线程只在热通道上同步查（通常 5~10ms）；冷目标只后台预热，不阻塞弹窗。
+pub fn has_warm_target(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() || beacon_blacklisted(pid) {
+        return false;
+    }
+    if target_is_32bit(pid) {
+        let Ok(mut g) = INJECTED.lock() else {
+            return false;
+        };
+        g.retain(|(p, at)| *p != pid || at.elapsed().as_millis() < INJECT_TTL_MS);
+        return g.iter().any(|(p, _)| *p == pid);
+    }
+    let Some(tid) = ui_thread_of(pid) else {
+        return false;
+    };
+    let Ok(cache) = HOOK_CACHE.lock() else {
+        return false;
+    };
+    cache
+        .as_ref()
+        .map(|e| e.tid == tid && e.installed_at.elapsed().as_millis() as u64 <= HOOK_GRACE_MS)
+        .unwrap_or(false)
+}
+
 /// 抹掉某 pid 的「已注入」记账，迫使下次重新注入。
 fn forget_injected(pid: u32) {
     if let Ok(mut g) = INJECTED.lock() {

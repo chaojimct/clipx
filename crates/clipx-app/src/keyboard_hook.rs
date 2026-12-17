@@ -134,6 +134,9 @@ pub enum KeyEvt {
     InlineReset,
     /// ghost 状态下按 ↓：展开候选列表
     InlineExpand,
+    /// 全局文本输入活动（可打印键/退格/IME 组字键）：驱动无真实 caret 宿主的「输入会话」，
+    /// 与行内补全开关无关，也不吞键。
+    TextActivity,
     // ===== 账号填充下拉窗（独立于主弹窗）=====
     /// 上/下导航（仅下拉窗可见时吞键）
     FillNav(i32),
@@ -1497,6 +1500,10 @@ mod platform {
         if !s.plain_down {
             return None;
         }
+        // 输入会话观察者：先于其它通道记一笔文本活动（不吞键，与 inline 开关无关）。
+        if unsafe { text_activity_handle(kb) } {
+            send(KeyEvt::TextActivity);
+        }
         if s.vault_enabled && unsafe { fill_handle(kb) } {
             return Some(Act::Swallow);
         }
@@ -2533,6 +2540,40 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
     /// 返回 true = 吞键（仅小窗可见时的 Tab/Enter/Up/Down/Esc）。
     static LAST_INLINE_FG: std::sync::atomic::AtomicIsize =
         std::sync::atomic::AtomicIsize::new(0);
+
+    /// 是否属于「文本输入」按键：普通可打印字符、数字、退格，或输入法组字
+    /// 期间的 `VK_PROCESSKEY`。只判断不吞键，由逻辑层维护通用输入会话。
+    unsafe fn text_activity_handle(kb: &KBDLLHOOKSTRUCT) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        if kb.flags & LLKHF_INJECTED != KBDLLHOOKSTRUCT_FLAGS(0) {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        {
+            let mut pid = 0u32;
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == std::process::id() {
+                return false;
+            }
+        }
+        if ctrl_or_alt_or_win_down() || is_modifier_vk(kb.vkCode) {
+            return false;
+        }
+        let vk = kb.vkCode;
+        if vk == 0x08 || vk == 0xE5 {
+            return true;
+        }
+        matches!(
+            char_from_vk(vk as u16, kb.scanCode as u16, shift_down()),
+            Some(KeyEvt::Char(c)) if !c.is_control()
+        ) || matches!(
+            char_from_vk(vk as u16, kb.scanCode as u16, shift_down()),
+            Some(KeyEvt::Digit(_))
+        )
+    }
 
     unsafe fn inline_handle(kb: &KBDLLHOOKSTRUCT) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;

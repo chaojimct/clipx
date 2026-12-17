@@ -53,6 +53,12 @@ pub fn last_click_anchor() -> Option<(isize, i32, i32, std::time::Duration)> {
     Some((*fg, *x, *y, at.elapsed()))
 }
 
+/// 取上次点框落点 + 精确时刻（供输入会话判断「有没有新点击」）。
+pub fn last_click_stamp() -> Option<(isize, i32, i32, std::time::Instant)> {
+    let g = LAST_CLICK.lock().ok()?;
+    *g
+}
+
 pub fn hide_channel() -> std::sync::mpsc::Receiver<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     *SENDER.lock().unwrap() = Some(tx);

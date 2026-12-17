@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+## v0.10.33 — 2026-12-17
+
+- **重构：删除微信/企业微信按窗口百分比估算输入框的几何特判与 `WeWorkWindow` 白名单。** `wechat_input_box` / `wework_input_box` / `wework_text_anchor` / `wework_focused_text_anchor` / `wework_geometry_anchor_allowed` 以及 `wechat_field_caret_from_box`（微信 UIA 框估算首行）、`wework:box-text` / `inline:click-text` 等旧分支全部移除；`queue_hud::branch_is_caret` 的旧可信分支列表一并清理，不再靠窗口尺寸猜输入框、靠点击猜焦点，杜绝无光标位置的幽灵 HUD。
+
+- **新增通用「文本输入会话」回退。** 键盘钩子上报可打印字符/退格/IME 组字键（`TextActivity`，不吞键、与行内补全开关无关）；逻辑层以「最近左键落点 + 同一前台窗口 + 正在输入」建立会话，行内补全与队列 HUD 在拿不到真实 caret 时统一用该落点，点别处、切窗或停止输入 120 秒即结束并收起 HUD。仍优先使用通用精确探测链（TSF/IMM/GUI/MSAA/UIA），Electron/微信等仍有真 caret 的应用不受影响。
+
+- **性能：TSF 信标改为后台预热 + 热通道短查询。** 冷目标不再在逻辑线程同步等 600ms 注入/应答：先由后台线程按 pid 注入并查询共享内存，已有热通道时只做一次短测量（通常 5~10ms）；非 Chromium/Firefox 自绘宿主的 UIA 超时从 400ms 收到 60ms。实测企业微信原生窗口主弹窗回退从旧版 422ms 降到约 100ms（超时收紧后进一步降低），行内补全首帧不再等满 400ms；继续保留 DLL 注入宿主 + TSF `GetTextExt` 查询链路。
+
+- **测试：** 新增文本输入会话有效性单测（同窗同点击/切窗/新点击/自家窗口/无点击/闲置超时）；`cargo test -p clipx-app --bin clipx` 304 passed / 0 failed / 6 ignored。
+
 ## v0.10.32 — 2026-12-17
 
 - **修复：企业微信主聊天窗在没有输入焦点时仍在消息区显示队列 HUD。** v0.10.31 的 `WeWorkWindow` 快速路径只要窗口前台就无条件按几何锚点显示，焦点在消息列表/侧栏等无光标位置也会冒 HUD。现在只有鼠标钩子记录的最近左键落点确实位于输入框区域（同一窗口、30 分钟内、未再点别处）时才认可 `inline:click-text` 几何锚点；否则直接走不可信兜底，队列 HUD 立即隐藏，同时仍跳过 400ms UIA 探测链。

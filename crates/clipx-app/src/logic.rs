@@ -1910,6 +1910,23 @@ impl BrowsePaging {
     }
 }
 
+/// 通用 Windows「文本输入会话」：无真实 caret 的宿主（自绘/Flutter/Qt 等）用
+/// 「最近左键落点 + 正在打字」决定浮窗位置与显隐，不再按应用布局估输入框。
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct TextInputSession {
+    fg: isize,
+    click_x: i32,
+    click_y: i32,
+    click_at: std::time::Instant,
+    last_activity: std::time::Instant,
+}
+
+/// 键盘停止输入后会话的闲置上限：超过即视为离开输入状态（防止界面静止时
+/// HUD 永久钉在旧位置）。
+#[cfg(windows)]
+const TEXT_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
 struct State {
     query: String,
     /// 搜索框「整串选中」：`Ctrl+A` 置位，之后的输入/退格替换整串。
@@ -2060,6 +2077,9 @@ struct State {
     legacy_wpf: Option<LegacyWpfUi>,
     #[cfg(windows)]
     foreground_at_show: isize,
+    /// 通用文本输入会话（最近点击落点 + 最近文本活动）。
+    #[cfg(windows)]
+    text_session: Option<TextInputSession>,
     /// 行内补全 buffer 与小窗态（实验性，默认关）
     inline_buffer: String,
     inline_items: Vec<crate::inline::InlineItem>,
@@ -2255,6 +2275,8 @@ impl State {
             legacy_wpf: None,
             #[cfg(windows)]
             foreground_at_show: 0,
+            #[cfg(windows)]
+            text_session: None,
             inline_buffer: String::new(),
             inline_items: Vec::new(),
             inline_selected: 0,
@@ -3124,6 +3146,10 @@ fn handle(
                     state.visible, state.settings.hide_on_click_outside, state.window_pinned
                 ),
             );
+            #[cfg(windows)]
+            {
+                state.text_session = None;
+            }
             // 点外：行内小窗跟随关闭（鼠标点击即换上下文）。
             if state.inline_visible || state.inline_preview_on {
                 hide_inline(state, deps);
@@ -3490,6 +3516,11 @@ fn handle(
             }
             if matches!(k, KeyEvt::BatchAdvance) {
                 batch_advance(state, deps, clipboard);
+                return;
+            }
+            if matches!(k, KeyEvt::TextActivity) {
+                #[cfg(windows)]
+                note_text_activity(state);
                 return;
             }
             // Ctrl+Shift+V：队列一次性批量粘贴。面板可见或队列监听中（全局隐藏态）都处理。
@@ -6972,6 +7003,11 @@ fn request_window_thumbs(state: &mut State, deps: &LogicDeps) {
 }
 
 fn show_popup(state: &mut State, deps: &LogicDeps) {
+    // 主弹窗呼出即结束上一段输入会话：隐藏期间不保留旧锚点，避免复活。
+    #[cfg(windows)]
+    {
+        state.text_session = None;
+    }
     // 先收 HUD 再关行内窗：hide_inline 会给槽位补一次判定，而此刻 visible 还是 false，
     // 直接判定会先把 HUD 亮出来再被下面的 show 收掉。
     queue_hud_hide_now(state);
@@ -9300,6 +9336,67 @@ fn push_after_queue_change(state: &mut State, focus: Option<ItemId>) {
 ///
 /// 可见性见 `queue_hud::should_show`：弹窗可见 / 队列空 / 模式 Off 都不显示；
 /// 行内补全**不再互斥** —— 卡片显示时贴到它右侧、上下居中。
+/// 处理一次文本输入活动：把最近左键落点记成通用输入会话锚点。
+#[cfg(windows)]
+fn note_text_activity(state: &mut State) {
+    let now = std::time::Instant::now();
+    let Some((fg, click_x, click_y, click_at)) = crate::win_popup::last_click_in_foreground() else {
+        state.text_session = None;
+        queue_hud_sync(state);
+        return;
+    };
+    state.text_session = Some(TextInputSession {
+        fg,
+        click_x,
+        click_y,
+        click_at,
+        last_activity: now,
+    });
+    crate::win_popup::warm_caret_for_text_input();
+    queue_hud_sync(state);
+}
+
+/// 当前输入会话仍有效则返回通用锚点（最近点击点 + 8，与既有 caret 语义一致）。
+/// 同一前台窗、未发生新点击、未超时才可以继续用。
+#[cfg(windows)]
+fn session_anchor_from(
+    sess: Option<TextInputSession>,
+    now: std::time::Instant,
+    cur_fg: isize,
+    cur_own: bool,
+    click: Option<(isize, i32, i32, std::time::Instant)>,
+) -> Option<(i32, i32)> {
+    let sess = sess?;
+    if now.saturating_duration_since(sess.last_activity) > TEXT_SESSION_IDLE {
+        return None;
+    }
+    if cur_fg == 0 || cur_own || cur_fg != sess.fg {
+        return None;
+    }
+    let (click_fg, cx, cy, click_at) = click?;
+    if click_fg != sess.fg
+        || cx != sess.click_x
+        || cy != sess.click_y
+        || click_at != sess.click_at
+    {
+        return None;
+    }
+    Some((sess.click_x, sess.click_y + 8))
+}
+
+#[cfg(windows)]
+fn live_text_session_anchor(state: &mut State) -> Option<(i32, i32)> {
+    let now = std::time::Instant::now();
+    let cur_fg = crate::win_popup::foreground_hwnd();
+    let cur_own = crate::win_popup::window_is_own_process(cur_fg);
+    let click = crate::win_popup::last_click_in_foreground();
+    let anchor = session_anchor_from(state.text_session, now, cur_fg, cur_own, click);
+    if anchor.is_none() {
+        state.text_session = None;
+    }
+    anchor
+}
+
 fn inline_rect_if_shown(state: &State) -> Option<(i32, i32, i32, i32)> {
     // 只认「此刻真的在显示」的补全卡片；否则用上一会话残留的矩形会把 HUD
     // 钉在早已消失的旧位置（2026-12-14 现场：胶囊跑到屏幕左上角）。
@@ -9312,8 +9409,6 @@ fn inline_rect_if_shown(state: &State) -> Option<(i32, i32, i32, i32)> {
 
 fn queue_hud_sync(state: &mut State) {
     // 只看「补全卡片此刻是否占着槽位」：**不要**把 buffer 非空也算进来。
-    // 用户要的是「Esc 或匹配不到、卡片消失后，队列 HUD 回到槽位」；buffer 在
-    // 这两种情况下还留着前缀，用它会一直把 HUD 压住（2026-12-14 现场）。
     let count = state.batch_queue.len();
     let pinned = state.settings.batch_pinned;
     let show = crate::queue_hud::should_show(
@@ -9330,36 +9425,35 @@ fn queue_hud_sync(state: &mut State) {
     let dark = theme_dark(&state.settings);
     let glass = theme_glass(&state.settings);
     let newly = !state.queue_hud_shown;
-    // 行内补全浮窗开着时贴到它右侧（上下居中）；否则贴插入点上方。
-    // 只有补全卡片此刻真的在显示，才贴到它右侧；否则回到插入点锚点。
+    // 行内补全卡片开着时贴到它右侧（位置由卡片驱动）；否则用通用输入会话锚点。
     let right_of = inline_rect_if_shown(state);
+    #[cfg(windows)]
+    let session_anchor = if right_of.is_none() {
+        live_text_session_anchor(state)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let session_anchor: Option<(i32, i32)> = None;
+    if right_of.is_none() && session_anchor.is_none() {
+        // 没有任何输入的上下文（无补全卡片、无活跃输入会话）：不显示，杜绝幽灵 HUD。
+        queue_hud_hide_now(state);
+        return;
+    }
     let sig = format!(
-        "{}|{}|{}|{}|{}|{:?}",
-        state.settings.batch_mode, pinned, count, dark, glass, right_of
+        "{}|{}|{}|{}|{}|{:?}|{:?}",
+        state.settings.batch_mode, pinned, count, dark, glass, right_of, session_anchor
     );
     if !newly && state.queue_hud_sig == sig {
         return;
     }
-    // 锚点 = 插入点（与行内补全同一条链路）。出队后插入点已前移，所以内容一变就重测；
-    // 连续 Ctrl+V 时 250ms 内复用，避免每条都跑一次解析。
     let now = std::time::Instant::now();
-    let stale = state
-        .queue_hud_resolved_at
-        .map(|t| now.duration_since(t).as_millis() >= 250)
-        .unwrap_or(true);
-    if right_of.is_some() {
-        // 贴在行内补全卡片右侧：位置由卡片矩形决定，不需要插入点锚点。
-    } else if newly || stale {
-        let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
-        state.queue_hud_resolved_at = Some(now);
-        if !crate::queue_hud::branch_is_caret(&branch) {
-            // 没有输入焦点（锚点是鼠标/窗口兜底）：直接收起，不要停在旧位置装死，
-            // 也不要跟着鼠标跑。焦点回到输入框后泵会重新把它请出来。
-            queue_hud_hide_now(state);
-            return;
+    if right_of.is_none() {
+        if let Some((ax, ay)) = session_anchor {
+            state.queue_hud_ax = ax;
+            state.queue_hud_ay = ay;
+            state.queue_hud_resolved_at = Some(now);
         }
-        state.queue_hud_ax = ax;
-        state.queue_hud_ay = ay;
     }
     state.queue_hud_shown = true;
     state.queue_hud_sig = sig;
@@ -9412,28 +9506,33 @@ fn queue_hud_follow(state: &mut State) {
     if inline_rect_if_shown(state).is_some() {
         return;
     }
-    let now = std::time::Instant::now();
-    if state
-        .queue_hud_resolved_at
-        .map(|t| now.duration_since(t).as_millis() < 150)
-        .unwrap_or(false)
-    {
-        return;
-    }
-    state.queue_hud_resolved_at = Some(now);
-    let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
-    // 没有输入焦点（锚点是鼠标/窗口兜底）：立刻收起，别停在旧位置装死。
-    if !crate::queue_hud::branch_is_caret(&branch) {
-        // 焦点已经离开输入框：收起 HUD，别停在旧位置。
+    #[cfg(windows)]
+    let anchor = live_text_session_anchor(state);
+    #[cfg(not(windows))]
+    let anchor: Option<(i32, i32)> = None;
+    let Some((ax, ay)) = anchor else {
+        // 输入会话结束（点了别处 / 切了前台 / 空闲超时）：立刻收起，不再停在旧位置。
         queue_hud_hide_now(state);
         return;
-    }
+    };
     if (ax - state.queue_hud_ax).abs() < 2 && (ay - state.queue_hud_ay).abs() < 2 {
         return;
     }
     state.queue_hud_ax = ax;
     state.queue_hud_ay = ay;
+    state.queue_hud_resolved_at = Some(std::time::Instant::now());
+    state.queue_hud_sig.clear();
     publish_queue_hud_frame(state, false);
+    state.queue_hud_sig = format!(
+        "{}|{}|{}|{}|{}|None|Some(({},{}))",
+        state.settings.batch_mode,
+        state.settings.batch_pinned,
+        state.batch_queue.len(),
+        theme_dark(&state.settings),
+        theme_glass(&state.settings),
+        ax,
+        ay,
+    );
 }
 
 /// 泵周期调度：可见时跟随插入点；不可见时重新判定槽位（焦点回到输入框就请出来）。
@@ -9442,8 +9541,7 @@ fn queue_hud_pump(state: &mut State) {
         queue_hud_follow(state);
         return;
     }
-    // 隐藏态：锚点探测在无焦点时会走 UIA 兜底（Electron 上几十毫秒），
-    // 按 600ms 节流试探即可；有了插入点就回来。
+    // 隐藏态：队列/输入会话变化本来就会即时触发 sync，这里只做低频兜底。
     let now = std::time::Instant::now();
     if state
         .queue_hud_probe_at
@@ -13519,7 +13617,15 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             || state.inline_resolved_at.elapsed() >= std::time::Duration::from_millis(700)
         {
             let t0 = std::time::Instant::now();
-            let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
+            let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
+            // 拿不到真 caret 时，统一用当前输入会话的最近左键落点（不再按应用布局估算）。
+            if !branch.starts_with("inline:caret:") && branch != "inline:shell-workarea" {
+                if let Some((sx, sy)) = live_text_session_anchor(state) {
+                    ax = sx;
+                    ay = sy;
+                    branch = "inline:session".to_string();
+                }
+            }
             state.inline_ax = ax;
             state.inline_ay = ay;
             state.inline_resolved_at = std::time::Instant::now();
@@ -13610,7 +13716,14 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
         // 从提示卡展开时沿用同一锚点，只换尺寸（避免窗口跳一下）。
         if !had_preview {
             let t0 = std::time::Instant::now();
-            let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
+            let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
+            if !branch.starts_with("inline:caret:") && branch != "inline:shell-workarea" {
+                if let Some((sx, sy)) = live_text_session_anchor(state) {
+                    ax = sx;
+                    ay = sy;
+                    branch = "inline:session".to_string();
+                }
+            }
             state.inline_ax = ax;
             state.inline_ay = ay;
             state.inline_resolved_at = std::time::Instant::now();
@@ -17499,6 +17612,65 @@ mod tests {
         assert_eq!(demo_queue_for("Lifo", &items), vec![Db(1), Db(2)]);
         assert!(demo_queue_for("Fifo", &[]).is_empty());
     }
+    #[cfg(windows)]
+    #[test]
+    fn text_session_anchor_requires_same_fg_same_click_and_fresh_activity() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let sess = Some(TextInputSession {
+            fg: 100,
+            click_x: 400,
+            click_y: 300,
+            click_at: t0,
+            last_activity: t0,
+        });
+        // 正常：同一前台窗 + 同一次点击 + 2 分钟内仍在输入 -> 点击点下移 8px。
+        assert_eq!(
+            session_anchor_from(sess, t0 + Duration::from_secs(5), 100, false, Some((100, 400, 300, t0))),
+            Some((400, 308))
+        );
+        // 切了前台窗口 -> 会话立即失效。
+        assert_eq!(
+            session_anchor_from(sess, t0 + Duration::from_secs(5), 200, false, Some((100, 400, 300, t0))),
+            None
+        );
+        // 同一窗口内点了别处（新点击时刻）-> 旧会话失效，等下一次文本活动再建。
+        assert_eq!(
+            session_anchor_from(
+                sess,
+                t0 + Duration::from_secs(5),
+                100,
+                false,
+                Some((100, 520, 420, t0 + Duration::from_secs(1)))
+            ),
+            None
+        );
+        // 焦点落到自家窗口 / 无点击记录 / 闲置超时 -> 都不显示。
+        assert_eq!(
+            session_anchor_from(sess, t0 + Duration::from_secs(5), 100, true, Some((100, 400, 300, t0))),
+            None
+        );
+        assert_eq!(
+            session_anchor_from(sess, t0 + Duration::from_secs(5), 100, false, None),
+            None
+        );
+        assert_eq!(
+            session_anchor_from(
+                sess,
+                t0 + TEXT_SESSION_IDLE + Duration::from_secs(1),
+                100,
+                false,
+                Some((100, 400, 300, t0))
+            ),
+            None
+        );
+        // 从未建立会话 -> None。
+        assert_eq!(
+            session_anchor_from(None, t0, 100, false, Some((100, 400, 300, t0))),
+            None
+        );
+    }
+
     /// 把三种模式的托盘图标落盘，供人眼核对配色/字母（GUI 快照需要真实窗口站，
     /// 工具宿主里跑不了；这条走纯计算路径，无 GUI 依赖）。
     ///
