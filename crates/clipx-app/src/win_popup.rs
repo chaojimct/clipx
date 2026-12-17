@@ -402,6 +402,32 @@ fn wework_text_anchor() -> Option<((i32, i32), bool)> {
     Some(((bl + 24, y), false))
 }
 
+/// 企业微信主聊天窗「输入框实际聚焦」时的文本锚点：只有最近一次左键确实
+/// 落在输入框区域内才认可。UIA 树里这个 Qt 自绘输入框完全不可见，没点击输入框
+/// （焦点还在消息列表/侧栏/别的应用）时不能凭窗口几何硬冒队列 HUD。
+#[cfg(windows)]
+fn wework_focused_text_anchor() -> Option<(i32, i32)> {
+    let fg = fg_rect()?;
+    let box_rc = wework_input_box(fg);
+    let (click_fg, cx, cy, age) = crate::mouse_hook::last_click_anchor()?;
+    // 输入法持续输入可能超过旧 60s 点击缓存，但 30 分钟内且同一窗口、
+    // 后续没有点到别处，就仍视为焦点还在输入框。
+    if age > std::time::Duration::from_secs(30 * 60) {
+        return None;
+    }
+    if click_fg != foreground_hwnd() || window_is_own_process(click_fg) {
+        return None;
+    }
+    if !caret_point_usable(cx, cy, Some(fg), false) {
+        return None;
+    }
+    if !point_in_box_margin((cx, cy), box_rc, 48) {
+        return None;
+    }
+    let y = (box_rc.1 + 60).min(box_rc.3 - 20);
+    Some((cx, y))
+}
+
 /// 点是否在盒内（含 margin 松弛）：输入区几何是估计值，卡太死会把框边点击误杀；
 /// 松 48px 后框外点击（消息区/成员列表）仍然显著落在外面，不会误收。
 #[cfg(windows)]
@@ -684,15 +710,9 @@ pub fn resolve_popup_anchor(mode: &str) -> (i32, i32, String) {
             }
         }
         // 企业微信主聊天窗：Qt 自绘输入框，常规 imm/gui/msaa/uia 必 miss，等 400ms
-        // 超时才落到几何锚点，呼出明显卡顿。这里先试 x86 TSF 信标（快且精确），
-        // 失败也直接走既有几何锚点，不再陪跑整条超时链。
+        // 超时才落到几何锚点，呼出明显卡顿；TSF 信标在没聚焦输入框时也要等注入超时。
+        // 直接走既有几何锚点，保证呼出即时。
         if is_wework_fg() && is_wework_main_chat_fg() {
-            if let Some((p, tag)) = crate::tsf_caret::caret_screen_point() {
-                if caret_point_usable(p.0, p.1, fg_rect(), false) {
-                    remember_anchor(p);
-                    return (p.0, p.1, format!("wework:{tag}"));
-                }
-            }
             if let Some(((x, y), used_click)) = wework_text_anchor() {
                 let tag = if used_click { "click-text" } else { "box-text" };
                 remember_anchor((x, y));
@@ -791,17 +811,15 @@ pub fn resolve_inline_anchor() -> (i32, i32, String) {
         }
     }
     // 企业微信主聊天窗（WeWorkWindow）是 Qt 自绘输入框：imm/gui/msaa/uia
-    // 四条路每次都必 miss，在这里等 400ms UIA 超时会把逻辑线程卡住，行内卡片
-    // 和队列 HUD 都变成慢半拍。它本来就有稳定的几何锚点，直接走，不再探测。
+    // 四条路每次都必 miss，在这里等 400ms UIA 超时会把逻辑线程卡住。
+    // 只有最近点击确实落在输入框里（鼠标钩子记录）才视为有输入焦点，直接走
+    // 几何锚点；点在消息区/侧栏等无光标位置时直接走不可信兜底（队列 HUD 隐藏），
+    // 既不慢也不在无输入框状态幽灵显示。
     if is_wework_fg() && is_wework_main_chat_fg() {
-        if let Some(((x, y), used_click)) = wework_text_anchor() {
-            let tag = if used_click {
-                "inline:click-text"
-            } else {
-                "inline:box-text"
-            };
-            return (x, y, tag.to_string());
+        if let Some((x, y)) = wework_focused_text_anchor() {
+            return (x, y, "inline:click-text".to_string());
         }
+        return inline_fallback_anchor("inline:wework-unfocused");
     }
     // 行内补全**不走 TSF**：每次锚点刷新都做 TSF edit session 会把
     // Electron/WeType 的组字搅坏（现场：随便一输入输入法就没了/乱粘）。
