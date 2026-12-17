@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## v0.10.37 — 2026-12-17
+
+修复企业微信「主屏正常、副屏完全跟不住」的 TSF 坐标口径问题：
+
+- **根因**：企业微信（WXWork.exe）是 system-DPI-aware 进程（窗口/进程 awareness=1，`GetDpiForWindow` 返回系统 DPI 192），而 clipx 是 PerMonitorV2（物理像素）进程。主屏本身是 200% 时两者比例一致；窗口移到 100% 的副屏后，Windows 按系统 DPI 虚拟化企微坐标，TSF `GetTextExt` 返回的屏幕点变成物理像素的 2 倍（复查实测 `rect=(7196,1444)-(7233,1479)`，物理窗口仅 `(3170,107)-(4256,832)`），原 `normalize_tsf_point` 只在所在屏缩放 >1 时才除以缩放，副屏 scale=1 直接放弃换算，点被判到前台窗口外 → `miss(wework-tsf)`，主弹窗退回鼠标落点、行内补全/队列 HUD 隐藏。
+- **修复**：`normalize_tsf_point` 改为按宿主窗口 DPI 与所在屏 DPI 的比值精确换算：物理坐标 = 宿主坐标 × (所在屏缩放 ÷ 宿主窗口 DPI 缩放)。per-monitor 宿主比值 1 不再做启发式缩放；system-aware / unaware 宿主自动换算（含 100%/150%/200% 混合副屏）；窗口跨多块不同缩放屏幕时按四边中点逐屏尝试并要求落进对应工作区。
+- **验证**：副屏 100% 企业微信输入框聚焦 `popup -> (3617,739) branch=caret:tsf:inject`、`inline -> (3617,739) branch=inline:caret:tsf:inject`；主屏 200% 回归正常；新增 system-aware / per-monitor / unaware 多 DPI 组合单测。
+
 ## v0.10.36 — 2026-12-17
 
 企业微信定位彻底改用 TSF 真光标，移除窗口几何/最近点击点估算方案：

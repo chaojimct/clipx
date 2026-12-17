@@ -362,9 +362,8 @@ fn point_in_box_margin(p: (i32, i32), b: (i32, i32, i32, i32), m: i32) -> bool {
     p.0 >= b.0 - m && p.0 < b.2 + m && p.1 >= b.1 - m && p.1 < b.3 + m
 }
 
-/// 企业微信的 TSF 测量来自 32 位 DPI-aware 宿主，返回物理像素；clipx 自身
-/// 坐标口径是系统 DPI 逻辑像素。先按前台框判断，落在框外时按当前屏 DPI 缩放，
-/// 缩放后落进前台窗才采纳（避免把正常逻辑坐标误缩放）。
+/// 旧启发式（无宿主 DPI 信息时的兜底）：点已在前台框内就原样返回；
+/// 否则若所在屏缩放 >1，尝试按屏幕缩放除一次，落进前台窗才采纳。
 #[cfg(windows)]
 fn normalize_point_with_scale(
     p: (i32, i32),
@@ -387,15 +386,104 @@ fn normalize_point_with_scale(
     p
 }
 
+/// 把 TSF `GetTextExt` 返回的屏幕点换算到 clipx 的 PerMonitorV2 物理像素坐标。
+///
+/// 宿主进程不一定是 per-monitor DPI aware：企业微信（WXWork.exe）是
+/// system-DPI-aware，`GetDpiForWindow` 恒为系统 DPI（如主屏 200% 时为 192）。
+/// 当它位于缩放比例与系统 DPI 不同的副屏（如副屏 100%）时，TSF 返回的是
+/// 宿主虚拟坐标 = 物理像素 × (系统缩放 ÷ 该屏缩放)，直接当物理像素会被
+/// 前台窗口框判定拒绝，表现为「主屏正常、副屏完全定位不到」。
+///
+/// 换算统一为：物理 = 宿主坐标 × (所在屏缩放 ÷ 宿主窗口 DPI 缩放)。
+/// per-monitor 宿主两项相等、比例为 1；system-aware/unaware 宿主自动修正。
+#[cfg(windows)]
+fn normalize_tsf_point_for_host(
+    p: (i32, i32),
+    fg: (i32, i32, i32, i32),
+    monitor_scale: (f64, f64),
+    host_dpi: u32,
+    host_awareness: i32,
+) -> (i32, i32) {
+    let (sx, sy) = monitor_scale;
+    if host_dpi == 0 || host_awareness < 0 {
+        return normalize_point_with_scale(p, fg, sx, sy);
+    }
+    // PROCESS_PER_MONITOR_DPI_AWARE：坐标已经是物理像素，不能再缩放。
+    if host_awareness == 2 {
+        return p;
+    }
+    let host_scale = host_dpi as f64 / 96.0;
+    let rx = sx / host_scale;
+    let ry = sy / host_scale;
+    let q = (
+        (p.0 as f64 * rx).round() as i32,
+        (p.1 as f64 * ry).round() as i32,
+    );
+    if point_in_fg(q.0, q.1, fg) {
+        return q;
+    }
+    // 换算后不在前台窗内：宁可原样交给 caret_point_usable 拒绝，也不猜。
+    p
+}
+
 #[cfg(windows)]
 fn normalize_tsf_point(p: (i32, i32), fg: Option<(i32, i32, i32, i32)>) -> (i32, i32) {
     let Some(fg_rc) = fg else {
         return p;
     };
+    let hwnd = foreground_hwnd();
+    if hwnd == 0 {
+        return p;
+    }
+    let (host_dpi, host_awareness) = unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::HiDpi::{
+            GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetWindowDpiAwarenessContext,
+        };
+        let h = HWND(hwnd as *mut std::ffi::c_void);
+        let ctx = GetWindowDpiAwarenessContext(h);
+        (
+            GetDpiForWindow(h),
+            GetAwarenessFromDpiAwarenessContext(ctx).0,
+        )
+    };
     let cx = fg_rc.0 + (fg_rc.2 - fg_rc.0).max(1) / 2;
     let cy = fg_rc.1 + (fg_rc.3 - fg_rc.1).max(1) / 2;
-    let (_, (sx, sy)) = monitor_work_and_dpi(cx, cy);
-    normalize_point_with_scale(p, fg_rc, sx, sy)
+    let (center_work, center_scale) = monitor_work_and_dpi(cx, cy);
+    // per-monitor 宿主 / 未知 DPI 信息：沿用原口径，无需跨屏尝试。
+    if host_awareness == 2 || host_awareness < 0 || host_dpi == 0 {
+        return normalize_tsf_point_for_host(p, fg_rc, center_scale, host_dpi, host_awareness);
+    }
+    let q = normalize_tsf_point_for_host(p, fg_rc, center_scale, host_dpi, host_awareness);
+    if point_in_fg(q.0, q.1, fg_rc) && point_in_fg(q.0, q.1, center_work) {
+        return q;
+    }
+    // 宿主窗口跨多块不同缩放比例的屏幕时，窗中心所在屏未必是插入点所在屏：
+    // 依次取窗口四边中点所在屏的缩放换算，结果需同时落在前台窗与该屏工作区内。
+    let samples = [
+        (fg_rc.0 + 2, cy),
+        (fg_rc.2 - 2, cy),
+        (cx, fg_rc.1 + 2),
+        (cx, fg_rc.3 - 2),
+    ];
+    let mut fallback = q;
+    for (sx, sy) in samples {
+        let (work, scale) = monitor_work_and_dpi(sx, sy);
+        if scale == center_scale {
+            continue;
+        }
+        let q = normalize_tsf_point_for_host(p, fg_rc, scale, host_dpi, host_awareness);
+        if point_in_fg(q.0, q.1, fg_rc) && point_in_fg(q.0, q.1, work) {
+            return q;
+        }
+        if point_in_fg(q.0, q.1, fg_rc) && !point_in_fg(fallback.0, fallback.1, center_work) {
+            fallback = q;
+        }
+    }
+    if point_in_fg(fallback.0, fallback.1, fg_rc) {
+        return fallback;
+    }
+    p
 }
 
 /// 插入点是否能当锚点：必须在前台窗内，且不是桌面原点垃圾。
@@ -5215,13 +5303,53 @@ mod tests {
 
     #[test]
     fn tsf_physical_point_scales_into_logical_fg() {
-        // 企业微信 32 位 DPI-aware 宿主：TSF 返回物理像素，clipx 坐标是系统 DPI 逻辑像素。
+        // 旧兜底：无宿主 DPI 信息时，TSF 物理点落在逻辑前台框外则按屏缩放除一次。
         let fg = (204, 63, 1290, 863);
         assert_eq!(normalize_point_with_scale((1302, 1524), fg, 2.0, 2.0), (651, 762));
         // 已经在逻辑前台框内（微信/Electron）的点不缩放。
         assert_eq!(normalize_point_with_scale((651, 762), fg, 2.0, 2.0), (651, 762));
         // 缩放后仍落在框外的垃圾点原样返回，交给 caret_point_usable 拒绝。
         assert_eq!(normalize_point_with_scale((10, 10), fg, 2.0, 2.0), (10, 10));
+    }
+
+    #[test]
+    fn tsf_system_aware_host_on_100pct_secondary_scales_by_system_dpi() {
+        // 企业微信真实现场（2026-12-17 复现）：主屏 2880x1920@200%（系统 DPI 192），
+        // 副屏 1920x1080@100%。企业微信是 system-DPI-aware，GetDpiForWindow=192；
+        // 在副屏上 TSF 返回宿主虚拟坐标（物理 × 2）：实测 rect=(7196,1444)-(7233,1479)，
+        // to_screen_point 兜底取右边缘中心 (7233,1461)，前台窗物理框 (3170,107)-(4256,832)。
+        let fg = (3170, 107, 4256, 832);
+        assert_eq!(
+            normalize_tsf_point_for_host((7233, 1461), fg, (1.0, 1.0), 192, 1),
+            (3617, 731)
+        );
+        // 同为主屏 200%：宿主虚拟坐标=物理坐标，比例 1 不缩放。
+        let fg_primary = (315, 160, 2487, 1760);
+        assert_eq!(
+            normalize_tsf_point_for_host((1283, 1526), fg_primary, (2.0, 2.0), 192, 1),
+            (1283, 1526)
+        );
+        // per-monitor aware 宿主（GetDpiForWindow=所在屏 DPI）：坐标已是物理像素。
+        assert_eq!(
+            normalize_tsf_point_for_host((3617, 731), fg, (1.0, 1.0), 96, 2),
+            (3617, 731)
+        );
+        // per-monitor aware 宿主在 200% 屏：窗外点不能按旧逻辑除 2 误落进前台窗。
+        assert_eq!(
+            normalize_tsf_point_for_host((10, 10), fg_primary, (2.0, 2.0), 192, 2),
+            (10, 10)
+        );
+        // DPI-unaware 宿主在主屏 200%：TSF 返回 96dpi 逻辑坐标，需要 ×2 还原物理像素。
+        assert_eq!(
+            normalize_tsf_point_for_host((642, 763), fg_primary, (2.0, 2.0), 96, 0),
+            (1284, 1526)
+        );
+        // system-aware 宿主在 150% 屏（系统 200%）：虚拟坐标 × 0.75 = 物理像素。
+        let fg_150 = (200, 100, 1800, 900);
+        assert_eq!(
+            normalize_tsf_point_for_host((800, 600), fg_150, (1.5, 1.5), 192, 1),
+            (600, 450)
+        );
     }
 
     #[test]
