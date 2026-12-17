@@ -11,7 +11,7 @@
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 里程碑 M0-M7、验收标准、风险跟踪 |
 | [CLAUDE.md](CLAUDE.md) | AI 辅助开发规约与硬约束 |
 
-状态：**v0.10.35**（2026-12-17，正式发版）。恢复微信/企业微信专用定位路径：微信 UIA/TSF 优先、空输入框元素 BBox 与输入区几何兜底；企业微信主聊天窗恢复输入区几何快速锚定（避免 UIA 超时与 MSAA 假 caret），并用输入框点击门控防止无焦点幽灵 HUD。保留 v0.10.34 的主弹窗同步 TSF、打字期不注入 TSF、TextActivity 不调 ToUnicodeEx。详见 CHANGELOG。
+状态：**v0.10.36**（2026-12-17，正式发版）。企业微信定位彻底改用 32 位 TSF 信标真光标（DLL 注入 + `GetTextExt`），移除窗口几何/最近点击点估算：有真光标才显示主弹窗/行内补全/队列 HUD，失焦或拿不到直接隐藏；新增 TSF 坐标 DPI 归一化与 x86 信标后台预热。微信继续使用 UIA/TSF 优先 + 空框 BBox/输入区几何兜底。详见 CHANGELOG。
 
 待办：macOS 真机验证（M6a）与几项交互手动点验，清单见 [docs/ROADMAP.md](docs/ROADMAP.md) 的「遗留手动验证登记」。
 

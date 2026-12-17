@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+## v0.10.36 — 2026-12-17
+
+企业微信定位彻底改用 TSF 真光标，移除窗口几何/最近点击点估算方案：
+
+- **企业微信主聊天窗**：删除 `wework_input_box`、`wework_text_anchor`、`wework_focused_text_anchor` 及 `wework:click-text` / `inline:caret:wework-geo` 等几何估算分支。主弹窗、行内补全与队列 HUD 统一读取注入的 32 位 TSF 信标（DLL 注入 + `ITfContextView::GetTextExt`）返回的真实插入点；输入框失焦/拿不到真光标时直接隐藏行内卡片与队列 HUD，不再出现无光标幽灵浮窗。
+- **高 DPI 坐标归一化**：新增 `normalize_tsf_point`，TSF 物理像素坐标落在前台窗口逻辑框外时按所在屏 DPI 换算，避免 200% 缩放屏上浮窗偏移一倍。
+- **后台预热**：新增 `foreground_beacon_warm` / `warm_foreground_beacon_async`，行内定位首帧异步预热 x86 信标（不阻塞逻辑线程、不触发 `GetTextExt`）。企业微信失焦/预热分支使用短退避，点进输入框或预热完成后下一拍即可恢复 HUD，不套用通用链的 2.5 秒退避。
+- **诊断**：新增只读 `--anchor-probe`，一次打印主弹窗/行内最终锚点与落位分支。
+
 ## v0.10.35 — 2026-12-17
 
 修复 v0.10.34 下微信/企业微信定位仍不可用的问题，恢复并加固原有专用路径：

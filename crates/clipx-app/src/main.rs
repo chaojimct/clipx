@@ -321,6 +321,16 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
+        // 实际锚点解析诊断：打印主弹窗/行内补全最终采信的锚点与分支（只读）。
+        if std::env::args().any(|a| a == "--anchor-probe") {
+            println!("{}", crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()));
+            let (px, py, pb) = crate::win_popup::resolve_popup_anchor("Caret");
+            println!("popup  -> ({px},{py}) branch={pb}");
+            println!("{}", crate::win_popup::placement_debug(454.0, 615.0, px, py));
+            let (ix, iy, ib) = crate::win_popup::resolve_inline_anchor();
+            println!("inline -> ({ix},{iy}) branch={ib}");
+            return Ok(());
+        }
         // Vault 钥匙按钮诊断：前台上下文 + 焦点元素 + 附近密码框（只读元数据，
         // 不读文本值、不碰剪贴板；输出留终端不写日志）。用法：先跑命令，
         // `--vault-probe 5` 会等 5 秒——趁这几秒点进目标输入框并保持焦点。

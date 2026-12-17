@@ -9431,6 +9431,13 @@ fn note_caret_probe_branch(state: &mut State, branch: &str) {
     state.caret_probe_fg = fg;
     if branch.starts_with("inline:caret:") {
         state.caret_probe_miss_until = None;
+    } else if branch.starts_with("inline:unfocused:wework:") {
+        // 企业微信主聊天窗只走 TSF 信标（不跑 UIA/IMM 超时链），失焦/预热都是
+        // 毫秒级返回：给短退避，让点进输入框或预热完成后下一拍就能出 HUD，
+        // 不套用通用链的 2.5s 长退避（否则队列浮窗看起来「不触发/很慢」）。
+        let ms = if branch.ends_with(":warming") { 150 } else { 450 };
+        state.caret_probe_miss_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
     } else {
         state.caret_probe_miss_until =
             Some(std::time::Instant::now() + std::time::Duration::from_millis(2500));

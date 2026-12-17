@@ -437,6 +437,67 @@ fn forget_injected(pid: u32) {
 const INJECT_TTL_MS: u128 = 600_000; // 10 分钟
 static INJECTED: Mutex<Vec<(u32, Instant)>> = Mutex::new(Vec::new());
 
+/// 32 位宿主的信标是否已经注入并可用（热通道）。
+pub fn foreground_beacon_warm() -> bool {
+    let Some((_tid, pid)) = focus_thread() else {
+        return false;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    if !target_is_32bit(pid) {
+        // 64 位宿主走按需 SetWindowsHookEx 链路，不依赖 32 位注入缓存。
+        return true;
+    }
+    let Ok(mut g) = INJECTED.lock() else {
+        return false;
+    };
+    g.retain(|(p, at)| *p != pid || at.elapsed().as_millis() < INJECT_TTL_MS);
+    g.iter().any(|(p, _)| *p == pid)
+}
+
+/// 后台预热 32 位前台宿主的信标 DLL（只注入并装钩子，不写测量请求、
+/// 不调用 GetTextExt）。供企业微信行内补全的首帧定位使用：避免冷注入
+/// 卡住逻辑线程，同时不触碰输入法组字。
+pub fn warm_foreground_beacon_async() {
+    if foreground_beacon_warm() {
+        return;
+    }
+    let Some((_tid, pid)) = focus_thread() else {
+        return;
+    };
+    if pid == 0 || pid == std::process::id() || !target_is_32bit(pid) {
+        return;
+    }
+    static WARM_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static WARM_LAST: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+    if let Ok(mut last) = WARM_LAST.lock() {
+        if let Some((p, at)) = *last {
+            if p == pid && at.elapsed().as_millis() < 800 {
+                return;
+            }
+        }
+        *last = Some((pid, Instant::now()));
+    }
+    let prev = WARM_PID.swap(pid, std::sync::atomic::Ordering::SeqCst);
+    if prev == pid {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("clipx-beacon-warm".into())
+        .spawn(move || {
+            let _ = ensure_injected_beacon(pid);
+            if WARM_PID.load(std::sync::atomic::Ordering::SeqCst) == pid {
+                WARM_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    if spawned.is_err() {
+        if WARM_PID.load(std::sync::atomic::Ordering::SeqCst) == pid {
+            WARM_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// 确保 32 位宿主进程里已加载 x86 信标、且钩子已挂上。
 ///
 /// 返回 `Some(true)` = 本次刚注入（首次，等待窗口要放宽）；
