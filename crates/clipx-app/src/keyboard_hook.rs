@@ -2541,8 +2541,11 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
     static LAST_INLINE_FG: std::sync::atomic::AtomicIsize =
         std::sync::atomic::AtomicIsize::new(0);
 
-    /// 是否属于「文本输入」按键：普通可打印字符、数字、退格，或输入法组字
-    /// 期间的 `VK_PROCESSKEY`。只判断不吞键，由逻辑层维护通用输入会话。
+    /// 是否属于「文本输入」按键：字母/数字/标点/小键盘/空格/退格，或输入法组字
+    /// 期间的 `VK_PROCESSKEY`。
+    ///
+    /// **故意不调用 `ToUnicodeEx`**：键盘钩子回调里多次查询字符翻译会在死键/输入法
+    /// 布局上改写翻译状态，也可能和 IME 抢状态；这里只按虚拟键码分类，不吞键。
     unsafe fn text_activity_handle(kb: &KBDLLHOOKSTRUCT) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         if kb.flags & LLKHF_INJECTED != KBDLLHOOKSTRUCT_FLAGS(0) {
@@ -2563,15 +2566,18 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
             return false;
         }
         let vk = kb.vkCode;
-        if vk == 0x08 || vk == 0xE5 {
-            return true;
-        }
         matches!(
-            char_from_vk(vk as u16, kb.scanCode as u16, shift_down()),
-            Some(KeyEvt::Char(c)) if !c.is_control()
-        ) || matches!(
-            char_from_vk(vk as u16, kb.scanCode as u16, shift_down()),
-            Some(KeyEvt::Digit(_))
+            vk,
+            // 空格 / 退格 / 输入法组字键（WM_KEYDOWN 里的 VK_PROCESSKEY）
+            0x08 | 0x20 | 0xE5
+            // 数字、字母
+            | 0x30..=0x39 | 0x41..=0x5A
+            // 小键盘运算符/数字
+            | 0x60..=0x6F
+            // 符号键：; = , - . / ` [ \ ] '
+            | 0xBA..=0xC0 | 0xDB..=0xDF
+            // 非 US 布局的 OEM 键
+            | 0xE2
         )
     }
 

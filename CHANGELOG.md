@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+## v0.10.34 — 2026-12-17
+
+修复 v0.10.33 的输入/浮窗回归：
+
+- **主弹窗恢复同步 TSF 精确定位**：主弹窗链路重新调用 `caret_screen_point()`（宿主已热时数毫秒），不再因异步预热/冷缓存首次呼出丢失精确光标；DLL 注入 + TSF 查询方案继续保留。
+- **打字期不再触发 TSF**：移除 `note_text_activity → warm_caret_for_text_input`，避免在微信、原生/Qt 宿主打字时后台注入并调用 `GetTextExt` 搅坏输入法或光标。
+- **TextActivity 观察者只按虚拟键分类**：不在键盘钩子中调用 `ToUnicodeEx`，避免影响死键/输入法状态及增加钩子延迟。
+- **队列 HUD/行内补全恢复真实插入点优先**：有真实 caret（UIA/IMM/GUI/MSAA 等通用链）时使用真实 caret 并跟随；拿不到时才退回最近左键落点 + 键盘文本输入会话。无 caret 宿主探测 miss 后 2.5s 退避，避免每 200ms 等满 UIA 超时。
+- 桌面/任务栏（shell）不显示队列 HUD。
+
 ## v0.10.33 — 2026-12-17
 
 - **重构：删除微信/企业微信按窗口百分比估算输入框的几何特判与 `WeWorkWindow` 白名单。** `wechat_input_box` / `wework_input_box` / `wework_text_anchor` / `wework_focused_text_anchor` / `wework_geometry_anchor_allowed` 以及 `wechat_field_caret_from_box`（微信 UIA 框估算首行）、`wework:box-text` / `inline:click-text` 等旧分支全部移除；`queue_hud::branch_is_caret` 的旧可信分支列表一并清理，不再靠窗口尺寸猜输入框、靠点击猜焦点，杜绝无光标位置的幽灵 HUD。

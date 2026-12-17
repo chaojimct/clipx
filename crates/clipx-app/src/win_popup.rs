@@ -570,8 +570,7 @@ pub fn resolve_popup_anchor(mode: &str) -> (i32, i32, String) {
         // 残余不稳项（UIA 底栏常判 no-composer、对话小窗/首页偶贴地）见 ROADMAP 欠账。
         if exe.contains("workbuddy") {
             // 1) 注入链路（优先）：真 caret，像素级（后台预热结果，非阻塞读取）。
-            crate::tsf_caret::warm_foreground_caret_async();
-            if let Some((p, tag)) = crate::tsf_caret::quick_point() {
+            if let Some((p, tag)) = crate::tsf_caret::caret_screen_point() {
                 if caret_point_usable(p.0, p.1, fg_rect(), false) {
                     if let Some(fg) = fg_rect() {
                         if let Ok(mut guard) = INPUT_BOX.lock() {
@@ -2211,9 +2210,9 @@ fn caret_screen_point_dbg_fresh_ex(
     // 主角 —— 30s TTL 内光标一移动，窗口就钉在老位置不动（用户实测「只有第一下对」）。
     // 信标 warm 路径只发一次请求/应答（几毫秒），没有理由让陈旧缓存抢先。
     if allow_tsf {
-        // 只读后台预热好的共享内存结果（~0ms）；冷注入/等应答不占逻辑线程。
-        crate::tsf_caret::warm_foreground_caret_async();
-        if let Some((p, tag)) = crate::tsf_caret::quick_point() {
+        // 主弹窗是用户显式呼出，同步取一次精确真 caret（宿主已热时仅几毫秒）；
+        // 行内补全/HUD 传 allow_tsf=false，打字期绝不碰 TSF。
+        if let Some((p, tag)) = crate::tsf_caret::caret_screen_point() {
             if caret_point_usable(p.0, p.1, fg_rc, wechat) {
                 cache_caret(fg, p);
                 return (Some(p), tag);
@@ -3927,16 +3926,6 @@ pub fn redock_picker(_anchor: isize) -> bool {
 pub fn foreground_hwnd() -> isize {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     unsafe { GetForegroundWindow().0 as isize }
-}
-
-/// 键盘输入会话建立时后台预热 TSF 信标。
-/// 跳过 Chromium/Firefox：它们在组字期调用 TSF edit session 会搅坏 IME。
-#[cfg(windows)]
-pub fn warm_caret_for_text_input() {
-    if is_chromium_fg() || is_mozilla_fg() || is_shell_foreground() {
-        return;
-    }
-    crate::tsf_caret::warm_foreground_caret_async();
 }
 
 /// 最近一次左键落点（同一前台窗口 + 非自家进程 + 落在窗内 + 30 分钟内）。

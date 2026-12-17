@@ -2080,6 +2080,12 @@ struct State {
     /// 通用文本输入会话（最近点击落点 + 最近文本活动）。
     #[cfg(windows)]
     text_session: Option<TextInputSession>,
+    /// 队列 HUD 的真实 caret 探测记账：同一个前台窗探测 miss 后短暂退避，
+    /// 避免在无 caret 的原生宿主里每 200ms 都等满 UIA 超时。
+    #[cfg(windows)]
+    caret_probe_fg: isize,
+    #[cfg(windows)]
+    caret_probe_miss_until: Option<std::time::Instant>,
     /// 行内补全 buffer 与小窗态（实验性，默认关）
     inline_buffer: String,
     inline_items: Vec<crate::inline::InlineItem>,
@@ -2277,6 +2283,10 @@ impl State {
             foreground_at_show: 0,
             #[cfg(windows)]
             text_session: None,
+            #[cfg(windows)]
+            caret_probe_fg: 0,
+            #[cfg(windows)]
+            caret_probe_miss_until: None,
             inline_buffer: String::new(),
             inline_items: Vec::new(),
             inline_selected: 0,
@@ -9352,7 +9362,8 @@ fn note_text_activity(state: &mut State) {
         click_at,
         last_activity: now,
     });
-    crate::win_popup::warm_caret_for_text_input();
+    // 注意：这里绝不触发 TSF 注入/GetTextExt —— 打字期对原生宿主做 TSF 测量
+    // 会搅坏输入法/光标；TSF 只允许在主弹窗链路（用户明确呼出时）使用。
     queue_hud_sync(state);
 }
 
@@ -9407,6 +9418,62 @@ fn inline_rect_if_shown(state: &State) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// 记录一次通用 caret 探测结果：命中真 caret 清零退避；落到鼠标/窗口兜底则短暂退避。
+#[cfg(windows)]
+fn note_caret_probe_branch(state: &mut State, branch: &str) {
+    let fg = crate::win_popup::foreground_hwnd();
+    state.caret_probe_fg = fg;
+    if branch.starts_with("inline:caret:") {
+        state.caret_probe_miss_until = None;
+    } else {
+        state.caret_probe_miss_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(2500));
+    }
+}
+
+/// 队列 HUD 用真实插入点：走通用探测链（不碰 TSF，不阻塞输入）。
+/// 同一前台窗 miss 后 2.5s 内不再重复等 UIA 超时，直接交给输入会话点击落点。
+#[cfg(windows)]
+fn probe_hud_real_caret(state: &mut State) -> Option<(i32, i32)> {
+    let fg = crate::win_popup::foreground_hwnd();
+    if fg == 0 || crate::win_popup::window_is_own_process(fg) {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    if state.caret_probe_fg != fg {
+        state.caret_probe_fg = fg;
+        state.caret_probe_miss_until = None;
+    }
+    if state
+        .caret_probe_miss_until
+        .map(|t| now < t)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
+    if branch.starts_with("inline:caret:") {
+        state.caret_probe_miss_until = None;
+        Some((ax, ay))
+    } else {
+        note_caret_probe_branch(state, &branch);
+        None
+    }
+}
+
+/// 当前可用的 HUD 锚点：真实插入点优先；没有时退回输入会话的最近点击落点。
+#[cfg(windows)]
+fn current_hud_anchor(state: &mut State) -> Option<(i32, i32)> {
+    // 桌面/任务栏/开始菜单不是文本输入宿主：既不用真实 caret，也不用鼠标会话兜底。
+    if crate::win_popup::is_shell_foreground() {
+        return None;
+    }
+    if let Some(p) = probe_hud_real_caret(state) {
+        return Some(p);
+    }
+    live_text_session_anchor(state)
+}
+
 fn queue_hud_sync(state: &mut State) {
     // 只看「补全卡片此刻是否占着槽位」：**不要**把 buffer 非空也算进来。
     let count = state.batch_queue.len();
@@ -9425,31 +9492,48 @@ fn queue_hud_sync(state: &mut State) {
     let dark = theme_dark(&state.settings);
     let glass = theme_glass(&state.settings);
     let newly = !state.queue_hud_shown;
-    // 行内补全卡片开着时贴到它右侧（位置由卡片驱动）；否则用通用输入会话锚点。
+    // 行内补全卡片开着时贴到它右侧（位置由卡片驱动）；否则「真实插入点优先，
+    // 拿不到再用通用输入会话的最近左键落点」。
     let right_of = inline_rect_if_shown(state);
-    #[cfg(windows)]
-    let session_anchor = if right_of.is_none() {
-        live_text_session_anchor(state)
+    let anchor = if right_of.is_none() {
+        #[cfg(windows)]
+        {
+            // 同窗口 150ms 内刚测过就直接复用：连续打字时避免每个键都跑一遍 UIA。
+            let fg = crate::win_popup::foreground_hwnd();
+            let reuse = !newly
+                && state.caret_probe_fg == fg
+                && state
+                    .queue_hud_resolved_at
+                    .map(|t| t.elapsed().as_millis() < 150)
+                    .unwrap_or(false);
+            if reuse {
+                Some((state.queue_hud_ax, state.queue_hud_ay))
+            } else {
+                current_hud_anchor(state)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     } else {
         None
     };
-    #[cfg(not(windows))]
-    let session_anchor: Option<(i32, i32)> = None;
-    if right_of.is_none() && session_anchor.is_none() {
-        // 没有任何输入的上下文（无补全卡片、无活跃输入会话）：不显示，杜绝幽灵 HUD。
+    if right_of.is_none() && anchor.is_none() {
+        // 既没有真实插入点，也没有活跃输入会话：不显示，杜绝幽灵 HUD。
         queue_hud_hide_now(state);
         return;
     }
     let sig = format!(
         "{}|{}|{}|{}|{}|{:?}|{:?}",
-        state.settings.batch_mode, pinned, count, dark, glass, right_of, session_anchor
+        state.settings.batch_mode, pinned, count, dark, glass, right_of, anchor
     );
     if !newly && state.queue_hud_sig == sig {
         return;
     }
     let now = std::time::Instant::now();
     if right_of.is_none() {
-        if let Some((ax, ay)) = session_anchor {
+        if let Some((ax, ay)) = anchor {
             state.queue_hud_ax = ax;
             state.queue_hud_ay = ay;
             state.queue_hud_resolved_at = Some(now);
@@ -9506,12 +9590,21 @@ fn queue_hud_follow(state: &mut State) {
     if inline_rect_if_shown(state).is_some() {
         return;
     }
+    let now = std::time::Instant::now();
+    if state
+        .queue_hud_resolved_at
+        .map(|t| now.duration_since(t).as_millis() < 150)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    state.queue_hud_resolved_at = Some(now);
     #[cfg(windows)]
-    let anchor = live_text_session_anchor(state);
+    let anchor = current_hud_anchor(state);
     #[cfg(not(windows))]
     let anchor: Option<(i32, i32)> = None;
     let Some((ax, ay)) = anchor else {
-        // 输入会话结束（点了别处 / 切了前台 / 空闲超时）：立刻收起，不再停在旧位置。
+        // 真实插入点与会话都失效（点了别处 / 切窗 / 空闲超时）：立刻收起。
         queue_hud_hide_now(state);
         return;
     };
@@ -9520,7 +9613,6 @@ fn queue_hud_follow(state: &mut State) {
     }
     state.queue_hud_ax = ax;
     state.queue_hud_ay = ay;
-    state.queue_hud_resolved_at = Some(std::time::Instant::now());
     state.queue_hud_sig.clear();
     publish_queue_hud_frame(state, false);
     state.queue_hud_sig = format!(
@@ -13618,6 +13710,7 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
         {
             let t0 = std::time::Instant::now();
             let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
+            note_caret_probe_branch(state, &branch);
             // 拿不到真 caret 时，统一用当前输入会话的最近左键落点（不再按应用布局估算）。
             if !branch.starts_with("inline:caret:") && branch != "inline:shell-workarea" {
                 if let Some((sx, sy)) = live_text_session_anchor(state) {
@@ -13717,6 +13810,7 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
         if !had_preview {
             let t0 = std::time::Instant::now();
             let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
+            note_caret_probe_branch(state, &branch);
             if !branch.starts_with("inline:caret:") && branch != "inline:shell-workarea" {
                 if let Some((sx, sy)) = live_text_session_anchor(state) {
                     ax = sx;
