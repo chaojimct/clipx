@@ -265,41 +265,67 @@ pub fn popup_rect_on_box(
     (x, y, pw, ph)
 }
 
+/// IUIAutomationTextRange::GetBoundingRectangles 的首矩形提取 (x, y, w, h)，单位 f64。
+///
+/// **必须校验元素个数**：collapsed range 会返回 0 元素但非空的 SAFEARRAY，
+/// `SafeArrayAccessData` 仍返回成功，且 pvData = psa + 0x20 指向分配块末尾
+/// （v0.10.29 闪退根因：直接读 4 个 f64 跨入未提交页 → 0xc0000005）。
+/// 这里同时校验维数、元素字节数、LBound/UBound，不足 4 个 double 一律返回 None。
+#[cfg(windows)]
+unsafe fn safe_array_first_rect(
+    psa: *mut windows::Win32::System::Com::SAFEARRAY,
+) -> Option<[f64; 4]> {
+    use windows::Win32::System::Ole::{
+        SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetElemsize, SafeArrayGetLBound,
+        SafeArrayGetUBound, SafeArrayUnaccessData,
+    };
+    unsafe {
+        if psa.is_null() || SafeArrayGetDim(psa) != 1 || SafeArrayGetElemsize(psa) != 8 {
+            return None;
+        }
+        let lb = SafeArrayGetLBound(psa, 1).ok()?;
+        let ub = SafeArrayGetUBound(psa, 1).ok()?;
+        let count = (ub as i64) - (lb as i64) + 1;
+        if count < 4 {
+            return None;
+        }
+        let mut data: *mut core::ffi::c_void = core::ptr::null_mut();
+        if SafeArrayAccessData(psa, &mut data).is_err() || data.is_null() {
+            return None;
+        }
+        let nums = data as *const f64;
+        let rect = [*nums.add(0), *nums.add(1), *nums.add(2), *nums.add(3)];
+        let _ = SafeArrayUnaccessData(psa);
+        Some(rect)
+    }
+}
+
+#[cfg(windows)]
+fn text_range_first_rect_f64(
+    range: &windows::Win32::UI::Accessibility::IUIAutomationTextRange,
+) -> Option<[f64; 4]> {
+    use windows::Win32::System::Ole::SafeArrayDestroy;
+    unsafe {
+        let psa = range.GetBoundingRectangles().ok()?;
+        let out = safe_array_first_rect(psa);
+        let _ = SafeArrayDestroy(psa);
+        out
+    }
+}
+
 /// IUIAutomationTextRange::GetBoundingRectangles 的首矩形提取 (x, y, w, h)。
 /// 空 SafeArray（collapsed range 未扩展时的常态）返回 None。
 #[cfg(windows)]
 fn text_range_first_rect(
     range: &windows::Win32::UI::Accessibility::IUIAutomationTextRange,
 ) -> Option<(i32, i32, i32, i32)> {
-    use windows::Win32::System::Ole::{
-        SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData,
-    };
-    unsafe {
-        let psa = range.GetBoundingRectangles().ok()?;
-        if psa.is_null() {
-            return None;
-        }
-        let ub = SafeArrayGetUBound(psa, 1).ok()?;
-        if ub < 3 {
-            let _ = SafeArrayDestroy(psa);
-            return None;
-        }
-        let mut data: *mut core::ffi::c_void = core::ptr::null_mut();
-        if SafeArrayAccessData(psa, &mut data).is_err() || data.is_null() {
-            let _ = SafeArrayDestroy(psa);
-            return None;
-        }
-        let nums = data as *const f64;
-        let out = (
-            (*nums.add(0)).round() as i32,
-            (*nums.add(1)).round() as i32,
-            (*nums.add(2)).round() as i32,
-            (*nums.add(3)).round() as i32,
-        );
-        let _ = SafeArrayUnaccessData(psa);
-        let _ = SafeArrayDestroy(psa);
-        Some(out)
-    }
+    let [x, y, w, h] = text_range_first_rect_f64(range)?;
+    Some((
+        x.round() as i32,
+        y.round() as i32,
+        w.round() as i32,
+        h.round() as i32,
+    ))
 }
 
 /// 微信空输入框：`mmui::ChatInputField` 元素 BBox → 「框内首行」锚点。
@@ -426,8 +452,9 @@ pub fn uia_rect_is_caret_sized(width: f64, height: f64) -> bool {
     if width < 0.0 || width >= 120.0 || height <= 0.5 || height >= 80.0 {
         return false;
     }
-    // 竖条撑满多行输入框：宽像 caret、高像控件。
-    if width < 8.0 && height > 36.0 {
+    // 竖条撑满多行输入框：宽像 caret、高几乎等于控件。
+    // 单行高 DPI 输入框（控件 ~48，真 caret ~40）不能误杀，要求高度贴近控件高。
+    if width < 8.0 && height > 48.0 {
         return false;
     }
     true
@@ -453,11 +480,11 @@ pub fn uia_range_is_control_box(
     if width > cw * 0.45 && height > ch * 0.45 {
         return true;
     }
-    if width < 8.0 && ch > 40.0 && (height - ch).abs() < 12.0 {
+    if width < 8.0 && ch > 40.0 && height >= ch * 0.95 {
         return true;
     }
     let on_left = (left - cl).abs() < 10.0;
-    let on_bottom = ((top + height) - (ct + ch)).abs() < 10.0;
+    let on_bottom = ((top + height) - (ct + ch)).abs() < 2.0;
     if on_left && on_bottom && (cw > 80.0 || ch > 40.0) {
         return true;
     }
@@ -771,7 +798,7 @@ pub fn resolve_inline_anchor() -> (i32, i32, String) {
         }
         return inline_fallback_anchor(&format!("inline:caret-trap({branch})"));
     }
-    if is_wechat_fg() {
+    if is_wechat_fg() && wait_uia_focus_editable_bool(180) {
         if let Some(fg) = fg_rect() {
             let box_rc = wechat_input_box(fg);
             // 框内点击优先：x 跟点击，y 用标定首行；PLACE_ON_BOX 保持 false，
@@ -793,7 +820,7 @@ pub fn resolve_inline_anchor() -> (i32, i32, String) {
     }
     // 企业微信：同主窗，回退锚点钉首行文本（副屏截图点验：盒顶锚点让小窗浮空）。
     // PLACE_ON_BOX 保持 false，走行内 caret 跟随摆放（贴行上方 + 输入法避让）。
-    if is_wework_fg() {
+    if is_wework_fg() && wework_geometry_anchor_allowed() {
         if let Some(((x, y), used_click)) = wework_text_anchor() {
             let tag = if used_click {
                 "inline:click-text"
@@ -1603,6 +1630,24 @@ fn is_wework_fg() -> bool {
     clipx_host::quirks::AppQuirks::for_exe(&fg_exe_name()).wework
 }
 
+/// 企业微信主聊天窗类名：Qt 自绘输入框，UIA 树只有 TitleBarWindow / 阴影，
+/// 根本没有可编辑元素；几何兜底是唯一路径，不能拿 UIA 焦点可编辑门控挡掉。
+/// 企业微信开发者中心等内置页是独立的 `WXworkWindow`（注意不是 WeWorkWindow），
+/// 仍必须由可编辑焦点门控把关，避免无输入框页面出现幽灵 HUD。
+pub fn wework_is_main_chat_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("WeWorkWindow")
+}
+
+#[cfg(windows)]
+fn wework_geometry_anchor_allowed() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let cls = hwnd_class_name(unsafe { GetForegroundWindow() });
+    if wework_is_main_chat_class(&cls) {
+        return true;
+    }
+    wait_uia_focus_editable_bool(180)
+}
+
 /// 前台是否开始菜单/搜索等 Shell 层（WPF `IsShellForegroundWindow`）。
 ///
 /// 这些进程的窗口是「全屏浮层 + 居中面板」，我们的弹窗若跟光标/输入框放置会被
@@ -2025,7 +2070,6 @@ fn uia_composer_box(
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
-    use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayUnaccessData};
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
@@ -2168,26 +2212,13 @@ fn uia_composer_box(
             if let Ok(sel) = pattern.GetSelection() {
                 if sel.Length().unwrap_or(0) > 0 {
                     if let Ok(range) = sel.GetElement(0) {
-                        if let Ok(psa) = range.GetBoundingRectangles() {
-                            if !psa.is_null() {
-                                let mut data: *mut core::ffi::c_void = core::ptr::null_mut();
-                                if SafeArrayAccessData(psa, &mut data).is_ok() && !data.is_null()
-                                {
-                                    let nums = data as *const f64;
-                                    let left = *nums;
-                                    let top = *nums.add(1);
-                                    let _ = SafeArrayUnaccessData(psa);
-                                    let _ = SafeArrayDestroy(psa);
-                                    let pt = (left.round() as i32, top.round() as i32);
-                                    if point_in_fg(pt.0, pt.1, fg) {
-                                        return done(
-                                            Some(box_from_insert_pt(pt, fg)),
-                                            "focused-caret".to_string(),
-                                        );
-                                    }
-                                } else {
-                                    let _ = SafeArrayDestroy(psa);
-                                }
+                        if let Some([left, top, _, _]) = text_range_first_rect_f64(&range) {
+                            let pt = (left.round() as i32, top.round() as i32);
+                            if point_in_fg(pt.0, pt.1, fg) {
+                                return done(
+                                    Some(box_from_insert_pt(pt, fg)),
+                                    "focused-caret".to_string(),
+                                );
                             }
                         }
                     }
@@ -2411,6 +2442,7 @@ fn caret_screen_point_dbg_fresh_ex(
     timer.stamp("attached");
     // Electron：先 UIA（HasKeyboardFocus + 真 caret），避免 MSAA/IME 把输入框当光标。
     let mut uia_sub = "skip".to_string();
+    let mut chromium_focus_box: Option<(f64, f64, f64, f64)> = None;
     if chromium {
         let (uia, sub) = wait_uia_caret(250);
         uia_sub = sub;
@@ -2420,10 +2452,29 @@ fn caret_screen_point_dbg_fresh_ex(
                 return (Some(p), format!("uia:{uia_sub}"));
             }
         }
+        // 非可编辑焦点：后面的 MSAA/chrome-host 在 Chromium 静态页面上会给出
+        // DOM 选区/残影 caret（并随窗口移动），不能当插入点。直接按无光标返回。
+        if uia_sub.starts_with("non-edit-focus") {
+            timer.stamp("uia250");
+            return (None, uia_sub);
+        }
+        // 主 UIA 超时/未命中时，仍要确认焦点是可编辑控件且有有效矩形，
+        // 才允许走 MSAA/chrome-host 兜底；否则 Cursor/Edge 的非输入区点击后
+        // MSAA 残影会让 HUD 继续显示并跟随窗口。
+        match wait_uia_focused_editable(200) {
+            Some(b) => chromium_focus_box = Some(b),
+            None => {
+                timer.stamp("uia250");
+                return (None, "non-edit-focus:probe".to_string());
+            }
+        }
     }
     timer.stamp("uia250");
     if let Some(p) = msaa_caret_point() {
-        if caret_point_usable(p.0, p.1, fg_rc, wechat) {
+        let in_focus = chromium_focus_box
+            .map(|b| point_in_rect_pad(b, p, 6.0))
+            .unwrap_or(true);
+        if in_focus && caret_point_usable(p.0, p.1, fg_rc, wechat) {
             cache_caret(fg, p);
             return (Some(p), "msaa".to_string());
         }
@@ -2439,7 +2490,10 @@ fn caret_screen_point_dbg_fresh_ex(
     }
     timer.stamp("ime");
     if let Some(p) = chromium_host_caret() {
-        if caret_point_usable(p.0, p.1, fg_rc, wechat) {
+        let in_focus = chromium_focus_box
+            .map(|b| point_in_rect_pad(b, p, 6.0))
+            .unwrap_or(true);
+        if in_focus && caret_point_usable(p.0, p.1, fg_rc, wechat) {
             cache_caret(fg, p);
             return (Some(p), "chrome-host".to_string());
         }
@@ -2486,28 +2540,12 @@ unsafe fn point_from_text_range(
     ctrl: Option<(f64, f64, f64, f64)>,
     at_end: bool,
 ) -> Option<((i32, i32), String)> {
-    use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayUnaccessData};
     if let Ok(text) = range.GetText(24) {
         if text.to_string().chars().count() > 12 {
             return None;
         }
     }
-    let psa = range.GetBoundingRectangles().ok()?;
-    if psa.is_null() {
-        return None;
-    }
-    let mut data: *mut core::ffi::c_void = core::ptr::null_mut();
-    if SafeArrayAccessData(psa, &mut data).is_err() || data.is_null() {
-        let _ = SafeArrayDestroy(psa);
-        return None;
-    }
-    let nums = data as *const f64;
-    let left = *nums;
-    let top = *nums.add(1);
-    let width = *nums.add(2);
-    let height = *nums.add(3);
-    let _ = SafeArrayUnaccessData(psa);
-    let _ = SafeArrayDestroy(psa);
+    let [left, top, width, height] = text_range_first_rect_f64(range)?;
     let seen = format!("({left:.0},{top:.0},{width:.0}x{height:.0}) cls='{class_name}'");
     if uia_range_is_control_box(left, top, width, height, ctrl) {
         return None;
@@ -2525,6 +2563,193 @@ unsafe fn point_from_text_range(
     } else {
         None
     }
+}
+
+/// Chromium/Electron 焦点元素是否真的可承载文本插入点。
+/// 标准输入框/文本域/contenteditable 暴露 Edit；少数自绘编辑区暴露
+/// Document/Custom 且带可写的 ValuePattern。静态网页的 Document/Pane/Text 一律拒绝。
+#[cfg(windows)]
+fn chromium_focus_allows_caret(control_type: i32, has_editable_value: bool) -> bool {
+    use windows::Win32::UI::Accessibility::{
+        UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    };
+    if control_type == UIA_EditControlTypeId.0 {
+        return true;
+    }
+    (control_type == UIA_DocumentControlTypeId.0 || control_type == UIA_CustomControlTypeId.0)
+        && has_editable_value
+}
+
+#[cfg(windows)]
+unsafe fn uia_focus_is_editable(el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> bool {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationValuePattern, UIA_ValuePatternId,
+    };
+    let ct = el.CurrentControlType().map(|t| t.0).unwrap_or(-1);
+    // Edge 静态页的 Document 也带 ValuePattern，但它是只读的 URL/文本；
+    // 只认「可写」的 ValuePattern，避免把整页 Document 放进来。
+    let has_editable_value = el
+        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        .ok()
+        .and_then(|vp| vp.CurrentIsReadOnly().ok())
+        .is_some_and(|ro| !ro.as_bool());
+    if chromium_focus_allows_caret(ct, has_editable_value) {
+        return true;
+    }
+    // contenteditable（DoubaoWork/ProseMirror 等）在 Chromium UIA 里常暴露为 Group，
+    // 而不是 Edit：要求它本身持有键盘焦点且是编辑区大小（整块聊天滚动区/整页不算）。
+    if ct == 50026 && el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false) {
+        if let Ok(r) = el.CurrentBoundingRectangle() {
+            let w = (r.right - r.left) as f64;
+            let h = (r.bottom - r.top) as f64;
+            if w > 40.0 && w < 4000.0 && h > 8.0 && h <= 520.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 点是否落在可编辑焦点矩形内（允许 caret 贴边/亚像素误差）。
+#[cfg(windows)]
+fn point_in_rect_pad(rect: (f64, f64, f64, f64), p: (i32, i32), pad: f64) -> bool {
+    let (l, t, w, h) = rect;
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let x = p.0 as f64;
+    let y = p.1 as f64;
+    x >= l - pad && x <= l + w + pad && y >= t - pad && y <= t + h + pad
+}
+
+/// 在当前前台窗口的焦点/带键盘焦点后代里找真正可编辑的元素。
+/// Electron 的 GetFocusedElement 常常只是宿主容器，输入框是 HasKeyboardFocus 后代。
+#[cfg(windows)]
+unsafe fn uia_find_editable_focus(
+    auto: &windows::Win32::UI::Accessibility::IUIAutomation,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_HasKeyboardFocusPropertyId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let focused = auto.GetFocusedElement().ok()?;
+    if uia_focus_is_editable(&focused) {
+        return Some(focused);
+    }
+    // 只有焦点落在宿主容器（Electron 常见 Chrome_WidgetWin_1 / Window / Pane）时，
+    // 才往下找 HasKeyboardFocus 的可编辑后代；菜单栏/静态 Document/列表项等
+    // 明确不是编辑宿主，直接拒绝，避免对整棵网页树做 FindAll。
+    let cls = focused
+        .CurrentClassName()
+        .ok()
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let ct = focused.CurrentControlType().map(|t| t.0).unwrap_or(-1);
+    let host_like = cls.contains("Chrome_WidgetWin")
+        || cls.contains("Chrome_RenderWidgetHostHWND")
+        || ct == 50032 // Window
+        || ct == 50033; // Pane
+    if !host_like {
+        return None;
+    }
+    let root = auto.ElementFromHandle(GetForegroundWindow()).ok()?;
+    let cond = auto
+        .CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true))
+        .ok()?;
+    if let Ok(all) = root.FindAll(TreeScope_Descendants, &cond) {
+        let n = all.Length().unwrap_or(0);
+        for i in 0..n {
+            if let Ok(el) = all.GetElement(i) {
+                if uia_focus_is_editable(&el) {
+                    return Some(el);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 轻量查询 UIA 当前焦点是否可编辑（不要求矩形有效）。
+/// 微信/企业微信回退到几何输入框锚点前必须过这一关：焦点在消息列表 / 菜单栏 /
+/// 企业微信内置网页（如「企业微信开发者中心」）时没有插入光标，不能凭窗口
+/// 几何强行显示并跟随窗口。
+#[cfg(windows)]
+fn wait_uia_focus_editable_bool(ms: u64) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("clipx-uia-focus-edit".into())
+        .spawn(move || {
+            let ok = unsafe {
+                use windows::Win32::System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_MULTITHREADED,
+                };
+                use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+                let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let res = CoCreateInstance::<_, IUIAutomation>(
+                    &CUIAutomation,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .ok()
+                .map(|auto: IUIAutomation| uia_find_editable_focus(&auto).is_some())
+                .unwrap_or(false);
+                if co.is_ok() {
+                    CoUninitialize();
+                }
+                res
+            };
+            let _ = tx.send(ok);
+        });
+    rx.recv_timeout(std::time::Duration::from_millis(ms))
+        .unwrap_or(false)
+}
+
+/// 轻量补查 Chromium 当前焦点是否可编辑，返回焦点控件矩形（必须非空）。
+/// 主 UIA 取点超时/未命中时，MSAA/chrome-host 仍可能在无输入框页面给出残影 caret
+/// （且随窗口走）：只有确认焦点是可编辑控件，且残影点落在该控件矩形内才允许兜底。
+#[cfg(windows)]
+fn wait_uia_focused_editable(ms: u64) -> Option<(f64, f64, f64, f64)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("clipx-uia-focus".into())
+        .spawn(move || {
+            let res = unsafe {
+                use windows::Win32::System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_MULTITHREADED,
+                };
+                use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+                let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let out = CoCreateInstance::<_, IUIAutomation>(
+                    &CUIAutomation,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .ok()
+                .and_then(|auto: IUIAutomation| uia_find_editable_focus(&auto))
+                .and_then(|el| {
+                    el.CurrentBoundingRectangle().ok().and_then(|r| {
+                        let w = (r.right - r.left) as f64;
+                        let h = (r.bottom - r.top) as f64;
+                        if w > 0.0 && h > 0.0 {
+                            Some((r.left as f64, r.top as f64, w, h))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if co.is_ok() {
+                    CoUninitialize();
+                }
+                out
+            };
+            let _ = tx.send(res);
+        });
+    rx.recv_timeout(std::time::Duration::from_millis(ms))
+        .ok()
+        .flatten()
 }
 
 /// UIA TextPattern 选区。空 ClassName 或铺满前台窗的矩形视为无效。
@@ -2565,6 +2790,13 @@ fn uia_caret_point() -> (Option<(i32, i32)>, String) {
         if class_name.contains("Chrome_RenderWidgetHostHWND")
             || class_name.contains("Chrome_WidgetWin")
         {
+            return None;
+        }
+        // 逐元素校验：Electron 的 GetFocusedElement 常是宿主容器，真正的输入框是
+        // 带 HasKeyboardFocus 的后代（ControlType=Edit / 可写 ValuePattern）。
+        // 不能因为顶层容器不可编辑就整条拒绝；也不能让静态网页的 Document/段落
+        // 文本选区混进来。门控放在实际产出选区的元素上。
+        if is_chromium_fg() && !uia_focus_is_editable(el) {
             return None;
         }
         let ctrl = el.CurrentBoundingRectangle().ok().map(|r| {
@@ -4788,6 +5020,11 @@ mod tests {
         assert!(!uia_rect_is_caret_sized(1.0, 56.0));
         assert!(!uia_rect_is_caret_sized(0.0, 50.0));
         assert!(uia_rect_is_caret_sized(1.0, 22.0));
+        // 高 DPI 单行输入框：控件 48 高，真 caret 2x40（Cursor ProseMirror 实测）。
+        assert!(uia_rect_is_caret_sized(2.0, 40.0));
+        let input48 = Some((100.0, 152.0, 808.0, 48.0));
+        assert!(!uia_range_is_control_box(100.0, 156.0, 2.0, 40.0, input48));
+        assert!(uia_range_is_control_box(100.0, 152.0, 1.0, 48.0, input48));
     }
 
     #[test]
@@ -4939,6 +5176,17 @@ mod tests {
     }
 
     #[test]
+    fn wework_only_main_chat_class_skips_uia_gate() {
+        // 主聊天窗是 Qt 自绘输入框，UIA 树无编辑元素，必须直接走几何锚点。
+        assert!(wework_is_main_chat_class("WeWorkWindow"));
+        assert!(wework_is_main_chat_class("weworkwindow"));
+        // 企业微信开发者中心等内置页是独立 WXworkWindow：仍需 UIA 可编辑门控。
+        assert!(!wework_is_main_chat_class("WXworkWindow"));
+        assert!(!wework_is_main_chat_class("Chrome_WidgetWin_1"));
+        assert!(!wework_is_main_chat_class(""));
+    }
+
+    #[test]
     fn wework_input_box_geometry() {
         // Mirror of wechat_input_box (same Tencent right-panel + bottom input layout).
         // Secondary-monitor maximized window (pos_debug.log real shape).
@@ -5031,6 +5279,68 @@ mod tests {
         assert!(is_mozilla_window_class("MozillaWindowClass_0"));
         assert!(!is_mozilla_window_class("Chrome_WidgetWin_1"));
         assert!(!is_mozilla_window_class(""));
+    }
+
+    #[test]
+    fn safe_array_empty_and_short_rejected() {
+        // 回归 v0.10.29 闪退：collapsed UIA range 返回 0 元素 SAFEARRAY，
+        // SafeArrayAccessData 依然成功且 data=psa+0x20；不校验长度直接读 4 个 f64
+        // 会跨出分配块触发 0xc0000005。
+        use windows::Win32::System::Ole::{
+            SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayUnaccessData,
+        };
+        use windows::Win32::System::Variant::VT_R8;
+        unsafe {
+            for n in [0u32, 1, 3] {
+                let psa = SafeArrayCreateVector(VT_R8, 0, n);
+                assert!(!psa.is_null());
+                assert!(
+                    safe_array_first_rect(psa).is_none(),
+                    "{n} 个 double 不应被当成完整矩形"
+                );
+                let _ = SafeArrayDestroy(psa);
+            }
+            let psa = SafeArrayCreateVector(VT_R8, 0, 4);
+            assert!(!psa.is_null());
+            let mut data: *mut core::ffi::c_void = core::ptr::null_mut();
+            assert!(SafeArrayAccessData(psa, &mut data).is_ok());
+            let p = data as *mut f64;
+            for (i, v) in [10.0, 20.0, 30.0, 40.0].iter().enumerate() {
+                *p.add(i) = *v;
+            }
+            let _ = SafeArrayUnaccessData(psa);
+            assert_eq!(
+                safe_array_first_rect(psa),
+                Some([10.0, 20.0, 30.0, 40.0])
+            );
+            let _ = SafeArrayDestroy(psa);
+        }
+    }
+
+    #[test]
+    fn chromium_non_editable_focus_rejected() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+        };
+        // Edge/Chrome 无输入框页面焦点落在 Document/Pane/Text 上，
+        // 不能把 DOM 文本选区或 MSAA 残影当插入点。
+        assert!(chromium_focus_allows_caret(UIA_EditControlTypeId.0, false));
+        assert!(chromium_focus_allows_caret(
+            UIA_DocumentControlTypeId.0,
+            true
+        ));
+        assert!(chromium_focus_allows_caret(UIA_CustomControlTypeId.0, true));
+        assert!(!chromium_focus_allows_caret(
+            UIA_DocumentControlTypeId.0,
+            false
+        ));
+        assert!(!chromium_focus_allows_caret(50033, false)); // Pane
+        assert!(!chromium_focus_allows_caret(50020, false)); // Text
+        let input = (100.0, 200.0, 300.0, 40.0);
+        assert!(point_in_rect_pad(input, (250, 220), 6.0));
+        assert!(point_in_rect_pad(input, (99, 240), 6.0));
+        assert!(!point_in_rect_pad(input, (3200, 927), 6.0));
+        assert!(!point_in_rect_pad((0.0, 0.0, 0.0, 0.0), (10, 10), 6.0));
     }
 
 }

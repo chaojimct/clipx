@@ -4,6 +4,18 @@
 
 ## Unreleased
 
+## v0.10.30 — 2026-12-17
+
+- **修复：UIA 文本范围返回空/过短 SAFEARRAY 时读取越界导致 `clipx.exe` 0xc0000005 闪退。** `safe_array_first_rect()` 现在校验一维数组、元素大小与元素数量至少 4 个后再读取矩形；`text_range_first_rect_f64()` 统一释放 `SAFEARRAY`，三处调用全部走安全 helper，并补单测覆盖空数组与短数组。
+
+- **修复：FIFO 队列自动复制入队后，首次粘贴出来的不是队首而是刚复制的最新项。** 根因是 Ctrl+C 后系统剪贴板已经是 latest，FIFO 尾入队不改变队首，旧逻辑误以为剪贴板仍是队首而跳过预写。现在入队后比对下一口队首，不一致就把队首重新写回剪贴板。
+
+- **修复：FIFO 队列通过列表 Alt+点击行入队后，首次粘贴队首被换成最后入队项。** `RowQueueGesture` 记录入队前后队首，变化时统一调用 `stage_batch_head()` 预写新队首，并补回归测试。
+
+- **修复：无输入光标的静态页面/微信消息列表仍显示队列 HUD 并跟随窗口（含企业微信开发者中心）。** 把 Chromium 可编辑性门控放到实际产出文本选区的元素上：`Edit` 直接接受，`Document/Custom` 需具备非只读 ValuePattern，ProseMirror/contenteditable 的 `Group`（50026）仅在具备键盘焦点且矩形为输入框规模时接受；`GetFocusedElement()` 是宿主容器时只遍历可编辑且 `HasKeyboardFocus` 的后代。企业微信/微信的几何兜底锚点同样要求当前焦点可编辑（企业微信主聊天窗 `WeWorkWindow` 例外：Qt 自绘输入框的 UIA 树只有标题栏/阴影，无可编辑元素，继续直接走几何锚点；开发者中心等独立 `WXworkWindow` 仍受可编辑焦点门控），MSAA/chrome-host 光标必须落在可编辑焦点矩形内。
+
+- **修复：Cursor 高 DPI 单行输入框真实 caret 被当成假光标导致队列 HUD 不显示。** 竖条 caret 高度拒绝阈值由 36 放宽到 48，允许 `2×40` 这类高 DPI 真 caret；控件盒撑满判定改为 `height >= ch*0.95`，底部吸附容差收紧到 2px；新增对应单测断言。
+
 ## v0.10.29 — 2026-12-16
 
 - **修复：zen/Firefox 中文输入到行内补全阈值后拼音串错乱，同时保留行内补全触发能力。** 日志确认问题窗口为 `zen.exe / MozillaWindowClass`，旧 caret 解析会在补全触发时跨线程访问 IMM。Gecko 宿主现在跳过外部 IMM caret/context 查询，使用不附加输入线程的 GUI caret 路径；不再按 CJK 布局或 IME 组字状态整体关闭补全卡片，Cursor/Electron 等宿主的既有触发行为也恢复。

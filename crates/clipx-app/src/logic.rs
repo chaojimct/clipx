@@ -3328,6 +3328,10 @@ fn handle(
                 t_save = ts.elapsed().as_secs_f64() * 1000.0;
             }
             let t_switch = t0.elapsed().as_secs_f64() * 1000.0;
+            // 记录点击前的下一口（FIFO 队首 / LIFO 队尾）；点击入队/出队后若下一口变化，
+            // 必须立即把新队首预写回剪贴板，否则隐藏态第一口 Ctrl+V 会贴到旧剪贴板
+            // （典型现场：Alt+点选 A/B/C，剪贴板还停在 C，第一口直接贴出 C 并把 A 吞掉）。
+            let head_before = queue_next(&state.settings.batch_mode, &state.batch_queue);
             // 入队/出队直接执行上面真值表算出的动作（R5）。
             match action {
                 crate::gesture::ClickAction::Enqueue => {
@@ -3349,6 +3353,14 @@ fn handle(
             ) {
                 state.settings.batch_mode = "Off".to_string();
                 let _ = crate::settings::save(&deps.settings_path, &state.settings);
+            }
+            let head_after = queue_next(&state.settings.batch_mode, &state.batch_queue);
+            if let Some(head) = queue_changed_head(
+                &state.settings.batch_mode,
+                head_before,
+                &state.batch_queue,
+            ) {
+                stage_batch_head(state, deps, clipboard, head, "row-click");
             }
             sync_batch_watch(state);
             let t_watch = t0.elapsed().as_secs_f64() * 1000.0;
@@ -9028,6 +9040,45 @@ fn cycle_batch_mode(state: &mut State, deps: &LogicDeps) {
     queue_hud_sync(state);
 }
 
+/// 把当前队列下一口（FIFO 队首 / LIFO 队尾）预写回系统剪贴板。
+/// 隐藏态原生 Ctrl+V 会先读取系统剪贴板、KeyUp 的 BatchAdvance 才轮到下一条，
+/// 所以队列下一口变化后必须马上同步剪贴板，否则第一口会贴到旧剪贴板内容。
+fn stage_batch_head(
+    state: &mut State,
+    deps: &LogicDeps,
+    clipboard: Option<&ClipboardContext>,
+    head: ItemId,
+    reason: &str,
+) {
+    if !batch_head_still(state, head) {
+        return;
+    }
+    let Some(item) = item_by_id(state, deps, head) else {
+        return;
+    };
+    let mode = state.settings.batch_mode.clone();
+    let target = crate::win_popup::foreground_hwnd();
+    let (ok, staged) = write_paste_clipboard(
+        &item,
+        deps,
+        clipboard,
+        &state.settings,
+        target,
+        false,
+    );
+    #[cfg(windows)]
+    crate::win_popup::write_data_log(
+        "batch_paste.log",
+        &format!(
+            "stage-head reason={reason} mode={mode} head={head:?} queued={} ok={ok}",
+            state.batch_queue.len()
+        ),
+    );
+    if !staged.is_empty() {
+        notify(state, deps, format!("已存为 {}，正在粘贴", staged.join("、")));
+    }
+}
+
 fn batch_enqueue(
     state: &mut State,
     deps: &LogicDeps,
@@ -9042,25 +9093,10 @@ fn batch_enqueue(
     let mode = state.settings.batch_mode.clone();
     let head_before = queue_next(&mode, &state.batch_queue);
     push_batch_queue(&mut state.batch_queue, &mode, id);
-    if queue_next(&mode, &state.batch_queue) != head_before {
-        if let Some(head) = queue_next(&mode, &state.batch_queue) {
-            if batch_head_still(state, head) {
-                if let Some(item) = item_by_id(state, deps, head) {
-                    // 入队即预写队首（弹窗还开着，前台=呼出目标）。
-                    let target = crate::win_popup::foreground_hwnd();
-                    let (_, staged) = write_paste_clipboard(
-                        &item,
-                        deps,
-                        clipboard,
-                        &state.settings,
-                        target,
-                        false,
-                    );
-                    if !staged.is_empty() {
-                        notify(state, deps, format!("已存为 {}，正在粘贴", staged.join("、")));
-                    }
-                }
-            }
+    let head_after = queue_next(&mode, &state.batch_queue);
+    if head_after != head_before {
+        if let Some(head) = head_after {
+            stage_batch_head(state, deps, clipboard, head, "manual-enqueue");
         }
     }
     sync_batch_watch(state);
@@ -15524,34 +15560,39 @@ fn batch_enqueue_latest(
         return;
     };
     let latest_id = ItemId::Db(latest.id);
-    if state.batch_queue.contains(&latest_id) {
-        return;
+    let mode = state.settings.batch_mode.clone();
+    if !state.batch_queue.contains(&latest_id) {
+        push_batch_queue(&mut state.batch_queue, &mode, latest_id);
     }
-    // FIFO 尾部追加队首不变时不写剪贴板（对齐 WPF「队首引用不变不推」，防互锁卡顿）。
-    let head_before = state.batch_queue.first().copied();
-    push_batch_queue(&mut state.batch_queue, &state.settings.batch_mode, latest_id);
-    if state.batch_queue.first().copied() != head_before {
-        if let Some(head) = state.batch_queue.first().copied() {
-            if batch_head_still(state, head) {
-                if let Some(item) = item_by_id(state, deps, head) {
-                    // 自动入队即预写队首（前台=刚复制的来源窗口）。
-                    let target = crate::win_popup::foreground_hwnd();
-                    let (_, staged) = write_paste_clipboard(
-                        &item,
-                        deps,
-                        clipboard,
-                        &state.settings,
-                        target,
-                        false,
-                    );
-                    if !staged.is_empty() {
-                        notify(state, deps, format!("已存为 {}，正在粘贴", staged.join("、")));
-                    }
-                }
-            }
-        }
+    // 用户刚完成的复制把系统剪贴板覆盖成了 latest。FIFO 自动入队时 latest 进队尾，
+    // 但下一口仍应贴旧队首：若不把队首重新预写回剪贴板，目标应用里的原生 Ctrl+V
+    // 会先贴出 latest（表现为“第一口总是最后一个入队的”），keyup 的 BatchAdvance
+    // 才换成下一条，整队顺序因此错位。LIFO / FIFO 首条入队时队首就是 latest，
+    // 剪贴板已经正确，无需多余写入。
+    let restage_head = auto_copy_head_needs_restage(&mode, &state.batch_queue, latest_id);
+    if let Some(head) = restage_head {
+        stage_batch_head(state, deps, clipboard, head, "auto-copy");
     }
     sync_batch_watch(state);
+}
+
+/// 新复制自动入队后，剪贴板里是 `copied`，但队列下一口若仍是别的条目（FIFO 的旧队首），
+/// 必须把队首重新预写回剪贴板，否则目标应用原生 Ctrl+V 会贴出 `copied`。
+fn auto_copy_head_needs_restage(mode: &str, queue: &[ItemId], copied: ItemId) -> Option<ItemId> {
+    if mode == "Off" {
+        return None;
+    }
+    let head = queue_next(mode, queue)?;
+    (head != copied).then_some(head)
+}
+
+/// 点击入队/出队后，队列下一口发生变化时返回需要重新预写回剪贴板的条目。
+fn queue_changed_head(mode: &str, before: Option<ItemId>, queue: &[ItemId]) -> Option<ItemId> {
+    if mode == "Off" {
+        return None;
+    }
+    let after = queue_next(mode, queue)?;
+    (Some(after) != before).then_some(after)
 }
 
 fn tray_probe_dialog(state: &mut State, deps: &LogicDeps) {
@@ -17118,6 +17159,73 @@ mod tests {
         // 空队。
         assert!(!batch_head_ok("Fifo", &[], Db(7)));
         assert!(batch_head_ok("Lifo", &[Db(7)], Db(7)), "两种批量模式判定一致");
+    }
+
+    #[test]
+    fn auto_copy_restages_fifo_head_after_tail_enqueue() {
+        use ItemId::Db;
+        // FIFO 已经有队首 A，复制 B 入队尾后剪贴板里是 B；下一口仍应是 A，
+        // 必须把 A 重新预写回剪贴板（v0.10.29 现场：第一口总贴最后入队的 B）。
+        assert_eq!(
+            auto_copy_head_needs_restage("Fifo", &[Db(1), Db(2)], Db(2)),
+            Some(Db(1))
+        );
+        assert_eq!(
+            auto_copy_head_needs_restage("Fifo", &[Db(1), Db(2), Db(3)], Db(3)),
+            Some(Db(1))
+        );
+        // FIFO 空队首条入队 / 复制的是队首：剪贴板天然就是队首，无需多写一次。
+        assert_eq!(auto_copy_head_needs_restage("Fifo", &[Db(1)], Db(1)), None);
+        // LIFO 新复制的就是队尾=下一口，剪贴板已正确；重复复制旧条目才需恢复队尾。
+        assert_eq!(
+            auto_copy_head_needs_restage("Lifo", &[Db(1), Db(2)], Db(2)),
+            None
+        );
+        assert_eq!(
+            auto_copy_head_needs_restage("Lifo", &[Db(1), Db(2)], Db(1)),
+            Some(Db(2))
+        );
+        // Off / 空队不写。
+        assert_eq!(auto_copy_head_needs_restage("Off", &[Db(1)], Db(2)), None);
+        assert_eq!(auto_copy_head_needs_restage("Fifo", &[], Db(2)), None);
+    }
+
+    #[test]
+    fn row_click_enqueue_restages_head_when_next_changes() {
+        use ItemId::Db;
+        // Alt+点选入队：首次入队必须把队首预写回剪贴板，否则隐藏态第一口 Ctrl+V
+        // 会贴到旧剪贴板（现场：点选 A/B/C，第一口贴出 C，A 被顶掉）。
+        let mut q = vec![];
+        let before = queue_next("Fifo", &q);
+        push_batch_queue(&mut q, "Fifo", Db(1));
+        assert_eq!(
+            queue_changed_head("Fifo", before, &q),
+            Some(Db(1)),
+            "首次点选入队必须预写队首"
+        );
+
+        // 追加到队尾不改 FIFO 队首：剪贴板已经是 A，无需重复写。
+        let before = queue_next("Fifo", &q);
+        push_batch_queue(&mut q, "Fifo", Db(2));
+        assert_eq!(queue_changed_head("Fifo", before, &q), None);
+
+        // 再点队首把它出队：下一口变成 B，必须同步剪贴板。
+        let before = queue_next("Fifo", &q);
+        q.retain(|x| *x != Db(1));
+        assert_eq!(
+            queue_changed_head("Fifo", before, &q),
+            Some(Db(2)),
+            "队首出队后必须把新队首写回剪贴板"
+        );
+
+        // LIFO 新点选一条：队尾变了，下一口也变了，同样要预写。
+        let mut q = vec![Db(1)];
+        let before = queue_next("Lifo", &q);
+        push_batch_queue(&mut q, "Lifo", Db(2));
+        assert_eq!(queue_changed_head("Lifo", before, &q), Some(Db(2)));
+
+        // Off 模式不写。
+        assert_eq!(queue_changed_head("Off", None, &[Db(1)]), None);
     }
 
     #[test]
