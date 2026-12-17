@@ -9402,10 +9402,16 @@ fn live_text_session_anchor(state: &mut State) -> Option<(i32, i32)> {
     let cur_own = crate::win_popup::window_is_own_process(cur_fg);
     let click = crate::win_popup::last_click_in_foreground();
     let anchor = session_anchor_from(state.text_session, now, cur_fg, cur_own, click);
-    if anchor.is_none() {
-        state.text_session = None;
+    if let Some((sx, sy)) = anchor {
+        // 微信/企业微信主聊天窗是自绘输入框：只有点击落在输入框区域内才认会话，
+        // 点消息区/侧栏后打字不能让 HUD 钉在无光标位置。
+        if !crate::win_popup::session_click_in_estimated_input(sx, sy - 8) {
+            return None;
+        }
+        return Some((sx, sy));
     }
-    anchor
+    state.text_session = None;
+    None
 }
 
 fn inline_rect_if_shown(state: &State) -> Option<(i32, i32, i32, i32)> {
@@ -13711,6 +13717,11 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             let t0 = std::time::Instant::now();
             let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
             note_caret_probe_branch(state, &branch);
+            if branch.starts_with("inline:unfocused") {
+                state.inline_items.clear();
+                hide_inline(state, deps);
+                return;
+            }
             // 拿不到真 caret 时，统一用当前输入会话的最近左键落点（不再按应用布局估算）。
             if !branch.starts_with("inline:caret:") && branch != "inline:shell-workarea" {
                 if let Some((sx, sy)) = live_text_session_anchor(state) {
@@ -13811,6 +13822,10 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
             let t0 = std::time::Instant::now();
             let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
             note_caret_probe_branch(state, &branch);
+            if branch.starts_with("inline:unfocused") {
+                hide_inline(state, deps);
+                return;
+            }
             if !branch.starts_with("inline:caret:") && branch != "inline:shell-workarea" {
                 if let Some((sx, sy)) = live_text_session_anchor(state) {
                     ax = sx;

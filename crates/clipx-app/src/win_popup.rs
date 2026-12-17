@@ -328,6 +328,82 @@ fn text_range_first_rect(
     ))
 }
 
+/// 微信空输入框：`mmui::ChatInputField` 元素 BBox → 「框内首行」锚点。
+/// 空框时 TextPattern selection 是 collapsed range，文字级矩形为空；元素级 BBox
+/// 仍可用作首行锚点（越窗几何由 `caret_point_usable` 拦截）。
+fn wechat_field_caret_from_box(b: (f64, f64, f64, f64)) -> Option<(i32, i32)> {
+    let (l, t, w, h) = b;
+    if w < 120.0 || h < 40.0 {
+        return None; // 尺寸不像输入框
+    }
+    Some((l.round() as i32 + 8, t.round() as i32 + ((h as i32) / 4).min(32)))
+}
+
+/// 微信 4.x（mmui）聊天输入区几何估算（UIA 真框/真 caret 拿不到时的兜底）。
+///
+/// 依据（2026-09-21 UIA 探针，微信 4.1.15.11，DPI 2.0 主窗 1002x679 物理）：
+/// - 右栏（聊天面板）占水平 36%..100%，输入区占窗底 ~34% 高；
+/// - 输入区顶下移 112 物理对齐「框内首行」，小窗至少给框留 80。
+/// 独立聊天小窗与主窗同布局，同样适用。
+pub fn wechat_input_box(fg: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (l, t, r, b) = fg;
+    let w = (r - l).max(1);
+    let h = (b - t).max(1);
+    let il = l + w * 36 / 100;
+    let it = b - (h * 34 / 100).clamp(72, 320);
+    let it = (it + 112).min(b - 80);
+    (il, it, r - 8, b - 6)
+}
+
+/// 企业微信输入区几何（同源布局）：右栏占水平 36%..100%，输入区占窗底 ~34% 高。
+pub fn wework_input_box(fg: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (l, _t, r, b) = fg;
+    let w = (r - l).max(1);
+    let h = (b - _t).max(1);
+    let il = l + w * 36 / 100;
+    let it = b - (h * 34 / 100).clamp(72, 320);
+    let it = (it + 112).min(b - 80);
+    (il, it, r - 8, b - 6)
+}
+
+/// 企业微信主聊天窗回退锚点：x 取框内点击（无则行首），y 取首行文本（框顶+60）。
+/// y 不跟点击 y（点工具栏会把锚点拽高），保证弹窗始终贴输入行上方。
+#[cfg(windows)]
+fn wework_text_anchor() -> Option<((i32, i32), bool)> {
+    let fg = fg_rect()?;
+    let box_rc = wework_input_box(fg);
+    let (bl, bt, _br, bb) = box_rc;
+    let y = (bt + 60).min(bb - 20);
+    if let Some((_, x, cy, _)) = last_click_in_foreground() {
+        if point_in_box_margin((x, cy), box_rc, 48) {
+            return Some(((x, y), true));
+        }
+    }
+    Some(((bl + 24, y), false))
+}
+
+/// 企业微信主聊天窗「输入框实际聚焦」时的文本锚点：
+/// 只有最近一次左键确实落在输入框区域内（同一前台窗、30 分钟内）才认可。
+/// UIA 树里这个 Qt 自绘输入框完全不可见，没点输入框时不能凭窗口几何硬冒浮窗。
+#[cfg(windows)]
+fn wework_focused_text_anchor() -> Option<(i32, i32)> {
+    let fg = fg_rect()?;
+    let box_rc = wework_input_box(fg);
+    let (_fg, cx, cy, _at) = last_click_in_foreground()?;
+    if !point_in_box_margin((cx, cy), box_rc, 48) {
+        return None;
+    }
+    let y = (box_rc.1 + 60).min(box_rc.3 - 20);
+    Some((cx, y))
+}
+
+/// 点是否在盒内（含 margin 松弛）：输入区几何是估计值，卡太死会把框边点击误杀；
+/// 松 48px 后框外点击（消息区/成员列表）仍然显著落在外面，不会误收。
+#[cfg(windows)]
+fn point_in_box_margin(p: (i32, i32), b: (i32, i32, i32, i32), m: i32) -> bool {
+    p.0 >= b.0 - m && p.0 < b.2 + m && p.1 >= b.1 - m && p.1 < b.3 + m
+}
+
 /// 插入点是否能当锚点：必须在前台窗内，且不是桌面原点垃圾。
 /// 不再用「窗口上半/下半」猜微信——大控件 BoundingRectangle 已不再当作光标。
 pub fn caret_point_usable(
@@ -602,6 +678,15 @@ pub fn resolve_popup_anchor(mode: &str) -> (i32, i32, String) {
                 return (box_rc.0, box_rc.1, format!("workbuddy:{why}"));
             }
         }
+        // 企业微信主聊天窗：Qt 自绘输入框，常规 imm/gui/msaa/uia 必 miss，等 UIA
+        // 只会让呼出卡顿；直接走既有输入区几何锚点（贴首行），呼出即时。
+        if is_wework_fg() && is_wework_main_chat_fg() {
+            if let Some(((x, y), used_click)) = wework_text_anchor() {
+                let tag = if used_click { "click-text" } else { "box-text" };
+                remember_anchor((x, y));
+                return (x, y, format!("wework:{tag}"));
+            }
+        }
         let (pt, branch) = caret_screen_point_dbg_fresh(false);
         if let Some((x, y)) = pt {
             let fg = fg_rect();
@@ -623,6 +708,28 @@ pub fn resolve_popup_anchor(mode: &str) -> (i32, i32, String) {
                 return (a.0, a.1, format!("caret:{branch}"));
             }
             return recover_from_bad_caret(&format!("caret-trap({branch})"));
+        }
+        // 微信 4.x（mmui）：UIA/TSF 都取不到时按窗口底部输入区几何兜底。
+        // 框内点击优先（x 跟点击，y 用标定首行）；框外点击不认，走输入框几何。
+        if is_wechat_fg() {
+            if let Some(fg) = fg_rect() {
+                let box_rc = wechat_input_box(fg);
+                if let Some((_, x, cy, _)) = last_click_in_foreground() {
+                    if point_in_box_margin((x, cy), box_rc, 48) {
+                        remember_anchor((x, box_rc.1));
+                        return (x, box_rc.1, format!("caret-miss({branch})>click-text"));
+                    }
+                }
+                if let Ok(mut guard) = INPUT_BOX.lock() {
+                    *guard = Some(box_rc);
+                }
+                if let Ok(mut guard) = HOST_FG.lock() {
+                    *guard = Some(fg);
+                }
+                PLACE_ON_BOX.store(true, Ordering::Relaxed);
+                remember_anchor((box_rc.0, box_rc.1));
+                return (box_rc.0, box_rc.1, "wechat-input-box".to_string());
+            }
         }
         // 通用分级回退（点击 → 窗内鼠标 → 窗几何 → 同屏记忆点 → 本屏中心）。
         return fallback_anchor(&format!("caret-miss({branch})"));
@@ -654,6 +761,15 @@ pub fn resolve_inline_anchor() -> (i32, i32, String) {
             return (a.0, a.1, "inline:shell-workarea".to_string());
         }
     }
+    // 企业微信主聊天窗（WeWorkWindow）是 Qt 自绘输入框：通用链路可能等 UIA 超时
+    // 或拿到 MSAA 假 caret（会把卡片甩到窗口顶部）。只认最近点击确实落在输入框内，
+    // 通过后直接走几何锚点（首行）；点在消息区/侧栏时标记 unfocused 不展示。
+    if is_wework_fg() && is_wework_main_chat_fg() {
+        if let Some((x, y)) = wework_focused_text_anchor() {
+            return (x, y, "inline:caret:wework-geo".to_string());
+        }
+        return inline_fallback_anchor("inline:unfocused:wework");
+    }
     // 行内补全**不走 TSF**：每次锚点刷新都做 TSF edit session 会把
     // Electron/WeType 的组字搅坏（现场：随便一输入输入法就没了/乱粘）。
     // 位置精度让位于输入法稳定；主弹窗仍走完整链路。
@@ -676,9 +792,36 @@ pub fn resolve_inline_anchor() -> (i32, i32, String) {
         if caret_point_usable(a.0, a.1, fg_rect(), is_wechat_fg()) {
             return (a.0, a.1, format!("inline:caret:{branch}"));
         }
+        if let Some(fb) = wechat_inline_geometry_anchor() {
+            return fb;
+        }
         return inline_fallback_anchor(&format!("inline:caret-trap({branch})"));
     }
+    if let Some(fb) = wechat_inline_geometry_anchor() {
+        return fb;
+    }
     inline_fallback_anchor(&format!("inline:caret-miss({branch})"))
+}
+
+/// 微信行内定位兜底：UIA/TSF 取不到真 caret 时，若最近点击在输入框内（或
+/// UIA 确认焦点可编辑），按标定输入区首行定位；分支以 `inline:caret:` 开头，
+/// 这样逻辑层不会再用点击 y 覆盖，队列 HUD 也会跟随这个锚点。
+#[cfg(windows)]
+fn wechat_inline_geometry_anchor() -> Option<(i32, i32, String)> {
+    if !is_wechat_fg() {
+        return None;
+    }
+    let fg = fg_rect()?;
+    let box_rc = wechat_input_box(fg);
+    if let Some((_, x, cy, _)) = last_click_in_foreground() {
+        if point_in_box_margin((x, cy), box_rc, 48) {
+            return Some((x, box_rc.1, "inline:caret:wechat-geo-click".to_string()));
+        }
+    }
+    if wait_uia_focus_editable_bool(150) {
+        return Some((box_rc.0, box_rc.1, "inline:caret:wechat-geo-box".to_string()));
+    }
+    None
 }
 
 /// 行内分级回退（与主窗同 ladder，刻意跳过 LAST_ANCHOR——
@@ -1468,6 +1611,27 @@ fn exe_matches_wechat(name: &str) -> bool {
 #[cfg(windows)]
 fn is_wechat_fg() -> bool {
     exe_matches_wechat(&fg_exe_name())
+}
+
+/// 企业微信（WXWork.exe，32 位）：Qt 自绘 + 无 TSF 文档，常规 imm/gui/msaa/uia
+/// 容易 miss 或给假 caret（MSAA 会把卡片甩到窗口顶部），主聊天窗走几何锚定。
+#[cfg(windows)]
+fn is_wework_fg() -> bool {
+    clipx_host::quirks::AppQuirks::for_exe(&fg_exe_name()).wework
+}
+
+/// 企业微信主聊天窗类名：Qt 自绘输入框，UIA 树没有可编辑元素。
+/// 企业微信开发者中心等内置页是独立的 `WXworkWindow`（注意不是 WeWorkWindow），
+/// 必须继续由通用链路/可编辑焦点门控把关，避免无输入框页面出现幽灵浮窗。
+pub fn wework_is_main_chat_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("WeWorkWindow")
+}
+
+#[cfg(windows)]
+fn is_wework_main_chat_fg() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let cls = hwnd_class_name(unsafe { GetForegroundWindow() });
+    wework_is_main_chat_class(&cls)
 }
 
 /// 前台是否开始菜单/搜索等 Shell 层（WPF `IsShellForegroundWindow`）。
@@ -2497,6 +2661,40 @@ unsafe fn uia_find_editable_focus(
     None
 }
 
+/// 轻量查询 UIA 当前焦点是否可编辑（不要求矩形有效）。
+/// 微信回退到几何输入框锚点前过这一关：焦点在消息列表/菜单栏时不能硬显示浮窗。
+#[cfg(windows)]
+fn wait_uia_focus_editable_bool(ms: u64) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("clipx-uia-focus-edit".into())
+        .spawn(move || {
+            let ok = unsafe {
+                use windows::Win32::System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                    COINIT_MULTITHREADED,
+                };
+                use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+                let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let res = CoCreateInstance::<_, IUIAutomation>(
+                    &CUIAutomation,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .ok()
+                .map(|auto: IUIAutomation| uia_find_editable_focus(&auto).is_some())
+                .unwrap_or(false);
+                if co.is_ok() {
+                    CoUninitialize();
+                }
+                res
+            };
+            let _ = tx.send(ok);
+        });
+    rx.recv_timeout(std::time::Duration::from_millis(ms))
+        .unwrap_or(false)
+}
+
 /// 轻量补查 Chromium 当前焦点是否可编辑，返回焦点控件矩形（必须非空）。
 /// 主 UIA 取点超时/未命中时，MSAA/chrome-host 仍可能在无输入框页面给出残影 caret
 /// （且随窗口走）：只有确认焦点是可编辑控件，且残影点落在该控件矩形内才允许兜底。
@@ -2873,6 +3071,21 @@ fn uia_caret_point() -> (Option<(i32, i32)>, String) {
                 return (Some(pt), seen);
             }
             utimer.stamp("try-focused-miss");
+            // 微信 4.x 空输入框：ChatInputField 带焦点但 TextPattern selection 是
+            // collapsed range（GetBoundingRectangles 返回空数组）→ 元素级 BBox 兜底
+            // 当「框内首行」锚点（越窗坐标由 caret_point_usable 拦截）。
+            if wechat && class_of(el) == "mmui::ChatInputField" {
+                if let Some(b) = bounds_of(el) {
+                    if let Some(pt) = wechat_field_caret_from_box(b) {
+                        if caret_point_usable(pt.0, pt.1, fg_rc, true) {
+                            if co.is_ok() {
+                                CoUninitialize();
+                            }
+                            return (Some(pt), "uia:field-box".to_string());
+                        }
+                    }
+                }
+            }
             last_miss = format!("focused-miss cls='{}'", class_of(el));
             if focused_is_leaf_item {
                 // 叶子项：子树不可能有 caret，深搜（FindFirst Descendants）
@@ -3946,6 +4159,28 @@ pub fn last_click_in_foreground() -> Option<(isize, i32, i32, std::time::Instant
     Some((fg, x, y, at))
 }
 
+/// 微信/企业微信主聊天窗的通用输入会话是否落在估算输入框内。
+/// 这两个宿主是自绘输入框，不能用「点了窗口任意位置 + 打字」充当输入会话，
+/// 否则点消息区/侧栏后打字会让 HUD 钉在无光标位置。
+#[cfg(windows)]
+pub fn session_click_in_estimated_input(x: i32, y: i32) -> bool {
+    let fg = foreground_hwnd();
+    if fg == 0 || window_is_own_process(fg) {
+        return false;
+    }
+    if is_wework_fg() && is_wework_main_chat_fg() {
+        return fg_rect()
+            .map(|r| point_in_box_margin((x, y), wework_input_box(r), 48))
+            .unwrap_or(false);
+    }
+    if is_wechat_fg() {
+        return fg_rect()
+            .map(|r| point_in_box_margin((x, y), wechat_input_box(r), 48))
+            .unwrap_or(false);
+    }
+    true
+}
+
 /// 窗口是否属于本进程（Picker / 设置窗 / 剪贴板主窗 / 托盘隐藏宿主）。
 /// 用于把"焦点落在自己家窗口"从"用户离开了当前界面"里摘出去。
 #[cfg(windows)]
@@ -4943,6 +5178,57 @@ mod tests {
     fn wechat_token_and_real_input_point() {
         let fg = (0, 0, 1920, 1080);
         assert!(caret_point_usable(480, 920, Some(fg), true));
+    }
+
+    #[test]
+    fn wechat_input_box_geometry() {
+        let fg = (19, 71, 1021, 750);
+        let (il, it, ir, ib) = wechat_input_box(fg);
+        assert!(il > fg.0 + (fg.2 - fg.0) / 3, "左边界应越过左侧栏: {il}");
+        assert_eq!(ir, fg.2 - 8);
+        assert_eq!(ib, fg.1 + (fg.3 - fg.1) - 6);
+        let h = fg.3 - fg.1;
+        assert_eq!(it, fg.3 - (h * 34 / 100).clamp(72, 320) + 112);
+        assert!(ib > it);
+        let tall = (0, 0, 1600, 1200);
+        let (_, it2, _, ib2) = wechat_input_box(tall);
+        assert_eq!(it2, tall.3 - 320 + 112);
+        assert!(ib2 > it2);
+        let tiny = (0, 0, 800, 300);
+        let (_, it3, _, ib3) = wechat_input_box(tiny);
+        assert_eq!(it3, tiny.3 - 80);
+        assert!(ib3 > it3);
+        assert!(ib2 > it2);
+    }
+
+    #[test]
+    fn wework_only_main_chat_class_skips_uia_gate() {
+        assert!(wework_is_main_chat_class("WeWorkWindow"));
+        assert!(wework_is_main_chat_class("weworkwindow"));
+        assert!(!wework_is_main_chat_class("WXworkWindow"));
+        assert!(!wework_is_main_chat_class("Chrome_WidgetWin_1"));
+        assert!(!wework_is_main_chat_class(""));
+    }
+
+    #[test]
+    fn wework_input_box_geometry() {
+        let fg = (2880, -1, 4800, 1031);
+        let (il, it, ir, ib) = wework_input_box(fg);
+        assert_eq!(il, 2880 + 1920 * 36 / 100);
+        assert_eq!(ir, 4800 - 8);
+        assert_eq!(ib, 1031 - 6);
+        assert_eq!(it, 1031 - 320 + 112);
+        assert!(ib > it);
+    }
+
+    #[test]
+    fn wechat_field_caret_from_box_checks() {
+        let pt = wechat_field_caret_from_box((3750.0, 1218.0, 1154.0, 578.0)).unwrap();
+        assert_eq!(pt, (3758, 1250));
+        let tall = wechat_field_caret_from_box((0.0, 0.0, 1900.0, 1200.0)).unwrap();
+        assert_eq!(tall, (8, 32));
+        assert!(wechat_field_caret_from_box((0.0, 0.0, 100.0, 30.0)).is_none());
+        assert!(wechat_field_caret_from_box((0.0, 0.0, 50.0, 800.0)).is_none());
     }
 
     #[test]
