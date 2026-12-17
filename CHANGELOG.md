@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## v0.10.40 — 2026-12-17
+
+队列 HUD 位置固定，行内补全卡片从 HUD 右侧出现，消除两者交界处的横跳闪烁：
+
+- **根因**：v0.10.39 把队列 HUD 贴到行内卡片左侧；仅有 HUD 时 HUD 锚定在光标右侧，卡片一出现 HUD 被挤到卡片左侧（整体居中），卡片消失又回原位，形成明显左移/闪烁。
+- **修复**：HUD 始终按独立锚点 `queue_hud_rect` 落位，不再读取行内卡片矩形；`InlineFrame` 携带 `beside_hud`（逻辑层用与 HUD 相同的锚点和 `queue_hud_rect` 算出的独立落位矩形，含输入法避让），`gpui_inline` 把补全卡片贴到 HUD **右侧、上下居中**（右侧放不下才翻左侧并钳进工作区）。卡片显示期间 HUD 锚点同步行内锚点；移除 HUD 对 `INLINE_RECT` 的反向依赖。
+- **验证**：更新 `beside_hud_x_prefers_right_and_flips_left_when_no_room` 单测；全量 `cargo test -p clipx-app --bin clipx` 311 passed / 0 failed / 6 ignored。
+
 ## v0.10.39 — 2026-12-17
 
 队列 HUD 与行内补全位置互换，并修复 Edge 等 Chromium 宿主里队列 HUD 出现慢/不跟手：

@@ -24,6 +24,7 @@ enum InlineOp {
         ax: i32,
         ay: i32,
         compact: bool,
+        beside_hud: Option<(i32, i32, i32, i32)>,
     },
     Move {
         w: f32,
@@ -31,6 +32,7 @@ enum InlineOp {
         ax: i32,
         ay: i32,
         compact: bool,
+        beside_hud: Option<(i32, i32, i32, i32)>,
     },
     Hide,
 }
@@ -70,27 +72,25 @@ impl InlineFloat {
                     })
                 });
                 for op in ops {
-                    match op {
-                        InlineOp::Show { dark, glass, w, h, ax, ay, compact } => {
-                            let (x, y, pw, ph) = if compact {
+                    let place = |w: f32, h: f32, ax: i32, ay: i32, compact: bool, beside_hud: Option<(i32, i32, i32, i32)>| {
+                            if let Some(hud) = beside_hud {
+                                crate::win_popup::inline_rect_beside_hud(hud, w, h)
+                            } else if compact {
                                 crate::win_popup::inline_preview_rect(w, h, ax, ay)
                             } else {
                                 crate::win_popup::inline_rect(w, h, ax, ay)
-                            };
-                            crate::queue_hud::set_inline_rect((x, y, x + pw, y + ph));
+                            }
+                        };
+                        match op {
+                        InlineOp::Show { dark, glass, w, h, ax, ay, compact, beside_hud } => {
+                            let (x, y, _, _) = place(w, h, ax, ay, compact, beside_hud);
                             crate::gpui_float::show_float(raw, dark, glass, x, y, w, h);
                         }
-                        InlineOp::Move { w, h, ax, ay, compact } => {
-                            let (x, y, pw, ph) = if compact {
-                                crate::win_popup::inline_preview_rect(w, h, ax, ay)
-                            } else {
-                                crate::win_popup::inline_rect(w, h, ax, ay)
-                            };
-                            crate::queue_hud::set_inline_rect((x, y, x + pw, y + ph));
+                        InlineOp::Move { w, h, ax, ay, compact, beside_hud } => {
+                            let (x, y, _, _) = place(w, h, ax, ay, compact, beside_hud);
                             crate::gpui_float::move_float(raw, x, y, w, h);
                         }
                         InlineOp::Hide => {
-                            crate::queue_hud::clear_inline_rect();
                             crate::gpui_float::hide_float(raw);
                         }
                     }
@@ -117,8 +117,11 @@ impl InlineFloat {
         let newly = frame.newly_shown;
         let compact = frame.compact;
         let (w, h, ax, ay) = (frame.win_w, frame.win_h, frame.ax, frame.ay);
+        let beside_hud = frame.beside_hud;
         // 收起态每键重算位置：输入法候选窗随时会弹/收，必须跟着避让。
+        // HUD 显隐/队列宽度变化会改变 beside_hud，也要重排卡片。
         let changed = compact
+            || beside_hud != self.frame.beside_hud
             || (w - self.frame.win_w).abs() > 0.5
             || (h - self.frame.win_h).abs() > 0.5
             || ax != self.frame.ax
@@ -138,6 +141,7 @@ impl InlineFloat {
                     ax,
                     ay,
                     compact,
+                    beside_hud,
                 });
             } else if changed {
                 ops.push(InlineOp::Move {
@@ -146,6 +150,7 @@ impl InlineFloat {
                     ax,
                     ay,
                     compact,
+                    beside_hud,
                 });
             }
         }

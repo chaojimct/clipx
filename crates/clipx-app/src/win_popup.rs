@@ -3876,55 +3876,63 @@ pub fn queue_hud_rect(
     (0, 0, 1, 1)
 }
 
-/// 贴到另一个浮窗（行内补全）的**左侧、上下居中**。
-///
-/// 左侧放不下就翻到它右侧；仍放不下再钳进工作区。
+/// 行内补全卡片贴到队列 HUD 的**右侧、上下居中**（HUD 位置保持不动，卡片从
+/// 右侧出现）。右侧放不下才翻到 HUD 左侧，再钳进工作区。
 #[cfg(windows)]
-pub fn queue_hud_rect_beside(
-    beside: (i32, i32, i32, i32),
+pub fn inline_rect_beside_hud(
+    hud: (i32, i32, i32, i32),
     logical_w: f32,
     logical_h: f32,
 ) -> (i32, i32, i32, i32) {
-    let (bl, bt, br, bb) = beside;
-    let (work, (sx, sy)) = monitor_work_and_dpi(bl, bt);
+    let (hl, ht, hr, hb) = hud;
+    let (work, (sx, sy)) = monitor_work_and_dpi(hl, ht);
     let pw = ((logical_w as f64 * sx).round() as i32).max(1);
     let ph = ((logical_h as f64 * sy).round() as i32).max(1);
     let (wl, wt, wr, wb) = work;
     let gap = (8.0 * sx).round() as i32;
-    // 和补全卡片**同一高度**：卡片本身已经贴在插入点上方，这里不能再叠加
-    // `HUD_LIFT`，否则两者一高一低（2026-12-14 现场）。
-    // 44px 抬升只用于「没有补全卡片、胶囊单独显示」的场景。
-    let x = beside_x(bl, br, pw, gap, wl, wr);
-    let mut y = bt + ((bb - bt - ph) / 2);
+    let x = beside_hud_x(hl, hr, pw, gap, wl, wr);
+    let mut y = ht + ((hb - ht - ph) / 2);
     if y + ph > wb {
         y = (wb - ph).max(wt);
     }
     if y < wt {
         y = wt;
     }
+    let side = if x >= hr + gap {
+        "beside-hud-right"
+    } else {
+        "beside-hud-left"
+    };
+    write_data_log(
+        "inline_focus.log",
+        &format!("inline-preview side={side} x={x} y={y} pw={pw} ph={ph}"),
+    );
     (x, y, pw, ph)
 }
 
-/// 行内卡片旁的水平落位纯计算：**优先左侧**，左侧越出工作区才翻到右侧。
+#[cfg(not(windows))]
+pub fn inline_rect_beside_hud(
+    _hud: (i32, i32, i32, i32),
+    _logical_w: f32,
+    _logical_h: f32,
+) -> (i32, i32, i32, i32) {
+    (0, 0, 1, 1)
+}
+
+/// HUD 旁的水平落位纯计算：**优先右侧**，右侧越出工作区才翻到左侧。
 #[cfg(windows)]
-fn beside_x(bl: i32, br: i32, pw: i32, gap: i32, wl: i32, wr: i32) -> i32 {
-    let mut x = bl - pw - gap;
+fn beside_hud_x(hl: i32, hr: i32, pw: i32, gap: i32, wl: i32, wr: i32) -> i32 {
+    let mut x = hr + gap;
+    if x + pw > wr {
+        x = hl - pw - gap;
+    }
     if x < wl {
-        x = br + gap;
+        x = wl;
     }
     if x + pw > wr {
         x = (wr - pw).max(wl);
     }
     x
-}
-
-#[cfg(not(windows))]
-pub fn queue_hud_rect_beside(
-    _beside: (i32, i32, i32, i32),
-    _logical_w: f32,
-    _logical_h: f32,
-) -> (i32, i32, i32, i32) {
-    (0, 0, 1, 1)
 }
 
 
@@ -5420,13 +5428,13 @@ mod tests {
     }
 
     #[test]
-    fn beside_x_prefers_left_and_flips_right_when_no_room() {
-        // 正常：贴在行内卡片左侧 8px 间距。
-        assert_eq!(beside_x(300, 400, 34, 8, 0, 1920), 300 - 34 - 8);
-        // 左侧放不下：翻到卡片右侧。
-        assert_eq!(beside_x(20, 120, 34, 8, 0, 1920), 120 + 8);
-        // 卡片比工作区还宽（左侧、右侧都放不下）：钳在工作区右缘内。
-        assert_eq!(beside_x(20, 100, 34, 8, 0, 80), 80 - 34);
+    fn beside_hud_x_prefers_right_and_flips_left_when_no_room() {
+        // 正常：贴在队列 HUD 右侧 8px 间距。
+        assert_eq!(beside_hud_x(100, 134, 120, 8, 0, 1920), 134 + 8);
+        // 右侧放不下：翻到 HUD 左侧。
+        assert_eq!(beside_hud_x(1780, 1814, 120, 8, 0, 1920), 1780 - 120 - 8);
+        // 两侧都放不下（组件比工作区还宽）：钳在工作区左缘内。
+        assert_eq!(beside_hud_x(70, 100, 140, 8, 0, 130), 0);
     }
 
     #[test]

@@ -9424,6 +9424,38 @@ fn inline_rect_if_shown(state: &State) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// 行内补全卡片出现时，队列 HUD 仍按自己的独立锚点落位；这里算出 HUD 的
+/// 矩形（与 `gpui_queue_hud::hud_xy` 同一条 `queue_hud_rect` 公式和同一锚点），
+/// 供行内卡片贴在它右侧，避免补全卡片出现/消失把 HUD 挤得横跳。
+#[cfg(windows)]
+fn inline_beside_hud_rect(state: &State, ax: i32, ay: i32) -> Option<(i32, i32, i32, i32)> {
+    let count = state.batch_queue.len();
+    if !crate::queue_hud::should_show(
+        state.settings.queue_hud_enabled,
+        &state.settings.batch_mode,
+        count,
+        state.visible,
+        state.settings.batch_pinned,
+    ) {
+        return None;
+    }
+    Some(crate::win_popup::queue_hud_rect(
+        crate::queue_hud::hud_width(count),
+        crate::queue_hud::QUEUE_HUD_H,
+        ax,
+        ay,
+    ))
+}
+
+#[cfg(not(windows))]
+fn inline_beside_hud_rect(
+    _state: &State,
+    _ax: i32,
+    _ay: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
 /// 记录一次通用 caret 探测结果：命中真 caret 清零退避；落到鼠标/窗口兜底则短暂退避。
 #[cfg(windows)]
 fn note_caret_probe_branch(state: &mut State, branch: &str) {
@@ -9514,8 +9546,10 @@ fn queue_hud_sync(state: &mut State) {
     // 拿不到再用通用输入会话的最近左键落点」。
     let right_of = inline_rect_if_shown(state);
     if right_of.is_some() {
-        // 位置由卡片驱动；清掉独立锚点的新鲜度，卡片消失后第一次独立落位
-        // 必须重新探测，不要复用卡片出现前的旧坐标。
+        // HUD 不跟着卡片挪位，但仍要用当前插入点锚点；卡片显示期间的锚点由
+        // 行内补全链路更新，这里同步给 HUD。卡片消失后重新探测。
+        state.queue_hud_ax = state.inline_ax;
+        state.queue_hud_ay = state.inline_ay;
         state.queue_hud_resolved_at = None;
     }
     let mut probed_hud_anchor = false;
@@ -13809,6 +13843,8 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
         let win_w = (18.0 + preview_w + hint_w + 30.0)
             .clamp(if prefix_top { 120.0 } else { 92.0 }, 340.0);
         let newly = !state.inline_preview_on;
+        // HUD 此刻占位时，把 HUD 的独立落位矩形带进帧里：补全卡片贴在 HUD 右侧。
+        let beside_hud = inline_beside_hud_rect(state, state.inline_ax, state.inline_ay);
         let frame = crate::inline::InlineFrame {
             show: true,
             dark: theme_dark(&state.settings),
@@ -13823,16 +13859,24 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             ay: state.inline_ay,
             newly_shown: newly,
             compact: true,
+            beside_hud,
         };
         state.inline_preview_on = true;
         crate::keyboard_hook::set_inline_ghost(true);
         crate::keyboard_hook::set_inline_acceptable(prefix_top);
         crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
-        // 收起态提示卡也记矩形：HUD 贴在它左侧（不互斥，2026-12-14 用户改版）。
+        // 记录收起态提示卡的矩形（HUD 帧 sig 同源使用；实际坐标由同一规则算出）。
         #[cfg(windows)]
         {
-            state.inline_rect =
-                Some(crate::win_popup::inline_preview_rect(win_w, 32.0, state.inline_ax, state.inline_ay));
+            state.inline_rect = Some(match beside_hud {
+                Some(hud) => crate::win_popup::inline_rect_beside_hud(hud, win_w, 32.0),
+                None => crate::win_popup::inline_preview_rect(
+                    win_w,
+                    32.0,
+                    state.inline_ax,
+                    state.inline_ay,
+                ),
+            });
         }
         queue_hud_sync(state);
     }
@@ -13978,6 +14022,7 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
     let (ax, ay) = (state.inline_ax, state.inline_ay);
     #[cfg(not(windows))]
     let (ax, ay) = (0, 0);
+    let beside_hud = inline_beside_hud_rect(state, ax, ay);
     let frame = crate::inline::InlineFrame {
         show: true,
         dark: theme_dark(&state.settings),
@@ -13992,12 +14037,17 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
         ay,
         newly_shown,
         compact: false,
+        beside_hud,
     };
     crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
-    // 记录行内卡片实际窗口矩形：队列 HUD 要贴到它左侧、上下居中。
+    // 记录行内卡片实际窗口矩形（HUD 帧 sig 同源使用）：HUD 在左侧固定，
+    // 卡片贴在 HUD 右侧；无 HUD 时才按老规则贴光标。
     #[cfg(windows)]
     {
-        state.inline_rect = Some(crate::win_popup::inline_rect(340.0, h, ax, ay));
+        state.inline_rect = Some(match beside_hud {
+            Some(hud) => crate::win_popup::inline_rect_beside_hud(hud, 340.0, h),
+            None => crate::win_popup::inline_rect(340.0, h, ax, ay),
+        });
     }
     queue_hud_sync(state);
 }

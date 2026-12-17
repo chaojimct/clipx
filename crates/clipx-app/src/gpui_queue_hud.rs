@@ -1,8 +1,8 @@
 //! 队列 HUD 小窗（GPUI）。
 //!
 //! 不抢焦点：显示/隐藏/落位全部由逻辑线程通过 channel 驱动，这里只画和收点击。
-//! 锚点、位置、材质与行内补全同一套（`inline_preview_rect` + `gpui_float`），
-//! 两者由逻辑层的槽位仲裁保证互斥，不会同时出现。
+//! 锚点、位置、材质与行内补全同一套（`queue_hud_rect` + `gpui_float`）。
+//! HUD 位置只由独立锚点决定；行内补全卡片出现时贴到 HUD 右侧，HUD 自身不挪位。
 
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -31,19 +31,11 @@ enum HudOp {
     Hide,
 }
 
-fn hud_xy(w: f32, h: f32, ax: i32, ay: i32, right_of: Option<(i32, i32, i32, i32)>) -> (i32, i32) {
-    // 优先用行内补全窗**当前真实**的矩形（由 gpui_inline 每次 Show/Move 写入）：
-    // 逻辑层重算的位置可能和真实窗错位，或残留上一会话的旧值。
-    match crate::queue_hud::inline_rect_now().or(right_of) {
-        Some(rect) => {
-            let (x, y, _, _) = crate::win_popup::queue_hud_rect_beside(rect, w, h);
-            (x, y)
-        }
-        None => {
-            let (x, y, _, _) = crate::win_popup::queue_hud_rect(w, h, ax, ay);
-            (x, y)
-        }
-    }
+fn hud_xy(w: f32, h: f32, ax: i32, ay: i32) -> (i32, i32) {
+    // 队列 HUD 永远按独立锚点落位：补全卡片出现/消失时 HUD 位置保持不变，
+    // 由补全卡片贴到 HUD 右侧，避免 HUD 横跳闪烁。
+    let (x, y, _, _) = crate::win_popup::queue_hud_rect(w, h, ax, ay);
+    (x, y)
 }
 
 pub struct QueueHudFloat {
@@ -116,15 +108,13 @@ impl QueueHudFloat {
         let show = frame.show;
         let newly = frame.newly_shown;
         let (w, h, ax, ay) = (frame.w, frame.h, frame.ax, frame.ay);
-        // 每帧都重算落点：输入法候选窗弹出/收起时，锚点和队列都没变但需要抬升避让。
-        let right_of = frame.right_of;
         let dark = frame.dark;
         let glass = frame.glass;
         let was = self.visible;
         self.frame = frame;
         if show {
             self.visible = true;
-            let (x, y) = hud_xy(w, h, ax, ay, right_of);
+            let (x, y) = hud_xy(w, h, ax, ay);
             let placed = Some((x, y, w, h));
             if newly || !was {
                 self.placed = placed;

@@ -38,6 +38,9 @@ pub struct InlineFrame {
     pub newly_shown: bool,
     /// 单行提示卡（光标右上角的补全预览），false = 展开的候选列表。
     pub compact: bool,
+    /// 队列 HUD 此刻的独立落位矩形（物理像素）：`Some` 时补全卡片贴在它右侧
+    /// 出现，HUD 本身保持不动（避免补全卡片出现/消失导致 HUD 横跳闪烁）。
+    pub beside_hud: Option<(i32, i32, i32, i32)>,
 }
 
 pub enum InlineMsg {

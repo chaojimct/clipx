@@ -67,31 +67,6 @@ pub enum QueueHudMsg {
 static QUEUE_HUD_TX: std::sync::OnceLock<std::sync::mpsc::Sender<QueueHudMsg>> =
     std::sync::OnceLock::new();
 
-/// 行内补全浮窗**真实**的窗口矩形（物理像素），由 `gpui_inline` 在每次
-/// Show/Move 时写入、Hide 时清空。
-///
-/// 为什么不用逻辑层记的矩形：那张卡片的位置由 GPUI 侧落位函数决定，
-/// 逻辑层重算容易和真实窗错位（或用到上一会话的旧值，2026-12-14 现场
-/// 「行内卡片位置对、队列胶囊跑到屏幕左上角」）。这里直接共享最终坐标。
-static INLINE_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> =
-    std::sync::Mutex::new(None);
-
-pub fn set_inline_rect(rect: (i32, i32, i32, i32)) {
-    if let Ok(mut g) = INLINE_RECT.lock() {
-        *g = Some(rect);
-    }
-}
-
-pub fn clear_inline_rect() {
-    if let Ok(mut g) = INLINE_RECT.lock() {
-        *g = None;
-    }
-}
-
-pub fn inline_rect_now() -> Option<(i32, i32, i32, i32)> {
-    INLINE_RECT.lock().ok().and_then(|g| *g)
-}
-
 pub fn install_queue_hud_sender(tx: std::sync::mpsc::Sender<QueueHudMsg>) -> bool {
     QUEUE_HUD_TX.set(tx).is_ok()
 }
