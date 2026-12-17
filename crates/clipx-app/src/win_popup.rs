@@ -3876,9 +3876,9 @@ pub fn queue_hud_rect(
     (0, 0, 1, 1)
 }
 
-/// 贴到另一个浮窗（行内补全）的**右侧、上下居中**。
+/// 贴到另一个浮窗（行内补全）的**左侧、上下居中**。
 ///
-/// 右侧放不下就翻到它左侧；仍放不下再钳进工作区。
+/// 左侧放不下就翻到它右侧；仍放不下再钳进工作区。
 #[cfg(windows)]
 pub fn queue_hud_rect_beside(
     beside: (i32, i32, i32, i32),
@@ -3894,14 +3894,8 @@ pub fn queue_hud_rect_beside(
     // 和补全卡片**同一高度**：卡片本身已经贴在插入点上方，这里不能再叠加
     // `HUD_LIFT`，否则两者一高一低（2026-12-14 现场）。
     // 44px 抬升只用于「没有补全卡片、胶囊单独显示」的场景。
-    let mut x = br + gap;
+    let x = beside_x(bl, br, pw, gap, wl, wr);
     let mut y = bt + ((bb - bt - ph) / 2);
-    if x + pw > wr {
-        x = bl - pw - gap;
-    }
-    if x < wl {
-        x = wl;
-    }
     if y + ph > wb {
         y = (wb - ph).max(wt);
     }
@@ -3909,6 +3903,19 @@ pub fn queue_hud_rect_beside(
         y = wt;
     }
     (x, y, pw, ph)
+}
+
+/// 行内卡片旁的水平落位纯计算：**优先左侧**，左侧越出工作区才翻到右侧。
+#[cfg(windows)]
+fn beside_x(bl: i32, br: i32, pw: i32, gap: i32, wl: i32, wr: i32) -> i32 {
+    let mut x = bl - pw - gap;
+    if x < wl {
+        x = br + gap;
+    }
+    if x + pw > wr {
+        x = (wr - pw).max(wl);
+    }
+    x
 }
 
 #[cfg(not(windows))]
@@ -5410,6 +5417,16 @@ mod tests {
             obstruction_avoid_step(100, 240, 200, 32, work, obs2),
             Some((100, 162, "above-obstruction"))
         );
+    }
+
+    #[test]
+    fn beside_x_prefers_left_and_flips_right_when_no_room() {
+        // 正常：贴在行内卡片左侧 8px 间距。
+        assert_eq!(beside_x(300, 400, 34, 8, 0, 1920), 300 - 34 - 8);
+        // 左侧放不下：翻到卡片右侧。
+        assert_eq!(beside_x(20, 120, 34, 8, 0, 1920), 120 + 8);
+        // 卡片比工作区还宽（左侧、右侧都放不下）：钳在工作区右缘内。
+        assert_eq!(beside_x(20, 100, 34, 8, 0, 80), 80 - 34);
     }
 
     #[test]

@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+## v0.10.39 — 2026-12-17
+
+队列 HUD 与行内补全位置互换，并修复 Edge 等 Chromium 宿主里队列 HUD 出现慢/不跟手：
+
+- **位置互换**：行内补全卡片可见时，队列 HUD 由贴卡片右侧改为贴**左侧**上下居中（左侧放不下才翻到右侧并钳进工作区）。
+- **根因（Edge 慢）**：`queue_hud_sync` 每次按键都会重新走通用锚点探测链（Chromium 单次 UIA 约 60~450ms），而探测成功后若队列/坐标未变（sig 相同）不会刷新 `queue_hud_resolved_at`，导致后续每个按键再次探测；连续打字时逻辑线程被 TextActivity 事件积压，HUD 更新/出现慢好几秒。行内卡片消失后还可能复用卡片出现前的独立旧锚点。
+- **修复**：独立锚点探测成功后无论 sig 是否变化都刷新复用时刻；复用窗口收紧为 250ms（`QUEUE_HUD_ANCHOR_TTL_MS`），连续打字期间不再每键探测 UIA；行内卡片显示期间清空独立锚点新鲜度，卡片消失后重新探测；周期跟随同样按 250ms 节流。
+- **验证**：新增 `beside_x_prefers_left_and_flips_right_when_no_room` 单测；全量 `cargo test -p clipx-app --bin clipx` 311 passed / 0 failed / 6 ignored。
+
 ## v0.10.38 — 2026-12-17
 
 队列 HUD 在输入法候选窗出现时与行内补全卡片走同一套避让规则：

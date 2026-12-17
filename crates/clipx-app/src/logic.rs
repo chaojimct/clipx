@@ -1996,7 +1996,7 @@ struct State {
     queue_hud_resolved_at: Option<std::time::Instant>,
     /// 隐藏态「试试能不能回来」的节流时刻（避免无焦点时每 200ms 跑一次锚点探测）。
     queue_hud_probe_at: Option<std::time::Instant>,
-    /// 行内补全浮窗当前的实际窗口矩形（物理像素）：队列 HUD 贴到它右侧、上下居中。
+    /// 行内补全浮窗当前的实际窗口矩形（物理像素）：队列 HUD 贴到它左侧、上下居中。
     inline_rect: Option<(i32, i32, i32, i32)>,
     /// 本次 Alt 按下期间用过 Alt+点击入队：松开 Alt 时不要当成「Alt 轻点」去开菜单。
     alt_click_used: bool,
@@ -9345,7 +9345,7 @@ fn push_after_queue_change(state: &mut State, focus: Option<ItemId>) {
 /// 队列 HUD 的唯一写入点：算槽位/内容，变了才推帧。
 ///
 /// 可见性见 `queue_hud::should_show`：弹窗可见 / 队列空 / 模式 Off 都不显示；
-/// 行内补全**不再互斥** —— 卡片显示时贴到它右侧、上下居中。
+/// 行内补全**不再互斥** —— 卡片显示时贴到它左侧、上下居中。
 /// 处理一次文本输入活动：把最近左键落点记成通用输入会话锚点。
 #[cfg(windows)]
 fn note_text_activity(state: &mut State) {
@@ -9487,6 +9487,11 @@ fn current_hud_anchor(state: &mut State) -> Option<(i32, i32)> {
     live_text_session_anchor(state)
 }
 
+/// 队列 HUD 独立锚点的复用窗口：探测一次后这段时间内直接复用，避免每键都跑
+/// 一遍 UIA（Edge/Chromium 单次探测几十到几百毫秒，逐键探测会让逻辑线程被
+/// 事件积压拖慢好几秒）。
+const QUEUE_HUD_ANCHOR_TTL_MS: u64 = 250;
+
 fn queue_hud_sync(state: &mut State) {
     // 只看「补全卡片此刻是否占着槽位」：**不要**把 buffer 非空也算进来。
     let count = state.batch_queue.len();
@@ -9505,23 +9510,31 @@ fn queue_hud_sync(state: &mut State) {
     let dark = theme_dark(&state.settings);
     let glass = theme_glass(&state.settings);
     let newly = !state.queue_hud_shown;
-    // 行内补全卡片开着时贴到它右侧（位置由卡片驱动）；否则「真实插入点优先，
+    // 行内补全卡片开着时贴到它左侧（位置由卡片驱动）；否则「真实插入点优先，
     // 拿不到再用通用输入会话的最近左键落点」。
     let right_of = inline_rect_if_shown(state);
+    if right_of.is_some() {
+        // 位置由卡片驱动；清掉独立锚点的新鲜度，卡片消失后第一次独立落位
+        // 必须重新探测，不要复用卡片出现前的旧坐标。
+        state.queue_hud_resolved_at = None;
+    }
+    let mut probed_hud_anchor = false;
     let anchor = if right_of.is_none() {
         #[cfg(windows)]
         {
-            // 同窗口 150ms 内刚测过就直接复用：连续打字时避免每个键都跑一遍 UIA。
+            // 同窗口且上次探测仍在复用窗口内就直接复用：连续打字时避免每个键
+            // 都跑一遍 UIA。Edge 里逐键探测会积压事件，HUD 晚好几秒才出来。
             let fg = crate::win_popup::foreground_hwnd();
             let reuse = !newly
                 && state.caret_probe_fg == fg
                 && state
                     .queue_hud_resolved_at
-                    .map(|t| t.elapsed().as_millis() < 150)
+                    .map(|t| t.elapsed() < std::time::Duration::from_millis(QUEUE_HUD_ANCHOR_TTL_MS))
                     .unwrap_or(false);
             if reuse {
                 Some((state.queue_hud_ax, state.queue_hud_ay))
             } else {
+                probed_hud_anchor = true;
                 current_hud_anchor(state)
             }
         }
@@ -9532,6 +9545,11 @@ fn queue_hud_sync(state: &mut State) {
     } else {
         None
     };
+    if probed_hud_anchor && anchor.is_some() {
+        // 探测已经拿到新鲜锚点：即使队列/坐标没变（sig 相同）也要刷新时刻，
+        // 否则后续每个按键都会再探测一次，逻辑线程被拖住数秒。
+        state.queue_hud_resolved_at = Some(std::time::Instant::now());
+    }
     if right_of.is_none() && anchor.is_none() {
         // 既没有真实插入点，也没有活跃输入会话：不显示，杜绝幽灵 HUD。
         queue_hud_hide_now(state);
@@ -9602,14 +9620,14 @@ fn queue_hud_follow(state: &mut State) {
     if !state.queue_hud_shown {
         return;
     }
-    // 贴在行内卡片右侧时位置由卡片驱动（卡片每次发布帧都会重推 HUD），不跟插入点。
+    // 贴在行内卡片左侧时位置由卡片驱动（卡片每次发布帧都会重推 HUD），不跟插入点。
     if inline_rect_if_shown(state).is_some() {
         return;
     }
     let now = std::time::Instant::now();
     if state
         .queue_hud_resolved_at
-        .map(|t| now.duration_since(t).as_millis() < 150)
+        .map(|t| now.saturating_duration_since(t) < std::time::Duration::from_millis(QUEUE_HUD_ANCHOR_TTL_MS))
         .unwrap_or(false)
     {
         return;
@@ -13810,7 +13828,7 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
         crate::keyboard_hook::set_inline_ghost(true);
         crate::keyboard_hook::set_inline_acceptable(prefix_top);
         crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
-        // 收起态提示卡也记矩形：HUD 贴在它右侧（不互斥，2026-12-14 用户改版）。
+        // 收起态提示卡也记矩形：HUD 贴在它左侧（不互斥，2026-12-14 用户改版）。
         #[cfg(windows)]
         {
             state.inline_rect =
@@ -13976,7 +13994,7 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
         compact: false,
     };
     crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
-    // 记录行内卡片实际窗口矩形：队列 HUD 要贴到它右侧、上下居中。
+    // 记录行内卡片实际窗口矩形：队列 HUD 要贴到它左侧、上下居中。
     #[cfg(windows)]
     {
         state.inline_rect = Some(crate::win_popup::inline_rect(340.0, h, ax, ay));
