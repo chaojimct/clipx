@@ -3668,6 +3668,32 @@ pub fn inline_rect(_logical_w: f32, _logical_h: f32, _ax: i32, _ay: i32) -> (i32
 }
 
 
+/// 输入法候选窗/工具条挡在浮窗位置上时的**一步**避让：优先抬到候选窗上方，
+/// 上方放不下就挪到候选窗右侧。行内补全卡片与队列 HUD 共用同一规则。
+#[cfg(windows)]
+fn obstruction_avoid_step(
+    x: i32,
+    y: i32,
+    pw: i32,
+    ph: i32,
+    work: (i32, i32, i32, i32),
+    obstruction: (i32, i32, i32, i32),
+) -> Option<(i32, i32, &'static str)> {
+    let (_ol, ot, orr, _ob) = obstruction;
+    let (_wl, wt, wr, _wb) = work;
+    let ny = ot - 6 - ph;
+    if ny >= wt {
+        Some((x, ny, "above-obstruction"))
+    } else {
+        let nx = orr + 8;
+        if nx + pw <= wr {
+            Some((nx, y, "right-obstruction"))
+        } else {
+            None
+        }
+    }
+}
+
 /// 卡片位置上的「外来小浮层」：从 Z 序顶部往下枚举，停在宿主窗之前。
 /// 这段里可见、和卡片相交、又不属于宿主进程的小窗，典型就是输入法候选窗/
 /// 输入法工具条（TextInputHost / 搜狗 / QQ 拼音都是独立进程的小窗）。
@@ -3763,22 +3789,15 @@ pub fn inline_preview_rect(
     }
     // 输入法候选窗/工具条压在同一位置时：抬到它上方；上面放不下就挪到它右侧。
     for _ in 0..2 {
-        let Some((_ol, ot, orr, _ob)) = obstruction_rect(x, y, pw, ph) else {
+        let Some(obs) = obstruction_rect(x, y, pw, ph) else {
             break;
         };
-        let ny = ot - 6 - ph;
-        if ny >= wt {
-            y = ny;
-            side = "above-obstruction";
-        } else {
-            let nx = orr + 8;
-            if nx + pw <= wr {
-                x = nx;
-                side = "right-obstruction";
-            } else {
-                break;
-            }
-        }
+        let Some((nx, ny, s)) = obstruction_avoid_step(x, y, pw, ph, work, obs) else {
+            break;
+        };
+        x = nx;
+        y = ny;
+        side = s;
     }
     write_data_log(
         "inline_focus.log",
@@ -3831,6 +3850,18 @@ pub fn queue_hud_rect(
     }
     if y + ph > wb {
         y = (wb - ph).max(wt);
+    }
+    // 输入法候选窗/工具条压在同一位置时，和行内补全卡片一样避让：
+    // 抬到候选窗上方；上面放不下就挪到它右侧。
+    for _ in 0..2 {
+        let Some(obs) = obstruction_rect(x, y, pw, ph) else {
+            break;
+        };
+        let Some((nx, ny, _s)) = obstruction_avoid_step(x, y, pw, ph, work, obs) else {
+            break;
+        };
+        x = nx;
+        y = ny;
     }
     (x, y, pw, ph)
 }
@@ -5349,6 +5380,35 @@ mod tests {
         assert_eq!(
             normalize_tsf_point_for_host((800, 600), fg_150, (1.5, 1.5), 192, 1),
             (600, 450)
+        );
+    }
+
+    #[test]
+    fn obstruction_avoid_lifts_hud_and_inline_same_rule() {
+        let work = (0, 0, 1920, 1080);
+        // 候选窗挡在浮窗位置：优先抬到候选窗上方，留 6px 间距。
+        let obs = (60, 260, 460, 300);
+        assert_eq!(
+            obstruction_avoid_step(100, 300, 34, 22, work, obs),
+            Some((100, 232, "above-obstruction"))
+        );
+        // 上方已到顶：挪到候选窗右侧，留 8px 间距。
+        let obs_top = (60, 4, 140, 36);
+        assert_eq!(
+            obstruction_avoid_step(100, 30, 34, 22, work, obs_top),
+            Some((148, 30, "right-obstruction"))
+        );
+        // 上方、右侧都放不下：放弃避让，交给调用方保持在工作区内。
+        let obs_edge = (1000, 4, 1910, 40);
+        assert_eq!(
+            obstruction_avoid_step(100, 30, 34, 22, work, obs_edge),
+            None
+        );
+        // 行内补全卡片（32 高）走同一规则。
+        let obs2 = (100, 200, 500, 240);
+        assert_eq!(
+            obstruction_avoid_step(100, 240, 200, 32, work, obs2),
+            Some((100, 162, "above-obstruction"))
         );
     }
 

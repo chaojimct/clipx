@@ -19,16 +19,14 @@ enum HudOp {
         glass: bool,
         w: f32,
         h: f32,
-        ax: i32,
-        ay: i32,
-        right_of: Option<(i32, i32, i32, i32)>,
+        x: i32,
+        y: i32,
     },
     Move {
         w: f32,
         h: f32,
-        ax: i32,
-        ay: i32,
-        right_of: Option<(i32, i32, i32, i32)>,
+        x: i32,
+        y: i32,
     },
     Hide,
 }
@@ -51,6 +49,9 @@ fn hud_xy(w: f32, h: f32, ax: i32, ay: i32, right_of: Option<(i32, i32, i32, i32
 pub struct QueueHudFloat {
     frame: QueueHudFrame,
     visible: bool,
+    /// 最近一次真正落位的物理矩形（x, y, 逻辑 w, h）：逻辑层会高频补推
+    /// 「只重算输入法避让」的帧，坐标没变就不必反复 SetWindowPos。
+    placed: Option<(i32, i32, f32, f32)>,
     evt_tx: mpsc::Sender<AppEvt>,
 }
 
@@ -84,13 +85,11 @@ impl QueueHudFloat {
                 });
                 for op in ops {
                     match op {
-                        HudOp::Show { dark, glass, w, h, ax, ay, right_of } => {
-                            let (x, y) = hud_xy(w, h, ax, ay, right_of);
+                        HudOp::Show { dark, glass, w, h, x, y } => {
                             let _ = glass;
                             crate::gpui_float::show_float_plain(raw, dark, x, y, w, h);
                         }
-                        HudOp::Move { w, h, ax, ay, right_of } => {
-                            let (x, y) = hud_xy(w, h, ax, ay, right_of);
+                        HudOp::Move { w, h, x, y } => {
                             crate::gpui_float::move_float_plain(raw, x, y, w, h);
                         }
                         HudOp::Hide => crate::gpui_float::hide_float(raw),
@@ -108,6 +107,7 @@ impl QueueHudFloat {
                 ..Default::default()
             },
             visible: false,
+            placed: None,
             evt_tx,
         }
     }
@@ -116,34 +116,30 @@ impl QueueHudFloat {
         let show = frame.show;
         let newly = frame.newly_shown;
         let (w, h, ax, ay) = (frame.w, frame.h, frame.ax, frame.ay);
-        // 每次更新都重算落点：出队发生在目标应用里，插入点已经前移。
+        // 每帧都重算落点：输入法候选窗弹出/收起时，锚点和队列都没变但需要抬升避让。
         let right_of = frame.right_of;
-        let moved = (w - self.frame.w).abs() > 0.5
-            || (h - self.frame.h).abs() > 0.5
-            || ax != self.frame.ax
-            || ay != self.frame.ay
-            || right_of != self.frame.right_of;
         let dark = frame.dark;
         let glass = frame.glass;
         let was = self.visible;
         self.frame = frame;
         if show {
             self.visible = true;
+            let (x, y) = hud_xy(w, h, ax, ay, right_of);
+            let placed = Some((x, y, w, h));
             if newly || !was {
+                self.placed = placed;
                 ops.push(HudOp::Show {
                     dark,
                     glass,
                     w,
                     h,
-                    ax,
-                    ay,
-                    right_of,
+                    x,
+                    y,
                 });
-            } else {
-                let _ = moved;
-                // 每帧都重算落点：行内卡片的真实矩形是共享状态，它变了这里不一定
-                // 能感知（sig 由逻辑层算），所以只要在显示就补一发 Move（很便宜）。
-                ops.push(HudOp::Move { w, h, ax, ay, right_of });
+            } else if self.placed != placed {
+                self.placed = placed;
+                // 坐标真的变了才挪窗；逻辑层补推的避让帧不会造成抖动。
+                ops.push(HudOp::Move { w, h, x, y });
             }
         }
         cx.notify();
@@ -154,6 +150,7 @@ impl QueueHudFloat {
             return;
         }
         self.visible = false;
+        self.placed = None;
         ops.push(HudOp::Hide);
         cx.notify();
     }

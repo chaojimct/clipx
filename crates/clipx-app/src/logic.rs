@@ -9542,6 +9542,9 @@ fn queue_hud_sync(state: &mut State) {
         state.settings.batch_mode, pinned, count, dark, glass, right_of, anchor
     );
     if !newly && state.queue_hud_sig == sig {
+        // 队列/锚点没变，但输入法候选窗可能刚弹出/收起：补推一帧让 GPUI
+        // 按当前外来阻挡窗重算抬升位置；坐标未变时 GPUI 侧会去重不挪窗。
+        publish_queue_hud_frame(state, false);
         return;
     }
     let now = std::time::Instant::now();
@@ -9622,6 +9625,9 @@ fn queue_hud_follow(state: &mut State) {
         return;
     };
     if (ax - state.queue_hud_ax).abs() < 2 && (ay - state.queue_hud_ay).abs() < 2 {
+        // 锚点没动不代表落位不变：输入法候选窗随时可能弹出/收起（不改变光标）。
+        // 补推一帧让 GPUI 重跑避让；坐标未变时 GPUI 侧去重，不会重复挪窗。
+        publish_queue_hud_frame(state, false);
         return;
     }
     state.queue_hud_ax = ax;

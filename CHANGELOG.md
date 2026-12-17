@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## v0.10.38 — 2026-12-17
+
+队列 HUD 在输入法候选窗出现时与行内补全卡片走同一套避让规则：
+
+- **根因**：没有行内补全卡片时单独显示的队列胶囊走 `queue_hud_rect` 基础落位，只有贴边翻转/工作区夹取，没有输入法候选窗避让；行内卡片可见时 HUD 贴着已避让的卡片所以正常。另外逻辑层在队列 sig / 锚点未变化时不再推帧，候选窗弹出或收起而光标未动时 HUD 不会重新计算落位。
+- **修复**：抽出共享 `obstruction_avoid_step`，`inline_preview_rect` 与 `queue_hud_rect` 使用同一规则：优先抬到候选窗上方 6px，上方放不下则挪到右侧 8px（最多检查 2 层外来浮层）。`queue_hud_sync` / `queue_hud_follow` 在队列和锚点未变时补推帧触发重算；GPUI 侧 `QueueHudFloat` 缓存实际落位并去重，坐标未变不重复 `SetWindowPos`。
+- **验证**：新增 `obstruction_avoid_lifts_hud_and_inline_same_rule` 单测；全量 `cargo test -p clipx-app --bin clipx` 310 passed / 0 failed / 6 ignored。
+
 ## v0.10.37 — 2026-12-17
 
 修复企业微信「主屏正常、副屏完全跟不住」的 TSF 坐标口径问题：
