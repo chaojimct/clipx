@@ -683,6 +683,22 @@ pub fn resolve_popup_anchor(mode: &str) -> (i32, i32, String) {
                 return (box_rc.0, box_rc.1, format!("workbuddy:{why}"));
             }
         }
+        // 企业微信主聊天窗：Qt 自绘输入框，常规 imm/gui/msaa/uia 必 miss，等 400ms
+        // 超时才落到几何锚点，呼出明显卡顿。这里先试 x86 TSF 信标（快且精确），
+        // 失败也直接走既有几何锚点，不再陪跑整条超时链。
+        if is_wework_fg() && is_wework_main_chat_fg() {
+            if let Some((p, tag)) = crate::tsf_caret::caret_screen_point() {
+                if caret_point_usable(p.0, p.1, fg_rect(), false) {
+                    remember_anchor(p);
+                    return (p.0, p.1, format!("wework:{tag}"));
+                }
+            }
+            if let Some(((x, y), used_click)) = wework_text_anchor() {
+                let tag = if used_click { "click-text" } else { "box-text" };
+                remember_anchor((x, y));
+                return (x, y, format!("wework:{tag}"));
+            }
+        }
         let (pt, branch) = caret_screen_point_dbg_fresh(false);
         if let Some((x, y)) = pt {
             let fg = fg_rect();
@@ -772,6 +788,19 @@ pub fn resolve_inline_anchor() -> (i32, i32, String) {
     if is_shell_foreground() {
         if let Some(a) = shell_corner_anchor() {
             return (a.0, a.1, "inline:shell-workarea".to_string());
+        }
+    }
+    // 企业微信主聊天窗（WeWorkWindow）是 Qt 自绘输入框：imm/gui/msaa/uia
+    // 四条路每次都必 miss，在这里等 400ms UIA 超时会把逻辑线程卡住，行内卡片
+    // 和队列 HUD 都变成慢半拍。它本来就有稳定的几何锚点，直接走，不再探测。
+    if is_wework_fg() && is_wework_main_chat_fg() {
+        if let Some(((x, y), used_click)) = wework_text_anchor() {
+            let tag = if used_click {
+                "inline:click-text"
+            } else {
+                "inline:box-text"
+            };
+            return (x, y, tag.to_string());
         }
     }
     // 行内补全**不走 TSF**：每次锚点刷新都做 TSF edit session 会把
@@ -1639,10 +1668,15 @@ pub fn wework_is_main_chat_class(class: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn wework_geometry_anchor_allowed() -> bool {
+fn is_wework_main_chat_fg() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let cls = hwnd_class_name(unsafe { GetForegroundWindow() });
-    if wework_is_main_chat_class(&cls) {
+    wework_is_main_chat_class(&cls)
+}
+
+#[cfg(windows)]
+fn wework_geometry_anchor_allowed() -> bool {
+    if is_wework_main_chat_fg() {
         return true;
     }
     wait_uia_focus_editable_bool(180)

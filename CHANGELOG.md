@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+## v0.10.31 — 2026-12-17
+
+- **修复：企业微信主聊天窗里行内补全与队列浮窗出现慢、卡顿。** `WeWorkWindow` 是 Qt 自绘输入框，常规 imm/gui/msaa/uia 每次必 miss，旧链路每次锚点解析都要等满 400ms UIA 超时才落到几何兜底；队列 HUD 每 150ms 跟随又会重复跑这条链，逻辑线程被持续阻塞。现在主聊天窗的行内锚点直接走几何锚点；主弹窗先试 x86 TSF 信标，失败也直接几何兜底，不再陪跑整条超时链。
+
+- **修复：企业微信聊天窗里队列 HUD 不单独显示，只能和行内补全卡片一起出现。** 输入框内点击产出的锚点分支是 `inline:click-text`，但 `queue_hud::branch_is_caret` 只认 `inline:box-text` / `inline:wechat-input-box`，把合法锚点当鼠标兜底隐藏；补全卡片出现后 `queue_hud_sync` 走 `right_of` 短路绕过了该检查，所以看起来只能跟补全一起出现。现将 `inline:click-text` 纳入可信分支，并补单测。
 ## v0.10.30 — 2026-12-17
 
 - **修复：UIA 文本范围返回空/过短 SAFEARRAY 时读取越界导致 `clipx.exe` 0xc0000005 闪退。** `safe_array_first_rect()` 现在校验一维数组、元素大小与元素数量至少 4 个后再读取矩形；`text_range_first_rect_f64()` 统一释放 `SAFEARRAY`，三处调用全部走安全 helper，并补单测覆盖空数组与短数组。

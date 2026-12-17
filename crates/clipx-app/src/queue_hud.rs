@@ -136,7 +136,9 @@ pub fn should_show(
 /// 前台窗 / 工作区中心」，这些位置会随鼠标漂；队列 HUD 在**没有输入焦点**时
 /// 不该跟着鼠标跑（2026-12-14 用户要求），所以只认下面这几种：
 /// - `inline:caret:*`（真插入点）
-/// - `inline:wechat-input-box` / `inline:box-text`（输入框/文本行标定，稳定）
+/// - `inline:wechat-input-box` / `inline:box-text` / `inline:click-text`（输入框/文本行标定，稳定）
+///   （`inline:click-text` 是企业微信聊天输入框内的点击锚点：y 固定在首行，x 跟框内点击，
+///   不会随鼠标乱漂；缺了它队列 HUD 会只剩和补全卡片一起出现的半截状态。）
 ///
 /// **不认 `inline:shell-workarea`**：那是「桌面前台」的工作区角（屏幕左上角），
 /// 会把胶囊钉在屏幕角落不动（2026-12-14 现场「这什么玩意」）。
@@ -144,6 +146,7 @@ pub fn branch_is_caret(branch: &str) -> bool {
     branch.starts_with("inline:caret:")
         || branch == "inline:wechat-input-box"
         || branch == "inline:box-text"
+        || branch == "inline:click-text"
 }
 
 #[cfg(test)]
@@ -189,6 +192,7 @@ mod tests {
         assert!(branch_is_caret("inline:caret:gui+uia"));
         assert!(branch_is_caret("inline:wechat-input-box"));
         assert!(branch_is_caret("inline:box-text"));
+        assert!(branch_is_caret("inline:click-text"));
         // 桌面前台的工作区角不是插入点：不认（否则胶囊钉在屏幕左上角）。
         assert!(!branch_is_caret("inline:shell-workarea"));
         // 鼠标/窗口兜底：不跟随（否则 HUD 会追着鼠标跑）。
