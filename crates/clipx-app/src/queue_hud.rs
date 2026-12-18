@@ -88,21 +88,21 @@ pub fn mode_letter(mode: &str) -> &'static str {
 
 /// 槽位仲裁（纯函数，单测覆盖）：什么时候该显示 HUD。
 ///
-/// 互斥关系：
 /// - 主弹窗可见 → 面板自带批量胶囊和队列视图，HUD 不重复；
-/// - 行内补全会话活着（可见 / 收起态预览 / buffer 未清）→ 槽位让给补全卡片；
-/// - 队列空 / 模式 Off / 设置关 → 不显示。
+/// - 模式 Off / 设置关 → 不显示；
+/// - 队列模式开启（Fifo/Lifo）即显示，队列为空也展示 `F 0` / `L 0`，
+///   这样全局 Alt+/ 切到队列模式时浮窗实时出现，不依赖先入队。
 /// `popup_visible`：主弹窗可见时面板自带胶囊，HUD 不重复。
-/// `pinned`：双击分段钉住的模式——队列空（0 条）也常显，用来标示当前模式。
-/// 行内补全**不再互斥**（2026-12-14 用户要求：HUD 贴在补全卡片右侧、上下居中）。
+/// `_count` / `_pinned` 保留签名兼容：0 条已不再隐藏（钉住仅管自动回 Off）。
+/// 行内补全**不再互斥**（HUD 在左固定、补全卡片在右）。
 pub fn should_show(
     enabled: bool,
     mode: &str,
-    count: usize,
+    _count: usize,
     popup_visible: bool,
-    pinned: bool,
+    _pinned: bool,
 ) -> bool {
-    enabled && mode != "Off" && !popup_visible && (count > 0 || pinned)
+    enabled && mode != "Off" && !popup_visible
 }
 
 #[cfg(test)]
@@ -110,21 +110,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_show_requires_queue_and_free_slot() {
-        // 正常：开着、队列非空、面板隐藏、inline 不在。
+    fn should_show_when_queue_mode_active_and_slot_free() {
+        // 队列模式开启、面板隐藏：无论条数都显示（切模式即刻可见 F0/L0）。
         assert!(should_show(true, "Fifo", 3, false, false));
         assert!(should_show(true, "Lifo", 1, false, false));
-        // 设置关 / 模式 Off / 空队列（未钉住）：都不显示。
+        assert!(should_show(true, "Fifo", 0, false, false));
+        assert!(should_show(true, "Lifo", 0, false, false));
+        // 设置关 / 模式 Off：不显示。
         assert!(!should_show(false, "Fifo", 3, false, false));
         assert!(!should_show(true, "Off", 3, false, false));
-        assert!(!should_show(true, "Fifo", 0, false, false));
+        assert!(!should_show(false, "Fifo", 0, false, true));
         // 主弹窗可见：让位给面板里的胶囊。
         assert!(!should_show(true, "Fifo", 3, true, false));
-        // 钉住：0 条也常显；但弹窗可见 / 设置关时仍不显示。
-        assert!(should_show(true, "Fifo", 0, false, true));
-        assert!(should_show(true, "Lifo", 5, false, true));
         assert!(!should_show(true, "Fifo", 0, true, true));
-        assert!(!should_show(false, "Fifo", 0, false, true));
     }
 
     #[test]

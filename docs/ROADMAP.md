@@ -1,6 +1,6 @@
 # clipx 里程碑路线图
 
-> 状态：v1.21 · 2026-12-17 · 当前阶段：**v0.10.41 已发布**（队列 HUD 按独立锚点原地固定，行内补全卡片从 HUD 右侧出现，消除 HUD 左移闪烁；上一版 v0.10.39 修复 Edge 等 Chromium 宿主 HUD 慢与 250ms 探测节流；行为见 CHANGELOG）。v0.10.14~29 增量见下；计划重对齐见「计划重对齐（2026-10-28）」。**融合排序作用域**：默认列表纯时间序（对齐 WPF），融合只用于非空搜索/短语/filejump 全盘组。
+> 状态：v1.21 · 2026-12-17 · 当前阶段：**v0.10.42 已发布**（队列 HUD 按独立锚点原地固定，行内补全卡片从 HUD 右侧出现，消除 HUD 左移闪烁；上一版 v0.10.39 修复 Edge 等 Chromium 宿主 HUD 慢与 250ms 探测节流；行为见 CHANGELOG）。v0.10.14~29 增量见下；计划重对齐见「计划重对齐（2026-10-28）」。**融合排序作用域**：默认列表纯时间序（对齐 WPF），融合只用于非空搜索/短语/filejump 全盘组。
 >
 > 遗留手动验证项集中在 [§遗留手动验证登记](#遗留手动验证登记2026-09-20) —— 新迭代开工前先看那一节。
 
@@ -214,7 +214,7 @@ Windows 高级功能阶段二，clipx 在 Windows 上补完最后一块。mac/Li
 - **v0.10.32**（2026-12-17，见 CHANGELOG）：企业微信主聊天窗行内/队列 HUD 仅最近左键在输入框内才走几何锚点，无输入焦点直接兜底隐藏；主弹窗直接几何落位不等 TSF/400ms UIA。
 - **v0.10.33**（2026-12-17，见 CHANGELOG）：删除微信/企业微信百分比几何特判与 `WeWorkWindow` 白名单；通用「最近左键落点 + 键盘文本输入会话」兜底行内补全与队列 HUD；TSF 信标后台预热 + 热通道短查询，原生宿主 UIA 超时 400→60ms。
 - **v0.10.34**（2026-12-17，见 CHANGELOG）：恢复主弹窗同步 TSF；打字期不注入 TSF；TextActivity 不调用 ToUnicodeEx；HUD/行内补全真实 caret 优先，无 caret 时才用最近左键落点 + 键盘输入会话（miss 2.5s 退避）。
-- **v0.10.41**（2026-12-17，见 CHANGELOG）：HUD 始终按独立锚点 `queue_hud_rect` 落位不再被行内卡片挤动；`InlineFrame.beside_hud` 携带 HUD 独立矩形，行内卡片改为贴在 HUD 右侧（`inline_rect_beside_hud`，右侧放不下才翻左侧）；移除 HUD 对 `INLINE_RECT` 的反向依赖。
+- **v0.10.42**（2026-12-17，见 CHANGELOG）：HUD 始终按独立锚点 `queue_hud_rect` 落位不再被行内卡片挤动；`InlineFrame.beside_hud` 携带 HUD 独立矩形，行内卡片改为贴在 HUD 右侧（`inline_rect_beside_hud`，右侧放不下才翻左侧）；移除 HUD 对 `INLINE_RECT` 的反向依赖。
 - **v0.10.39**（2026-12-17，见 CHANGELOG）：队列 HUD 在行内卡片旁改为优先左侧（`beside_x`，左放不下才右翻）；队列 HUD 独立锚点探测成功后无论 sig 是否变化都刷新 `queue_hud_resolved_at`，复用/周期跟随统一 250ms 节流，行内卡片显示时清独立锚点新鲜度，修复 Edge/Chromium 连续打字逐键 UIA 探测导致 HUD 慢数秒。
 - **v0.10.38**（2026-12-17，见 CHANGELOG）：队列 HUD 无行内卡片时单独走 `queue_hud_rect`，现与 `inline_preview_rect` 共用 `obstruction_avoid_step` 避让输入法候选窗（优先上抬 6px、放不下右移 8px）；`queue_hud_sync` / `queue_hud_follow` 在 sig/锚点未变时补推帧，GPUI 侧落位去重避免重复挪窗。
 - **v0.10.37**（2026-12-17，见 CHANGELOG）：修复企业微信「主屏正常、副屏失效」——`normalize_tsf_point` 按宿主窗口 DPI 与所在屏 DPI 的比值换算 TSF 屏幕点（system-aware 企微在 100% 副屏返回 2× 虚拟坐标，原逻辑仅在屏缩放 >1 时才除缩放）；跨屏窗口按四边中点逐屏校验，并补多 DPI/awareness 单测。
