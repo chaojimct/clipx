@@ -101,6 +101,44 @@ pub(crate) fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
 #[cfg(not(windows))]
 pub(crate) fn move_float(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
+/// 动画开始前先把窗口尺寸对齐到新值（位置留给逐帧 `set_float_pos`）。
+#[cfg(windows)]
+pub(crate) fn prepare_float(raw: isize, w: f32, h: f32) {
+    if raw == 0 {
+        return;
+    }
+    crate::win_popup::resize_hwnd(raw, w, h);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn prepare_float(_raw: isize, _w: f32, _h: f32) {}
+
+/// 跟随动画逐帧挪窗：不换尺寸、不重设样式，只改位置。
+#[cfg(windows)]
+pub(crate) fn set_float_pos(raw: isize, x: i32, y: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+    };
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(raw as *mut std::ffi::c_void),
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_float_pos(_raw: isize, _x: i32, _y: i32) {}
+
 /// 「素窗」显示：不带亚克力/系统阴影，窗口区域裁成圆角胶囊。
 ///
 /// 给队列 HUD 这种**小尺寸**浮窗用（2026-12-14 现场）：
@@ -201,6 +239,49 @@ pub(crate) fn move_float_plain(raw: isize, x: i32, y: i32, w: f32, h: f32) {
 
 #[cfg(not(windows))]
 pub(crate) fn move_float_plain(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
+
+/// 胶囊 HUD 动画开始前：换尺寸 + 按目标位置所在屏重算圆角 region，
+/// 位置留给逐帧 `set_float_plain_pos`（region 不用每帧重建，避免重绘闪烁）。
+#[cfg(windows)]
+pub(crate) fn prepare_float_plain(raw: isize, w: f32, h: f32, ax: i32, ay: i32) {
+    use windows::Win32::Foundation::HWND;
+    if raw == 0 {
+        return;
+    }
+    crate::win_popup::resize_hwnd(raw, w, h);
+    unsafe {
+        apply_pill_region(HWND(raw as *mut std::ffi::c_void), w, h, ax, ay);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn prepare_float_plain(_raw: isize, _w: f32, _h: f32, _ax: i32, _ay: i32) {}
+
+/// 胶囊 HUD 跟随动画逐帧挪窗：只改位置（尺寸与 region 已由 prepare 设好）。
+#[cfg(windows)]
+pub(crate) fn set_float_plain_pos(raw: isize, x: i32, y: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+    };
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(raw as *mut std::ffi::c_void),
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_float_plain_pos(_raw: isize, _x: i32, _y: i32) {}
 
 /// 把窗口裁成胶囊（圆角 = 半高）。region 交给系统管理，不手动 DeleteObject。
 #[cfg(windows)]

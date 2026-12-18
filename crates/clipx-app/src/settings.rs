@@ -393,6 +393,10 @@ pub struct Settings {
     /// （与行内补全同槽位、互斥；面板可见时不显示）。
     #[serde(default = "default_true", alias = "BatchQueueHudEnabled")]
     pub queue_hud_enabled: bool,
+    /// 浮窗跟随动画：行内补全卡片 / 队列 HUD 跟随插入点或选区移动时平滑滑动；
+    /// 关则直接跳到新位置。默认开。
+    #[serde(default = "default_true", alias = "FollowAnimEnabled")]
+    pub follow_anim_enabled: bool,
     /// clipx 默认双击才粘贴（用户明确要求单击只选中）；WPF 默认是单击粘贴。
     #[serde(default = "default_true", alias = "PasteRequiresDoubleClick")]
     pub paste_double_click: bool,
@@ -695,6 +699,7 @@ impl Settings {
             batch_auto_off_when_empty: true,
             batch_pinned: false,
             queue_hud_enabled: true,
+            follow_anim_enabled: true,
             paste_double_click: true,
             paste_touch_top: true,
             clear_history_on_exit: false,

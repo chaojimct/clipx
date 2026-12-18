@@ -56,6 +56,8 @@ pub struct QueueHudFrame {
     pub right_of: Option<(i32, i32, i32, i32)>,
     /// 首次显示：需要 show + 落位；存量更新只换内容/位置。
     pub newly_shown: bool,
+    /// 跟随动画开关（设置「浮窗跟随平滑动画」，默认开）。
+    pub follow_anim: bool,
 }
 
 #[derive(Clone, Debug)]

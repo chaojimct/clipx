@@ -1927,6 +1927,29 @@ struct TextInputSession {
 #[cfg(windows)]
 const TEXT_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// 只读宿主「选区会话」：鼠标拖选/双击选词后 Ctrl+C 复制了文本，队列 HUD
+/// 以选区收笔点为锚点展示（没有输入框/caret 也能看到 HUD，并跟到下一次选区复制）。
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SelectionHudSession {
+    fg: isize,
+    /// 选区收笔点（物理像素）；HUD 与点击会话同口径，在锚点下方偏 8px 抬升。
+    x: i32,
+    y: i32,
+    /// 最近一次确认「选区复制」的时刻（决定会话闲置上限）。
+    at: std::time::Instant,
+    /// 产生该选区的左键抬手时刻：与 `last_click_stamp` 对齐，之后点别处即失效。
+    click_at: std::time::Instant,
+}
+
+/// 选区收笔到剪贴板文本变更之间允许的最大间隔：用户可能选好后读一会儿才 Ctrl+C。
+#[cfg(windows)]
+const SELECTION_COPY_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 选区 HUD 会话闲置上限：复制后停留多久；期间无新选区复制则视为离开。
+#[cfg(windows)]
+const SELECTION_HUD_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
 struct State {
     query: String,
     /// 搜索框「整串选中」：`Ctrl+A` 置位，之后的输入/退格替换整串。
@@ -2080,6 +2103,9 @@ struct State {
     /// 通用文本输入会话（最近点击落点 + 最近文本活动）。
     #[cfg(windows)]
     text_session: Option<TextInputSession>,
+    /// 只读选区会话（鼠标选词复制 → HUD 跟随选区收笔点）。
+    #[cfg(windows)]
+    selection_session: Option<SelectionHudSession>,
     /// 队列 HUD 的真实 caret 探测记账：同一个前台窗探测 miss 后短暂退避，
     /// 避免在无 caret 的原生宿主里每 200ms 都等满 UIA 超时。
     #[cfg(windows)]
@@ -2284,6 +2310,8 @@ impl State {
             #[cfg(windows)]
             text_session: None,
             #[cfg(windows)]
+            selection_session: None,
+            #[cfg(windows)]
             caret_probe_fg: 0,
             #[cfg(windows)]
             caret_probe_miss_until: None,
@@ -2464,6 +2492,7 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "merge" => s.batch_merge_text ^= true,
         "autooff" => s.batch_auto_off_when_empty ^= true,
         "qhud" => s.queue_hud_enabled ^= true,
+        "followanim" => s.follow_anim_enabled ^= true,
         "clearexit" => s.clear_history_on_exit ^= true,
         "ocr" => s.image_ocr_enabled ^= true,
         "simulate" => s.paste_simulate ^= true,
@@ -3159,6 +3188,7 @@ fn handle(
             #[cfg(windows)]
             {
                 state.text_session = None;
+                state.selection_session = None;
             }
             // 点外：行内小窗跟随关闭（鼠标点击即换上下文）。
             if state.inline_visible || state.inline_preview_on {
@@ -3184,6 +3214,9 @@ fn handle(
             }
         }
         AppEvt::ListChanged => {
+            // 只读宿主：鼠标选中文字后 Ctrl+C 复制 → 记选区会话（HUD 锚定选区终点）。
+            #[cfg(windows)]
+            note_selection_copy(state, deps);
             if state.settings.batch_mode != "Off" {
                 batch_enqueue_latest(state, deps, clipboard);
             }
@@ -7017,6 +7050,7 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
     #[cfg(windows)]
     {
         state.text_session = None;
+        state.selection_session = None;
     }
     // 先收 HUD 再关行内窗：hide_inline 会给槽位补一次判定，而此刻 visible 还是 false，
     // 直接判定会先把 HUD 亮出来再被下面的 show 收掉。
@@ -9352,9 +9386,12 @@ fn note_text_activity(state: &mut State) {
     let now = std::time::Instant::now();
     let Some((fg, click_x, click_y, click_at)) = crate::win_popup::last_click_in_foreground() else {
         state.text_session = None;
+        state.selection_session = None;
         queue_hud_sync(state);
         return;
     };
+    // 进入打字输入会话后选区上下文结束（两者锚点互斥，真插入点/caret 优先）。
+    state.selection_session = None;
     state.text_session = Some(TextInputSession {
         fg,
         click_x,
@@ -9412,6 +9449,80 @@ fn live_text_session_anchor(state: &mut State) -> Option<(i32, i32)> {
     }
     state.text_session = None;
     None
+}
+
+/// 只读选区会话仍有效则返回 HUD 锚点（选区收笔点 + 8，与点击会话同口径）。
+/// 同一前台窗、之后没再点过别处（`LAST_CLICK` 仍是该选区收笔）、未超时才有效。
+#[cfg(windows)]
+fn selection_anchor_from(
+    sess: Option<SelectionHudSession>,
+    now: std::time::Instant,
+    cur_fg: isize,
+    cur_own: bool,
+    click: Option<(isize, i32, i32, std::time::Instant)>,
+) -> Option<(i32, i32)> {
+    let sess = sess?;
+    if now.saturating_duration_since(sess.at) > SELECTION_HUD_IDLE {
+        return None;
+    }
+    if cur_fg == 0 || cur_own || cur_fg != sess.fg {
+        return None;
+    }
+    let (click_fg, cx, cy, click_at) = click?;
+    if click_fg != sess.fg || cx != sess.x || cy != sess.y || click_at != sess.click_at {
+        return None;
+    }
+    Some((sess.x, sess.y + 8))
+}
+
+#[cfg(windows)]
+fn live_selection_anchor(state: &mut State) -> Option<(i32, i32)> {
+    if crate::win_popup::is_shell_foreground() {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let cur_fg = crate::win_popup::foreground_hwnd();
+    let cur_own = crate::win_popup::window_is_own_process(cur_fg);
+    let click = crate::mouse_hook::last_click_stamp();
+    let anchor = selection_anchor_from(state.selection_session, now, cur_fg, cur_own, click);
+    if anchor.is_none() {
+        state.selection_session = None;
+    }
+    anchor
+}
+
+/// 只读/无插入点场景：剪贴板新增文本（Ctrl+C）且刚有鼠标选区手势（拖选/双击选词），
+/// 记一段选区会话供队列 HUD 跟随选区收笔点。
+#[cfg(windows)]
+fn note_selection_copy(state: &mut State, deps: &LogicDeps) {
+    // 只认文本类剪贴板变更（富文本也带纯文本投影；图片/文件不算选区文字）。
+    let Some(latest) = deps.store.list_recent(1).into_iter().next() else {
+        return;
+    };
+    if !matches!(latest.kind, EntryKind::Text | EntryKind::RichText) {
+        return;
+    }
+    let Some((fg, x, y, at)) = crate::win_popup::last_selection_gesture_in_foreground() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    if now.saturating_duration_since(at) > SELECTION_COPY_FRESH {
+        return;
+    }
+    // 选区收笔之后必须没再点过别处（同一时刻、同一落点）：选区还在，上下文未换。
+    let Some((click_fg, cx, cy, click_at)) = crate::mouse_hook::last_click_stamp() else {
+        return;
+    };
+    if click_fg != fg || cx != x || cy != y || click_at != at {
+        return;
+    }
+    state.selection_session = Some(SelectionHudSession {
+        fg,
+        x,
+        y,
+        at: now,
+        click_at: at,
+    });
 }
 
 fn inline_rect_if_shown(state: &State) -> Option<(i32, i32, i32, i32)> {
@@ -9512,6 +9623,11 @@ fn current_hud_anchor(state: &mut State) -> Option<(i32, i32)> {
     // 桌面/任务栏/开始菜单不是文本输入宿主：既不用真实 caret，也不用鼠标会话兜底。
     if crate::win_popup::is_shell_foreground() {
         return None;
+    }
+    // 只读宿主无插入点：鼠标选中文字并 Ctrl+C 复制过 → 以选区收笔点为锚点。
+    // 放在真 caret 之前：刚做过选区复制时用户明确的落点就是鼠标收笔处。
+    if let Some(p) = live_selection_anchor(state) {
+        return Some(p);
     }
     if let Some(p) = probe_hud_real_caret(state) {
         return Some(p);
@@ -9642,6 +9758,7 @@ fn publish_queue_hud_frame(state: &State, newly: bool) {
             ay: state.queue_hud_ay,
             right_of,
             newly_shown: newly,
+            follow_anim: state.settings.follow_anim_enabled,
         },
     )));
 }
@@ -13860,6 +13977,7 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             newly_shown: newly,
             compact: true,
             beside_hud,
+            follow_anim: state.settings.follow_anim_enabled,
         };
         state.inline_preview_on = true;
         crate::keyboard_hook::set_inline_ghost(true);
@@ -14038,6 +14156,7 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
         newly_shown,
         compact: false,
         beside_hud,
+        follow_anim: state.settings.follow_anim_enabled,
     };
     crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
     // 记录行内卡片实际窗口矩形（HUD 帧 sig 同源使用）：HUD 在左侧固定，
@@ -16886,6 +17005,7 @@ mod tests {
             ("merge", |s| s.batch_merge_text),
             ("autooff", |s| s.batch_auto_off_when_empty),
             ("qhud", |s| s.queue_hud_enabled),
+            ("followanim", |s| s.follow_anim_enabled),
             ("clearexit", |s| s.clear_history_on_exit),
             ("ocr", |s| s.image_ocr_enabled),
             ("simulate", |s| s.paste_simulate),
@@ -17857,6 +17977,75 @@ mod tests {
         // 从未建立会话 -> None。
         assert_eq!(
             session_anchor_from(None, t0, 100, false, Some((100, 400, 300, t0))),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn selection_anchor_requires_same_fg_same_gesture_click_and_freshness() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let sess = Some(SelectionHudSession {
+            fg: 100,
+            x: 640,
+            y: 420,
+            at: t0,
+            click_at: t0,
+        });
+        // 正常：同一前台窗 + 选区收笔后再没点过别处 + 2 分钟内 -> 收笔点下移 8px。
+        assert_eq!(
+            selection_anchor_from(sess, t0 + Duration::from_secs(5), 100, false, Some((100, 640, 420, t0))),
+            Some((640, 428))
+        );
+        // 切了前台窗口 / 焦点落到自家窗口 -> 选区会话失效。
+        assert_eq!(
+            selection_anchor_from(sess, t0 + Duration::from_secs(5), 200, false, Some((100, 640, 420, t0))),
+            None
+        );
+        assert_eq!(
+            selection_anchor_from(sess, t0 + Duration::from_secs(5), 100, true, Some((100, 640, 420, t0))),
+            None
+        );
+        // 选区之后又点过别处（新点击时刻或新落点）-> 选区已消失，HUD 应收起。
+        assert_eq!(
+            selection_anchor_from(
+                sess,
+                t0 + Duration::from_secs(5),
+                100,
+                false,
+                Some((100, 640, 420, t0 + Duration::from_secs(1)))
+            ),
+            None
+        );
+        assert_eq!(
+            selection_anchor_from(
+                sess,
+                t0 + Duration::from_secs(5),
+                100,
+                false,
+                Some((100, 900, 700, t0))
+            ),
+            None
+        );
+        assert_eq!(
+            selection_anchor_from(sess, t0 + Duration::from_secs(5), 100, false, None),
+            None
+        );
+        // 闲置超过上限 -> 隐藏。
+        assert_eq!(
+            selection_anchor_from(
+                sess,
+                t0 + SELECTION_HUD_IDLE + Duration::from_secs(1),
+                100,
+                false,
+                Some((100, 640, 420, t0))
+            ),
+            None
+        );
+        // 从未建立选区会话 -> None。
+        assert_eq!(
+            selection_anchor_from(None, t0, 100, false, Some((100, 640, 420, t0))),
             None
         );
     }

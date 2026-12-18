@@ -3,10 +3,12 @@
 //! 不抢焦点：键盘/触发仍由全局钩子 → logic 处理；这里只画帧、收点击。
 
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::follow_anim::{FollowAnim, FOLLOW_ANIM_TICK_MS};
 use crate::gpui_popup::{card_bg, hwnd_raw, ink, ink_muted, paint, rgba_hex, Pal};
 use crate::inline::{InlineFrame, InlineMsg};
 use crate::logic::AppEvt;
@@ -21,25 +23,50 @@ enum InlineOp {
         glass: bool,
         w: f32,
         h: f32,
-        ax: i32,
-        ay: i32,
-        compact: bool,
-        beside_hud: Option<(i32, i32, i32, i32)>,
+        x: i32,
+        y: i32,
     },
     Move {
         w: f32,
         h: f32,
-        ax: i32,
-        ay: i32,
-        compact: bool,
-        beside_hud: Option<(i32, i32, i32, i32)>,
+        x: i32,
+        y: i32,
+        /// true = 逐帧平滑滑动（消息循环只先对齐尺寸）；false = 立即跳位。
+        animate: bool,
     },
     Hide,
+}
+
+/// 行内卡片的四种落位规则（贴 HUD / 收起提示卡 / 展开列表）。
+fn inline_xy(
+    w: f32,
+    h: f32,
+    ax: i32,
+    ay: i32,
+    compact: bool,
+    beside_hud: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32) {
+    let (x, y, _, _) = if let Some(hud) = beside_hud {
+        crate::win_popup::inline_rect_beside_hud(hud, w, h)
+    } else if compact {
+        crate::win_popup::inline_preview_rect(w, h, ax, ay)
+    } else {
+        crate::win_popup::inline_rect(w, h, ax, ay)
+    };
+    (x, y)
 }
 
 pub struct InlineFloat {
     frame: InlineFrame,
     visible: bool,
+    /// 最近一次真正落位的物理矩形（x, y, 逻辑 w, h）：目标没变就不重复挪窗。
+    placed: Option<(i32, i32, f32, f32)>,
+    /// 跟随动画：锚点变化时从当前显示位置缓出滑到新目标。
+    anim: FollowAnim,
+    /// 动画代际：新 Move / Show / Hide 递增，旧 tick 任务发现代际不符自退。
+    anim_gen: u64,
+    handle: AnyWindowHandle,
+    raw: isize,
     evt_tx: mpsc::Sender<AppEvt>,
 }
 
@@ -72,23 +99,17 @@ impl InlineFloat {
                     })
                 });
                 for op in ops {
-                    let place = |w: f32, h: f32, ax: i32, ay: i32, compact: bool, beside_hud: Option<(i32, i32, i32, i32)>| {
-                            if let Some(hud) = beside_hud {
-                                crate::win_popup::inline_rect_beside_hud(hud, w, h)
-                            } else if compact {
-                                crate::win_popup::inline_preview_rect(w, h, ax, ay)
-                            } else {
-                                crate::win_popup::inline_rect(w, h, ax, ay)
-                            }
-                        };
-                        match op {
-                        InlineOp::Show { dark, glass, w, h, ax, ay, compact, beside_hud } => {
-                            let (x, y, _, _) = place(w, h, ax, ay, compact, beside_hud);
+                    match op {
+                        InlineOp::Show { dark, glass, w, h, x, y } => {
                             crate::gpui_float::show_float(raw, dark, glass, x, y, w, h);
                         }
-                        InlineOp::Move { w, h, ax, ay, compact, beside_hud } => {
-                            let (x, y, _, _) = place(w, h, ax, ay, compact, beside_hud);
-                            crate::gpui_float::move_float(raw, x, y, w, h);
+                        InlineOp::Move { w, h, x, y, animate } => {
+                            if animate {
+                                // 尺寸先就位，位置由动画 tick 逐帧改。
+                                crate::gpui_float::prepare_float(raw, w, h);
+                            } else {
+                                crate::gpui_float::move_float(raw, x, y, w, h);
+                            }
                         }
                         InlineOp::Hide => {
                             crate::gpui_float::hide_float(raw);
@@ -108,8 +129,49 @@ impl InlineFloat {
                 ..Default::default()
             },
             visible: false,
+            placed: None,
+            anim: FollowAnim::new(),
+            anim_gen: 0,
+            handle,
+            raw,
             evt_tx,
         }
+    }
+
+    /// 动画 tick：等待一帧时长后采样缓出位置并挪窗；代际变了/动画结束即退出。
+    fn spawn_anim_tick(&self, cx: &mut Context<Self>, handle: AnyWindowHandle, raw: isize) {
+        let gen = self.anim_gen;
+        cx.spawn(async move |this, cx| {
+            let mut last_sent: Option<(i32, i32)> = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(FOLLOW_ANIM_TICK_MS))
+                    .await;
+                let step = cx
+                    .update_window(handle, |_, _, cx| {
+                        this.update(cx, |ui, _cx| {
+                            if ui.anim_gen != gen || !ui.anim.is_active() {
+                                return None;
+                            }
+                            let (x, y, active) = ui.anim.sample(Instant::now());
+                            Some((x, y, active))
+                        })
+                        .ok()
+                    })
+                    .ok()
+                    .flatten()
+                    .flatten();
+                let Some((x, y, active)) = step else { break };
+                if last_sent != Some((x, y)) {
+                    crate::gpui_float::set_float_pos(raw, x, y);
+                    last_sent = Some((x, y));
+                }
+                if !active {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn apply(&mut self, frame: InlineFrame, ops: &mut Vec<InlineOp>, cx: &mut Context<Self>) {
@@ -133,25 +195,49 @@ impl InlineFloat {
         if show {
             self.visible = true;
             if newly || !was {
+                let (x, y) = inline_xy(w, h, ax, ay, compact, beside_hud);
+                self.placed = Some((x, y, w, h));
+                self.anim_gen = self.anim_gen.wrapping_add(1);
+                self.anim.jump(x, y);
                 ops.push(InlineOp::Show {
                     dark,
                     glass,
                     w,
                     h,
-                    ax,
-                    ay,
-                    compact,
-                    beside_hud,
+                    x,
+                    y,
                 });
             } else if changed {
-                ops.push(InlineOp::Move {
-                    w,
-                    h,
-                    ax,
-                    ay,
-                    compact,
-                    beside_hud,
-                });
+                let (x, y) = inline_xy(w, h, ax, ay, compact, beside_hud);
+                let placed = Some((x, y, w, h));
+                if self.placed != placed {
+                    self.placed = placed;
+                    let now = Instant::now();
+                    let (cx0, cy0) = self.anim.current(now);
+                    if self.frame.follow_anim && self.anim.start(cx0, cy0, x, y, now) {
+                        self.anim_gen = self.anim_gen.wrapping_add(1);
+                        ops.push(InlineOp::Move {
+                            w,
+                            h,
+                            x,
+                            y,
+                            animate: true,
+                        });
+                        let handle = self.handle;
+                        let raw = self.raw;
+                        self.spawn_anim_tick(cx, handle, raw);
+                    } else {
+                        self.anim_gen = self.anim_gen.wrapping_add(1);
+                        self.anim.jump(x, y);
+                        ops.push(InlineOp::Move {
+                            w,
+                            h,
+                            x,
+                            y,
+                            animate: false,
+                        });
+                    }
+                }
             }
         }
         cx.notify();
@@ -162,6 +248,9 @@ impl InlineFloat {
             return;
         }
         self.visible = false;
+        self.placed = None;
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        self.anim.cancel();
         ops.push(InlineOp::Hide);
         cx.notify();
     }

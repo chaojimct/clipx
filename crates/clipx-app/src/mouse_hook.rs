@@ -46,6 +46,40 @@ pub(crate) fn should_skip_hook_chain(message: u32, any_window_shown: bool) -> bo
 static LAST_CLICK: std::sync::Mutex<Option<(isize, i32, i32, std::time::Instant)>> =
     std::sync::Mutex::new(None);
 
+/// 最近一次「可能是文本选区」的左键手势（拖选 / 双击选词）：
+/// (前台窗口, 选区终点 x, y, 抬手时刻)。只读宿主里队列 HUD 用它当锚点：
+/// 必须与 `LAST_CLICK` 是同一时刻同一落点，才说明选区仍然有效（之后没再点别处）。
+static LAST_SELECTION_GESTURE: std::sync::Mutex<Option<(isize, i32, i32, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// 左键按下 -> 抬起位移达到该像素数才算「拖选」（过滤手抖/单击）。
+pub(crate) const SELECTION_DRAG_MIN_PX: i32 = 4;
+
+/// 位移是否达到拖选手势阈值（纯函数，单测覆盖）。
+pub(crate) fn is_selection_drag(dx: i32, dy: i32) -> bool {
+    let (dx, dy) = (dx as i64, dy as i64);
+    dx * dx + dy * dy >= (SELECTION_DRAG_MIN_PX as i64) * (SELECTION_DRAG_MIN_PX as i64)
+}
+
+/// 取最近一次候选选区手势（调用方自行按同窗口/新鲜度/与 LAST_CLICK 对齐过滤）。
+pub fn last_selection_gesture() -> Option<(isize, i32, i32, std::time::Instant)> {
+    let g = LAST_SELECTION_GESTURE.lock().ok()?;
+    *g
+}
+
+/// 左键按下记账（选区手势起点）；非前台/自家窗口/落在自家浮窗上不记。
+#[cfg(windows)]
+static DOWN_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static DOWN_FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(windows)]
+static DOWN_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(windows)]
+static DOWN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// 双击（选词）第二击：WM_LBUTTONDBLCLK 不走 WM_LBUTTONDOWN，单独置位。
+#[cfg(windows)]
+static DBLCLICK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 取上次点框落点（调用方自行按“同窗口 + 新鲜度”过滤）。
 pub fn last_click_anchor() -> Option<(isize, i32, i32, std::time::Duration)> {
     let g = LAST_CLICK.lock().ok()?;
@@ -81,7 +115,38 @@ mod platform {
 
     const WM_LBUTTONDOWN: usize = 0x0201;
     const WM_LBUTTONUP: usize = 0x0202;
+    const WM_LBUTTONDBLCLK: usize = 0x0203;
     const WM_RBUTTONDOWN: usize = 0x0204;
+
+    /// 光标当前位置是否落在本进程自己的窗口上（HUD/弹窗都是 NOACTIVATE，
+    /// 点它们时前台仍是目标应用，不能把这种点击记成选区起笔/收笔）。
+    fn cursor_on_own_window() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return true;
+            }
+            let hit = WindowFromPoint(pt);
+            !hit.0.is_null() && crate::win_popup::window_is_own_process(hit.0 as isize)
+        }
+    }
+
+    /// 记一次左键按下起点（仅当前台是别的进程且光标不在自家浮窗上）。
+    fn note_left_down() {
+        let fg = unsafe { GetForegroundWindow() };
+        let mut pt = POINT::default();
+        let ok = unsafe { GetCursorPos(&mut pt).is_ok() }
+            && !fg.0.is_null()
+            && !crate::win_popup::window_is_own_process(fg.0 as isize)
+            && !cursor_on_own_window();
+        if ok {
+            super::DOWN_FG.store(fg.0 as isize, Ordering::Relaxed);
+            super::DOWN_X.store(pt.x, Ordering::Relaxed);
+            super::DOWN_Y.store(pt.y, Ordering::Relaxed);
+        }
+        super::DOWN_VALID.store(ok, Ordering::Relaxed);
+    }
 
     static HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -196,6 +261,15 @@ mod platform {
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         HITS.fetch_add(1, Ordering::Relaxed);
+        // 选区手势起笔：独立于「点外关闭」分支，弹窗不可见时也要记。
+        if code == 0 && wparam.0 == WM_LBUTTONDOWN {
+            super::DBLCLICK_ARMED.store(false, Ordering::Relaxed);
+            note_left_down();
+        }
+        if code == 0 && wparam.0 == WM_LBUTTONDBLCLK {
+            note_left_down();
+            super::DBLCLICK_ARMED.store(true, Ordering::Relaxed);
+        }
         if code == 0 && (wparam.0 == WM_LBUTTONDOWN || wparam.0 == WM_RBUTTONDOWN) {
             // 不在 LL 鼠标钩子里写盘。写日志一旦卡住超过系统超时，钩子会被静默摘掉。
             {
@@ -257,13 +331,26 @@ mod platform {
                         let mut pt = POINT::default();
                         if GetCursorPos(&mut pt).is_ok() {
                             // 不在 LL 钩子里写盘。写日志卡住超过系统超时，钩子会被静默摘掉。
+                            let now = std::time::Instant::now();
+                            let fg_raw = fg.0 as isize;
                             if let Ok(mut g) = super::LAST_CLICK.lock() {
-                                *g = Some((
-                                    fg.0 as isize,
-                                    pt.x,
-                                    pt.y,
-                                    std::time::Instant::now(),
-                                ));
+                                *g = Some((fg_raw, pt.x, pt.y, now));
+                            }
+                            // 选区手势收笔：拖选（位移达阈值）或双击选词。
+                            // 只记候选，逻辑层还要等剪贴板文本变更（Ctrl+C）才认。
+                            let valid = super::DOWN_VALID.swap(false, Ordering::Relaxed);
+                            let dbl = super::DBLCLICK_ARMED.swap(false, Ordering::Relaxed);
+                            let down_fg = super::DOWN_FG.load(Ordering::Relaxed);
+                            let dx = pt.x - super::DOWN_X.load(Ordering::Relaxed);
+                            let dy = pt.y - super::DOWN_Y.load(Ordering::Relaxed);
+                            if valid
+                                && down_fg == fg_raw
+                                && (super::is_selection_drag(dx, dy) || dbl)
+                                && !cursor_on_own_window()
+                            {
+                                if let Ok(mut g) = super::LAST_SELECTION_GESTURE.lock() {
+                                    *g = Some((fg_raw, pt.x, pt.y, now));
+                                }
                             }
                         }
                     }
@@ -446,7 +533,20 @@ pub use fallback::install;
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip_hook_chain;
+    use super::{is_selection_drag, should_skip_hook_chain};
+
+    #[test]
+    fn selection_drag_requires_real_movement() {
+        // 普通单击/手抖（< 4px）不算拖选。
+        assert!(!is_selection_drag(0, 0));
+        assert!(!is_selection_drag(3, 0));
+        assert!(!is_selection_drag(2, 2));
+        // 达到 4px 的任意方向都算。
+        assert!(is_selection_drag(4, 0));
+        assert!(is_selection_drag(-4, 0));
+        assert!(is_selection_drag(3, 3));
+        assert!(is_selection_drag(0, -10));
+    }
 
     #[test]
     fn only_click_messages_skip_chain_while_popup_shown() {

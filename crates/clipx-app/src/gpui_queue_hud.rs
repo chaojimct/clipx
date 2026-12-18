@@ -5,10 +5,12 @@
 //! HUD 位置只由独立锚点决定；行内补全卡片出现时贴到 HUD 右侧，HUD 自身不挪位。
 
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::follow_anim::{FollowAnim, FOLLOW_ANIM_TICK_MS};
 use crate::gpui_popup::{hwnd_raw, paint, rgba_hex, Pal};
 use crate::logic::AppEvt;
 use crate::queue_hud::{QueueHudFrame, QueueHudMsg};
@@ -27,6 +29,8 @@ enum HudOp {
         h: f32,
         x: i32,
         y: i32,
+        /// true = 逐帧平滑滑动（消息循环只先对齐尺寸/region）；false = 立即跳位。
+        animate: bool,
     },
     Hide,
 }
@@ -44,6 +48,12 @@ pub struct QueueHudFloat {
     /// 最近一次真正落位的物理矩形（x, y, 逻辑 w, h）：逻辑层会高频补推
     /// 「只重算输入法避让」的帧，坐标没变就不必反复 SetWindowPos。
     placed: Option<(i32, i32, f32, f32)>,
+    /// 跟随动画：锚点变化时从当前显示位置缓出滑到新目标。
+    anim: FollowAnim,
+    /// 动画代际：新 Move / Show / Hide 递增，旧 tick 任务发现代际不符自退。
+    anim_gen: u64,
+    handle: AnyWindowHandle,
+    raw: isize,
     evt_tx: mpsc::Sender<AppEvt>,
 }
 
@@ -81,8 +91,13 @@ impl QueueHudFloat {
                             let _ = glass;
                             crate::gpui_float::show_float_plain(raw, dark, x, y, w, h);
                         }
-                        HudOp::Move { w, h, x, y } => {
-                            crate::gpui_float::move_float_plain(raw, x, y, w, h);
+                        HudOp::Move { w, h, x, y, animate } => {
+                            if animate {
+                                // 尺寸/region 先就位，位置由动画 tick 逐帧改。
+                                crate::gpui_float::prepare_float_plain(raw, w, h, x, y);
+                            } else {
+                                crate::gpui_float::move_float_plain(raw, x, y, w, h);
+                            }
                         }
                         HudOp::Hide => crate::gpui_float::hide_float(raw),
                     }
@@ -100,8 +115,48 @@ impl QueueHudFloat {
             },
             visible: false,
             placed: None,
+            anim: FollowAnim::new(),
+            anim_gen: 0,
+            handle,
+            raw,
             evt_tx,
         }
+    }
+
+    /// 动画 tick：等待一帧时长后采样缓出位置并挪窗；代际变了/动画结束即退出。
+    fn spawn_anim_tick(&self, cx: &mut Context<Self>, handle: AnyWindowHandle, raw: isize) {
+        let gen = self.anim_gen;
+        cx.spawn(async move |this, cx| {
+            let mut last_sent: Option<(i32, i32)> = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(FOLLOW_ANIM_TICK_MS))
+                    .await;
+                let step = cx
+                    .update_window(handle, |_, _, cx| {
+                        this.update(cx, |ui, _cx| {
+                            if ui.anim_gen != gen || !ui.anim.is_active() {
+                                return None;
+                            }
+                            let (x, y, active) = ui.anim.sample(Instant::now());
+                            Some((x, y, active))
+                        })
+                        .ok()
+                    })
+                    .ok()
+                    .flatten()
+                    .flatten();
+                let Some((x, y, active)) = step else { break };
+                if last_sent != Some((x, y)) {
+                    crate::gpui_float::set_float_plain_pos(raw, x, y);
+                    last_sent = Some((x, y));
+                }
+                if !active {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn apply(&mut self, frame: QueueHudFrame, ops: &mut Vec<HudOp>, cx: &mut Context<Self>) {
@@ -118,6 +173,8 @@ impl QueueHudFloat {
             let placed = Some((x, y, w, h));
             if newly || !was {
                 self.placed = placed;
+                self.anim_gen = self.anim_gen.wrapping_add(1);
+                self.anim.jump(x, y);
                 ops.push(HudOp::Show {
                     dark,
                     glass,
@@ -129,7 +186,31 @@ impl QueueHudFloat {
             } else if self.placed != placed {
                 self.placed = placed;
                 // 坐标真的变了才挪窗；逻辑层补推的避让帧不会造成抖动。
-                ops.push(HudOp::Move { w, h, x, y });
+                let now = Instant::now();
+                let (cx0, cy0) = self.anim.current(now);
+                if self.frame.follow_anim && self.anim.start(cx0, cy0, x, y, now) {
+                    self.anim_gen = self.anim_gen.wrapping_add(1);
+                    ops.push(HudOp::Move {
+                        w,
+                        h,
+                        x,
+                        y,
+                        animate: true,
+                    });
+                    let handle = self.handle;
+                    let raw = self.raw;
+                    self.spawn_anim_tick(cx, handle, raw);
+                } else {
+                    self.anim_gen = self.anim_gen.wrapping_add(1);
+                    self.anim.jump(x, y);
+                    ops.push(HudOp::Move {
+                        w,
+                        h,
+                        x,
+                        y,
+                        animate: false,
+                    });
+                }
             }
         }
         cx.notify();
@@ -141,6 +222,8 @@ impl QueueHudFloat {
         }
         self.visible = false;
         self.placed = None;
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        self.anim.cancel();
         ops.push(HudOp::Hide);
         cx.notify();
     }

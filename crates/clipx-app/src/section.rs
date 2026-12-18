@@ -228,6 +228,12 @@ fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
                 "qhud",
                 s.queue_hud_enabled,
             ),
+            tg(
+                "浮窗跟随平滑动画",
+                "插入点/选区变化时行内补全与队列浮窗平滑滑动；关则直接跳位",
+                "followanim",
+                s.follow_anim_enabled,
+            ),
         ],
         phrases: false,
         group: NavGroup::Settings,

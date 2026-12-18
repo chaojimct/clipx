@@ -44,6 +44,7 @@ mod vault_inline;
 mod gpui_popup;
 mod gpui_filejump;
 mod gpui_float;
+mod follow_anim;
 mod gpui_quickfind;
 mod gpui_inline;
 mod gpui_queue_hud;

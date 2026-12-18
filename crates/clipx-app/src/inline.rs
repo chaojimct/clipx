@@ -41,6 +41,8 @@ pub struct InlineFrame {
     /// 队列 HUD 此刻的独立落位矩形（物理像素）：`Some` 时补全卡片贴在它右侧
     /// 出现，HUD 本身保持不动（避免补全卡片出现/消失导致 HUD 横跳闪烁）。
     pub beside_hud: Option<(i32, i32, i32, i32)>,
+    /// 跟随动画开关（设置「浮窗跟随平滑动画」，默认开）。
+    pub follow_anim: bool,
 }
 
 pub enum InlineMsg {

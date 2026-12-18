@@ -4300,6 +4300,27 @@ pub fn last_click_in_foreground() -> Option<(isize, i32, i32, std::time::Instant
     Some((fg, x, y, at))
 }
 
+/// 最近一次候选选区手势（拖选/双击选词收笔点）：同一前台窗、非自家进程、
+/// 非 Shell、落点在前台窗内。是否真完成了文本复制由逻辑层再判定。
+#[cfg(windows)]
+pub fn last_selection_gesture_in_foreground() -> Option<(isize, i32, i32, std::time::Instant)> {
+    let (gesture_fg, x, y, at) = crate::mouse_hook::last_selection_gesture()?;
+    let fg = foreground_hwnd();
+    if fg == 0 || gesture_fg != fg || window_is_own_process(fg) || is_shell_foreground() {
+        return None;
+    }
+    let rect = fg_rect()?;
+    if !point_in_box_margin((x, y), rect, 24) {
+        return None;
+    }
+    Some((fg, x, y, at))
+}
+
+#[cfg(not(windows))]
+pub fn last_selection_gesture_in_foreground() -> Option<(isize, i32, i32, std::time::Instant)> {
+    None
+}
+
 /// 微信/企业微信主聊天窗的通用输入会话是否落在估算输入框内。
 /// 微信仍保留几何兜底；企业微信只用 TSF 真 caret，拿不到就隐藏浮窗，
 /// 不再用「点了窗口任意位置 + 打字」充当输入会话（否则会钉在无光标位置）。
