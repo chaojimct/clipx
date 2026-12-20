@@ -58,12 +58,46 @@ pub fn spawn(evt_tx: Sender<crate::logic::AppEvt>, initial: TrayState) -> Option
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn spawn(
     _evt_tx: Sender<crate::logic::AppEvt>,
     _initial: TrayState,
 ) -> Option<TrayHandle> {
     None
+}
+
+/// macOS：菜单栏状态项由 `mac_win::install_status_item` 在 GPUI 主线程建好，
+/// 这里只收逻辑线程推来的最新状态，菜单展开前（`menuNeedsUpdate:`）读取。
+#[cfg(target_os = "macos")]
+static MAC_LATEST: std::sync::Mutex<Option<TrayState>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub fn mac_latest() -> Option<TrayState> {
+    MAC_LATEST.lock().ok().and_then(|g| g.clone())
+}
+
+#[cfg(target_os = "macos")]
+pub fn spawn(_evt_tx: Sender<crate::logic::AppEvt>, initial: TrayState) -> Option<TrayHandle> {
+    let (tx, rx) = channel::<Cmd>();
+    if let Ok(mut g) = MAC_LATEST.lock() {
+        *g = Some(initial);
+    }
+    let spawned = std::thread::Builder::new()
+        .name("clipx-tray-mac".into())
+        .spawn(move || {
+            while let Ok(Cmd::State(st)) = rx.recv() {
+                if let Ok(mut g) = MAC_LATEST.lock() {
+                    *g = Some(*st);
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(TrayHandle { tx }),
+        Err(e) => {
+            eprintln!("菜单栏状态线程启动失败: {e}");
+            None
+        }
+    }
 }
 
 #[cfg(windows)]

@@ -20,6 +20,36 @@
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+/// 面向用户的快速解锁名（字面量，供 `concat!` 拼静态文案）。
+#[cfg(target_os = "macos")]
+macro_rules! hello_name {
+    () => {
+        "Touch ID"
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! hello_name {
+    () => {
+        "Windows Hello"
+    };
+}
+pub(crate) use hello_name;
+
+/// 记住设备的落盘保护方式（字面量，同上）。
+#[cfg(target_os = "macos")]
+macro_rules! hello_store {
+    () => {
+        "钥匙串"
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! hello_store {
+    () => {
+        "DPAPI"
+    };
+}
+pub(crate) use hello_store;
+
 const HELLO_FILE: &str = "vault_hello.bin";
 /// DPAPI 附加熵（防其它软件拿固定输入撞：熵公开在二进制里，只防顺手不防逆向）。
 const ENTROPY: &[u8] = b"clipx-vault-hello-v1";
@@ -64,11 +94,20 @@ pub fn load_session(data_dir: &Path) -> Option<Zeroizing<String>> {
 /// 删记住的会话（关开关/登出时调；文件不在也算成功）。
 pub fn clear_session(data_dir: &Path) {
     let _ = std::fs::remove_file(hello_file(data_dir));
+    imp::erase();
 }
 
 /// 是否有记住的会话（弹窗入口行显隐用；只读文件不碰系统 API）。
+/// macOS 只认标记文件：读钥匙串可能弹授权框，UI 刷新路径上不能碰。
 pub fn has_stored_session(data_dir: &Path) -> bool {
-    load_session(data_dir).is_some()
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::read(hello_file(data_dir)).is_ok_and(|b| b == imp::MARKER)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        load_session(data_dir).is_some()
+    }
 }
 
 /// Hello 可用性 + 有记住的会话（弹窗入口行显示条件）。
@@ -86,6 +125,9 @@ mod imp {
     };
 
     static AVAIL: OnceLock<HelloAvail> = OnceLock::new();
+
+    /// DPAPI blob 就在文件里，删文件即删干净。
+    pub fn erase() {}
 
     fn ensure_apartment() -> Result<(), String> {
         // MTA：后台线程调 WinRT 不抢 UI 线程；已初始化返回 S_FALSE 也算成功。
@@ -269,9 +311,108 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS：Touch ID（`LAContext`，策略 DeviceOwnerAuthentication —— 指纹优先，
+/// 没有指纹或失败可改用登录密码，与 Hello 的 PIN 兜底同语义）+ 钥匙串存会话。
+///
+/// at-rest 保护从 DPAPI 换成登录钥匙串（generic password）：`vault_hello.bin`
+/// 只放一个标记，真正的会话 JSON 在钥匙串里；Touch ID 同样是**交互式同意门**。
+#[cfg(target_os = "macos")]
 mod imp {
     use super::*;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+    use std::sync::OnceLock;
+
+    const KC_SERVICE: &str = "clipx-vault-hello";
+    const KC_ACCOUNT: &str = "session-v1";
+    /// 文件里的占位标记（内容在钥匙串）。
+    pub const MARKER: &[u8] = b"clipx-keychain-v1";
+    /// `LAPolicyDeviceOwnerAuthentication`。
+    const POLICY_OWNER_AUTH: isize = 2;
+
+    #[link(name = "LocalAuthentication", kind = "framework")]
+    extern "C" {}
+
+    static AVAIL: OnceLock<HelloAvail> = OnceLock::new();
+
+    fn new_context() -> Option<Retained<AnyObject>> {
+        // SAFETY: LAContext 为系统类，`new` 返回 +1 引用。
+        unsafe { msg_send![class!(LAContext), new] }
+    }
+
+    pub fn availability() -> HelloAvail {
+        *AVAIL.get_or_init(|| {
+            let Some(ctx) = new_context() else {
+                return HelloAvail::Unavailable;
+            };
+            let err: *mut *mut AnyObject = std::ptr::null_mut();
+            // SAFETY: 方法签名 `-(BOOL)canEvaluatePolicy:(NSInteger) error:(NSError**)`。
+            let ok: Bool =
+                unsafe { msg_send![&*ctx, canEvaluatePolicy: POLICY_OWNER_AUTH, error: err] };
+            if ok.as_bool() {
+                HelloAvail::Ready
+            } else {
+                HelloAvail::Unavailable
+            }
+        })
+    }
+
+    /// 弹系统认证框（Touch ID / 登录密码）；后台线程调，阻塞到用户完成或 60s 超时。
+    pub fn verify(reason: &str) -> Result<(), String> {
+        let ctx = new_context().ok_or("Touch ID 调不起来：LAContext 创建失败")?;
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let reply = block2::RcBlock::new(move |ok: Bool, _err: *mut AnyObject| {
+            let _ = tx.send(ok.as_bool());
+        });
+        let reason = NSString::from_str(reason);
+        // SAFETY: `-(void)evaluatePolicy:localizedReason:reply:`，block 由系统持有到回调结束。
+        let _: () = unsafe {
+            msg_send![
+                &*ctx,
+                evaluatePolicy: POLICY_OWNER_AUTH,
+                localizedReason: &*reason,
+                reply: &*reply
+            ]
+        };
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("Touch ID 验证没通过（取消/失败）".into()),
+            Err(_) => Err("Touch ID 等待超时".into()),
+        }
+    }
+
+    pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+        security_framework::passwords::set_generic_password(KC_SERVICE, KC_ACCOUNT, data)
+            .map_err(|e| format!("写钥匙串失败：{e}"))?;
+        Ok(MARKER.to_vec())
+    }
+
+    pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
+        if blob != MARKER {
+            return Err("记住设备文件格式不对".into());
+        }
+        security_framework::passwords::get_generic_password(KC_SERVICE, KC_ACCOUNT)
+            .map_err(|e| format!("读钥匙串失败：{e}"))
+    }
+
+    pub fn erase() {
+        if let Err(e) = security_framework::passwords::delete_generic_password(KC_SERVICE, KC_ACCOUNT)
+        {
+            // 本来就没有（errSecItemNotFound）属正常；其它错误记一笔。
+            if e.code() != -25300 {
+                crate::win_popup::append_debug_log("vault.log", &format!("hello: 删钥匙串失败 {e}"));
+            }
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+mod imp {
+    use super::*;
+
+    pub fn erase() {}
 
     pub fn availability() -> HelloAvail {
         HelloAvail::Unavailable
@@ -298,6 +439,8 @@ mod tests {
     use super::*;
 
     /// DPAPI 回环：存→读→删（Windows 真跑加解密；其它平台走 stub 不炸）。
+    /// macOS 不跑：存储在登录钥匙串（服务名固定），测试会覆盖/删掉用户真实的记住会话。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn hello_store_roundtrip_or_unsupported() {
         let dir = std::env::temp_dir().join(format!(

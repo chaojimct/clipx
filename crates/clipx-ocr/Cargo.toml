@@ -28,6 +28,11 @@ windows = { version = "0.59", features = [
     "Win32_System_WinRT",
 ] }
 
+# macOS 系统 OCR（Vision）：objc2 消息发送直调，无 UI 依赖（与 clipx-app 同版本，已在依赖树中）
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSGeometry", "NSRange"] }
+
 [dev-dependencies]
 clipx-core = { workspace = true }
 tempfile = "3"

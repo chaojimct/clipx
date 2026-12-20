@@ -93,6 +93,16 @@ pub fn last_click_stamp() -> Option<(isize, i32, i32, std::time::Instant)> {
     *g
 }
 
+/// 平台钩子判定「点在弹窗外」后调用：向主线程投一发 Hide。
+#[allow(dead_code)]
+pub(crate) fn send_hide() {
+    if let Ok(g) = SENDER.lock() {
+        if let Some(tx) = g.as_ref() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 pub fn hide_channel() -> std::sync::mpsc::Receiver<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     *SENDER.lock().unwrap() = Some(tx);
@@ -521,14 +531,21 @@ pub fn promote() {
 #[cfg(not(windows))]
 pub fn promote() {}
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "mouse_hook_mac.rs"]
+mod mac;
+
+#[cfg(target_os = "macos")]
+pub use mac::install;
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 mod fallback {
     pub fn install() -> bool {
         true
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub use fallback::install;
 
 #[cfg(test)]

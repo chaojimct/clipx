@@ -40,7 +40,8 @@ pub fn last_field_ctx() -> Option<((i32, i32, i32, i32), isize, std::time::Insta
 }
 
 /// 记录密码上下文（探针在确认密码框/账号框上下文的分支调用）。
-#[cfg(windows)]
+/// macOS：`rect` 为 CG 全局坐标（pt），`fg` 为前台 pid（与 `foreground_hwnd()` 同口径）。
+#[cfg(any(windows, target_os = "macos"))]
 fn stash_field_ctx(
     rect: (i32, i32, i32, i32),
     fg: isize,
@@ -50,7 +51,7 @@ fn stash_field_ctx(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn stash_field_ctx(_rect: (i32, i32, i32, i32), _fg: isize) {}
 
 /// 设置保存/启动时同步（逻辑层 `apply_live` 与 `main` 初始化调用）。
@@ -64,14 +65,14 @@ pub fn request_resync() {
 }
 
 /// 后台轮询线程（500ms）：决策变化才回投 `AppEvt::VaultKey`。
-/// 非 Windows 下直接返回（调用方无条件 spawn，平台差异不出调用点）。
+/// 非 Windows/macOS 下直接返回（调用方无条件 spawn，平台差异不出调用点）。
 pub fn spawn_poller(tx: std::sync::mpsc::Sender<crate::logic::AppEvt>) {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = tx;
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let _ = std::thread::Builder::new()
             .name("clipx-vaultkey-watch".into())
@@ -173,6 +174,101 @@ fn poll_loop(tx: std::sync::mpsc::Sender<crate::logic::AppEvt>) {
     }
     if co.is_ok() {
         unsafe { CoUninitialize() };
+    }
+}
+
+/// macOS 探针线程：AX 焦点元素 + 安全输入框（`AXSecureTextField`），决策/防抖同 Windows。
+#[cfg(target_os = "macos")]
+fn poll_loop(tx: std::sync::mpsc::Sender<crate::logic::AppEvt>) {
+    let mut mem = mac_probe::Mem::default();
+    run_poll(&tx, || mac_probe::probe(&mut mem));
+}
+
+/// 轮询主循环（macOS；Windows 版循环体在 `poll_loop` 内原样保留，互不共用）：总开关、显示防抖、变化去重、回投逻辑线程。
+/// `probe` 每拍跑一次，返回期望态与分支 tag。通道断开即退出。
+#[cfg(target_os = "macos")]
+fn run_poll(
+    tx: &std::sync::mpsc::Sender<crate::logic::AppEvt>,
+    mut probe: impl FnMut() -> (Option<VaultKeyState>, &'static str),
+) {
+    use std::time::Duration;
+    let mut last_sent: Option<VaultKeyState> = None;
+    // 防抖：快速切换焦点时只发隐藏，显示须连续两拍稳定（各 500ms）。
+    // 否则 Tab 连跳会在中间态（旧节点/旧矩形）把按钮钉错地方闪一下。
+    let mut pending_show: Option<VaultKeyState> = None;
+    crate::win_popup::append_debug_log("vaultkey_watch.log", "watch start");
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        // 逻辑层主动藏过按钮 → 丢弃"已发送"记忆，下次决策无条件重发一次。
+        if RESYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            last_sent = None;
+        }
+        // 总开关关着：不碰 COM，直接保证隐藏态（已藏过就静默跳过）。
+        if !POLLER_ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
+            pending_show = None;
+            if last_sent.is_some_and(|s| s.show) {
+                last_sent = Some(VaultKeyState { show: false, x: 0, y: 0 });
+                if tx
+                    .send(crate::logic::AppEvt::VaultKey { show: false, x: 0, y: 0 })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            continue;
+        }
+        let (next, reason) = probe();
+        // 显示防抖：同值连续两拍才发；隐藏/移动即时发（藏必须快，不闪）。
+        // 移动（同 show 不同锚点）视为新的显示意图，同样等一拍稳定。
+        let next = match (next, pending_show) {
+            (Some(n), Some(p))
+                if (n.x - p.x).abs() + (n.y - p.y).abs() <= 8 =>
+            {
+                pending_show = None;
+                Some(n)
+            }
+            (Some(n), _) => {
+                pending_show = Some(n);
+                continue;
+            }
+            (None, _) => {
+                pending_show = None;
+                None
+            }
+        };
+        let changed = match (last_sent, next) {
+            (None, Some(_)) => true,
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => {
+                a.show != b.show
+                    || (b.show && (a.x - b.x).abs() + (a.y - b.y).abs() > 8)
+            }
+            (None, None) => false,
+        };
+        if changed {
+            last_sent = next;
+            let st = next.unwrap_or(VaultKeyState { show: false, x: 0, y: 0 });
+            // 诊断：只记分支 tag + 锚点坐标（无任何文本/标题内容）。
+            crate::win_popup::append_debug_log(
+                "vaultkey_watch.log",
+                &format!(
+                    "{} {reason} {},{}",
+                    if st.show { "show" } else { "hide" },
+                    st.x,
+                    st.y
+                ),
+            );
+            if tx
+                .send(crate::logic::AppEvt::VaultKey {
+                    show: st.show,
+                    x: st.x,
+                    y: st.y,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -1188,7 +1284,12 @@ pub fn try_setvalue_fill(
     password: &zeroize::Zeroizing<String>,
     totp: Option<&zeroize::Zeroizing<String>>,
 ) -> FillReport {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = totp;
+        mac_probe::try_fill(username, password.as_str())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (username, password, totp);
         FillReport::nothing()
@@ -1364,7 +1465,11 @@ pub enum LoginField {
 /// （调用方给指引，绝不贴错框）。
 /// 非 Windows 恒 Skipped。
 pub fn set_single_field(which: LoginField, secret: &str) -> FieldFill {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        return mac_probe::set_single(which, secret);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (which, secret);
         return FieldFill::Skipped;
@@ -1450,7 +1555,11 @@ unsafe fn set_single_field_with(
 /// 无框时已在对角色焦点上即算成功（免移动）；否则 false。
 /// 非 Windows 恒 false。
 pub fn focus_login_field(which: LoginField) -> bool {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        return mac_probe::focus_field(which);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = which;
         return false;
@@ -1724,6 +1833,261 @@ unsafe fn set_password_verified(
         Ok(v) => v.to_string() == password,
         // 读报错 + 非真密码框：当失败处理（无法证真）。
         Err(_) => false,
+    }
+}
+
+/// macOS 后端：AX 焦点元素 + `AXSecureTextField`（对应 Windows 的 UIA `IsPassword`）。
+///
+/// 坐标全部是 CG 全局坐标（pt，y 向下），与 Windows 物理像素同向；只有钥匙按钮的
+/// 投递坐标换成 AppKit 顶边（`show_float` 口径）。隐私同 Windows：只读角色与几何，
+/// 不读任何文本值（用户名回读校验除外，那是我们自己刚写进去的值）。
+#[cfg(target_os = "macos")]
+mod mac_probe {
+    use super::{FieldFill, FillReport, LoginField, VaultKeyState};
+    use crate::mac_ax::{self, Elem};
+
+    /// 钥匙按钮边长（pt，随 `gpui_vaultkey`）。
+    const KEY: i32 = 36;
+    /// 找密码框/账号框的 AX 节点预算：浏览器网页树深，600 足够覆盖一张登录表单。
+    const SEARCH_BUDGET: usize = 600;
+
+    #[derive(Default)]
+    pub struct Mem {
+        el: Option<Elem>,
+        show: bool,
+        fg: isize,
+    }
+
+    /// 元素矩形（CG pt）+ sane 检查（同 Windows 口径：过小/文档窗格级大框不要）。
+    fn field_rect(e: &Elem) -> Option<(i32, i32, i32, i32)> {
+        let (x, y, w, h) = e.frame()?;
+        if w < 24.0 || !(10.0..=400.0).contains(&h) {
+            return None;
+        }
+        Some((x.round() as i32, y.round() as i32, w.round() as i32, h.round() as i32))
+    }
+
+    /// 钥匙按钮锚点：输入框右缘外 6pt，纵向与框中线对齐；y 返回 AppKit 顶边。
+    fn anchor(rect: (i32, i32, i32, i32)) -> VaultKeyState {
+        let (l, t, w, h) = rect;
+        let top_cg = t + (h - KEY) / 2;
+        VaultKeyState {
+            show: true,
+            x: l + w + 6,
+            y: mac_ax::cg_to_appkit_top(top_cg as f64).round() as i32,
+        }
+    }
+
+    /// 前台应用里的焦点控件（焦点不属于前台应用时视为无：菜单/浮层抢焦点的瞬态）。
+    fn focused_in_front() -> Option<(Elem, isize)> {
+        let fg = crate::mac_win::frontmost_pid();
+        if fg == 0 {
+            return None;
+        }
+        let f = mac_ax::focused_element()?;
+        (f.pid() as isize == fg).then_some((f, fg))
+    }
+
+    /// 搜索范围：最近的网页根（`AXWebArea`）或窗口——表单不会跨出这两者。
+    fn scope_root(e: &Elem) -> Option<Elem> {
+        let mut cur = e.elem("AXParent")?;
+        for _ in 0..48 {
+            let role = cur.role();
+            if role == "AXWebArea" || role == "AXWindow" || role == "AXSheet" {
+                return Some(cur);
+            }
+            cur = cur.elem("AXParent")?;
+        }
+        e.elem("AXWindow")
+    }
+
+    fn find_secure(root: &Elem) -> Option<Elem> {
+        root.find(SEARCH_BUDGET, &|e| mac_ax::is_secure(e) && field_rect(e).is_some())
+    }
+
+    /// 单拍探测（决策树与 Windows `probe_once` 同构）。
+    pub fn probe(mem: &mut Mem) -> (Option<VaultKeyState>, &'static str) {
+        if crate::keyboard_hook::is_visible() {
+            *mem = Mem::default();
+            return (None, "hook-visible");
+        }
+        let fg = crate::mac_win::frontmost_pid();
+        if fg == 0 {
+            *mem = Mem::default();
+            return (None, "own-or-none");
+        }
+        if mem.fg != fg {
+            *mem = Mem::default();
+        }
+        mem.fg = fg;
+        if crate::policy::is_password_manager_foreground() {
+            *mem = Mem::default();
+            return (None, "pwmgr");
+        }
+        let Some(focused) = mac_ax::focused_element() else {
+            mem.el = None;
+            return (None, "no-focus");
+        };
+        if focused.pid() as isize != fg {
+            mem.el = None;
+            return (None, "focus-other");
+        }
+        if mem.el.as_ref().is_some_and(|p| p.same(&focused)) {
+            if !mem.show {
+                return (None, "same-hidden");
+            }
+            let Some(rect) = field_rect(&focused) else {
+                return (None, "rect-bad");
+            };
+            super::stash_field_ctx(rect, fg);
+            return (Some(anchor(rect)), "same-shown");
+        }
+        let is_pw = mac_ax::is_secure(&focused);
+        let rect = if is_pw || mac_ax::is_text_input(&focused) {
+            field_rect(&focused)
+        } else {
+            None
+        };
+        mem.show = false;
+        let decision = match rect {
+            None => (None, "not-text"),
+            Some(_) if !is_pw && scope_root(&focused).and_then(|r| find_secure(&r)).is_none() => {
+                (None, "hide-text-nopw")
+            }
+            Some(r) => {
+                mem.show = true;
+                super::stash_field_ctx(r, fg);
+                (Some(anchor(r)), "pw-ctx")
+            }
+        };
+        mem.el = Some(focused);
+        decision
+    }
+
+    /// 登录表单双框：(焦点, 账号框, 密码框)。账号框 = 密码框上方最近的非密码文本框，
+    /// 找不到且焦点本身是普通文本框时用焦点。
+    struct Fields {
+        focused: Elem,
+        user: Option<Elem>,
+        pw: Option<Elem>,
+    }
+
+    fn resolve() -> Option<Fields> {
+        let (focused, _) = focused_in_front()?;
+        let root = scope_root(&focused);
+        let pw = if mac_ax::is_secure(&focused) {
+            Some(focused.clone())
+        } else {
+            root.as_ref().and_then(find_secure)
+        };
+        let plain = |e: &Elem| mac_ax::is_text_input(e) && !mac_ax::is_secure(e);
+        let mut user = None;
+        if let (Some(root), Some(pw_rect)) = (root.as_ref(), pw.as_ref().and_then(field_rect)) {
+            let cands = root.find_all(SEARCH_BUDGET, 24, &|e| plain(e) && field_rect(e).is_some());
+            let rects: Vec<_> = cands.iter().filter_map(field_rect).collect();
+            if rects.len() == cands.len() {
+                if let Some(k) = super::pick_username_rect(&rects, pw_rect) {
+                    user = cands.into_iter().nth(k);
+                }
+            }
+        }
+        if user.is_none() && plain(&focused) {
+            user = Some(focused.clone());
+        }
+        Some(Fields { focused, user, pw })
+    }
+
+    /// 普通文本框：写 AXValue 后读回校验（受控组件可能报成功但不吃值）。
+    fn set_verified(e: &Elem, text: &str) -> bool {
+        if !e.set_string("AXValue", text) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        e.string("AXValue").is_some_and(|v| v.trim() == text.trim())
+    }
+
+    /// 密码框：AXValue 读不回明文（安全语义），用字符数校验；宿主不报字符数则信任写入。
+    fn set_password(e: &Elem, password: &str) -> bool {
+        if !e.set_string("AXValue", password) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        match e.int_attr("AXNumberOfCharacters") {
+            Some(n) => n as usize == password.chars().count(),
+            None => true,
+        }
+    }
+
+    pub fn try_fill(username: &str, password: &str) -> FillReport {
+        let mut rep = FillReport::nothing();
+        let Some(f) = resolve() else {
+            return rep;
+        };
+        crate::win_popup::append_debug_log(
+            "vaultkey_watch.log",
+            &format!("sv-mac: user={} pw={}", f.user.is_some(), f.pw.is_some()),
+        );
+        if !username.trim().is_empty() {
+            if let Some(el) = f.user.as_ref() {
+                rep.user = if set_verified(el, username.trim()) {
+                    FieldFill::Done
+                } else {
+                    FieldFill::Failed
+                };
+            }
+        }
+        if let Some(el) = f.pw.as_ref() {
+            rep.pw = if set_password(el, password) {
+                FieldFill::Done
+            } else {
+                FieldFill::Failed
+            };
+        }
+        rep
+    }
+
+    pub fn set_single(which: LoginField, secret: &str) -> FieldFill {
+        let Some(f) = resolve() else {
+            return FieldFill::Skipped;
+        };
+        let el = match which {
+            LoginField::Username => f.user.as_ref(),
+            LoginField::Password => f.pw.as_ref(),
+        };
+        let Some(el) = el else {
+            return FieldFill::Skipped;
+        };
+        let ok = match which {
+            LoginField::Username => set_verified(el, secret.trim()),
+            LoginField::Password => set_password(el, secret),
+        };
+        if ok {
+            FieldFill::Done
+        } else {
+            FieldFill::Failed
+        }
+    }
+
+    /// 把焦点移到对角色的框（剪贴板回落通道用）；已在该框上即成功。
+    pub fn focus_field(which: LoginField) -> bool {
+        let Some(f) = resolve() else {
+            return false;
+        };
+        let el = match which {
+            LoginField::Username => f.user.as_ref(),
+            LoginField::Password => f.pw.as_ref(),
+        };
+        let Some(el) = el else {
+            return false;
+        };
+        if el.same(&f.focused) {
+            return true;
+        }
+        if !el.focus() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        mac_ax::focused_element().is_some_and(|now| now.same(el))
     }
 }
 

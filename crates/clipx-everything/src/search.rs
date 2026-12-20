@@ -12,6 +12,18 @@ pub fn normalize_folder_for_everything(folder: &str) -> String {
     if t.is_empty() {
         return String::new();
     }
+    // Unix（mac 走 Spotlight）：`/` 是唯一分隔符，只去末尾分隔符，根目录保留 `/`。
+    #[cfg(not(windows))]
+    {
+        let s = t.trim_end_matches('/');
+        return if s.is_empty() { "/".to_string() } else { s.to_string() };
+    }
+    #[cfg(windows)]
+    normalize_windows(t)
+}
+
+#[cfg(windows)]
+fn normalize_windows(t: &str) -> String {
     let full = t.replace('/', "\\");
     let b = full.as_bytes();
     // 盘符路径（含 "C:" 裸盘符 → 按根处理；Explorer 不会产出该形态，防御性兜底）
@@ -78,6 +90,7 @@ fn quote_path_token(path: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn normalize_drive_root_forms() {
         assert_eq!(normalize_folder_for_everything("C:\\"), "C:\\");
@@ -86,6 +99,7 @@ mod tests {
         assert_eq!(normalize_folder_for_everything("d:  "), "D:\\");
     }
 
+    #[cfg(windows)]
     #[test]
     fn normalize_strips_trailing_separators() {
         assert_eq!(normalize_folder_for_everything("C:\\foo\\"), "C:\\foo");
@@ -93,6 +107,7 @@ mod tests {
         assert_eq!(normalize_folder_for_everything("C:/foo/bar/"), "C:\\foo\\bar");
     }
 
+    #[cfg(windows)]
     #[test]
     fn normalize_unc_and_empty() {
         assert_eq!(normalize_folder_for_everything("\\\\srv\\share\\"), "\\\\srv\\share");
@@ -100,6 +115,7 @@ mod tests {
         assert_eq!(normalize_folder_for_everything(""), "");
     }
 
+    #[cfg(windows)]
     #[test]
     fn parent_search_quotes_paths_with_spaces() {
         assert_eq!(build_parent_scoped_search("C:\\foo bar\\", "txt"), "parent:\"C:\\foo bar\" txt");
@@ -108,10 +124,20 @@ mod tests {
         assert_eq!(build_parent_scoped_search("C:\\", "readme"), "parent:C:\\ readme");
     }
 
+    #[cfg(windows)]
     #[test]
     fn path_search_uses_path_prefix_token() {
         assert_eq!(build_path_subtree_scoped_search("C:\\foo\\", "a b"), "path:C:\\foo a b");
         assert_eq!(build_path_subtree_scoped_search("", ""), "");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_paths_keep_slashes() {
+        assert_eq!(normalize_folder_for_everything("/Users/a b/"), "/Users/a b");
+        assert_eq!(normalize_folder_for_everything("/"), "/");
+        assert_eq!(build_parent_scoped_search("/Users/a b/", "txt"), "parent:\"/Users/a b\" txt");
+        assert_eq!(build_path_subtree_scoped_search("/tmp", "x"), "path:/tmp x");
     }
 
     #[test]

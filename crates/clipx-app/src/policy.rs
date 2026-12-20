@@ -47,8 +47,42 @@ pub fn is_foreground_excluded() -> bool {
 /// 用户仍可用排除名单补漏。非 Windows 上 `foreground_exe_base()` 为空，
 /// 本门恒返回 false（mac/Linux 的格式门随 M6/M7 落地）。
 pub fn is_password_manager_foreground() -> bool {
-    let exe = foreground_exe_base();
-    !exe.is_empty() && is_password_manager_stem(&exe)
+    #[cfg(target_os = "macos")]
+    {
+        // mac 上同名可执行文件不可靠（如 "Keeper Password Manager"），bundle id 更稳：
+        // 可执行名 + bundle id 前缀双保险。
+        if let Some(app) = crate::mac_win::frontmost_app() {
+            return is_password_manager_stem(&app.exe) || is_password_manager_bundle(&app.bundle_id);
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let exe = foreground_exe_base();
+        !exe.is_empty() && is_password_manager_stem(&exe)
+    }
+}
+
+/// 纯逻辑：bundle id（小写）是否密码管理器（mac 用，覆盖 Apple 自带「密码」与主流第三方）。
+pub fn is_password_manager_bundle(bundle_id: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "com.1password.",
+        "com.agilebits.onepassword",
+        "com.bitwarden.",
+        "org.keepassxc.",
+        "com.lastpass.",
+        "com.dashlane.",
+        "com.nordsec.nordpass",
+        "in.sinew.enpass",
+        "com.keepersecurity.",
+        "me.proton.pass",
+        "com.apple.passwords",
+        "com.apple.keychainaccess",
+        "com.apple.keychain-access",
+        "com.apple.security.keychainaccess",
+    ];
+    let id = bundle_id.to_ascii_lowercase();
+    !id.is_empty() && PREFIXES.iter().any(|p| id.starts_with(p))
 }
 
 /// 纯逻辑：exe stem（小写、无后缀）是否密码管理器。可单测。
@@ -68,6 +102,11 @@ pub fn is_password_manager_stem(stem: &str) -> bool {
             | "roboform"
             | "keeper"
             | "protonpass"
+            // mac 可执行名（带空格的显示名）
+            | "proton pass"
+            | "keeper password manager"
+            | "keychain access"
+            | "passwords"
     )
 }
 
@@ -334,7 +373,12 @@ fn foreground_exe_base() -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn foreground_exe_base() -> String {
+    crate::mac_win::frontmost_app().map(|a| a.exe).unwrap_or_default()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn foreground_exe_base() -> String {
     String::new()
 }
@@ -384,7 +428,11 @@ pub fn top_process_names() -> Vec<String> {
         }
         out.into_iter().take(24).collect()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_win::running_app_names().into_iter().take(24).collect()
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         Vec::new()
     }
@@ -449,6 +497,23 @@ mod tests {
                 !is_password_manager_stem(exe),
                 "{exe} 不应命中密码管理器表"
             );
+        }
+    }
+
+    #[test]
+    fn password_manager_bundles() {
+        for id in [
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "com.bitwarden.desktop",
+            "org.keepassxc.keepassxc",
+            "in.sinew.Enpass-Desktop",
+            "com.apple.Passwords",
+        ] {
+            assert!(is_password_manager_bundle(id), "{id} 应命中");
+        }
+        for id in ["", "com.google.chrome", "com.apple.safari", "com.tencent.xinwechat"] {
+            assert!(!is_password_manager_bundle(id), "{id} 不应命中");
         }
     }
 }

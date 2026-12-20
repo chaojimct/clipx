@@ -51,7 +51,7 @@ impl FileJumpFloat {
         let handle = window.window_handle();
         let raw = hwnd_raw(window).unwrap_or(0);
         // 停靠跟随 / 鼠标命中判定都靠这个全局句柄。
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::mouse_hook::FJ_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
 
         cx.spawn(async move |this, cx| {
@@ -581,14 +581,14 @@ impl Render for FileJumpFloat {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn show_floating(raw: isize, dark: bool, glass: bool, x: i32, y: i32, w: f32, h: f32) {
     crate::gpui_float::show_float(raw, dark, glass, x, y, w, h);
     // hide 时清过 0：每次显示都恢复，停靠跟随/拖动才知道往哪挪。
     crate::mouse_hook::FJ_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn show_floating(
     _raw: isize,
     _dark: bool,

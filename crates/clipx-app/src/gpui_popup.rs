@@ -457,6 +457,27 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
     }
 }
 
+/// macOS：AppKit/GPUI 必须在主线程创建平台；`start` 只装通道，
+/// 真正的事件循环由 [`run_on_main`] 在 main 完成其它启动后再阻塞跑。
+#[cfg(target_os = "macos")]
+struct PendingGpui {
+    rx: mpsc::Receiver<PopupMsg>,
+    trx: mpsc::Receiver<logic::ToastMsg>,
+    frx: mpsc::Receiver<crate::filejump::FjMsg>,
+    qrx: mpsc::Receiver<crate::explorer_quickfind::QfMsg>,
+    irx: mpsc::Receiver<crate::inline::InlineMsg>,
+    krx: mpsc::Receiver<crate::vault_key::VaultKeyMsg>,
+    vrx: mpsc::Receiver<crate::vault_fill::FillMsg>,
+    hrx: mpsc::Receiver<crate::queue_hud::QueueHudMsg>,
+    srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
+    drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
+    evt_tx: mpsc::Sender<AppEvt>,
+}
+
+#[cfg(target_os = "macos")]
+static PENDING_GPUI: std::sync::OnceLock<std::sync::Mutex<Option<PendingGpui>>> =
+    std::sync::OnceLock::new();
+
 pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
     // 提示条走独立通道：它和主弹窗的显隐完全解耦，互不阻塞。
@@ -489,11 +510,46 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     if !logic::install_popup_sender(tx) {
         anyhow::bail!("弹窗通道已经装过");
     }
-    std::thread::Builder::new()
-        .name("clipx-gpui".into())
-        .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, hrx, srx, drx, evt_tx))
-        .context("GPUI 线程启动失败")?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let slot = PENDING_GPUI.get_or_init(|| std::sync::Mutex::new(None));
+        *slot.lock().expect("PENDING_GPUI lock") = Some(PendingGpui {
+            rx,
+            trx,
+            frx,
+            qrx,
+            irx,
+            krx,
+            vrx,
+            hrx,
+            srx,
+            drx,
+            evt_tx,
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::thread::Builder::new()
+            .name("clipx-gpui".into())
+            .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, hrx, srx, drx, evt_tx))
+            .context("GPUI 线程启动失败")?;
+        Ok(())
+    }
+}
+
+/// macOS：在主线程阻塞跑 GPUI 事件循环（须在 `start` 之后、其它启动步骤完成之后调用）。
+#[cfg(target_os = "macos")]
+pub fn run_on_main() {
+    let pending = PENDING_GPUI
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|mut g| g.take());
+    if let Some(p) = pending {
+        run_loop(
+            p.rx, p.trx, p.frx, p.qrx, p.irx, p.krx, p.vrx, p.hrx, p.srx, p.drx, p.evt_tx,
+        );
+    }
 }
 
 fn run_loop(
@@ -514,6 +570,9 @@ fn run_loop(
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // macOS：菜单栏状态项（无 Win 托盘）；须在 NSApp 起来后主线程安装。
+            #[cfg(target_os = "macos")]
+            crate::mac_win::install_status_item(evt_tx.clone());
             gpui_kit::component::Theme::change(
                 gpui_kit::component::ThemeMode::Dark,
                 None,
@@ -5171,7 +5230,15 @@ fn preview_width_cap(main: isize) -> Option<f32> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn preview_width_cap(main: isize) -> Option<f32> {
+    if main == 0 {
+        return None;
+    }
+    crate::mac_win::preview_width_cap(main)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn preview_width_cap(_main: isize) -> Option<f32> {
     None
 }
@@ -5227,7 +5294,15 @@ fn place_preview_beside(main: isize, preview: isize, logical_w: f32, logical_h: 
                 .store(preview, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // 高度跟主窗 frame 对齐，逻辑高仅用于 Windows 的 DPI 换算。
+        let _ = logical_h;
+        crate::mac_win::place_beside(main, preview, logical_w);
+        // 拖动主窗时靠它找到预览窗一起挪（与 Windows 分支同一份登记）。
+        crate::mouse_hook::PREVIEW_HWND.store(preview, std::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = (main, preview, logical_w, logical_h);
     }
@@ -6837,7 +6912,11 @@ pub(crate) fn hwnd_raw(window: &Window) -> Option<isize> {
             _ => None,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_win::ns_window_raw(window)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = window;
         None
@@ -6863,7 +6942,11 @@ fn hide_hwnd_raw(raw: isize) {
             let _ = ShowWindow(HWND(raw as *mut std::ffi::c_void), SW_HIDE);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_win::hide(raw);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = raw;
     }
@@ -7482,7 +7565,11 @@ fn show_hwnd_raw(raw: isize) {
             apply_acrylic_hwnd(raw, true);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_win::show(raw);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = raw;
     }
@@ -7533,7 +7620,13 @@ fn cursor_screen() -> (i32, i32) {
     (point.x, point.y)
 }
 
-#[cfg(not(windows))]
+/// mac：AppKit 坐标（y 向上）；拖动只做差值平移，与 `hwnd_origin` 同坐标系即可。
+#[cfg(target_os = "macos")]
+fn cursor_screen() -> (i32, i32) {
+    crate::mac_win::cursor_pos()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn cursor_screen() -> (i32, i32) {
     (0, 0)
 }
@@ -7552,7 +7645,13 @@ fn hwnd_origin(raw: isize) -> (i32, i32) {
     (rect.left, rect.top)
 }
 
-#[cfg(not(windows))]
+/// mac：窗口顶边左角（AppKit 坐标）。
+#[cfg(target_os = "macos")]
+fn hwnd_origin(raw: isize) -> (i32, i32) {
+    crate::mac_win::window_origin(raw)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn hwnd_origin(_raw: isize) -> (i32, i32) {
     (0, 0)
 }
@@ -7617,7 +7716,13 @@ fn queue_drag_move(raw: isize, x: i32, y: i32, preview: isize, pw: f32, ph: f32)
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // 排到当前鼠标事件之后由主队列执行（同步 setFrame 会重入 GPUI 的 App 借用）。
+        let _ = ph;
+        crate::mac_win::queue_move(raw, x, y, preview, pw);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         move_hwnd_to(raw, x, y);
         if preview != 0 {
@@ -7656,6 +7761,8 @@ fn cancel_queued_drag() {
             .gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+    #[cfg(target_os = "macos")]
+    crate::mac_win::cancel_queued_move();
 }
 
 #[cfg(windows)]
@@ -8075,8 +8182,18 @@ fn hide_toast(raw: isize) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn place_toast(raw: isize, _dark: bool, _glass: bool) {
+    crate::mac_win::place_toast(raw, TOAST_W, TOAST_H);
+}
+
+#[cfg(target_os = "macos")]
+fn hide_toast(raw: isize) {
+    crate::mac_win::hide(raw);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn place_toast(_raw: isize, _dark: bool, _glass: bool) {}
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn hide_toast(_raw: isize) {}

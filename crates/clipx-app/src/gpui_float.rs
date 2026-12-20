@@ -63,7 +63,20 @@ pub(crate) fn show_float(raw: isize, dark: bool, glass: bool, x: i32, y: i32, w:
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn show_float(
+    raw: isize,
+    _dark: bool,
+    _glass: bool,
+    x: i32,
+    y: i32,
+    w: f32,
+    h: f32,
+) {
+    crate::mac_win::show_float(raw, x, y, w, h);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn show_float(
     _raw: isize,
     _dark: bool,
@@ -98,7 +111,12 @@ pub(crate) fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
+    crate::mac_win::move_float(raw, x, y, w, h);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn move_float(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
 /// 动画开始前先把窗口尺寸对齐到新值（位置留给逐帧 `set_float_pos`）。
@@ -208,7 +226,12 @@ pub(crate) fn show_float_plain(raw: isize, dark: bool, x: i32, y: i32, w: f32, h
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn show_float_plain(raw: isize, _dark: bool, x: i32, y: i32, w: f32, h: f32) {
+    crate::mac_win::show_float(raw, x, y, w, h);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn show_float_plain(_raw: isize, _dark: bool, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
 /// 素窗移动/换尺寸（宽度随角标位数变），同步重算胶囊 region。
@@ -403,7 +426,21 @@ pub(crate) fn show_document(
     });
 }
 
-#[cfg(not(windows))]
+/// mac：所在屏居中 + 激活成 key window（文档窗要接收键盘）。尺寸是 pt，不乘 scale。
+#[cfg(target_os = "macos")]
+pub(crate) fn show_document(
+    raw: isize,
+    logical_w: f32,
+    logical_h: f32,
+    _dark: bool,
+    _glass: bool,
+    _scale: f32,
+    anchor: Option<(i32, i32)>,
+) {
+    crate::mac_win::show_document(raw, logical_w, logical_h, anchor);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn show_document(
     _raw: isize,
     _logical_w: f32,
@@ -438,7 +475,12 @@ pub(crate) fn resize_document(raw: isize, logical_w: f32, logical_h: f32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn resize_document(raw: isize, logical_w: f32, logical_h: f32) {
+    crate::mac_win::resize(raw, logical_w, logical_h);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn resize_document(_raw: isize, _logical_w: f32, _logical_h: f32) {}
 
 /// 屏幕光标（物理像素）。
@@ -453,7 +495,12 @@ pub(crate) fn cursor_pos() -> (i32, i32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn cursor_pos() -> (i32, i32) {
+    crate::mac_win::cursor_pos()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn cursor_pos() -> (i32, i32) {
     (0, 0)
 }
@@ -473,7 +520,12 @@ pub(crate) fn window_origin(raw: isize) -> (i32, i32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn window_origin(raw: isize) -> (i32, i32) {
+    crate::mac_win::window_origin(raw)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn window_origin(_raw: isize) -> (i32, i32) {
     (0, 0)
 }
@@ -514,7 +566,12 @@ pub(crate) fn queue_window_move(raw: isize, x: i32, y: i32) {
     let _ = tx.send((raw, x, y));
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn queue_window_move(raw: isize, x: i32, y: i32) {
+    crate::mac_win::queue_move(raw, x, y, 0, 0.0);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn queue_window_move(_raw: isize, _x: i32, _y: i32) {}
 
 #[cfg(windows)]
@@ -529,5 +586,10 @@ pub(crate) fn hide_float(raw: isize) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn hide_float(raw: isize) {
+    crate::mac_win::hide(raw);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn hide_float(_raw: isize) {}

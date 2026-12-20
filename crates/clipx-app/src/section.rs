@@ -577,7 +577,7 @@ fn vault_plugin(
                 rows.push(info(format!("当前：{vault_status}")));
                 rows.push(act_en(
                     "解锁",
-                    "弹窗输主密码；「记住此设备」开着可用 Windows Hello",
+                    concat!("弹窗输主密码；「记住此设备」开着可用 ", crate::hello::hello_name!()),
                     "vault-unlock",
                     busy_label(busy, "解锁"),
                     !busy,
@@ -662,7 +662,7 @@ fn vault_plugin(
             ));
             rows.push(tg(
                 "记住此设备",
-                "解锁成功后记会话（DPAPI）；之后解锁可走 Windows Hello",
+                concat!("解锁成功后记会话（", crate::hello::hello_store!(), "）；之后解锁可走 ", crate::hello::hello_name!()),
                 "hello",
                 s.vault_hello_remember,
             ));

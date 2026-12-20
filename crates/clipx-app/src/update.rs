@@ -540,7 +540,11 @@ pub fn open_url(url: &str) -> bool {
             .map(|s| s.success())
             .unwrap_or(false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        open_path_with("open", Path::new(url))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         open_path_with("xdg-open", Path::new(url))
     }

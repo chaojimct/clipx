@@ -1,5 +1,7 @@
 /target
 /out
+# scripts/build_macos.sh 的打包产物（clipx.app / dmg）
+/dist/
 /Data/
 *.log
 .vscode/

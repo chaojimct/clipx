@@ -11,8 +11,16 @@ pub fn normalize_path(raw: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    s = s.replace('/', "\\");
-    while s.len() > 3 && s.ends_with('\\') {
+    #[cfg(windows)]
+    {
+        s = s.replace('/', "\\");
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+    }
+    // Unix：`/` 是唯一分隔符，`\` 是合法文件名字符，不能改写；根目录 `/` 保留。
+    #[cfg(not(windows))]
+    while s.len() > 1 && s.ends_with('/') {
         s.pop();
     }
     if s.is_empty() {
@@ -780,8 +788,16 @@ mod tests {
 
     #[test]
     fn normalize_trims_and_unifies() {
-        assert_eq!(normalize_path("  \"C:/a/b/\"  ").as_deref(), Some("C:\\a\\b"));
-        assert_eq!(normalize_path("C:\\").as_deref(), Some("C:\\"));
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_path("  \"C:/a/b/\"  ").as_deref(), Some("C:\\a\\b"));
+            assert_eq!(normalize_path("C:\\").as_deref(), Some("C:\\"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_path("  \"/a/b/\"  ").as_deref(), Some("/a/b"));
+            assert_eq!(normalize_path("/").as_deref(), Some("/"));
+        }
         assert_eq!(normalize_path("   "), None);
     }
 

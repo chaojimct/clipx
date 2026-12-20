@@ -163,14 +163,13 @@ fn launchagents_plist() -> Option<std::path::PathBuf> {
     Some(dir.join("dev.clipx.app.plist"))
 }
 
+/// plist 字符串转义（路径里可能带 `&` 等 XML 特殊字符）。
 #[cfg(target_os = "macos")]
-fn launchctl(action: &str, plist: &std::path::Path) {
-    let _ = std::process::Command::new("launchctl")
-        .args([action, &plist.to_string_lossy()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 #[cfg(target_os = "macos")]
@@ -178,20 +177,26 @@ pub fn is_enabled() -> bool {
     launchagents_plist().map(|p| p.exists()).unwrap_or(false)
 }
 
-/// 开机自启：写 LaunchAgents plist（RunAtLoad），关闭时 unload 并删除。
+/// 开机自启：写 LaunchAgents plist（RunAtLoad），关闭时删除。
+///
+/// 不调 `launchctl load/unload`：登录时 launchd 自动加载该目录；`load` 会因 RunAtLoad
+/// 立刻再起一个实例，`unload` 会把「由 launchd 在登录时拉起的当前进程」直接杀掉
+/// （用户在设置里关自启，程序跟着退出）。
 #[cfg(target_os = "macos")]
 pub fn set(on: bool, _admin: bool) -> bool {
     let Some(plist) = launchagents_plist() else {
         return false;
     };
     if !on {
-        launchctl("unload", &plist);
-        return std::fs::remove_file(&plist).is_ok();
+        return match std::fs::remove_file(&plist) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
     }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let exe = exe.to_string_lossy();
+    let exe = xml_escape(&exe.to_string_lossy());
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -201,14 +206,12 @@ pub fn set(on: bool, _admin: bool) -> bool {
     <string>{exe}</string>
   </array>
   <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict></plist>
 "#
     );
-    if std::fs::write(&plist, xml).is_err() {
-        return false;
-    }
-    launchctl("load", &plist);
-    true
+    std::fs::write(&plist, xml).is_ok()
 }
 
 // ===== 其它非 Apple 桌面（Linux M7）=====

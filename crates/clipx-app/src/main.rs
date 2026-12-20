@@ -54,6 +54,12 @@ mod gpui_settings;
 mod gpui_vault_dialog;
 mod vault_key;
 mod win_popup;
+#[cfg(target_os = "macos")]
+mod mac_win;
+#[cfg(target_os = "macos")]
+mod mac_ax;
+#[cfg(target_os = "macos")]
+mod mac_filejump;
 #[cfg(windows)]
 mod wic;
 mod wpf_import;
@@ -248,9 +254,7 @@ fn main() -> Result<()> {
     // panic 钩子：把崩溃现场写到 Data/panic.log（闪退排查用）。
     // 不装 hook 的话 Rust panic 直接 abort，什么线索都不留。
     std::panic::set_hook(Box::new(|info| {
-        let path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("Data").join("panic.log")));
+        let path = default_data_dir().ok().map(|d| d.join("panic.log"));
         if let Some(path) = path {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -286,6 +290,59 @@ fn main() -> Result<()> {
 
     if std::env::args().any(|a| a == "--bench") {
         return bench();
+    }
+
+    // mac AX 自检：`--ax-probe [秒]` 等待后打印前台应用焦点窗口的 AX 子树 + 焦点控件 + 光标矩形。
+    #[cfg(target_os = "macos")]
+    if let Some(i) = std::env::args().position(|a| a == "--ax-probe") {
+        let secs: u64 = std::env::args()
+            .nth(i + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        println!("trusted={}", mac_ax::trusted());
+        let pid = std::env::var("CLIPX_AX_PID")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(mac_win::frontmost_pid() as i32);
+        if std::env::var_os("CLIPX_AX_PID").is_some() {
+            println!(
+                "panel_folder={:?} alive={} rect={:?} intent={:?}",
+                mac_filejump::read_current_folder(pid as isize),
+                mac_filejump::panel_alive(pid as isize),
+                mac_filejump::panel_rect(pid as isize),
+                mac_filejump::intent_of(pid as isize)
+            );
+            for w in mac_ax::windows(pid) {
+                println!(
+                    "window role={} title={:?} doc={:?} frame={:?}",
+                    w.role(),
+                    w.string("AXTitle"),
+                    w.url_string("AXDocument"),
+                    w.frame()
+                );
+            }
+        }
+        println!("frontmost pid={pid} app={:?}", mac_win::frontmost_app().map(|a| (a.exe, a.bundle_id)));
+        if let Some(w) = mac_ax::focused_window(pid) {
+            let mut out = String::new();
+            let mut budget = 400;
+            mac_ax::dump(&w, 0, 8, &mut out, &mut budget);
+            println!("{out}");
+        }
+        if let Some(f) = mac_ax::focused_element() {
+            println!(
+                "focused role={} sub={} input={} secure={} caret={:?}",
+                f.role(),
+                f.subrole(),
+                mac_ax::is_text_input(&f),
+                mac_ax::is_secure(&f),
+                mac_ax::caret_rect(&f)
+            );
+        }
+        println!("panel={:?}", mac_filejump::resolve_from_foreground());
+        println!("finder={:?}", mac_filejump::finder_folders());
+        return Ok(());
     }
 
     // TSF 光标信标自检入口（早于 GUI 初始化，纯命令行）。
@@ -981,18 +1038,43 @@ fn main() -> Result<()> {
         .ok();
 
     // 等价 WPF 版 ShutdownMode="OnExplicitShutdown"：窗口全部隐藏也不退出
-    let _ = quit_rx.recv();
-
-    keyboard_hook::uninstall();
-    policy::restore_win_v_history();
-    // vault 常驻 bw serve 进程是 clipx 起的，退出时一起带走（不留孤儿占端口）。
-    clipx_vault::serve::shutdown();
-    let exit_settings = settings::load(&settings_path);
-    if exit_settings.clear_history_on_exit {
-        let n = store_for_exit.clear_all();
-        eprintln!("退出清空历史：{n} 条");
+    #[cfg(target_os = "macos")]
+    {
+        // AppKit/GPUI 占主线程；退出信号旁路收完后做清理再 process::exit。
+        let settings_path_exit = settings_path.clone();
+        std::thread::Builder::new()
+            .name("clipx-quit".into())
+            .spawn(move || {
+                let _ = quit_rx.recv();
+                keyboard_hook::uninstall();
+                policy::restore_win_v_history();
+                clipx_vault::serve::shutdown();
+                let exit_settings = settings::load(&settings_path_exit);
+                if exit_settings.clear_history_on_exit {
+                    let n = store_for_exit.clear_all();
+                    eprintln!("退出清空历史：{n} 条");
+                }
+                std::process::exit(0);
+            })
+            .ok();
+        gpui_popup::run_on_main();
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = quit_rx.recv();
+
+        keyboard_hook::uninstall();
+        policy::restore_win_v_history();
+        // vault 常驻 bw serve 进程是 clipx 起的，退出时一起带走（不留孤儿占端口）。
+        clipx_vault::serve::shutdown();
+        let exit_settings = settings::load(&settings_path);
+        if exit_settings.clear_history_on_exit {
+            let n = store_for_exit.clear_all();
+            eprintln!("退出清空历史：{n} 条");
+        }
+        Ok(())
+    }
 }
 
 /// 把窗口自身渲染成带 alpha 的 PNG（视觉回归自检用）。
@@ -1071,6 +1153,7 @@ fn spawn_hotkey(
                             crate::keyboard_hook::set_clip_hotkey_registered(true);
                         }
                         table.push((key.id(), evt, key));
+                        eprintln!("注册热键成功: {} ({kind:?})", hk.display());
                         #[cfg(windows)]
                         crate::win_popup::append_debug_log(
                             "hotkey_debug.log",
@@ -1185,6 +1268,12 @@ fn spawn_hotkey(
                     if matches!(evt, AppEvt::Toggle) && crate::keyboard_hook::is_visible() {
                         return;
                     }
+                    // mac：可见态的同一下按键 EventTap 已经吞掉并上报过，Carbon 再报就是重复。
+                    #[cfg(target_os = "macos")]
+                    if crate::keyboard_hook::tap_hotkey_recent() {
+                        return;
+                    }
+                    eprintln!("热键触发: id={id} evt={evt:?}");
                     #[cfg(windows)]
                     crate::win_popup::append_debug_log(
                         "hotkey_debug.log",
@@ -1375,6 +1464,7 @@ fn spawn_processor(
 
 /// OCR 队列启动：引擎工厂在工作线程上调用（WinRT 引擎与线程绑定）。
 /// 非 Windows 平台 M6/M7 接 Vision/Tesseract 前返回 None 等价队列（不启动）。
+/// macOS 已接 Vision（`clipx_ocr::VisionOcrEngine`），与 Windows 同一路径。
 /// 拓展包（rapid feature）：Auto 调度器常驻，模型就绪即用，无模型回退系统引擎。
 fn spawn_ocr(
     store: Store,
@@ -1384,13 +1474,14 @@ fn spawn_ocr(
     settings_path: &std::path::Path,
 ) -> Result<Option<OcrQueue>> {
     crate::policy::set_ocr_enabled(enabled);
-    // Windows 始终拉起队列，入队由 is_ocr_enabled 门控，设置可热切换。
-    #[cfg(not(windows))]
+    // Windows/macOS 始终拉起队列，入队由 is_ocr_enabled 门控，设置可热切换。
+    #[cfg(not(any(windows, target_os = "macos")))]
     if !enabled {
         return Ok(None);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
+        let _ = enabled;
         // 拓展包未编译时 rapid 模式回退系统引擎（设置页不提供该选项，手改配置也安全）。
         #[cfg(not(feature = "ocr-rapid"))]
         if mode == clipx_ocr::OcrEngineMode::Rapid {
@@ -1420,7 +1511,7 @@ fn spawn_ocr(
         .context("启动 OCR 队列失败")?;
         return Ok(Some(queue));
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[cfg(not(feature = "ocr-rapid"))]
     {
         let engine_factory = || None;
@@ -1430,7 +1521,7 @@ fn spawn_ocr(
         .context("启动 OCR 队列失败")?;
         return Ok(Some(queue));
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[cfg(feature = "ocr-rapid")]
     {
         // 拓展包构建：模型就绪才拉调度器，否则沿用旧行为（None 等价队列）。
@@ -1495,7 +1586,57 @@ fn ensure_single_instance() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS：数据目录下 `clipx.lock` 文件排他锁（进程退出由系统自动释放，崩溃也不残留）。
+/// 已有实例时在菜单栏那份上呼出弹窗不现实（无 IPC），给一条系统通知后退出。
+#[cfg(target_os = "macos")]
+fn ensure_single_instance() -> bool {
+    let Ok(dir) = default_data_dir() else {
+        return true;
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("单实例锁：创建数据目录失败（跳过锁）: {e}");
+        return true;
+    }
+    let path = dir.join("clipx.lock");
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("单实例锁：打开 {} 失败（跳过锁）: {e}", path.display());
+            return true;
+        }
+    };
+    let restarting = std::env::args().any(|a| a == "--restart");
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(if restarting { 3 } else { 0 });
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                // 锁随文件句柄存活到进程退出。
+                std::mem::forget(file);
+                return true;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("clipx 已在运行（菜单栏图标），本次启动退出");
+                    crate::sys_notify::show("clipx 已在运行", "点菜单栏的 clipx 图标或按呼出热键即可使用");
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                eprintln!("单实例锁失败（跳过锁）: {e}");
+                return true;
+            }
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn ensure_single_instance() -> bool {
     true
 }
@@ -1832,14 +1973,27 @@ fn bench() -> Result<()> {
     Ok(())
 }
 
-fn default_db_path() -> Result<std::path::PathBuf> {
+/// 数据目录：便携模式 = 程序同级 `Data/`；macOS 从 `.app` 包内运行时走安装模式
+/// `~/Library/Application Support/clipx`（包内目录随签名封存，写进去会破坏签名）。
+fn default_data_dir() -> Result<std::path::PathBuf> {
     let exe = std::env::current_exe().context("定位可执行文件失败")?;
     let dir = exe.parent().context("无法获取程序目录")?;
-    Ok(dir.join("Data").join("clipx.db"))
+    #[cfg(target_os = "macos")]
+    if dir.ends_with(std::path::Path::new("Contents").join("MacOS")) {
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(std::path::PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("clipx"));
+        }
+    }
+    Ok(dir.join("Data"))
+}
+
+fn default_db_path() -> Result<std::path::PathBuf> {
+    Ok(default_data_dir()?.join("clipx.db"))
 }
 
 fn default_settings_path() -> Result<std::path::PathBuf> {
-    let exe = std::env::current_exe().context("定位可执行文件失败")?;
-    let dir = exe.parent().context("无法获取程序目录")?;
-    Ok(dir.join("Data").join("settings.json"))
+    Ok(default_data_dir()?.join("settings.json"))
 }

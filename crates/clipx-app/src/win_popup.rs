@@ -932,12 +932,59 @@ fn inline_fallback_anchor(why: &str) -> (i32, i32, String) {
     (cx, cy, format!("{why}>work-center"))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn resolve_popup_anchor(_mode: &str) -> (i32, i32, String) {
+    crate::mac_win::mouse_anchor()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn resolve_popup_anchor(_mode: &str) -> (i32, i32, String) {
     (0, 0, "unsupported".to_string())
 }
 
-#[cfg(not(windows))]
+/// macOS 光标高（pt）：锚点只带一个点，卡片翻到光标下方时要知道行高。
+#[cfg(target_os = "macos")]
+static MAC_CARET_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(18);
+
+/// macOS：AX 焦点元素的插入点（CG 坐标：x = 光标左缘，y = 光标顶边）。
+/// 拿不到插入点（自绘控件 / 部分 Electron）退到输入框左上；焦点不是输入框 → unfocused。
+#[cfg(target_os = "macos")]
+pub fn resolve_inline_anchor() -> (i32, i32, String) {
+    use std::sync::atomic::Ordering;
+    let Some(e) = crate::mac_ax::focused_element() else {
+        return (0, 0, "inline:unfocused".to_string());
+    };
+    if e.pid() as u32 == std::process::id() {
+        return (0, 0, "inline:unfocused".to_string());
+    }
+    if let Some((x, y, _w, h)) = crate::mac_ax::caret_rect(&e) {
+        MAC_CARET_H.store(h.round().clamp(8.0, 64.0) as i32, Ordering::SeqCst);
+        return (x.round() as i32, y.round() as i32, "inline:caret:ax".to_string());
+    }
+    if !crate::mac_ax::is_text_input(&e) {
+        return (0, 0, "inline:unfocused".to_string());
+    }
+    match e.frame() {
+        // 单行框：贴框左缘、取框高当行高；多行区域（编辑器正文）没有可信落点，跟鼠标。
+        Some((x, y, _w, h)) if h <= 48.0 => {
+            MAC_CARET_H.store(h.round().max(8.0) as i32, Ordering::SeqCst);
+            (x.round() as i32 + 6, y.round() as i32, "inline:field".to_string())
+        }
+        _ => {
+            let (cx, cy) = crate::mac_win::cursor_pos();
+            let cg_y = (crate::mac_ax::main_screen_height() - cy as f64).round() as i32;
+            MAC_CARET_H.store(18, Ordering::SeqCst);
+            (cx, cg_y, "inline:mouse".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_caret_h() -> f64 {
+    MAC_CARET_H.load(std::sync::atomic::Ordering::SeqCst) as f64
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn resolve_inline_anchor() -> (i32, i32, String) {
     (0, 0, "unsupported".to_string())
 }
@@ -1156,10 +1203,25 @@ pub fn resize_hwnd(raw: isize, logical_w: f32, logical_h: f32) {
     crate::mouse_hook::POPUP_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn place_hwnd(raw: isize, logical_w: f32, logical_h: f32, x: i32, y: i32) {
+    crate::mac_win::place(raw, logical_w, logical_h, x, y);
+    crate::mouse_hook::POPUP_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut g) = LAST_POPUP_CENTER.lock() {
+        *g = Some((x + (logical_w as i32) / 2, y - (logical_h as i32) / 2));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn resize_hwnd(raw: isize, logical_w: f32, logical_h: f32) {
+    crate::mac_win::resize(raw, logical_w, logical_h);
+    crate::mouse_hook::POPUP_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn place_hwnd(_raw: isize, _logical_w: f32, _logical_h: f32, _x: i32, _y: i32) {}
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn resize_hwnd(_raw: isize, _logical_w: f32, _logical_h: f32) {}
 
 /// 启动时预热 UIA，避免第一次从 Word/Chromium 呼出时冷启动超时落到鼠标。
@@ -3662,7 +3724,14 @@ pub fn inline_rect(logical_w: f32, logical_h: f32, ax: i32, ay: i32) -> (i32, i3
     (x, y, pw, ph)
 }
 
-#[cfg(not(windows))]
+/// macOS：展开列表放光标下方（放不下翻到上方）；返回 AppKit `(x, 顶边, w, h)`。
+#[cfg(target_os = "macos")]
+pub fn inline_rect(logical_w: f32, logical_h: f32, ax: i32, ay: i32) -> (i32, i32, i32, i32) {
+    let (x, top) = crate::mac_win::caret_card(ax, ay, mac_caret_h(), logical_w, logical_h, false);
+    (x, top, logical_w as i32, logical_h as i32)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn inline_rect(_logical_w: f32, _logical_h: f32, _ax: i32, _ay: i32) -> (i32, i32, i32, i32) {
     (0, 0, 1, 1)
 }
@@ -3806,7 +3875,19 @@ pub fn inline_preview_rect(
     (x, y, pw, ph)
 }
 
-#[cfg(not(windows))]
+/// macOS：收起态提示卡放光标右上方（放不下翻到下方）；返回 AppKit `(x, 顶边, w, h)`。
+#[cfg(target_os = "macos")]
+pub fn inline_preview_rect(
+    logical_w: f32,
+    logical_h: f32,
+    ax: i32,
+    ay: i32,
+) -> (i32, i32, i32, i32) {
+    let (x, top) = crate::mac_win::caret_card(ax, ay, mac_caret_h(), logical_w, logical_h, true);
+    (x, top, logical_w as i32, logical_h as i32)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn inline_preview_rect(
     _logical_w: f32,
     _logical_h: f32,
@@ -4178,7 +4259,13 @@ pub fn dialog_rect(anchor: isize) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-#[cfg(not(windows))]
+/// mac：anchor 是宿主 pid，矩形为 CG 坐标（左上原点、y 向下）。
+#[cfg(target_os = "macos")]
+pub fn dialog_rect(anchor: isize) -> Option<(i32, i32, i32, i32)> {
+    crate::mac_filejump::panel_rect(anchor)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn dialog_rect(_anchor: isize) -> Option<(i32, i32, i32, i32)> {
     None
 }
@@ -4193,7 +4280,12 @@ pub fn dialog_alive(anchor: isize) -> bool {
     unsafe { IsWindow(Some(HWND(anchor as *mut _))).as_bool() }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn dialog_alive(anchor: isize) -> bool {
+    crate::mac_filejump::panel_alive(anchor)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn dialog_alive(_anchor: isize) -> bool {
     false
 }
@@ -4268,7 +4360,20 @@ pub fn redock_picker(anchor: isize) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn redock_picker(anchor: isize) -> bool {
+    let hwnd = crate::mouse_hook::FJ_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd == 0 {
+        return true;
+    }
+    let Some(rect) = dialog_rect(anchor) else {
+        return false;
+    };
+    crate::mac_win::redock_cg(hwnd, rect);
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn redock_picker(_anchor: isize) -> bool {
     true
 }
@@ -4951,10 +5056,25 @@ pub fn uia_composing() -> bool {
 
 
 
-#[cfg(not(windows))]
+/// macOS：返回前台应用 pid（充当粘贴目标句柄）；前台是自己时为 0。
+#[cfg(target_os = "macos")]
+pub fn foreground_hwnd() -> isize {
+    crate::mac_win::frontmost_pid()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn foreground_hwnd() -> isize {
     0
 }
+
+/// macOS：粘贴前把前台交回呼出时的目标应用（`target` 为 pid）。
+#[cfg(target_os = "macos")]
+pub fn restore_foreground(target: isize) {
+    crate::mac_win::activate_pid(target);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn restore_foreground(_target: isize) {}
 
 #[cfg(not(windows))]
 pub fn fg_info_line(_hwnd: isize) -> String {
@@ -4978,7 +5098,15 @@ pub fn focus_is_password() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS：焦点是 `AXSecureTextField`。（系统安全输入开着时 tap 本来就收不到键，这里兜竞态。）
+#[cfg(target_os = "macos")]
+pub fn focus_is_password() -> bool {
+    crate::mac_ax::focused_element()
+        .map(|e| crate::mac_ax::is_secure(&e))
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn focus_is_password() -> bool {
     false
 }
@@ -5010,7 +5138,13 @@ pub fn foreground_class() -> String {
     String::new()
 }
 
-#[cfg(not(windows))]
+/// mac：前台应用可执行文件名（小写）；前台是自己/取不到为空串。
+#[cfg(target_os = "macos")]
+pub fn foreground_exe_base() -> String {
+    crate::mac_win::frontmost_app().map(|a| a.exe).unwrap_or_default()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn foreground_exe_base() -> String {
     String::new()
 }
@@ -5370,6 +5504,7 @@ mod tests {
         assert!(!wework_is_main_chat_class(""));
     }
 
+    #[cfg(windows)]
     #[test]
     fn tsf_physical_point_scales_into_logical_fg() {
         // 旧兜底：无宿主 DPI 信息时，TSF 物理点落在逻辑前台框外则按屏缩放除一次。
@@ -5381,6 +5516,7 @@ mod tests {
         assert_eq!(normalize_point_with_scale((10, 10), fg, 2.0, 2.0), (10, 10));
     }
 
+    #[cfg(windows)]
     #[test]
     fn tsf_system_aware_host_on_100pct_secondary_scales_by_system_dpi() {
         // 企业微信真实现场（2026-12-17 复现）：主屏 2880x1920@200%（系统 DPI 192），
@@ -5421,6 +5557,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn obstruction_avoid_lifts_hud_and_inline_same_rule() {
         let work = (0, 0, 1920, 1080);
@@ -5450,6 +5587,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn beside_hud_x_prefers_right_and_flips_left_when_no_room() {
         // 正常：贴在队列 HUD 右侧 8px 间距。
@@ -5538,6 +5676,7 @@ mod tests {
         assert!(!is_mozilla_window_class(""));
     }
 
+    #[cfg(windows)]
     #[test]
     fn safe_array_empty_and_short_rejected() {
         // 回归 v0.10.29 闪退：collapsed UIA range 返回 0 元素 SAFEARRAY，
@@ -5574,6 +5713,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn chromium_non_editable_focus_rejected() {
         use windows::Win32::UI::Accessibility::{
@@ -5667,7 +5807,28 @@ pub fn fj_rect(
     }
 }
 
-#[cfg(not(windows))]
+/// mac：返回 `(x, 顶边, w, h)`，AppKit 坐标（与 `mac_win::show_float` 同口径）。
+#[cfg(target_os = "macos")]
+pub fn fj_rect(
+    follow_mouse: bool,
+    anchor_dialog: isize,
+    logical_w: f32,
+    logical_h: f32,
+) -> (i32, i32, i32, i32) {
+    let w = logical_w.max(1.0) as i32;
+    let h = logical_h.max(1.0) as i32;
+    if !follow_mouse && anchor_dialog != 0 {
+        if let Some(rect) = dialog_rect(anchor_dialog) {
+            if let Some((x, top)) = crate::mac_win::dock_beside_cg(rect, logical_w, logical_h) {
+                return (x, top, w, h);
+            }
+        }
+    }
+    let (x, top, _) = crate::mac_win::mouse_anchor();
+    (x, top, w, h)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn fj_rect(
     _follow_mouse: bool,
     _anchor_dialog: isize,
@@ -5723,5 +5884,10 @@ pub fn clamp_floating(raw: isize) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn clamp_floating(raw: isize) {
+    crate::mac_win::clamp_on_screen(raw);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn clamp_floating(_raw: isize) {}

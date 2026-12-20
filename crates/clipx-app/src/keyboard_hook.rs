@@ -454,9 +454,155 @@ pub fn phys_mask() -> u32 {
     platform::phys_mask()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn phys_mask() -> u32 {
+    mac::phys_mask()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn phys_mask() -> u32 {
     0
+}
+
+/// macOS 自家注入事件的 `kCGEventSourceUserData` 标记（"clipx"）：钩子见到即放行。
+#[cfg(target_os = "macos")]
+pub const MAC_INJECT_MAGIC: i64 = 0x63_6C_69_70_78;
+
+#[cfg(target_os = "macos")]
+#[path = "keyboard_hook_mac.rs"]
+mod mac;
+
+#[cfg(target_os = "macos")]
+pub use mac::tap_hotkey_recent;
+
+/// macOS 虚拟按键码（kVK_*，物理位置）→ Windows 虚键码（US 布局同位置）。
+/// 绑定表 `keymap` 与热键配置都按 Windows 虚键码存，mac 钩子先换算再路由。
+/// 纯函数，跨平台单测。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn mac_keycode_to_vk(kc: u16) -> Option<u32> {
+    Some(match kc {
+        0x00 => 0x41, // A
+        0x01 => 0x53, // S
+        0x02 => 0x44, // D
+        0x03 => 0x46, // F
+        0x04 => 0x48, // H
+        0x05 => 0x47, // G
+        0x06 => 0x5A, // Z
+        0x07 => 0x58, // X
+        0x08 => 0x43, // C
+        0x09 => 0x56, // V
+        0x0A => 0xE2, // ISO §（OEM_102）
+        0x0B => 0x42, // B
+        0x0C => 0x51, // Q
+        0x0D => 0x57, // W
+        0x0E => 0x45, // E
+        0x0F => 0x52, // R
+        0x10 => 0x59, // Y
+        0x11 => 0x54, // T
+        0x12 => 0x31, // 1
+        0x13 => 0x32, // 2
+        0x14 => 0x33, // 3
+        0x15 => 0x34, // 4
+        0x16 => 0x36, // 6
+        0x17 => 0x35, // 5
+        0x18 => 0xBB, // =
+        0x19 => 0x39, // 9
+        0x1A => 0x37, // 7
+        0x1B => 0xBD, // -
+        0x1C => 0x38, // 8
+        0x1D => 0x30, // 0
+        0x1E => 0xDD, // ]
+        0x1F => 0x4F, // O
+        0x20 => 0x55, // U
+        0x21 => 0xDB, // [
+        0x22 => 0x49, // I
+        0x23 => 0x50, // P
+        0x24 => 0x0D, // Return
+        0x25 => 0x4C, // L
+        0x26 => 0x4A, // J
+        0x27 => 0xDE, // '
+        0x28 => 0x4B, // K
+        0x29 => 0xBA, // ;
+        0x2A => 0xDC, // \
+        0x2B => 0xBC, // ,
+        0x2C => 0xBF, // /
+        0x2D => 0x4E, // N
+        0x2E => 0x4D, // M
+        0x2F => 0xBE, // .
+        0x30 => 0x09, // Tab
+        0x31 => 0x20, // Space
+        0x32 => 0xC0, // `
+        0x33 => 0x08, // Delete（退格）
+        0x35 => 0x1B, // Escape
+        0x41 => 0x6E, // 小键盘 .
+        0x43 => 0x6A, // 小键盘 *
+        0x45 => 0x6B, // 小键盘 +
+        0x4B => 0x6F, // 小键盘 /
+        0x4C => 0x0D, // 小键盘 Enter
+        0x4E => 0x6D, // 小键盘 -
+        0x52..=0x59 => 0x60 + (kc as u32 - 0x52), // 小键盘 0-7
+        0x5B => 0x68, // 小键盘 8
+        0x5C => 0x69, // 小键盘 9
+        0x60 => 0x74, // F5
+        0x61 => 0x75, // F6
+        0x62 => 0x76, // F7
+        0x63 => 0x72, // F3
+        0x64 => 0x77, // F8
+        0x65 => 0x78, // F9
+        0x67 => 0x7A, // F11
+        0x6D => 0x79, // F10
+        0x6F => 0x7B, // F12
+        0x73 => 0x24, // Home
+        0x74 => 0x21, // PageUp
+        0x75 => 0x2E, // 向前删除
+        0x76 => 0x73, // F4
+        0x77 => 0x23, // End
+        0x78 => 0x71, // F2
+        0x79 => 0x22, // PageDown
+        0x7A => 0x70, // F1
+        0x7B => 0x25, // ←
+        0x7C => 0x27, // →
+        0x7D => 0x28, // ↓
+        0x7E => 0x26, // ↑
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod mac_keycode_tests {
+    use super::mac_keycode_to_vk;
+
+    #[test]
+    fn default_hotkey_keys_map_to_windows_vk() {
+        // 默认热键：Ctrl+` / Ctrl+G / Alt+/ / Ctrl+- / Ctrl+= / Ctrl+Alt+V / Ctrl+Alt+L
+        assert_eq!(mac_keycode_to_vk(0x32), Some(0xC0));
+        assert_eq!(mac_keycode_to_vk(0x05), Some(0x47));
+        assert_eq!(mac_keycode_to_vk(0x2C), Some(0xBF));
+        assert_eq!(mac_keycode_to_vk(0x1B), Some(0xBD));
+        assert_eq!(mac_keycode_to_vk(0x18), Some(0xBB));
+        assert_eq!(mac_keycode_to_vk(0x09), Some(0x56));
+        assert_eq!(mac_keycode_to_vk(0x25), Some(0x4C));
+    }
+
+    #[test]
+    fn digits_and_navigation_keys() {
+        // 数字行在 mac 上不是连续码：1..9,0 = 12 13 14 15 17 16 1A 1C 19 1D
+        let row = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19, 0x1D];
+        for (i, kc) in row.iter().enumerate() {
+            let want = if i == 9 { 0x30 } else { 0x31 + i as u32 };
+            assert_eq!(mac_keycode_to_vk(*kc), Some(want), "kc={kc:#x}");
+        }
+        assert_eq!(mac_keycode_to_vk(0x7E), Some(0x26));
+        assert_eq!(mac_keycode_to_vk(0x7D), Some(0x28));
+        assert_eq!(mac_keycode_to_vk(0x24), Some(0x0D));
+        assert_eq!(mac_keycode_to_vk(0x35), Some(0x1B));
+        assert_eq!(mac_keycode_to_vk(0x33), Some(0x08));
+        assert_eq!(mac_keycode_to_vk(0x52), Some(0x60));
+        assert_eq!(mac_keycode_to_vk(0x5C), Some(0x69));
+        // 修饰键与 Fn 不归这张表（走 flagsChanged）
+        assert_eq!(mac_keycode_to_vk(0x37), None);
+        assert_eq!(mac_keycode_to_vk(0x3F), None);
+    }
 }
 
 /// 呼出用的修饰键（Alt / Win）此刻是否**还按在手里**：按住它点行 = 入队。
@@ -3739,7 +3885,13 @@ pub fn hook_hits() -> u64 {
     0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use mac::{
+    clear_alt_tap_state, current_modifiers, heal_stuck_modifiers, install, release_hotkey_modifiers,
+    uninstall,
+};
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 mod fallback {
     pub fn install() -> bool {
         true
@@ -3756,7 +3908,7 @@ mod fallback {
     pub fn release_hotkey_modifiers() {}
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub use fallback::{
     clear_alt_tap_state, current_modifiers, heal_stuck_modifiers, install, release_hotkey_modifiers,
     uninstall,

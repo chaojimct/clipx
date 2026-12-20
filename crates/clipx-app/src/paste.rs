@@ -294,7 +294,15 @@ pub fn send_backspaces(n: usize) {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS：kVK_Delete（0x33）× N，最多 64 次（与 Windows 同上限）。
+#[cfg(target_os = "macos")]
+pub fn send_backspaces(n: usize) {
+    for _ in 0..n.min(64) {
+        cg::send_chord(0x33, 0);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn send_backspaces(_n: usize) {}
 
 /// 回放一个被吞掉的按键（组字中误吞时的补偿）：原样按下再抬起。
@@ -328,7 +336,24 @@ pub fn send_vk_tap(vk: u16) {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS：Windows VK → mac 虚拟键码后回放（只覆盖行内/填充会重放的那几个键）。
+#[cfg(target_os = "macos")]
+pub fn send_vk_tap(vk: u16) {
+    let kc = match vk {
+        0x1B => 0x35, // Esc
+        0x0D => 0x24, // Return
+        0x09 => 0x30, // Tab
+        0x26 => 0x7E, // Up
+        0x28 => 0x7D, // Down
+        0x25 => 0x7B, // Left
+        0x27 => 0x7C, // Right
+        0x08 => 0x33, // Delete（退格）
+        _ => return,
+    };
+    cg::send_chord(kc, 0);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn send_vk_tap(_vk: u16) {}
 
 /// 逐字打出（SendInput Unicode）：剪贴板被目标劫持/禁用时的降级
@@ -393,8 +418,20 @@ pub fn send_unicode_text(text: &str) {
     flush(&mut buf);
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn send_unicode_text(_text: &str) {}
+
+/// macOS：CGEvent 携带 Unicode 串逐块打出（与 Windows 同口径：超 4096 字截断）。
+#[cfg(target_os = "macos")]
+pub fn send_unicode_text(text: &str) {
+    cg::send_unicode(text);
+}
+
+/// macOS：合成一次带修饰的按键（mac 虚拟键码 + CGEventFlags 位）。
+#[cfg(target_os = "macos")]
+pub fn mac_send_chord(keycode: u16, flags: u64) {
+    cg::send_chord(keycode, flags);
+}
 
 // ===== macOS：CGEvent Cmd+V（需辅助功能权限，M6a 引导授权） =====
 
@@ -409,21 +446,78 @@ mod cg {
     const VK_V: u16 = 9;
 
     pub(super) fn send_cmd_v() {
+        use core_graphics::event::{CGEventFlags, EventField};
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
+            eprintln!("粘贴：CGEventSource 创建失败（检查辅助功能权限）");
             return;
         };
-        let post = |e: &CGEvent| e.post(CGEventTapLocation::HID);
+        // 自家注入打标记：键盘钩子（EventTap）见到直接放行，批量推进也不把它当用户的 Cmd+V。
+        let post = |e: &CGEvent, flags: CGEventFlags| {
+            e.set_flags(flags);
+            e.set_integer_value_field(
+                EventField::EVENT_SOURCE_USER_DATA,
+                crate::keyboard_hook::MAC_INJECT_MAGIC,
+            );
+            e.post(CGEventTapLocation::HID);
+        };
+        let cmd = CGEventFlags::CGEventFlagCommand;
+        let none = CGEventFlags::CGEventFlagNull;
         if let Ok(cmd_down) = CGEvent::new_keyboard_event(source.clone(), VK_COMMAND, true) {
-            post(&cmd_down);
+            post(&cmd_down, cmd);
         }
         if let Ok(v_down) = CGEvent::new_keyboard_event(source.clone(), VK_V, true) {
-            post(&v_down);
+            post(&v_down, cmd);
         }
         if let Ok(v_up) = CGEvent::new_keyboard_event(source.clone(), VK_V, false) {
-            post(&v_up);
+            post(&v_up, cmd);
         }
         if let Ok(cmd_up) = CGEvent::new_keyboard_event(source, VK_COMMAND, false) {
-            post(&cmd_up);
+            post(&cmd_up, none);
+        }
+    }
+
+    /// 合成一次按键（按下+抬起），`flags` 为 CGEventFlags 位（Cmd=0x10_0000、Shift=0x2_0000 …）。
+    /// 修饰键直接打在主键事件的 flags 上，不额外合成修饰键按下，避免和用户手上按着的键打架。
+    pub(super) fn send_chord(keycode: u16, flags: u64) {
+        use core_graphics::event::{CGEventFlags, EventField};
+        let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
+            eprintln!("合成按键：CGEventSource 创建失败（检查辅助功能权限）");
+            return;
+        };
+        for down in [true, false] {
+            if let Ok(e) = CGEvent::new_keyboard_event(source.clone(), keycode, down) {
+                e.set_flags(CGEventFlags::from_bits_truncate(flags));
+                e.set_integer_value_field(
+                    EventField::EVENT_SOURCE_USER_DATA,
+                    crate::keyboard_hook::MAC_INJECT_MAGIC,
+                );
+                e.post(CGEventTapLocation::HID);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
+    pub(super) fn send_unicode(text: &str) {
+        use core_graphics::event::EventField;
+        let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
+            eprintln!("逐字输入：CGEventSource 创建失败（检查辅助功能权限）");
+            return;
+        };
+        let chars: Vec<char> = text.chars().take(4096).collect();
+        // CGEventKeyboardSetUnicodeString 单事件上限约 20 个 UTF-16 单元（代理对算两个）。
+        for chunk in chars.chunks(8) {
+            let s: String = chunk.iter().collect();
+            for down in [true, false] {
+                if let Ok(e) = CGEvent::new_keyboard_event(source.clone(), 0, down) {
+                    e.set_string(&s);
+                    e.set_integer_value_field(
+                        EventField::EVENT_SOURCE_USER_DATA,
+                        crate::keyboard_hook::MAC_INJECT_MAGIC,
+                    );
+                    e.post(CGEventTapLocation::HID);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 }

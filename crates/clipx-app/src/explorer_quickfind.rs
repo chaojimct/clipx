@@ -451,7 +451,13 @@ fn activate(state: &mut QfState, idx: usize) {
                         shell_execute_path(&path);
                     }
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                {
+                    // mac 面板里不会有快查会话（只在 Finder 前台启动），直接打开。
+                    let _ = frame;
+                    shell_execute_path(&path);
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     let _ = (frame, path);
                 }
@@ -759,7 +765,10 @@ fn list_folder_children(folder: &str, typing: &str, max: usize) -> Vec<ResultIte
             continue;
         }
         let is_folder = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        #[cfg(windows)]
         let full = ent.path().to_string_lossy().replace('/', "\\");
+        #[cfg(not(windows))]
+        let full = ent.path().to_string_lossy().into_owned();
         items.push(ResultItem {
             full_path: full,
             file_name: name,
@@ -1163,7 +1172,14 @@ fn shell_desktop_dir() -> Option<String> {
     crate::explorer_shell::desktop_dir()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn shell_desktop_dir() -> Option<String> {
+    let home = std::env::var_os("HOME")?;
+    let d = std::path::Path::new(&home).join("Desktop");
+    d.is_dir().then(|| d.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn shell_desktop_dir() -> Option<String> {
     None
 }
@@ -1173,7 +1189,13 @@ fn shell_explorer_folder_path(frame: isize) -> Option<String> {
     crate::explorer_shell::explorer_folder_path(frame)
 }
 
-#[cfg(not(windows))]
+/// mac：frame 是 Finder pid，目录取前台 Finder 窗口的 AXDocument。
+#[cfg(target_os = "macos")]
+fn shell_explorer_folder_path(_frame: isize) -> Option<String> {
+    crate::mac_filejump::finder_front_folder()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn shell_explorer_folder_path(_frame: isize) -> Option<String> {
     None
 }
@@ -1191,7 +1213,13 @@ fn shell_navigate_and_select(frame: isize, target: &str) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// mac：Finder「显示」= 进入父目录并选中（`open -R`），已有窗口展示该目录时复用。
+#[cfg(target_os = "macos")]
+fn shell_navigate_and_select(_frame: isize, target: &str) -> bool {
+    shell_reveal(target)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn shell_navigate_and_select(_frame: isize, _target: &str) -> bool {
     false
 }
@@ -1236,7 +1264,18 @@ fn shell_reveal(target: &str) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn shell_reveal(target: &str) -> bool {
+    match clipx_jump::reveal(target) {
+        Ok(ok) => ok,
+        Err(e) => {
+            crate::win_popup::write_data_log("qf_nav.log", &format!("reveal {target}: {e}"));
+            false
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn shell_reveal(_target: &str) -> bool {
     false
 }
@@ -1258,7 +1297,14 @@ fn shell_execute_path(path: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn shell_execute_path(path: &str) {
+    if let Err(e) = clipx_jump::open_path(path) {
+        crate::win_popup::write_data_log("qf_nav.log", &format!("open {path}: {e}"));
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn shell_execute_path(_path: &str) {}
 
 #[cfg(test)]
@@ -1600,6 +1646,7 @@ mod plugin_shell_tests {
         crate::plugin::PluginCtx {
             settings,
             evt_tx: tx,
+
             main_visible,
         }
     }

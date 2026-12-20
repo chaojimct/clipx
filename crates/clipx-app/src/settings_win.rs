@@ -615,7 +615,32 @@ fn read_apps_use_light() -> bool {
     err == ERROR_SUCCESS && dword == 1
 }
 
-#[cfg(not(windows))]
+/// mac：读全局域 `AppleInterfaceStyle`（深色为 "Dark"，浅色时该键不存在）。
+/// 带 3 秒缓存，兼顾「系统切换后能跟上」与高频调用的开销。
+#[cfg(target_os = "macos")]
+pub fn system_uses_light() -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((at, v)) = *g {
+            if at.elapsed() < Duration::from_secs(3) {
+                return v;
+            }
+        }
+    }
+    let style = objc2_foundation::NSUserDefaults::standardUserDefaults()
+        .stringForKey(objc2_foundation::ns_string!("AppleInterfaceStyle"))
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let light = !style.eq_ignore_ascii_case("dark");
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), light));
+    }
+    light
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn system_uses_light() -> bool {
     false
 }

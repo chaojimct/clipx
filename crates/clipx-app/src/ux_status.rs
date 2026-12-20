@@ -25,7 +25,7 @@ pub fn vault_boundary_hint(b: VaultBoundary) -> &'static str {
             "未检测到 Bitwarden CLI：打开设置 → 密码库，点「下载」装内建包，或自行安装 bw 后再搜 `bw `。"
         }
         VaultBoundary::Locked => {
-            "密码库已锁定：打开设置 → 密码库，点「解锁」输入主密码（记住设备开着可用 Windows Hello）。"
+            concat!("密码库已锁定：打开设置 → 密码库，点「解锁」输入主密码（记住设备开着可用 ", crate::hello::hello_name!(), "）。")
         }
         VaultBoundary::Needs2fa => {
             "需要二次验证：设置 → 密码库点「登录」，弹窗内可输入验证器 / 邮箱验证码完成；YubiKey 方式请到终端或网页完成一次。"

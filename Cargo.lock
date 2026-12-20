@@ -949,6 +949,7 @@ name = "clipx-app"
 version = "0.10.43"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "clipboard-rs",
  "clipx-core",
  "clipx-doc",
@@ -964,7 +965,11 @@ dependencies = [
  "global-hotkey",
  "gpui-kit",
  "image",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "raw-window-handle",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1048,6 +1053,8 @@ dependencies = [
  "clipx-core",
  "clipx-store",
  "image",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "rapidocr-core",
  "serde",
  "serde_json",

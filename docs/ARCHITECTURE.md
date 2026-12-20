@@ -189,6 +189,26 @@ Ctrl+C 钩子上报不吞（TextInput 原生复制继续，逻辑层互斥）。
   故只记决策，待证书到位单开一版。
 - 代价：零（纯 Win32 读进程 token，一次粘贴一次查询，失败默认不拦截）。
 
+### ADR-018 macOS 平台对位：AX 代 UIA、Spotlight 代 Everything、Vision 代 Media OCR、Touch ID 代 Hello
+
+- 原则：逻辑层不分叉，只在平台后端换实现；Windows 有的能力 mac 都给同语义的对位。
+- 辅助功能（`clipx-app/src/mac_ax.rs`）：AXUIElement 直调（ApplicationServices），
+  承担 UIA / GetGUIThreadInfo 的角色——打开/存储面板识别（`AXIdentifier`
+  open-panel/save-panel）、Finder 当前目录（AXDocument）、行内补全光标（AXBoundsForRange）、
+  密码框（`AXSecureTextField`）与 AXValue 直填。全部坐标用 CG（左上原点），
+  落窗前换 AppKit。键盘 tap 回调里禁止 AX 调用（会顶超时），前台态由 120ms 观察线程写原子量。
+- 全盘检索（`clipx-everything/src/spotlight.rs`）：`mdfind` + `kMDItemFSName` 通配；
+  `parent:` 直接 `read_dir`（Spotlight 不擅长列目录）。Spotlight 单次 200–400ms，
+  时间预算下限 1.5s。
+- 系统 OCR（`clipx-ocr/src/vision.rs`）：`VNRecognizeTextRequest`（accurate，zh-Hans/zh-Hant/en-US），
+  objc2 消息发送直调，无 UI 依赖；行框来自 observation，词框用 `boundingBoxForRange:`
+  （CJK 每字一词），与 Media OCR 的行/词框结构一致。依赖 `objc2` / `objc2-foundation`（已在依赖树中）。
+- 快速解锁（`clipx-app/src/hello.rs`）：`LAContext` DeviceOwnerAuthentication（Touch ID，失败可用登录密码，
+  与 Hello 的 PIN 兜底同语义）+ 登录钥匙串存会话（`security-framework`，代 DPAPI），
+  回调用 `block2`。两者均已在依赖树中（gpui / reqwest 传递依赖），不增包体。
+- 无对位（不做）：Win+V 接管（mac 无系统剪贴板历史面板）、管理员提权、WPF 历史导入、
+  Windows 系统剪贴板历史——前提在 mac 上不存在。
+
 ## 3. 数据流
 
 ```

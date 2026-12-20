@@ -17,6 +17,9 @@ pub mod search;
 
 #[cfg(windows)]
 mod ipc;
+// macOS：Spotlight（mdfind）顶替 Everything
+#[cfg(target_os = "macos")]
+mod spotlight;
 // findx 客户端三平台可用（Windows 命名管道 / macOS+Linux UDS，同一 JSON 行协议）
 mod findx_pipe;
 
@@ -81,7 +84,11 @@ pub fn is_running() -> bool {
     {
         ipc::find_everything_hwnd().is_some()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        spotlight::available()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         // 非 Windows 没有窗口探测，以 findx 端点缓存为准
         findx_pipe::has_cached_pipe()
@@ -130,7 +137,11 @@ pub fn query(search: &str, max_results: u32, timeout: Duration) -> Result<QueryR
     {
         ipc::query(search, max_results, timeout)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        spotlight::query(search, max_results, timeout)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Err(QueryError::NotRunning)
     }
@@ -194,7 +205,11 @@ pub fn query_engine(
             {
                 ipc::query_official(search, max_results, timeout)
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                spotlight::query(search, max_results, timeout)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = (search, max_results, timeout);
                 Err(QueryError::NotRunning)
@@ -207,7 +222,11 @@ pub fn query_engine(
                 {
                     ipc::query_official(search, max_results, timeout)
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                {
+                    spotlight::query(search, max_results, timeout)
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     Err(QueryError::NotRunning)
                 }

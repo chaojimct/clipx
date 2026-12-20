@@ -79,6 +79,33 @@ windows = { version = "0.59", features = [
 ] }
 
 # macOS 粘贴模拟：CGEvent 合成 Cmd+V（servo 绑定，纯 Rust 可交叉 check）
+# AppKit 浮层显隐/落位（与 gpui-pre-macos 同版本 objc2）
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.24"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSEvent",
+    "NSScreen",
+    "NSWindow",
+    "NSStatusBar",
+    "NSStatusItem",
+    "NSStatusBarButton",
+    "NSMenu",
+    "NSMenuItem",
+    "NSApplication",
+    "NSRunningApplication",
+    "NSWorkspace",
+    "NSResponder",
+    "NSView",
+    "NSButton",
+    "NSControl",
+    "NSButtonCell",
+    "NSActionCell",
+    "NSCell",
+    "NSImage",
+] }
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString", "NSURL", "NSArray", "NSEnumerator", "NSUserDefaults"] }
+# 密码库快速解锁（Touch ID 版 Windows Hello）：会话存钥匙串、LAContext 回调用 block（均已在依赖树中）
+security-framework = "3"
+block2 = "0.6"
 

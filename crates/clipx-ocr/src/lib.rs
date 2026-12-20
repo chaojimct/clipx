@@ -11,6 +11,10 @@ pub mod rapid;
 mod media_ocr;
 #[cfg(windows)]
 pub use media_ocr::MediaOcrEngine;
+#[cfg(target_os = "macos")]
+mod vision;
+#[cfg(target_os = "macos")]
+pub use vision::VisionOcrEngine;
 
 use std::sync::mpsc::{Receiver, SyncSender};
 
@@ -128,6 +132,9 @@ pub struct AutoOcrEngine {
     model_dir: std::path::PathBuf,
     #[cfg(windows)]
     media: Option<MediaOcrEngine>,
+    /// macOS 系统引擎（Vision）。
+    #[cfg(target_os = "macos")]
+    media: Option<VisionOcrEngine>,
 }
 
 impl AutoOcrEngine {
@@ -135,10 +142,12 @@ impl AutoOcrEngine {
     pub fn new(mode: OcrEngineMode, model_dir: std::path::PathBuf) -> Self {
         #[cfg(windows)]
         let media = MediaOcrEngine::new();
+        #[cfg(target_os = "macos")]
+        let media = VisionOcrEngine::new();
         Self {
             mode,
             model_dir,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             media,
         }
     }
@@ -168,7 +177,7 @@ impl AutoOcrEngine {
                 Err(e) => eprintln!("RapidOCR 失败，回退系统引擎: {e:#}"),
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(m) = self.media.as_mut() {
             // Media 路径自带行框（P1a），保持原行为。
             return m.recognize_lines(png);

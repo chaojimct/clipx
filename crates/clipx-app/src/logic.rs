@@ -505,7 +505,7 @@ fn vault_action_row(op: VaultOp) -> ListItem {
     match op {
         VaultOp::Unlock => vault_ext_row("vault-unlock", "解锁 vault（回车开弹窗输主密码）"),
         VaultOp::Login => vault_ext_row("vault-login", "登录 vault（回车开登录弹窗，支持验证码）"),
-        VaultOp::HelloUnlock => vault_ext_row("vault-hello", "用 Windows Hello 解锁（回车）"),
+        VaultOp::HelloUnlock => vault_ext_row("vault-hello", concat!("用 ", crate::hello::hello_name!(), " 解锁（回车）")),
         _ => vault_hint(""),
     }
 }
@@ -865,7 +865,7 @@ impl VaultOp {
             VaultOp::Sync => "正在同步…",
             VaultOp::Unlock => "正在解锁…",
             VaultOp::Lock => "正在锁定…",
-            VaultOp::HelloUnlock => "正在等待 Windows Hello 确认…",
+            VaultOp::HelloUnlock => concat!("正在等待 ", crate::hello::hello_name!(), " 确认…"),
         }
     }
 
@@ -1350,7 +1350,7 @@ fn run_vault_job(op: VaultOp, job: VaultJob) -> VaultOpResult {
         VaultOp::HelloUnlock => {
             // Hello 手势（弹系统确认框，阻塞等用户，后台线程里等）→ 读 DPAPI 会话 → 验活。
             if let Err(e) = crate::hello::verify("解锁 clipx 密码库") {
-                return vault_err(op, format!("Windows Hello 没通过：{e}"));
+                return vault_err(op, format!(concat!(crate::hello::hello_name!(), " 没通过：{}"), e));
             }
             let Some(sess) = crate::hello::load_session(&job.data_dir) else {
                 return vault_err(op, "没记住过这台设备：先用主密码解锁一次并打开记住设备".into());
@@ -1361,7 +1361,7 @@ fn run_vault_job(op: VaultOp, job: VaultJob) -> VaultOpResult {
                     // 会话活着 = 已登录态：serve 从此可用，清「启动即退」记账。
                     clipx_vault::serve::mark_serve_ok();
                     let session = v.clone_session().map(|s| s.to_string());
-                    vault_ok(op, "已用 Windows Hello 解锁".into(), session)
+                    vault_ok(op, concat!("已用 ", crate::hello::hello_name!(), " 解锁").into(), session)
                 }
                 _ => {
                     // 会话过期/被服务端作废：忘掉，下次走主密码。
@@ -2098,7 +2098,7 @@ struct State {
     /// 老版 WPF 现状（迁移收尾：「设置 → 关于」页展示与停用入口）。
     /// None = 没检测到老版（或还没检完）。
     legacy_wpf: Option<LegacyWpfUi>,
-    #[cfg(windows)]
+    /// 呼出时的粘贴目标：Windows 为前台 HWND，macOS 为前台应用 pid，其余平台恒 0。
     foreground_at_show: isize,
     /// 通用文本输入会话（最近点击落点 + 最近文本活动）。
     #[cfg(windows)]
@@ -2121,15 +2121,15 @@ struct State {
     inline_visible: bool,
     /// 光标右上角的单行补全提示卡（ghost 的新形态；↓ 展开成列表）。
     inline_preview_on: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     inline_fg: isize,
     /// show 时算好的锚点：存量更新节流跟随，不再每键跑全量探测
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     inline_ax: i32,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     inline_ay: i32,
     /// 上次锚点解析时刻：存量更新 700ms 节流跟随光标
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     inline_resolved_at: std::time::Instant,
     /// 插件管理窗口左侧导航选中（统一序号；只存不落盘，重开保持）。
     plugin_selected: usize,
@@ -2305,7 +2305,6 @@ impl State {
                 win
             },
             legacy_wpf: None,
-            #[cfg(windows)]
             foreground_at_show: 0,
             #[cfg(windows)]
             text_session: None,
@@ -2321,13 +2320,13 @@ impl State {
             inline_offset: 0,
             inline_visible: false,
             inline_preview_on: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             inline_fg: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             inline_ax: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             inline_ay: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             inline_resolved_at: std::time::Instant::now(),
 
             plugin_selected: 0,
@@ -3200,6 +3199,9 @@ fn handle(
                 fill_hide(state, deps);
             }
             if state.visible && state.settings.hide_on_click_outside && !state.window_pinned {
+                // mac：点外关窗时用户正把焦点交给被点的应用，别再把前台抢回呼出时的目标。
+                #[cfg(target_os = "macos")]
+                crate::mac_win::skip_next_yield();
                 hide_popup(state);
             }
             if state.fj.visible {
@@ -7117,13 +7119,24 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
             &format!("mod-ring(show) {}", keyboard_hook::drain_mod_ring()),
         );
     }
+    // mac：目标是前台应用 pid。前台是自己（用户点过弹窗/设置窗）时得 0，保留上一次目标。
+    #[cfg(target_os = "macos")]
+    {
+        let fg = win_popup::foreground_hwnd();
+        if fg != 0 {
+            state.foreground_at_show = fg;
+        }
+    }
     let mut bundle = ui_bundle(state);
     bundle.show = true;
     bundle.reposition = true;
     #[cfg(windows)]
     let (ax, ay, anchor_branch) =
         win_popup::resolve_popup_anchor(&state.settings.popup_position);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let (ax, ay, anchor_branch) =
+        win_popup::resolve_popup_anchor(&state.settings.popup_position);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let (ax, ay, anchor_branch) = (0, 0, "unsupported".to_string());
     bundle.anchor_x = ax;
     bundle.anchor_y = ay;
@@ -7441,8 +7454,20 @@ fn fill_push(state: &mut State, deps: &LogicDeps) {
     } else {
         "list"
     };
+    #[cfg(not(target_os = "macos"))]
     let (work, (sx, sy)) =
         crate::win_popup::monitor_work_and_dpi(rect.0 + rect.2 / 2, rect.1 + rect.3);
+    // macOS：探针矩形是 CG pt（scale 恒 1），工作区取锚点所在显示器（CG），顶部让出菜单栏 25pt。
+    #[cfg(target_os = "macos")]
+    let (work, (sx, sy)) = (
+        crate::mac_ax::display_bounds_at(
+            (rect.0 + rect.2 / 2) as f64,
+            (rect.1 + rect.3) as f64,
+        )
+        .map(|(l, t, r, b)| (l as i32, t as i32 + 25, r as i32, b as i32))
+        .unwrap_or((0, 0, 65535, 65535)),
+        (1.0, 1.0),
+    );
     // 逻辑宽跟输入框（物理→逻辑换算后再 clamp；Slint 布局与原生尺寸同源）。
     let w_log = vf::fill_width((rect.2 as f64 / sx).round() as i32) as f64;
     let h_log = 50.0
@@ -7454,6 +7479,8 @@ fn fill_push(state: &mut State, deps: &LogicDeps) {
     let w_phys = (w_log * sx).round() as i32;
     let h_phys = (h_log * sy).round() as i32;
     let (x, y) = vf::fill_anchor(rect, w_phys, h_phys, work);
+    #[cfg(target_os = "macos")]
+    let y = crate::mac_ax::cg_to_appkit_top(y as f64).round() as i32;
     let w = w_log as f32;
     let h = h_log as f32;
     let (hint, state_text, state_icon, state_btn) = match mode {
@@ -7648,6 +7675,9 @@ fn hide_popup(state: &mut State) {
     // （2026-12-15 现场：呼出后第一次点 Alt 没反应、第二次才出菜单）。
     state.alt_click_used = false;
     keyboard_hook::set_visible(false);
+    // mac：用户点过弹窗会把 clipx 激活；关窗后前台要交回目标，否则焦点落在隐形窗上。
+    #[cfg(target_os = "macos")]
+    crate::mac_win::yield_focus(state.foreground_at_show);
     #[cfg(windows)]
     {
         mouse_hook::POPUP_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -8210,14 +8240,7 @@ fn do_paste(
         return;
     };
     let target = {
-        #[cfg(windows)]
-        {
-            state.foreground_at_show
-        }
-        #[cfg(not(windows))]
-        {
-            0
-        }
+        state.foreground_at_show
     };
     let for_console = paste::is_console_target(target);
     // 密码库行：走秘密填充通道（现取现贴、剪贴板事后恢复），不走通用写回。
@@ -8287,7 +8310,6 @@ fn do_paste(
         keyboard_hook::heal_stuck_modifiers();
         // hide 走 UI 线程，先让出一轮再抢回呼出时的目标窗，否则 Ctrl+V 打到空处
         std::thread::sleep(Duration::from_millis(80));
-        #[cfg(windows)]
         win_popup::restore_foreground(target);
         std::thread::sleep(Duration::from_millis(30));
         // 高 IL 目标（管理员窗口）会吞掉合成键：内容已在剪贴板，
@@ -8404,14 +8426,7 @@ fn fill_vault_secret_item(
     drop(password);
     state.last_paste_at = Some(std::time::Instant::now());
     let target = {
-        #[cfg(windows)]
-        {
-            state.foreground_at_show
-        }
-        #[cfg(not(windows))]
-        {
-            0
-        }
+        state.foreground_at_show
     };
     let pinned = state.window_pinned;
     if !pinned {
@@ -8419,7 +8434,6 @@ fn fill_vault_secret_item(
     }
     if state.settings.paste_simulate {
         std::thread::sleep(Duration::from_millis(80));
-        #[cfg(windows)]
         win_popup::restore_foreground(target);
         std::thread::sleep(Duration::from_millis(30));
         let mode = paste::paste_mode_for_target(target, &state.settings.paste_mode);
@@ -8569,14 +8583,7 @@ fn autotype_fill_item(
     };
     let username = cached.username.trim().to_string();
     let target = {
-        #[cfg(windows)]
-        {
-            state.foreground_at_show
-        }
-        #[cfg(not(windows))]
-        {
-            0
-        }
+        state.foreground_at_show
     };
     let assoc_exe = crate::win_popup::foreground_exe_base();
     let pinned = state.window_pinned;
@@ -8584,7 +8591,6 @@ fn autotype_fill_item(
         hide_popup(state);
     }
     std::thread::sleep(Duration::from_millis(80));
-    #[cfg(windows)]
     win_popup::restore_foreground(target);
     std::thread::sleep(Duration::from_millis(30));
     // TOTP 预取：直填路径可能把它键入验证码框（G）；无 TOTP/取失败即 None，
@@ -8938,21 +8944,13 @@ fn vault_fill_field(
             // 逐字模式：直打用户名，不碰剪贴板（焦点已在用户名框）。
             if state.settings.vault_type_mode {
                 let target = {
-                    #[cfg(windows)]
-                    {
-                        state.foreground_at_show
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        0
-                    }
+                    state.foreground_at_show
                 };
                 let pinned = state.window_pinned;
                 if !pinned {
                     hide_popup(state);
                 }
                 std::thread::sleep(Duration::from_millis(80));
-                #[cfg(windows)]
                 win_popup::restore_foreground(target);
                 std::thread::sleep(Duration::from_millis(30));
                 state.last_paste_at = Some(std::time::Instant::now());
@@ -8962,14 +8960,7 @@ fn vault_fill_field(
             }
             let saved = ctx.get_text().ok();
             let target = {
-                #[cfg(windows)]
-                {
-                    state.foreground_at_show
-                }
-                #[cfg(not(windows))]
-                {
-                    0
-                }
+                state.foreground_at_show
             };
             let pinned = state.window_pinned;
             if !pinned {
@@ -8981,7 +8972,6 @@ fn vault_fill_field(
             }
             state.last_paste_at = Some(std::time::Instant::now());
             std::thread::sleep(Duration::from_millis(80));
-            #[cfg(windows)]
             win_popup::restore_foreground(target);
             std::thread::sleep(Duration::from_millis(30));
             deps.gate.arm();
@@ -9206,6 +9196,13 @@ fn paste_queue_all(
         #[cfg(windows)]
         {
             state.foreground_at_show = crate::win_popup::foreground_hwnd();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let fg = crate::win_popup::foreground_hwnd();
+            if fg != 0 {
+                state.foreground_at_show = fg;
+            }
         }
     }
     let mode = state.settings.batch_mode.clone();
@@ -11916,7 +11913,7 @@ fn fj_show(state: &mut State, deps: &LogicDeps, found: Option<isize>, auto_jump:
     fj.hint = "正在采集路径…".to_string();
     fj.shown_at = Some(std::time::Instant::now());
     fj.last_dlg_rect = found.and_then(crate::win_popup::dialog_rect);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         fj.follow_kill = crate::filejump::follow_spawn(deps.evt_tx.clone(), fj.dialog);
     }
@@ -11927,7 +11924,13 @@ fn fj_show(state: &mut State, deps: &LogicDeps, found: Option<isize>, auto_jump:
         {
             clipx_filejump::dialog::win::classify_hwnd(d).ok()
         }
-        #[cfg(not(windows))]
+        // mac 只有系统 NSOpenPanel/NSSavePanel 一种（跳转统一走「前往文件夹」）。
+        #[cfg(target_os = "macos")]
+        {
+            let _ = d;
+            Some(clipx_filejump::DialogKind::System)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = d;
             None
@@ -11940,7 +11943,11 @@ fn fj_show(state: &mut State, deps: &LogicDeps, found: Option<isize>, auto_jump:
             {
                 clipx_filejump::dialog::win::intent_of_hwnd(d)
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                crate::mac_filejump::intent_of(d)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = d;
                 clipx_filejump::DialogIntent::Folders
@@ -11988,7 +11995,7 @@ fn fj_hide(state: &mut State, deps: &LogicDeps) {
     state.fj.pending_auto_jump = false;
     state.fj.nav_auto = false;
     state.fj.last_dlg_rect = None;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         crate::filejump::follow_stop(state.fj.follow_kill);
         state.fj.follow_kill = 0;
@@ -12464,7 +12471,9 @@ fn fj_on_toggle(
     state.qf.end_if_active();
     #[cfg(windows)]
     let found = clipx_filejump::dialog::win::resolve_from_foreground();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let found = crate::mac_filejump::resolve_from_foreground();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let found: Option<isize> = None;
     // 打开即跳「当前」（资源管理器目录）；只跳 Current，上次/收藏不动。
     fj_show(state, deps, found, true);
@@ -12653,6 +12662,10 @@ fn fj_activate(state: &mut State, deps: &LogicDeps) {
         // No dialog: open in Explorer + learn as recent.
         #[cfg(windows)]
         clipx_filejump::inject::win::open_in_explorer(&c.path);
+        #[cfg(target_os = "macos")]
+        if !crate::mac_filejump::open_in_finder(&c.path) {
+            notify_error(state, deps, &format!("无法在 Finder 中打开：{}", c.path));
+        }
         let mut recent = state.settings.filejump_recent.clone();
         crate::filejump::push_recent(
             &deps.settings_path,
@@ -13492,6 +13505,20 @@ fn inline_guarded(state: &State) -> bool {
             return false;
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // 前台是自己（frontmost_pid 对自身返回 0）/ 密码框 / 黑名单应用：不补全。
+        if crate::win_popup::foreground_hwnd() == 0 || crate::win_popup::focus_is_password() {
+            return false;
+        }
+        if !state.settings.inline_in_terminal && crate::mac_win::frontmost_is_terminal() {
+            return false;
+        }
+        let exe = crate::win_popup::foreground_exe_base();
+        if crate::inline::app_suppressed(&exe, &state.settings) {
+            return false;
+        }
+    }
     true
 }
 
@@ -13548,7 +13575,7 @@ fn handle_inline_key(
                 queue_hud_sync(state);
                 return;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 let fg = crate::win_popup::foreground_hwnd();
                 if state.inline_fg != 0 && state.inline_fg != fg {
@@ -13785,11 +13812,11 @@ fn inline_activate(
         ),
     );
     let target = {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             state.inline_fg
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             0
         }
@@ -13844,6 +13871,14 @@ fn inline_activate(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            // mac：Tab/Enter 的 keyup 先落地，再删词（已提交文本整段替换时才有退格）。
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (composing, synthetic_blocked);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                crate::paste::send_backspaces(backspaces);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let Ok(ctx) = ClipboardContext::new() else {
                 return;
             };
@@ -13876,6 +13911,8 @@ fn inline_activate(
                 #[cfg(not(windows))]
                 {
                     let _ = &paste_mode;
+                    // Electron 宿主读剪贴板走异步 IPC：写完多等一帧再 Cmd+V（与 Windows 同口径）。
+                    std::thread::sleep(std::time::Duration::from_millis(60));
                     crate::paste::send_paste("");
                 }
             }
@@ -13887,7 +13924,7 @@ fn inline_activate(
 /// 只展示第一条建议 + ↓ 展开；定位只要求「在光标附近」，统一走跨应用锚点。
 fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
     let _ = deps;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if state.inline_items.is_empty() {
             hide_inline(state, deps);
@@ -13897,7 +13934,9 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             || state.inline_resolved_at.elapsed() >= std::time::Duration::from_millis(700)
         {
             let t0 = std::time::Instant::now();
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
+            #[cfg(windows)]
             note_caret_probe_branch(state, &branch);
             if branch.starts_with("inline:unfocused") {
                 state.inline_items.clear();
@@ -13905,6 +13944,7 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
                 return;
             }
             // 拿不到真 caret 时，统一用当前输入会话的最近左键落点（不再按应用布局估算）。
+            #[cfg(windows)]
             if !branch.starts_with("inline:caret:") && branch != "inline:shell-workarea" {
                 if let Some((sx, sy)) = live_text_session_anchor(state) {
                     ax = sx;
@@ -13984,7 +14024,7 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
         crate::keyboard_hook::set_inline_acceptable(prefix_top);
         crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
         // 记录收起态提示卡的矩形（HUD 帧 sig 同源使用；实际坐标由同一规则算出）。
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             state.inline_rect = Some(match beside_hud {
                 Some(hud) => crate::win_popup::inline_rect_beside_hud(hud, win_w, 32.0),
@@ -14007,18 +14047,21 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
     crate::keyboard_hook::set_inline_ghost(false);
     crate::keyboard_hook::set_inline_acceptable(false);
     crate::keyboard_hook::set_inline_visible(true);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         state.inline_fg = crate::win_popup::foreground_hwnd();
         // 从提示卡展开时沿用同一锚点，只换尺寸（避免窗口跳一下）。
         if !had_preview {
             let t0 = std::time::Instant::now();
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
+            #[cfg(windows)]
             note_caret_probe_branch(state, &branch);
             if branch.starts_with("inline:unfocused") {
                 hide_inline(state, deps);
                 return;
             }
+            #[cfg(windows)]
             if !branch.starts_with("inline:caret:") && branch != "inline:shell-workarea" {
                 if let Some((sx, sy)) = live_text_session_anchor(state) {
                     ax = sx;
@@ -14116,15 +14159,19 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
     let opacity = state.settings.popup_opacity.clamp(0.4, 1.0) as f32;
     // 行内窗只有 row + footer，32 是旧表头/搜索框的残留（底部会多出一条空白）。
     let h = rows.len() as f32 * 30.0 + 30.0 + 2.0;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         // 存量更新节流跟随光标：两次解析至少间隔 700ms，且只走无缓存的新鲜链路。
         if !newly_shown && state.inline_resolved_at.elapsed() >= std::time::Duration::from_millis(700)
         {
             let t0 = std::time::Instant::now();
             let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
-            state.inline_ax = ax;
-            state.inline_ay = ay;
+            // mac：焦点瞬时丢失（AX 超时 / 切到菜单）时别把卡片甩到屏幕原点。
+            let keep_old = cfg!(target_os = "macos") && branch.starts_with("inline:unfocused");
+            if !keep_old {
+                state.inline_ax = ax;
+                state.inline_ay = ay;
+            }
             state.inline_resolved_at = std::time::Instant::now();
             crate::win_popup::write_data_log(
                 "inline_focus.log",
@@ -14136,9 +14183,9 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
             );
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let (ax, ay) = (state.inline_ax, state.inline_ay);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let (ax, ay) = (0, 0);
     let beside_hud = inline_beside_hud_rect(state, ax, ay);
     let frame = crate::inline::InlineFrame {
@@ -15265,14 +15312,7 @@ fn run_paste_segments(
         return false;
     }
     let target = {
-        #[cfg(windows)]
-        {
-            state.foreground_at_show
-        }
-        #[cfg(not(windows))]
-        {
-            0
-        }
+        state.foreground_at_show
     };
     let pinned = state.window_pinned;
     if !pinned {
@@ -15358,11 +15398,9 @@ fn send_segment_paste(state: &State, target: isize, first: bool) {
     }
     if first {
         std::thread::sleep(Duration::from_millis(80));
-        #[cfg(windows)]
         win_popup::restore_foreground(target);
         std::thread::sleep(Duration::from_millis(30));
     } else {
-        #[cfg(windows)]
         win_popup::restore_foreground(target);
         std::thread::sleep(Duration::from_millis(15));
     }
@@ -15550,21 +15588,13 @@ fn write_merged_clipboard(
 fn finish_paste(state: &mut State) {
     state.last_paste_at = Some(std::time::Instant::now());
     let target = {
-        #[cfg(windows)]
-        {
-            state.foreground_at_show
-        }
-        #[cfg(not(windows))]
-        {
-            0
-        }
+        state.foreground_at_show
     };
     if !state.window_pinned {
         hide_popup(state);
     }
     if state.settings.paste_simulate {
         std::thread::sleep(Duration::from_millis(80));
-        #[cfg(windows)]
         win_popup::restore_foreground(target);
         std::thread::sleep(Duration::from_millis(30));
         paste::send_paste(paste::paste_mode_for_target(

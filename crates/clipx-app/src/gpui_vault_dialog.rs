@@ -407,7 +407,7 @@ impl Render for VaultDialogFloat {
                     .when(hello, |this| this.child(
                         div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
                             .border_color(border).bg(paint(pal.surface)).flex().items_center()
-                            .text_size(px(12.)).text_color(text).cursor_pointer().child("Windows Hello")
+                            .text_size(px(12.)).text_color(text).cursor_pointer().child(crate::hello::hello_name!())
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let _ = tx.send(AppEvt::VaultDialogAction("hello".into()));
                                 cx.stop_propagation();

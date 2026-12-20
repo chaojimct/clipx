@@ -350,17 +350,34 @@ fn chars_split_name(text: &str, start: usize, end: usize) -> (String, String, St
 }
 
 
+/// 目录遍历得到的路径转成平台原生写法（Windows 统一反斜杠；Unix 原样）。
+fn native_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    #[cfg(windows)]
+    {
+        s.replace('/', "\\")
+    }
+    #[cfg(not(windows))]
+    {
+        s.into_owned()
+    }
+}
+
 fn current_folder_candidate(dialog: isize) -> Option<Candidate> {
     if dialog == 0 {
         return None;
     }
     // 注入优先（最可靠），失败走 UIA ValuePattern 回退（对齐 WPF TryReadCurrentFolder）。
+    #[cfg(not(target_os = "macos"))]
     let raw = clipx_filejump::inject::read_current_folder(dialog)
         .ok()
         .or_else(|| {
             fj_log("current_folder: inject failed, trying UIA");
             crate::win_popup::uia_dialog_folder(dialog)
         });
+    // mac：dialog 是宿主 pid，面板目录走 AX（AXDocument / 「位置」弹出菜单）。
+    #[cfg(target_os = "macos")]
+    let raw = crate::mac_filejump::read_current_folder(dialog);
     match &raw {
         Some(r) => fj_log(&format!("current_folder: got {r}")),
         None => fj_log("current_folder: both inject+UIA failed"),
@@ -433,7 +450,7 @@ fn list_child_items(
         if !clipx_core::pinyin::text_matches_query(&name, q) {
             continue;
         }
-        let path = ent.path().to_string_lossy().replace('/', "\\");
+        let path = native_path(&ent.path());
         if !ext_allowed(&path, !is_dir, file_exts) {
             continue;
         }
@@ -665,7 +682,7 @@ fn deep_local_items(
             if !clipx_core::pinyin::text_matches_query(&name, q) {
                 continue;
             }
-            let path = ent.path().to_string_lossy().replace('/', "\\");
+            let path = native_path(&ent.path());
             if !ext_allowed(&path, !is_dir, file_exts) {
                 continue;
             }
@@ -730,7 +747,17 @@ pub fn spawn_collect(
                 .map(|c| list_child_items(&c.path, &req.query, 20, req.include_files, &req.file_exts))
                 .unwrap_or_default();
             let t_children = t0.elapsed();
+            #[cfg(not(target_os = "macos"))]
             let collected = clipx_filejump::collectors::collect(Some(&gate));
+            // mac：「管理器」= Finder 各窗口当前目录（AXDocument）。
+            #[cfg(target_os = "macos")]
+            let collected: Vec<Candidate> = {
+                let _ = &gate;
+                crate::mac_filejump::finder_folders()
+                    .iter()
+                    .map(|p| Candidate::manager(p))
+                    .collect()
+            };
             let t_collect = t0.elapsed();
             let cur_path = current.as_ref().map(|c| c.path.clone());
             let mut groups = vec![
@@ -1055,8 +1082,16 @@ pub fn spawn_navigate(
                 // 选文件对话框：跳父目录 → UIA 在列表里真选中 → 兜底填文件名框。
                 locate_file(dialog, kind, &path, allow_inject)
             } else {
-                clipx_filejump::inject::navigate_to_folder(dialog, kind, &path, allow_inject)
-                    .unwrap_or(false)
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = (kind, allow_inject);
+                    crate::mac_filejump::navigate(dialog, &path)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    clipx_filejump::inject::navigate_to_folder(dialog, kind, &path, allow_inject)
+                        .unwrap_or(false)
+                }
             };
             let _ = tx.send(AppEvt::PluginEvt {
                 plugin: crate::plugin::FILEJUMP_ID,
@@ -1072,6 +1107,15 @@ pub fn spawn_navigate(
 }
 
 /// 定位文件：父目录跳转 + 列表选中（UIA）/ 文件名框写入（兜底）。
+/// mac：「前往文件夹」填文件路径时，面板会进入父目录并选中该文件，一步到位。
+#[cfg(target_os = "macos")]
+fn locate_file(dialog: isize, _kind: DialogKind, path: &str, _allow_inject: bool) -> bool {
+    let ok = crate::mac_filejump::navigate(dialog, path);
+    fj_log(&format!("locate(mac): ok={ok} path={path}"));
+    ok
+}
+
+#[cfg(not(target_os = "macos"))]
 fn locate_file(dialog: isize, kind: DialogKind, path: &str, allow_inject: bool) -> bool {
     let p = std::path::Path::new(path);
     let Some(parent) = p.parent() else {
@@ -1133,7 +1177,9 @@ pub fn spawn_watcher(tx: Sender<AppEvt>) {
                 }
                 #[cfg(windows)]
                 let found = clipx_filejump::dialog::win::resolve_from_foreground();
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                let found = crate::mac_filejump::resolve_from_foreground();
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let found: Option<isize> = None;
                 match found {
                     Some(d) if d != last_fired => {
@@ -1143,7 +1189,9 @@ pub fn spawn_watcher(tx: Sender<AppEvt>) {
                         std::thread::sleep(Duration::from_millis(delay));
                         #[cfg(windows)]
                         let still = clipx_filejump::dialog::win::resolve_from_foreground() == Some(d);
-                        #[cfg(not(windows))]
+                        #[cfg(target_os = "macos")]
+                        let still = crate::mac_filejump::resolve_from_foreground() == Some(d);
+                        #[cfg(not(any(windows, target_os = "macos")))]
                         let still = false;
                         if still && !crate::keyboard_hook::is_visible() {
                             let _ = tx.send(AppEvt::PluginEvt {
@@ -1429,6 +1477,60 @@ pub fn fgwatch_spawn(tx: Sender<AppEvt>) {
     }
 }
 
+/// mac 跟随：没有 WinEvent，按 120ms 轮询面板矩形；变了发 Moved，面板没了发 Gone。
+/// kill 句柄是代际号：`follow_stop` 换代后旧线程下一轮自行退出。
+#[cfg(target_os = "macos")]
+mod follow_mac {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use crate::logic::AppEvt;
+
+    static GEN: AtomicIsize = AtomicIsize::new(0);
+
+    pub fn spawn(tx: std::sync::mpsc::Sender<AppEvt>, dialog: isize) -> isize {
+        let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        std::thread::Builder::new()
+            .name("clipx-fj-follow".into())
+            .spawn(move || {
+                let mut last = crate::mac_filejump::panel_rect(dialog);
+                let mut misses = 0u32;
+                while GEN.load(Ordering::SeqCst) == gen {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if GEN.load(Ordering::SeqCst) != gen {
+                        break;
+                    }
+                    if !crate::mac_filejump::panel_alive(dialog) {
+                        // 连续两轮不在才算关闭：AX 偶发超时不该把浮层收掉。
+                        misses += 1;
+                        if misses >= 2 {
+                            let _ = tx.send(AppEvt::PluginEvt {
+                                plugin: crate::plugin::FILEJUMP_ID,
+                                payload: crate::plugin::PluginPayload::FjDialogGone,
+                            });
+                            break;
+                        }
+                        continue;
+                    }
+                    misses = 0;
+                    let now = crate::mac_filejump::panel_rect(dialog);
+                    if now.is_some() && now != last {
+                        last = now;
+                        let _ = tx.send(AppEvt::PluginEvt {
+                            plugin: crate::plugin::FILEJUMP_ID,
+                            payload: crate::plugin::PluginPayload::FjDialogMoved,
+                        });
+                    }
+                }
+            })
+            .ok();
+        gen
+    }
+
+    pub fn stop(kill: isize) {
+        let _ = GEN.compare_exchange(kill, kill + 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
 /// 启动 WinEvent 跟随线程（dialog=0 时不启动）；返回 kill 句柄。
 pub fn follow_spawn(tx: Sender<AppEvt>, dialog: isize) -> isize {
     #[cfg(windows)]
@@ -1438,7 +1540,14 @@ pub fn follow_spawn(tx: Sender<AppEvt>, dialog: isize) -> isize {
         }
         follow::spawn(tx, dialog)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if dialog == 0 {
+            return 0;
+        }
+        follow_mac::spawn(tx, dialog)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (tx, dialog);
         0
@@ -1451,7 +1560,13 @@ pub fn follow_stop(kill: isize) {
     {
         follow::stop(kill);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if kill != 0 {
+            follow_mac::stop(kill);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = kill;
     }
@@ -1687,7 +1802,7 @@ pub fn push_fj(st: &FjState, show: bool, anchor_dialog: isize, dark: bool, glass
 }
 
 pub fn hide_fj() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::mouse_hook::FJ_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
     let _ = publish_fj(FjMsg::Hide);
 }
