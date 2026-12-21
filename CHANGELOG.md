@@ -13,6 +13,7 @@ macOS 核心支持 + 文档与工程同步版：
 - **同步 docs/**：重写 `PRD.md`、`ARCHITECTURE.md`（v2.1，含 macOS 架构）、`INTERACTIONS.md`、`VISUAL_SPEC.md`、`ROADMAP.md`、`CROSSPLATFORM.md`（v2.1，含 macOS 现状矩阵与对位实现）、`PAGINATION_FTS_PLAN.md`（标记完成）、`runtime-design.md`、`migration-research.md`（归档精简）；更新 `KEYMAP.md` 并补充鼠标路由与 macOS 键位差异；研究底稿统一加归档说明。
 - **重写 CLAUDE.md**：改为当前 GPUI 架构、构建/发布/测试规约与输入定位/队列/剪贴板/密码库陷阱，新增 macOS 平台陷阱，移除过时的 Slint 软件渲染器开发指南与 WPF 规格书表述。
 - **代码同步**：版本号升至 0.10.44（Cargo.toml / Cargo.lock / iss / release.yml）；设置「关于」页软件描述由 Slint 更新为 GPUI；清理部分过时注释。
+- **Linux 构建修复**：`clipx-app` 的 `inline_fg/inline_ax/inline_ay/inline_resolved_at` 字段改为全平台可用（此前仅 Windows/macOS 编译，Linux 上 `queue_hud_sync` 引用失败）。
 
 ## v0.10.43 — 2026-12-18
 

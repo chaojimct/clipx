@@ -2121,15 +2121,11 @@ struct State {
     inline_visible: bool,
     /// 光标右上角的单行补全提示卡（ghost 的新形态；↓ 展开成列表）。
     inline_preview_on: bool,
-    #[cfg(any(windows, target_os = "macos"))]
     inline_fg: isize,
     /// show 时算好的锚点：存量更新节流跟随，不再每键跑全量探测
-    #[cfg(any(windows, target_os = "macos"))]
     inline_ax: i32,
-    #[cfg(any(windows, target_os = "macos"))]
     inline_ay: i32,
     /// 上次锚点解析时刻：存量更新 700ms 节流跟随光标
-    #[cfg(any(windows, target_os = "macos"))]
     inline_resolved_at: std::time::Instant,
     /// 插件管理窗口左侧导航选中（统一序号；只存不落盘，重开保持）。
     plugin_selected: usize,
@@ -2320,13 +2316,9 @@ impl State {
             inline_offset: 0,
             inline_visible: false,
             inline_preview_on: false,
-            #[cfg(any(windows, target_os = "macos"))]
             inline_fg: 0,
-            #[cfg(any(windows, target_os = "macos"))]
             inline_ax: 0,
-            #[cfg(any(windows, target_os = "macos"))]
             inline_ay: 0,
-            #[cfg(any(windows, target_os = "macos"))]
             inline_resolved_at: std::time::Instant::now(),
 
             plugin_selected: 0,
