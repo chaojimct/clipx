@@ -750,6 +750,9 @@ fn main() -> Result<()> {
             .cloned()
     };
     let uitest = std::env::args().any(|a| a == "--uitest");
+    // --preview-demo：与 --uitest 叠加，弹窗显示后自动 Ctrl+Space 打开预览浮层，
+    // 用于文档/图片预览视觉自检（尤其验证富文档渲染与滚动区域高度）。
+    let preview_demo = std::env::args().any(|a| a == "--preview-demo");
     let toast_demo = std::env::args().any(|a| a == "--toast-demo");
     // --toast-demo-error：同上去拍「失败」那一版（托盘动作失败都走这条外观）
     let toast_demo_error = std::env::args().any(|a| a == "--toast-demo-error");
@@ -823,6 +826,7 @@ fn main() -> Result<()> {
         })
     };
     if uitest
+        || preview_demo
         || toast_demo
         || toast_demo_error
         || update_demo.is_some()
@@ -985,6 +989,10 @@ fn main() -> Result<()> {
                     crate::win_popup::set_shell_demo(true);
                 }
                 let _ = tx.send(AppEvt::Toggle);
+                if preview_demo {
+                    std::thread::sleep(std::time::Duration::from_millis(450));
+                    let _ = tx.send(AppEvt::Key(crate::keyboard_hook::KeyEvt::PreviewToggle));
+                }
                 if let Some(q) = ui_query {
                     // 等弹窗完成显示与首次刷新，再按 60ms/字 输入（输入防抖 90ms，
                     // 逐字太快会与 flush 抢跑）。

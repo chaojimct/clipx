@@ -27,6 +27,8 @@ clipx-doc = { workspace = true }
 clipx-jump = { workspace = true }
 clipx-everything = { workspace = true }
 clipx-filejump = { workspace = true }
+xdoc-gpui = { workspace = true }
+xdoc-model = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 anyhow = { workspace = true }
 zeroize = { workspace = true }

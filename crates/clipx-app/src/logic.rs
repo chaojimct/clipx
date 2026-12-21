@@ -95,6 +95,15 @@ impl ImageData {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.rgba
     }
+
+    /// 从已解码的 RGBA 像素构造（文档内嵌图片等 UI 侧解码路径用）。
+    pub(crate) fn from_rgba(w: u32, h: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            rgba: rgba.into(),
+            w,
+            h,
+        }
+    }
 }
 
 
@@ -124,6 +133,10 @@ pub enum AppEvt {
         file_images: Vec<String>,
         file_image_idx: usize,
         ocr_lines: Vec<OcrLineView>,
+        /// 结构化文档富预览模型（docx/md/pptx/xlsx 等），None = 纯文本/图片/链接预览。
+        doc: Option<clipx_doc::RichDoc>,
+        /// 富预览对应的源文件路径（空 = 非富预览）。
+        doc_path: String,
     },
     /// 历史文件条目补完的缩略图
     FileThumbsReady(Vec<(i64, ImageData)>),
@@ -2367,6 +2380,10 @@ struct PreviewData {
     file_image_idx: usize,
     /// OCR 行框（P1a：行列表单击复制；P1b 图上叠加层复用同一数据）。
     ocr_lines: Vec<OcrLineView>,
+    /// 结构化文档富预览模型（交给 xdoc-gpui 原生绘制）。
+    preview_doc: Option<clipx_doc::RichDoc>,
+    /// 富预览对应源文件路径。
+    preview_doc_path: String,
 }
 
 /// OCR 行（预览链路内 transmitted；坐标归一化 0-1，相对原图）。
@@ -3242,6 +3259,8 @@ fn handle(
             file_images,
             file_image_idx,
             ocr_lines,
+            doc,
+            doc_path,
         } => {
             // 先按路径收下（含邻居预取 / 过期 gen），切图才跟手。高清不进路径缓存。
             if !file_images.is_empty() && tier < 4 {
@@ -3271,6 +3290,8 @@ fn handle(
                 file_images,
                 file_image_idx,
                 ocr_lines,
+                preview_doc: doc,
+                preview_doc_path: doc_path,
             };
             // 只缓存 520 首屏；高清（tier 4）不进缓存，避免常驻内存超标。
             if (2..4).contains(&tier)
@@ -5689,6 +5710,8 @@ fn emit_cached_preview(deps: &LogicDeps, gen: u64, id: i64, p: PreviewData) {
         file_images: p.file_images,
         file_image_idx: p.file_image_idx,
         ocr_lines: p.ocr_lines,
+        doc: p.preview_doc,
+        doc_path: p.preview_doc_path,
     });
 }
 
@@ -5823,6 +5846,8 @@ fn preview_tier3(
         file_images: p.file_images,
         file_image_idx: p.file_image_idx,
         ocr_lines: p.ocr_lines,
+        doc: p.preview_doc,
+        doc_path: p.preview_doc_path,
     });
 }
 
@@ -5836,6 +5861,8 @@ fn preview_placeholder(_meta: &EntryMeta, _thumbs: &HashMap<i64, ImageData>) -> 
         file_images: Vec::new(),
         file_image_idx: 0,
         ocr_lines: Vec::new(),
+        preview_doc: None,
+        preview_doc_path: String::new(),
     }
 }
 
@@ -5950,6 +5977,8 @@ fn image_preview_data(
         file_images: Vec::new(),
         file_image_idx: 0,
         ocr_lines,
+        preview_doc: None,
+        preview_doc_path: String::new(),
     }
 }
 
@@ -6536,6 +6565,8 @@ fn preview_text_only(text: String, info: String) -> PreviewData {
         file_images: Vec::new(),
         file_image_idx: 0,
         ocr_lines: Vec::new(),
+        preview_doc: None,
+        preview_doc_path: String::new(),
     }
 }
 
@@ -6748,18 +6779,20 @@ fn load_files_preview_at(
     };
     let text = paths.join("\n");
     if images.is_empty() {
-        // 无图文件：单文件走 clipx-doc 富预览（文本摘录/目录清单/元数据卡），
-        // 多文件保持路径清单（Step2 做按文件切换）。
-        let v = clipx_doc::preview(&paths);
+        // 无图文件：单文件走 clipx-doc 富预览（结构化文档模型/文本摘录/目录清单/元数据卡），
+        // 多文件保持路径清单。
+        let rp = clipx_doc::preview_rich(&paths);
         return PreviewData {
             has_image: false,
             image: ImageData::default(),
-            text: truncate_preview_text(&v.text),
-            info: v.info,
-            mono: v.mono,
+            text: truncate_preview_text(&rp.view.text),
+            info: rp.view.info,
+            mono: rp.view.mono,
             file_images: Vec::new(),
             file_image_idx: 0,
             ocr_lines: Vec::new(),
+            preview_doc: rp.doc,
+            preview_doc_path: rp.path,
         };
     }
     let idx = idx.min(images.len() - 1);
@@ -6773,6 +6806,8 @@ fn load_files_preview_at(
         file_images: images,
         file_image_idx: idx,
         ocr_lines: Vec::new(),
+        preview_doc: None,
+        preview_doc_path: String::new(),
     }
 }
 
@@ -6821,6 +6856,8 @@ fn preview_send_file_at(
         file_images: images.to_vec(),
         file_image_idx: idx,
         ocr_lines: Vec::new(),
+        doc: None,
+        doc_path: String::new(),
     });
 }
 
@@ -6842,6 +6879,8 @@ fn send_preview_ready(
         file_images: p.file_images,
         file_image_idx: p.file_image_idx,
         ocr_lines: p.ocr_lines,
+        doc: p.preview_doc,
+        doc_path: p.preview_doc_path,
     });
 }
 
@@ -10722,6 +10761,9 @@ pub(crate) struct PopupFrame {
     pub preview_file_images: Vec<String>,
     pub preview_file_image_idx: usize,
     pub preview_gallery: Vec<ImageData>,
+    /// 结构化文档富预览模型与源文件路径（None = 纯文本/图片/链接预览）。
+    pub preview_doc: Option<clipx_doc::RichDoc>,
+    pub preview_doc_path: String,
     pub link_active: bool,
     pub link_loading: bool,
     pub link_title: String,
@@ -10819,6 +10861,8 @@ impl PopupFrame {
             preview_file_images: Vec::new(),
             preview_file_image_idx: 0,
             preview_gallery: Vec::new(),
+            preview_doc: None,
+            preview_doc_path: String::new(),
             link_active: false,
             link_loading: false,
             link_title: String::new(),
@@ -10995,6 +11039,8 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         preview_file_images: bundle.preview_file_images,
         preview_file_image_idx: bundle.preview_file_image_idx,
         preview_gallery: bundle.preview_gallery,
+        preview_doc: bundle.preview_doc,
+        preview_doc_path: bundle.preview_doc_path,
         link_active: bundle.link_active,
         link_loading: bundle.link_loading,
         link_title: bundle.link_title,
@@ -11068,6 +11114,8 @@ struct UiBundle {
     preview_file_images: Vec<String>,
     preview_file_image_idx: usize,
     preview_gallery: Vec<ImageData>,
+    preview_doc: Option<clipx_doc::RichDoc>,
+    preview_doc_path: String,
     link_active: bool,
     link_loading: bool,
     link_title: String,
@@ -11194,6 +11242,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         preview_img_h,
         preview_file_images,
         preview_file_image_idx,
+        preview_doc,
+        preview_doc_path,
     ) = match state.preview.as_ref() {
         Some(p) => (
             state.preview_open,
@@ -11207,6 +11257,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
             p.image.h.max(1) as f32,
             p.file_images.clone(),
             p.file_image_idx,
+            p.preview_doc.clone(),
+            p.preview_doc_path.clone(),
         ),
         None => (
             false,
@@ -11220,6 +11272,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
             1.0,
             Vec::new(),
             0,
+            None,
+            String::new(),
         ),
     };
     let menu_index = if state.menu_open {
@@ -11330,6 +11384,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         preview_file_images,
         preview_file_image_idx,
         preview_gallery,
+        preview_doc,
+        preview_doc_path,
         link_active,
         link_loading: state.link_meta_loading,
         link_title,

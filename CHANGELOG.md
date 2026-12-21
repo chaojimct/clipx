@@ -4,6 +4,25 @@
 
 ## Unreleased
 
+## v0.10.45 — 2026-12-21
+
+富文档原生预览版：把 FindX 已抽出的文档预览库迁入 clipx，文件条目预览由纯文本摘录升级为 GPUI 原生渲染。
+
+- **迁入 FindX 独立库**：新增 workspace crate `xdoc-model`（文档解析/版式模型，无 UI 依赖；启用 `docx/xlsx/pptx/markdown/csv/odf/msg/text/pinyin`，**不启用 `pdf`**，不打包 pdfium）、`xdoc-gpui`（GPUI 文档渲染组件，主题与图片解码由宿主注入）与 `findx2-pinyin`（`xdoc-model` 拼音依赖）。根 `Cargo.toml` 纳入 workspace，`clipx-doc` / `clipx-app` 接入。
+- **`clipx-doc` 结构化预览**：新增 `RichDoc`（`Docx` / `Markdown` / `Pptx` / `Xlsx`）与 `preview_rich`：
+  - docx/doc/odt/ott/msg → `xdoc_model::parse_docx_any`；xlsx/xlsm 走 `parse_fast`；xls/ods/ots/csv/tsv → `parse_sheet_any`；pptx/ppt/odp/otp → `parse_deck_any`；md/markdown/mdown → `text::decode_bytes` + `markdown::parse`；rtf → `extract::load_text`；pdf 保留 `pdf-extract` 文本摘录。
+  - 解析上限 64 MB（Markdown 16 MB），超限/失败降级元数据卡，永不 panic；富文档的 `view.text` 仅保留头部 16,384 字符，避免超大文档在预览帧中重复拷贝整篇正文。
+- **逻辑层接通**：`AppEvt::PreviewReady` / `PreviewData` / `PopupFrame` / `UiBundle` 增加 `doc` 与 `doc_path` 字段，worker 解析出的模型随帧送到 UI；新增 `ImageData::from_rgba` 供文档内嵌图片解码栅格化；图片/占位/纯文本预览分支补齐空字段。
+- **`gpui_popup::PreviewFloat` 富文档渲染**：
+  - 统一由 `render_rich_body` 按模型分派：docx/markdown 使用 `gpui_kit::list` **按块虚拟滚动**（`ListState` + 右侧 10px 细滚动条 + 首次布局后统一高度提示修复滚动条比例）；pptx 按页渲染标题/正文/备注流；xlsx 使用 `render_sheet` 虚拟网格（外层固定高度、横向滚动、格选中、弹层关闭回调；当前工作表按需建单表视图缓存，避免每次渲染克隆整个工作簿），多工作表渲染横向标签条并可点击切换（切换清选中、重置滚动与单表缓存）。
+  - 新增 `DocImageCache`（`Rc<RefCell<HashMap<u64, Option<Arc<RenderImage>>>>>`，实现 `ImageProvider`）：按图片 key 按需解码、缓存成功/失败，最大边 1600px 降采样；`doc_theme` 把 `Pal` 映射到 `DocTheme` 10 个配色字段，跟随亮/暗主题。
+  - 富文档预览默认宽 520（可手动调整，范围钳制在既有预览宽度内）；`doc_path` 变化时重置滚动、虚拟列表、工作表序号/选中/滚动句柄与图片缓存，并清除手动宽度让新文档自适应；富文档分支屏蔽图片缩放/链接/纯文本/代码预览叠加，滚动事件不拦截文档自身滚动。
+  - 保留文本/图片/OCR/链接/纯文本/元数据卡等原有预览路径。
+- **Markdown 嵌套列表修复（随迁入库同步）**：`xdoc-model::markdown::parse` 不再在嵌套列表开始时冲刷父项文本，而是把子列表项以压平缩进前缀并入父列表项序列，保持文档顺序与父列表编号连续；`xdoc-gpui` 列表渲染按缩进深度绘制子项且不占用父编号；新增 `nested_ordered_list_keeps_order` 单测（修复前嵌套列表会被拆成乱序块并导致编号错位）。
+- **视觉自检入口**：`main.rs` 新增隐藏参数 `--preview-demo`（与 `--uitest --shell-demo --no-instance-lock` 联用）：首启自检线程呼出主面板后自动发 `PreviewToggle` 打开预览浮层，用于富文档渲染回归截图。
+- **验证**：`clipx-doc` 16 passed；`xdoc-model` 70 passed；`clipx-app` 322 passed / 6 ignored；debug 实机验证 docx（标题/段落/表格/内嵌图片区/虚拟滚动滚动条）、xlsx（多表标签/列标/行号/网格）、pptx（多页标题/正文/备注）、markdown（标题/引用/列表/嵌套有序列表/表格/代码块）均正常渲染。
+- **文档与版本同步**：版本号升至 0.10.45（Cargo.toml / Cargo.lock / scripts/clipx.iss / release.yml 默认值）；更新 README、CLAUDE、PRD、ARCHITECTURE、CROSSPLATFORM、ROADMAP 与各 docs 状态头，补充 `xdoc-model`/`xdoc-gpui`/`findx2-pinyin` 说明与富文档预览约束。
+
 ## v0.10.44 — 2026-12-21
 
 macOS 核心支持 + 文档与工程同步版：

@@ -4,7 +4,7 @@
 //! 键盘仍走全局钩子：搜索框是显示，不是第二个输入源。
 //! 编辑文本 / 短语时钩子放行，窗口去掉不激活样式后由 GPUI 输入框接 IME。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
@@ -72,11 +72,16 @@ use anyhow::Context as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::logic::{self, AppEvt, PopupFrame, PopupMsg, PopupRow};
+use xdoc_gpui::{
+    render_docx_block, render_md_block, render_pptx, render_sheet, DocTheme, ImageProvider,
+    ImageState,
+};
 
 /// 一帧的配色。和 settings_win::palette 同源：基色对齐 WPF，选中/悬停按
 /// 「模式主色 × 窗口底色」混出来（浅 5:20 / 10:15，深 7:18 / 12:13）。
@@ -1322,6 +1327,8 @@ impl Popup {
             file_images,
             file_image_idx,
             gallery,
+            doc: self.frame.preview_doc.clone(),
+            doc_path: self.frame.preview_doc_path.clone(),
             link_active: self.frame.link_active,
             link_loading: self.frame.link_loading,
             link_title: self.frame.link_title.clone(),
@@ -4007,6 +4014,9 @@ struct PreviewSnap {
     file_images: Vec<String>,
     file_image_idx: usize,
     gallery: Vec<Option<Arc<RenderImage>>>,
+    /// 结构化文档富预览模型（docx/md/pptx/xlsx）与源路径。
+    doc: Option<clipx_doc::RichDoc>,
+    doc_path: String,
     link_active: bool,
     link_loading: bool,
     link_title: String,
@@ -4017,6 +4027,60 @@ struct PreviewSnap {
     main_h: f32,
     follow_main: bool,
     main_hwnd: isize,
+}
+
+/// 文档内嵌图片解码缓存（实现 xdoc-gpui 的 ImageProvider）。
+/// 按 `xdoc_model::image_key` 缓存，同一张图只解码一次；解码失败返回 Failed 走占位。
+#[derive(Clone, Default)]
+struct DocImageCache {
+    cache: Rc<RefCell<HashMap<u64, Option<Arc<RenderImage>>>>>,
+}
+
+impl ImageProvider for DocImageCache {
+    fn image(&self, key: u64, bytes: &[u8]) -> ImageState {
+        if bytes.is_empty() {
+            return ImageState::Failed;
+        }
+        if let Some(hit) = self.cache.borrow().get(&key) {
+            return match hit {
+                Some(img) => ImageState::Ready(img.clone()),
+                None => ImageState::Failed,
+            };
+        }
+        let decoded = image::load_from_memory(bytes).ok().and_then(|img| {
+            let (w, h) = (img.width(), img.height());
+            let img = if w > 1600 || h > 1600 {
+                img.thumbnail(1600, 1600)
+            } else {
+                img
+            };
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let data = logic::ImageData::from_rgba(w, h, rgba.into_raw());
+            raster(&data)
+        });
+        self.cache.borrow_mut().insert(key, decoded.clone());
+        match decoded {
+            Some(img) => ImageState::Ready(img),
+            None => ImageState::Failed,
+        }
+    }
+}
+
+/// 把 clipx 的 Pal 映射成 xdoc-gpui 的 DocTheme（文字/边框/强调/选中/命中）。
+fn doc_theme(pal: Pal) -> DocTheme {
+    DocTheme {
+        surface_raised: rgba_hex(pal.surface, 0xFF),
+        border: rgba_hex(pal.border, 0xFF),
+        border_soft: rgba_hex(pal.separator, 0xFF),
+        text_primary: ink(pal),
+        text_secondary: ink_secondary(pal),
+        text_tertiary: ink_muted(pal),
+        accent: paint(pal.accent_ink),
+        row_selected: rgba_hex(pal.mode, 0x24),
+        hit_bg: rgba_hex(pal.highlight, 0x88),
+        hit_fg: paint(pal.highlight),
+    }
 }
 
 struct PreviewFloat {
@@ -4046,6 +4110,9 @@ struct PreviewFloat {
     file_images: Vec<String>,
     file_image_idx: usize,
     gallery: Vec<Option<Arc<RenderImage>>>,
+    /// 结构化文档富预览模型（docx/md/pptx/xlsx）与源路径。
+    doc: Option<clipx_doc::RichDoc>,
+    doc_path: String,
     link_active: bool,
     link_loading: bool,
     link_title: String,
@@ -4055,6 +4122,19 @@ struct PreviewFloat {
     link_favicon: Option<Arc<RenderImage>>,
     main_h: f32,
     main_hwnd: isize,
+    /// 富文档（docx/md/pptx）滚动句柄 / 表格纵横滚动与选中单元格。
+    doc_scroll: ScrollHandle,
+    doc_list: gpui_kit::ListState,
+    doc_avg_h: f32,
+    doc_hint_restored: bool,
+    doc_sheet_scroll: UniformListScrollHandle,
+    doc_sheet_hscroll: ScrollHandle,
+    doc_sheet_idx: usize,
+    doc_sheet_sel: Option<(usize, usize)>,
+    /// 当前工作表的单表缓存：避免每次渲染克隆整个工作簿；换表/换文件/文档对象刷新置 None。
+    doc_sheet_book: Option<xdoc_model::xlsx::Workbook>,
+    doc_sheet_book_src: usize,
+    doc_images: DocImageCache,
     /// 用户拖左缘定下的宽；None 则按内容比例自适应。
     user_w: Option<f32>,
     /// 当前已提交的逻辑宽（跟 HWND / PREVIEW_LOGICAL_W 对齐）。
@@ -4119,6 +4199,19 @@ impl PreviewFloat {
             file_images: Vec::new(),
             file_image_idx: 0,
             gallery: Vec::new(),
+            doc: None,
+            doc_path: String::new(),
+            doc_scroll: ScrollHandle::new(),
+            doc_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
+            doc_avg_h: 40.0,
+            doc_hint_restored: false,
+            doc_sheet_scroll: UniformListScrollHandle::default(),
+            doc_sheet_hscroll: ScrollHandle::new(),
+            doc_sheet_idx: 0,
+            doc_sheet_sel: None,
+            doc_sheet_book: None,
+            doc_sheet_book_src: 0,
+            doc_images: DocImageCache::default(),
             link_active: false,
             link_loading: false,
             link_title: String::new(),
@@ -4179,6 +4272,10 @@ impl PreviewFloat {
         if self.link_active {
             return 420.0_f32.clamp(PREVIEW_FLOAT_W_MIN, PREVIEW_FLOAT_W_MAX);
         }
+        if self.doc.is_some() {
+            // 结构化文档（docx/md/pptx/xlsx）在独立预览浮层里给一个更舒适的正文宽度。
+            return 520.0_f32.clamp(PREVIEW_FLOAT_W_MIN, PREVIEW_FLOAT_W_MAX);
+        }
         PREVIEW_FLOAT_W
     }
 
@@ -4223,6 +4320,22 @@ impl PreviewFloat {
         self.file_images = snap.file_images;
         self.file_image_idx = snap.file_image_idx;
         self.gallery = snap.gallery;
+        let doc_changed = self.doc_path != snap.doc_path;
+        self.doc = snap.doc;
+        self.doc_path = snap.doc_path;
+        if doc_changed {
+            self.doc_scroll = ScrollHandle::new();
+            self.doc_list = gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.));
+            self.doc_avg_h = 40.0;
+            self.doc_hint_restored = false;
+            self.doc_sheet_scroll = UniformListScrollHandle::default();
+            self.doc_sheet_hscroll = ScrollHandle::new();
+            self.doc_sheet_idx = 0;
+            self.doc_sheet_sel = None;
+            self.doc_sheet_book = None;
+            self.doc_images = DocImageCache::default();
+            self.user_w = None;
+        }
         self.link_active = snap.link_active;
         self.link_loading = snap.link_loading;
         self.link_title = snap.link_title;
@@ -4263,6 +4376,285 @@ impl PreviewFloat {
         );
         slow_span("preview.present", present_span);
         slow_span("preview.apply", _span);
+    }
+
+    /// 结构化文档富预览正文：xdoc-gpui 原生绘制 docx / markdown / pptx / xlsx。
+    fn render_rich_body(&mut self, doc: &clipx_doc::RichDoc, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.pal();
+        let theme = doc_theme(pal);
+        match doc {
+            clipx_doc::RichDoc::Docx(d) => {
+                // 长文档按块虚拟滚动：只渲染可见块，避免几千段每帧全量重建。
+                let n = d.blocks.len();
+                if self.doc_list.item_count() != n {
+                    self.doc_avg_h = d.avg_block_height();
+                    self.doc_hint_restored = false;
+                    self.doc_list.reset_with_uniform_height(n, px(self.doc_avg_h));
+                }
+                if !self.doc_hint_restored && n > 24 {
+                    let expected = n as f32 * self.doc_avg_h * 0.5;
+                    if self.doc_list.max_offset_for_scrollbar().y < px(expected) {
+                        self.doc_list
+                            .clone()
+                            .with_uniform_item_height(px(self.doc_avg_h));
+                        self.doc_hint_restored = true;
+                        cx.notify();
+                    }
+                }
+                let doc = d.clone();
+                let images = self.doc_images.clone();
+                let list_state = self.doc_list.clone();
+                let list_el = gpui_kit::list(list_state, move |ix, _, _| {
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(render_docx_block(doc.as_ref(), ix, &[], &theme, &images))
+                        .into_any_element()
+                })
+                .size_full()
+                .min_h(px(0.));
+                let scrollbar = Scrollbar::vertical(&self.doc_list)
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always)
+                    .styles(|s| {
+                        s.track(|st| st.bg(theme.border_soft))
+                            .thumb(|st| st.bg(theme.text_tertiary))
+                            .thumb_hover(|st| st.bg(theme.text_secondary))
+                            .thumb_active(|st| st.bg(theme.accent))
+                    });
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(2.))
+                            .left(px(14.))
+                            .bottom(px(2.))
+                            .right(px(16.))
+                            .child(list_el),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(2.))
+                            .bottom(px(4.))
+                            .w(px(10.))
+                            .child(scrollbar),
+                    )
+                    .into_any_element()
+            }
+            clipx_doc::RichDoc::Markdown(d) => {
+                let n = d.blocks.len();
+                if self.doc_list.item_count() != n {
+                    self.doc_avg_h = 42.0;
+                    self.doc_hint_restored = false;
+                    self.doc_list.reset_with_uniform_height(n, px(self.doc_avg_h));
+                }
+                if !self.doc_hint_restored && n > 24 {
+                    let expected = n as f32 * self.doc_avg_h * 0.5;
+                    if self.doc_list.max_offset_for_scrollbar().y < px(expected) {
+                        self.doc_list
+                            .clone()
+                            .with_uniform_item_height(px(self.doc_avg_h));
+                        self.doc_hint_restored = true;
+                        cx.notify();
+                    }
+                }
+                let doc = d.clone();
+                let list_state = self.doc_list.clone();
+                let list_el = gpui_kit::list(list_state, move |ix, _, _| {
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(render_md_block(doc.as_ref(), ix, &[], &theme))
+                        .into_any_element()
+                })
+                .size_full()
+                .min_h(px(0.));
+                let scrollbar = Scrollbar::vertical(&self.doc_list)
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always)
+                    .styles(|s| {
+                        s.track(|st| st.bg(theme.border_soft))
+                            .thumb(|st| st.bg(theme.text_tertiary))
+                            .thumb_hover(|st| st.bg(theme.text_secondary))
+                            .thumb_active(|st| st.bg(theme.accent))
+                    });
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(2.))
+                            .left(px(14.))
+                            .bottom(px(2.))
+                            .right(px(16.))
+                            .child(list_el),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(2.))
+                            .bottom(px(4.))
+                            .w(px(10.))
+                            .child(scrollbar),
+                    )
+                    .into_any_element()
+            }
+            clipx_doc::RichDoc::Pptx(d) => div()
+                .id("clipx-rich-doc-scroll")
+                .w_full()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.doc_scroll)
+                .px(px(14.))
+                .py(px(12.))
+                .children(render_pptx(d.as_ref(), &[], &theme))
+                .into_any_element(),
+            clipx_doc::RichDoc::Xlsx(wb) => {
+                if wb.sheets.is_empty() {
+                    return div()
+                        .flex_1()
+                        .p(px(14.))
+                        .text_size(px(13.))
+                        .text_color(ink_muted(pal))
+                        .child("工作簿没有可显示的工作表")
+                        .into_any_element();
+                }
+                let idx = self.doc_sheet_idx.min(wb.sheets.len() - 1);
+                if idx != self.doc_sheet_idx {
+                    self.doc_sheet_idx = idx;
+                    self.doc_sheet_sel = None;
+                    self.doc_sheet_book = None;
+                }
+                // 只为当前表建一个单表视图，不克隆整个工作簿；滚动/选中重绘直接复用。
+                let src = Arc::as_ptr(wb) as usize;
+                if self.doc_sheet_book.is_none() || self.doc_sheet_book_src != src {
+                    self.doc_sheet_book = Some(xdoc_model::xlsx::Workbook {
+                        sheets: vec![wb.sheets[idx].clone()],
+                        focus_sheet: 0,
+                    });
+                    self.doc_sheet_book_src = src;
+                }
+                let entity = cx.entity();
+                let entity_close = entity.clone();
+                let popup_close: Option<Rc<dyn Fn(&mut App)>> = Some(Rc::new(move |app| {
+                    entity_close.update(app, |this, cx| {
+                        if this.doc_sheet_sel.is_some() {
+                            this.doc_sheet_sel = None;
+                            cx.notify();
+                        }
+                    });
+                }));
+                let entity_sel = entity.clone();
+                let on_select: Option<Rc<dyn Fn(usize, usize, &mut App)>> =
+                    Some(Rc::new(move |r, c, app| {
+                        entity_sel.update(app, |this, cx| {
+                            this.doc_sheet_sel = if this.doc_sheet_sel == Some((r, c)) {
+                                None
+                            } else {
+                                Some((r, c))
+                            };
+                            cx.notify();
+                        });
+                    }));
+                let grid = {
+                    let Some(book) = self.doc_sheet_book.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    render_sheet(
+                        book,
+                        &theme,
+                        self.doc_sheet_sel,
+                        &self.doc_sheet_scroll,
+                        &self.doc_sheet_hscroll,
+                        &[],
+                        popup_close,
+                        260.0,
+                        on_select,
+                    )
+                };
+                let mut body = div().w_full().flex_1().min_h(px(0.)).flex().flex_col();
+                if wb.sheets.len() > 1 {
+                    let mut tabs = div()
+                        .id("clipx-sheet-tabs")
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(10.))
+                        .pt(px(8.))
+                        .pb(px(4.))
+                        .overflow_x_scroll();
+                    for (i, sh) in wb.sheets.iter().enumerate() {
+                        let active = i == idx;
+                        let ent = entity.clone();
+                        tabs = tabs.child(
+                            div()
+                                .id(SharedString::from(format!("clipx-sheet-tab-{i}")))
+                                .flex_shrink_0()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if active {
+                                    rgba_hex(pal.mode, 0x66)
+                                } else {
+                                    rgba_hex(pal.border, 0x44)
+                                })
+                                .bg(if active {
+                                    rgba_hex(pal.mode, 0x26)
+                                } else {
+                                    transparent_black()
+                                })
+                                .text_size(px(11.))
+                                .text_color(if active {
+                                    paint(pal.accent_ink)
+                                } else {
+                                    ink_secondary(pal)
+                                })
+                                .child(sh.name.clone())
+                                .on_click(move |_, _, cx| {
+                                    ent.update(cx, |this, cx| {
+                                        if this.doc_sheet_idx != i {
+                                            this.doc_sheet_idx = i;
+                                            this.doc_sheet_sel = None;
+                                            this.doc_sheet_book = None;
+                                            this.doc_sheet_scroll = UniformListScrollHandle::default();
+                                            this.doc_sheet_hscroll = ScrollHandle::new();
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        );
+                    }
+                    body = body.child(tabs);
+                }
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .px(px(6.))
+                        .pb(px(6.))
+                        .child(grid),
+                )
+                .into_any_element()
+            }
+        }
     }
 
     fn present(
@@ -4494,6 +4886,12 @@ impl Render for PreviewFloat {
         let meta_source = self.meta_source.clone();
         let meta_time = self.meta_time.clone();
         let meta_detail = self.meta_detail.clone();
+        // 结构化文档富预览：docx / markdown / pptx / xlsx 由 xdoc-gpui 原生绘制。
+        let rich_body = self
+            .doc
+            .clone()
+            .map(|d| self.render_rich_body(&d, cx));
+        let has_rich_doc = rich_body.is_some();
 
         let ui = div()
             .size_full()
@@ -4608,6 +5006,9 @@ impl Render for PreviewFloat {
                                         let entity = entity.clone();
                                         let tx = tx.clone();
                                         move |event: &ScrollEvent, _, cx| {
+                                            if has_rich_doc {
+                                                return;
+                                            }
                                             let up = scroll_up(event);
                                             let mx = event.position.x.as_f32();
                                             let my = event.position.y.as_f32();
@@ -4657,7 +5058,8 @@ impl Render for PreviewFloat {
                                             tx.clone(),
                                         ))
                                     })
-                                    .when(link_active && image.is_none() && !loading, |this| {
+                                    .when_some(rich_body, |this, body| this.child(body))
+                                    .when(link_active && image.is_none() && !loading && !has_rich_doc, |this| {
                                         this.child(preview_link_body(
                                             link_loading,
                                             link_title.clone(),
@@ -4670,13 +5072,13 @@ impl Render for PreviewFloat {
                                             tx.clone(),
                                         ))
                                     })
-                                    .when(color_hit && image.is_none(), |this| {
+                                    .when(color_hit && image.is_none() && !has_rich_doc, |this| {
                                         this.child(preview_color_body(&text, pal, tx.clone()))
                                     })
-                                    .when(!color_hit && mono && image.is_none() && lines.is_empty(), |this| {
+                                    .when(!color_hit && mono && image.is_none() && lines.is_empty() && !has_rich_doc, |this| {
                                         this.child(preview_code_body(text.clone(), pal, tx.clone()))
                                     })
-                                    .when(image.is_none() && !color_hit && !link_active && !show_gallery && !(mono && lines.is_empty()), |this| {
+                                    .when(image.is_none() && !color_hit && !link_active && !show_gallery && !(mono && lines.is_empty()) && !has_rich_doc, |this| {
                                         this.child(
                                             div()
                                                 .id("clipx-preview-text")

@@ -1,0 +1,15 @@
+[package]
+name = "findx2-pinyin"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "拼音字母表唯一实现：CJK → ASCII 全拼/首字母、音节切分、模糊音。无 IO/索引依赖，内容索引与 GUI 共用"
+
+license = "MIT"
+repository = "https://github.com/chaojimct/findx"
+readme = "README.md"
+keywords = ["pinyin", "chinese", "search"]
+categories = ["text-processing", "internationalization"]
+
+[dependencies]
+pinyin = "0.11.0"

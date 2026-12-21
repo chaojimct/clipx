@@ -1,6 +1,6 @@
 # clipx 产品需求文档（PRD）
 
-> 状态：v2.0 · 2026-12-21 · 对应版本 **v0.10.44** · 配套：[ARCHITECTURE.md](ARCHITECTURE.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
+> 状态：v2.1 · 2026-12-21 · 对应版本 **v0.10.45** · 配套：[ARCHITECTURE.md](ARCHITECTURE.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
 
 ## 1. 产品定位
 
@@ -49,7 +49,7 @@ clipx 是常驻系统托盘的剪贴板管理器与输入增强工具：持续�
 | 键盘导航 | P0 | 上下/Home/End/PageUp/PageDown、Enter 粘贴、Esc 关闭；输入法输入兼容 |
 | 搜索 | P0 | 文本/拼音/OCR 子串 + FTS 词前缀；全拼、首字母、次读音、模糊音；可切换深搜 |
 | 类型筛选与多选 | P1 | 全部/文本/图片/文件筛选；Ctrl/Shift 多选粘贴 |
-| 预览面板 | P1 | 文本真实换行；图片真实色彩、缩略/渲染/全解三级与缩放平移；文档摘录；链接元数据；OCR 文本与图上框选/选词复制 |
+| 预览面板 | P1 | 文本真实换行；图片真实色彩、缩略/渲染/全解三级与缩放平移；富文档原生渲染（见 3.5）；链接元数据；OCR 文本与图上框选/选词复制 |
 | 外观 | P1 | 亮/暗/跟随系统；Acrylic/Glass；列表/平铺；三档密度；主题色；透明度；位置（光标/居中） |
 | 菜单与托盘 | P1 | 右键复制/粘贴/置顶/删除等；托盘打开/暂停/清空/退出 |
 | 双击粘贴 | P2 | 可配置（默认开） |
@@ -84,7 +84,8 @@ clipx 是常驻系统托盘的剪贴板管理器与输入增强工具：持续�
 |---|---|---|
 | OCR 调度 | P0 | Windows Media OCR + RapidOCR ONNX（默认 feature `ocr-rapid`，模型按需下载）；失败或缺失回落；有界队列、即用即释 |
 | 行框/词框 | P1 | 保存归一化框；预览图上叠加可交互文字层（单击词/行、框选按阅读序复制）；旧数据兼容 |
-| 文档摘录 | P2 | 纯文本/CSV 表格/docx/pptx/PDF 文本摘录与元数据卡；仅预览不索引 |
+| 富文档原生预览 | P1 | 复用 FindX 抽库 `xdoc-model` + `xdoc-gpui` 在 `PreviewFloat` 原生渲染（默认宽 520）：docx/doc/odt/ott/msg（标题/段落/列表/表格/图片）；xlsx/xlsm/xls/ods/ots/csv/tsv（虚拟网格、多工作表标签、选中单元格、横向滚动）；pptx/ppt/odp/otp（按页标题/正文/备注）；md/markdown/mdown（块级富文本，按块虚拟滚动）；仅预览不索引 |
+| 文本与元数据回退 | P2 | 纯文本/代码 64 KB 头部摘录（UTF-8/BOM/UTF-16LE/GBK 回退）；RTF 与 PDF 文本摘录；文件夹清单；二进制/超限/解析失败降级元数据卡；结构化文档 64 MB、Markdown 16 MB 上限，永不 panic |
 
 ### 3.6 粘贴回写
 

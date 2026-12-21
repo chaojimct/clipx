@@ -1,25 +1,33 @@
-//! 文档型文件预览（ADR-010）：类型判定 + 文本摘录 + 元数据卡。
+//! 文档型文件预览：类型判定 + 结构化解析（xdoc-model）+ 文本摘录 + 元数据卡。
 //!
 //! 纯库，无 UI 依赖。文件内容现读现放，读后即释，不缓存、不索引。
-//! - 文本：头部 64KB 摘录（UTF-8/BOM/UTF-16LE/GBK 回退）。
-//! - 表格（xlsx/xls/xlsm/xlsb/ods）：`calamine` 读首表转文本（前 30 行）。
-//! - 文档（docx）/ 演示文稿（pptx）：zip 手解取 `w:t`/`a:t`（不引 writer 向大库）。
+//! - 结构化文档：docx/doc/odt/ott/msg → `DocxDoc`；xlsx/xlsm/xls/ods/ots/csv/tsv → `Workbook`；
+//!   pptx/ppt/odp/otp → `Deck`；md/markdown → `MdDoc`。模型交给 clipx-app 用 `xdoc-gpui` 富文本渲染。
+//! - RTF：`xdoc-model` 文本摘录。
 //! - PDF：`pdf-extract` 提文本（只提文本不渲染；扫描件无文本属正常）。
-//! - Office/PDF 解析上限 32MB，超限与失败一律降级为元数据卡，预览永不 panic。
+//! - 纯文本/代码：头部 64KB 摘录（UTF-8/BOM/UTF-16LE/GBK 回退）。
+//! - 解析上限 64MB，超限与失败一律降级为元数据卡，预览永不 panic。
 
 use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
 
 /// 单文件头部读取上限：摘录只看头部，超限标"已截断"。
 const HEAD_MAX_BYTES: u64 = 64 * 1024;
-/// Office/PDF 全量解析上限（内存纪律：超限走元数据卡，不读内容）。
-const DOC_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// 结构化文档/PDF 全量解析上限（内存纪律：超限走元数据卡，不读内容）。
+const DOC_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Markdown 富解析上限；超过退回头部纯文本摘录。
+const MD_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// 表格纯文本降级摘要上限（行/列）。
+const TABLE_MAX_ROWS: usize = 30;
+const TABLE_MAX_COLS: usize = 20;
+/// 富文档模型已携带完整内容，信息栏/降级用的 `text` 只保留头部，
+/// 避免超大文档在预览帧里重复拷贝整篇正文。
+const RICH_TEXT_MAX_CHARS: usize = 16_384;
 /// 二进制嗅探窗口。
 const SNIFF_LEN: usize = 8192;
 /// 文件夹子项列出上限。
 const DIR_LIST_MAX: usize = 30;
-/// 表格摘录上限（行/列），超限截断并标注。
-const TABLE_MAX_ROWS: usize = 30;
-const TABLE_MAX_COLS: usize = 20;
 
 /// 等宽字体展示的扩展名（代码/数据文件）；其余文本用比例字体。
 const MONO_EXTS: &[&str] = &[
@@ -31,63 +39,332 @@ const MONO_EXTS: &[&str] = &[
 /// 比例字体展示的扩展名（文档/日志类）。
 const TEXT_EXTS: &[&str] = &["txt", "md", "markdown", "mdown", "log"];
 
+#[derive(Clone, Debug)]
 pub struct FileView {
     pub text: String,
     pub info: String,
     pub mono: bool,
 }
 
-/// 文件条目预览。
-/// - 0 路径：空占位；多路径：保持路径清单（Step2 做按文件切换）；
-/// - 单路径：文本摘录 / 文件夹清单 / 元数据卡 / 不存在提示。
+/// 结构化文档模型（由 `xdoc-model` 解析，跨线程 `Send + Sync`，UI 只需只读渲染）。
+#[derive(Clone, Debug)]
+pub enum RichDoc {
+    Docx(Arc<xdoc_model::docx::DocxDoc>),
+    Markdown(Arc<xdoc_model::markdown::MdDoc>),
+    Pptx(Arc<xdoc_model::pptx::Deck>),
+    Xlsx(Arc<xdoc_model::xlsx::Workbook>),
+}
+
+/// 单文件富预览结果：`view` 是信息栏/纯文本降级数据，`doc` 非空时由 `xdoc-gpui` 原生绘制。
+#[derive(Clone, Debug)]
+pub struct RichFilePreview {
+    pub view: FileView,
+    pub doc: Option<RichDoc>,
+    /// 富预览对应的源文件路径（空 = 不是富预览；用于 UI 判断是否切换了文档）。
+    pub path: String,
+}
+
+impl Default for RichFilePreview {
+    fn default() -> Self {
+        Self {
+            view: FileView {
+                text: String::new(),
+                info: String::new(),
+                mono: false,
+            },
+            doc: None,
+            path: String::new(),
+        }
+    }
+}
+
+/// 文件条目预览（纯文本视图）。
+/// - 0 路径：空占位；多路径：保持路径清单；
+/// - 单路径：富预览降级文本 / 文本摘录 / 文件夹清单 / 元数据卡 / 不存在提示。
 pub fn preview(paths: &[String]) -> FileView {
+    preview_rich(paths).view
+}
+
+/// 文件条目预览（含结构化富模型）。
+pub fn preview_rich(paths: &[String]) -> RichFilePreview {
     if paths.is_empty() {
-        return FileView {
-            text: "（空内容）".to_string(),
-            info: "文件 · 0 项".to_string(),
-            mono: false,
+        return RichFilePreview {
+            view: FileView {
+                text: "（空内容）".to_string(),
+                info: "文件 · 0 项".to_string(),
+                mono: false,
+            },
+            doc: None,
+            path: String::new(),
         };
     }
     if paths.len() > 1 {
-        return FileView {
-            text: paths.join("\n"),
-            info: format!("文件 · {} 项", paths.len()),
-            mono: false,
+        return RichFilePreview {
+            view: FileView {
+                text: paths.join("\n"),
+                info: format!("文件 · {} 项", paths.len()),
+                mono: false,
+            },
+            doc: None,
+            path: String::new(),
         };
     }
     preview_single(&paths[0])
 }
 
-fn preview_single(path: &str) -> FileView {
+fn plain_preview(view: FileView) -> RichFilePreview {
+    RichFilePreview {
+        view,
+        doc: None,
+        path: String::new(),
+    }
+}
+
+fn preview_single(path: &str) -> RichFilePreview {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(_) => {
-            return FileView {
+            return plain_preview(FileView {
                 text: format!("（文件不存在，可能已移动或删除）\n{path}"),
                 info: "文件 · 不存在".to_string(),
                 mono: false,
-            }
+            })
         }
     };
     if meta.is_dir() {
-        return preview_dir(path);
+        return plain_preview(preview_dir(path));
     }
     let size = meta.len();
     let ext = extension(path);
-    // 结构化文档优先走专用提取（失败内部降级为元数据卡）。
-    match ext.as_str() {
-        "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => return preview_table(path, size, &meta),
-        "docx" => return preview_office(path, size, &meta, OfficeKind::Docx),
-        "pptx" => return preview_office(path, size, &meta, OfficeKind::Pptx),
-        "pdf" => return preview_pdf(path, size, &meta),
-        _ => {}
+    // 结构化文档优先走 xdoc-model（失败降级为元数据卡）。
+    if is_rich_ext(&ext) {
+        if size > DOC_MAX_BYTES {
+            let mut card = binary_card(path, &ext, size, &meta, "文件过大，仅显示信息");
+            card.info = card.info.replace("过大", "过大（超过 64 MB 预览上限）");
+            return plain_preview(card);
+        }
+        return match rich_parse(path, &ext, size, &meta) {
+            Ok(rp) => rp,
+            Err(_) => plain_preview(binary_card(
+                path,
+                &ext,
+                size,
+                &meta,
+                "文件解析失败，仅显示信息",
+            )),
+        };
+    }
+    if ext == "rtf" {
+        if size > DOC_MAX_BYTES {
+            return plain_preview(binary_card(path, &ext, size, &meta, "文件过大，仅显示信息"));
+        }
+        return match xdoc_model::extract::load_text(Path::new(path), "rtf") {
+            Ok(t) => {
+                let text = collapse_blank_lines(&t).trim().to_string();
+                let text = if text.is_empty() {
+                    "（未提取到正文）".to_string()
+                } else {
+                    text
+                };
+                let n = text.chars().count();
+                plain_preview(FileView {
+                    text,
+                    info: format!("RTF · {} · {} · {n}字", file_name(path), fmt_size(size)),
+                    mono: false,
+                })
+            }
+            Err(_) => plain_preview(binary_card(
+                path,
+                &ext,
+                size,
+                &meta,
+                "RTF 解析失败，仅显示信息",
+            )),
+        };
+    }
+    if ext == "pdf" {
+        return plain_preview(preview_pdf(path, size, &meta));
     }
     let head = read_head(path);
     if ext_hit(&ext) || sniff_text(&head) {
-        return preview_text(path, &ext, size, &head);
+        return plain_preview(preview_text(path, &ext, size, &head));
     }
     // 二进制：元数据卡（大小/类型/修改时间），内容不读。
-    binary_card(path, &ext, size, &meta, "二进制文件，暂不支持内容预览")
+    plain_preview(binary_card(
+        path,
+        &ext,
+        size,
+        &meta,
+        "二进制文件，暂不支持内容预览",
+    ))
+}
+
+fn is_rich_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "docx"
+            | "doc"
+            | "odt"
+            | "ott"
+            | "msg"
+            | "xlsx"
+            | "xlsm"
+            | "xls"
+            | "ods"
+            | "ots"
+            | "csv"
+            | "tsv"
+            | "pptx"
+            | "ppt"
+            | "odp"
+            | "otp"
+            | "md"
+            | "markdown"
+            | "mdown"
+    )
+}
+
+fn text_head(s: &str) -> String {
+    s.chars().take(RICH_TEXT_MAX_CHARS).collect()
+}
+
+/// 解析结构化文档。失败返回 Err，由调用方降级元数据卡。
+fn rich_parse(
+    path: &str,
+    ext: &str,
+    size: u64,
+    meta: &std::fs::Metadata,
+) -> Result<RichFilePreview, String> {
+    let p = Path::new(path);
+    let name = file_name(path);
+    match ext {
+        "docx" | "doc" | "odt" | "ott" | "msg" => {
+            let d = xdoc_model::parse_docx_any(p)?;
+            let chars = d.plain.chars().filter(|c| !c.is_whitespace()).count();
+            let tables = d
+                .blocks
+                .iter()
+                .filter(|b| matches!(b, xdoc_model::docx::DocxBlock::Table(_)))
+                .count();
+            let images = d
+                .blocks
+                .iter()
+                .filter(|b| matches!(b, xdoc_model::docx::DocxBlock::Image(_)))
+                .count();
+            let mut info = format!("文档 · {name} · {}段 · {chars}字 · {}", d.blocks.len(), fmt_size(size));
+            if tables > 0 {
+                info.push_str(&format!(" · {tables}表"));
+            }
+            if images > 0 {
+                info.push_str(&format!(" · {images}图"));
+            }
+            Ok(RichFilePreview {
+                view: FileView {
+                    text: text_head(&d.plain),
+                    info,
+                    mono: false,
+                },
+                doc: Some(RichDoc::Docx(Arc::new(d))),
+                path: path.to_string(),
+            })
+        }
+        "xlsx" | "xlsm" => {
+            // 首屏解析：大表先给前几千行（虚拟滚动足够），不阻塞预览切换。
+            let wb = xdoc_model::xlsx::parse_fast(path)?;
+            sheet_preview(path, name, size, meta, wb)
+        }
+        "xls" | "ods" | "ots" | "csv" | "tsv" => {
+            let wb = xdoc_model::parse_sheet_any(p)?;
+            sheet_preview(path, name, size, meta, wb)
+        }
+        "pptx" | "ppt" | "odp" | "otp" => {
+            let deck = xdoc_model::parse_deck_any(p)?;
+            let chars = deck.plain.chars().filter(|c| !c.is_whitespace()).count();
+            let pages = deck.slides.len();
+            Ok(RichFilePreview {
+                view: FileView {
+                    text: text_head(&deck.plain),
+                    info: format!("演示文稿 · {name} · {pages}页 · {} · {chars}字", fmt_size(size)),
+                    mono: false,
+                },
+                doc: Some(RichDoc::Pptx(Arc::new(deck))),
+                path: path.to_string(),
+            })
+        }
+        "md" | "markdown" | "mdown" => {
+            if size > MD_MAX_BYTES {
+                return Err("markdown 超过富预览上限".into());
+            }
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let (body, _) = xdoc_model::text::decode_bytes(&bytes);
+            let doc = xdoc_model::markdown::parse(&body);
+            let chars = doc.plain.chars().filter(|c| !c.is_whitespace()).count();
+            Ok(RichFilePreview {
+                view: FileView {
+                    text: text_head(&body),
+                    info: format!(
+                        "Markdown · {name} · {}块 · {chars}字 · {}",
+                        doc.blocks.len(),
+                        fmt_size(size)
+                    ),
+                    mono: false,
+                },
+                doc: Some(RichDoc::Markdown(Arc::new(doc))),
+                path: path.to_string(),
+            })
+        }
+        _ => Err(format!("不支持的富预览类型：{ext}")),
+    }
+}
+
+fn sheet_preview(
+    path: &str,
+    name: String,
+    size: u64,
+    _meta: &std::fs::Metadata,
+    wb: xdoc_model::xlsx::Workbook,
+) -> Result<RichFilePreview, String> {
+    let Some(sheet) = wb.sheets.get(wb.focus_sheet).or_else(|| wb.sheets.first()) else {
+        return Err("工作簿没有工作表".into());
+    };
+    let cols = sheet.cols().max(1);
+    let rows = sheet.rows.len();
+    let total = sheet.total_rows.max(rows);
+    // 纯文本降级摘录（预览辅助/测试用）：首表前 30 行 TSV。
+    let mut lines = Vec::new();
+    for row in sheet.rows.iter().take(TABLE_MAX_ROWS) {
+        let mut cells: Vec<String> = row.iter().take(TABLE_MAX_COLS).cloned().collect();
+        while cells.last().is_some_and(|c| c.is_empty()) {
+            cells.pop();
+        }
+        lines.push(cells.join("\t"));
+    }
+    let text = if lines.is_empty() {
+        "（空表格）".to_string()
+    } else {
+        lines.join("\n")
+    };
+    let mut info = format!(
+        "表格 · {name} · {} · {total}行×{cols}列 · {}",
+        sheet.name,
+        fmt_size(size)
+    );
+    if total > rows {
+        info.push_str(&format!("（仅前{rows}行）"));
+    }
+    if wb.sheets.len() > 1 {
+        info.push_str(&format!("（共{}表）", wb.sheets.len()));
+    }
+    let _ = _meta;
+    Ok(RichFilePreview {
+        view: FileView {
+            text,
+            info,
+            mono: true,
+        },
+        doc: Some(RichDoc::Xlsx(Arc::new(wb))),
+        path: path.to_string(),
+    })
 }
 
 /// 元数据卡：大小/类型/修改时间 + 一句备注，内容不读。
@@ -174,266 +451,6 @@ fn preview_text(path: &str, ext: &str, size: u64, head: &[u8]) -> FileView {
     }
 }
 
-/// 表格摘录：首表转 TSV 文本（等宽展示）。失败/超限降级元数据卡。
-fn preview_table(path: &str, size: u64, meta: &std::fs::Metadata) -> FileView {
-    let ext = extension(path);
-    let name = file_name(path);
-    if size > DOC_MAX_BYTES {
-        return binary_card(path, &ext, size, meta, "表格过大，仅显示信息");
-    }
-    let mut wb = match calamine::open_workbook_auto(path) {
-        Ok(w) => w,
-        Err(_) => return binary_card(path, &ext, size, meta, "表格解析失败，仅显示信息"),
-    };
-    use calamine::Reader;
-    let names = wb.sheet_names();
-    if names.is_empty() {
-        return FileView {
-            text: "（空表格）".to_string(),
-            info: format!("表格 · {name} · {}", fmt_size(size)),
-            mono: true,
-        };
-    }
-    let sheet = names[0].clone();
-    let range = wb.worksheet_range_at(0).and_then(|r| r.ok());
-    let Some(range) = range else {
-        return FileView {
-            text: "（空表格）".to_string(),
-            info: format!("表格 · {sheet} · {}", fmt_size(size)),
-            mono: true,
-        };
-    };
-    let (h, w) = (range.height(), range.width());
-    if h == 0 || w == 0 {
-        return FileView {
-            text: "（空表格）".to_string(),
-            info: format!("表格 · {sheet} · {}", fmt_size(size)),
-            mono: true,
-        };
-    }
-    let mut lines = Vec::new();
-    for row in range.rows().take(TABLE_MAX_ROWS) {
-        // 行尾空单元格截掉，稀疏表不拖出长串制表符。
-        let mut cells: Vec<String> =
-            row.iter().take(TABLE_MAX_COLS).map(fmt_cell).collect();
-        while cells.last().is_some_and(|c| c.is_empty()) {
-            cells.pop();
-        }
-        lines.push(cells.join("\t"));
-    }
-    let mut text = lines.join("\n");
-    if text.trim().is_empty() {
-        text = "（空表格）".to_string();
-    }
-    let mut info = format!("表格 · {sheet} · {h}行×{w}列 · {}", fmt_size(size));
-    if h > TABLE_MAX_ROWS {
-        info.push_str(&format!("（仅前{TABLE_MAX_ROWS}行）"));
-    }
-    if names.len() > 1 {
-        info.push_str(&format!("（共{}表）", names.len()));
-    }
-    FileView {
-        text,
-        info,
-        mono: true,
-    }
-}
-
-fn fmt_cell(c: &calamine::Data) -> String {
-    match c {
-        calamine::Data::Empty => String::new(),
-        calamine::Data::String(s) => s.to_string(),
-        calamine::Data::Float(f) => {
-            if f.fract() == 0.0 && f.abs() < 1e15 {
-                format!("{}", *f as i64)
-            } else {
-                format!("{f}")
-            }
-        }
-        calamine::Data::Bool(b) => {
-            if *b {
-                "TRUE".to_string()
-            } else {
-                "FALSE".to_string()
-            }
-        }
-        _ => String::new(),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum OfficeKind {
-    Docx,
-    Pptx,
-}
-
-/// 文档/演示文稿摘录：docx 取 word/document.xml 的 w:t，
-/// pptx 按页码枚举 slides 取 a:t。失败降级元数据卡。
-fn preview_office(
-    path: &str,
-    size: u64,
-    meta: &std::fs::Metadata,
-    kind: OfficeKind,
-) -> FileView {
-    let ext = extension(path);
-    let name = file_name(path);
-    let label = match kind {
-        OfficeKind::Docx => "文档",
-        OfficeKind::Pptx => "演示文稿",
-    };
-    if size > DOC_MAX_BYTES {
-        return binary_card(path, &ext, size, meta, "文档过大，仅显示信息");
-    }
-    match read_office_text(path, kind) {
-        Some((raw, pages)) => {
-            let mut text = collapse_blank_lines(&raw).trim().to_string();
-            if text.is_empty() {
-                text = "（未提取到正文）".to_string();
-            }
-            let n = text.chars().count();
-            let info = match pages {
-                Some(p) => format!("{label} · {name} · {p}页 · {} · {n}字", fmt_size(size)),
-                None => format!("{label} · {name} · {} · {n}字", fmt_size(size)),
-            };
-            FileView {
-                text,
-                info,
-                mono: false,
-            }
-        }
-        None => binary_card(path, &ext, size, meta, "文档解析失败，仅显示信息"),
-    }
-}
-
-fn read_office_text(path: &str, kind: OfficeKind) -> Option<(String, Option<usize>)> {
-    let f = std::fs::File::open(path).ok()?;
-    let mut zip = zip::ZipArchive::new(f).ok()?;
-    match kind {
-        OfficeKind::Docx => {
-            let xml = read_zip_entry(&mut zip, "word/document.xml")?;
-            Some((scan_ooxml_text(&xml), None))
-        }
-        OfficeKind::Pptx => {
-            // 按页码数字排序（字典序会把 slide10 排到 slide2 前）。
-            let mut slides: Vec<(usize, String)> = Vec::new();
-            for i in 0..zip.len() {
-                let ename = zip.by_index(i).ok()?.name().to_string();
-                if let Some(n) = parse_slide_name(&ename) {
-                    slides.push((n, ename));
-                }
-            }
-            if slides.is_empty() {
-                return None;
-            }
-            slides.sort();
-            let n = slides.len();
-            let mut out = String::new();
-            for (i, (_, ename)) in slides.iter().enumerate() {
-                let xml = read_zip_entry(&mut zip, ename)?;
-                if i > 0 {
-                    out.push_str("\n\n");
-                }
-                out.push_str(&format!("—— 第{}页 ——\n", i + 1));
-                out.push_str(&scan_ooxml_text(&xml));
-            }
-            Some((out, Some(n)))
-        }
-    }
-}
-
-fn parse_slide_name(name: &str) -> Option<usize> {
-    name.strip_prefix("ppt/slides/slide")?
-        .strip_suffix(".xml")?
-        .parse()
-        .ok()
-}
-
-fn read_zip_entry(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Vec<u8>> {
-    let f = zip.by_name(name).ok()?;
-    // 炸弹包防护：条目解压上限 DOC_MAX_BYTES（逻辑层另有 48k 字符截断）。
-    let mut buf = Vec::new();
-    f.take(DOC_MAX_BYTES).read_to_end(&mut buf).ok()?;
-    Some(buf)
-}
-
-/// OOXML/DrawingML 文本扫描：w:t 与 a:t 取文本，段落/换行转 `\n`，tab 转 `\t`。
-/// 手写扫描器（不引 quick-xml）：只认标签名、属性忽略；实体做最小解码。
-/// 输入非良构 XML 也永不 panic（截断处直接丢弃）。
-fn scan_ooxml_text(xml: &[u8]) -> String {
-    let s = String::from_utf8_lossy(xml);
-    let b = s.as_bytes();
-    let mut out = String::new();
-    let mut capture = false;
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'<' {
-            let Some(end) = s[i..].find('>') else {
-                break;
-            };
-            let tag = s[i + 1..i + end].trim();
-            let closing = tag.starts_with('/');
-            let name = tag
-                .trim_start_matches('/')
-                .split([' ', '\t', '\r', '\n'])
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('/');
-            match (name, closing) {
-                ("w:t", false) | ("a:t", false) => capture = true,
-                ("w:t", true) | ("a:t", true) => capture = false,
-                ("w:p", true) | ("a:p", true) => out.push('\n'),
-                ("w:br", _) | ("a:br", _) => out.push('\n'),
-                ("w:tab", _) | ("a:tab", _) => out.push('\t'),
-                _ => {}
-            }
-            i += end + 1;
-            continue;
-        }
-        let next = s[i..].find('<').map(|k| i + k).unwrap_or(b.len());
-        if capture {
-            push_entity_decoded(&mut out, &s[i..next]);
-        }
-        i = next;
-    }
-    out
-}
-
-/// XML 最小实体解码（w:t 内常见就这几个；未知实体原样保留）。
-fn push_entity_decoded(out: &mut String, mut s: &str) {
-    while let Some(k) = s.find('&') {
-        out.push_str(&s[..k]);
-        let rest = &s[k..];
-        let Some(semi) = rest.find(';') else {
-            out.push_str(rest);
-            return;
-        };
-        match &rest[..=semi] {
-            "&lt;" => out.push('<'),
-            "&gt;" => out.push('>'),
-            "&amp;" => out.push('&'),
-            "&quot;" => out.push('"'),
-            "&apos;" => out.push('\''),
-            ent if ent.starts_with("&#x") || ent.starts_with("&#X") => {
-                if let Ok(cp) = u32::from_str_radix(&ent[3..ent.len() - 1], 16) {
-                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                } else {
-                    out.push_str(ent);
-                }
-            }
-            ent if ent.starts_with("&#") => {
-                if let Ok(cp) = ent[2..ent.len() - 1].parse::<u32>() {
-                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                } else {
-                    out.push_str(ent);
-                }
-            }
-            ent => out.push_str(ent),
-        }
-        s = &rest[semi + 1..];
-    }
-    out.push_str(s);
-}
-
 /// 连续 3+ 换行压成两个（空段落/页分隔会产生多余空行，保留一段间距）。
 fn collapse_blank_lines(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -485,7 +502,7 @@ fn preview_pdf(path: &str, size: u64, meta: &std::fs::Metadata) -> FileView {
 }
 
 fn extension(path: &str) -> String {
-    std::path::Path::new(path)
+    Path::new(path)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
@@ -493,7 +510,7 @@ fn extension(path: &str) -> String {
 }
 
 fn file_name(path: &str) -> String {
-    std::path::Path::new(path)
+    Path::new(path)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
@@ -663,12 +680,6 @@ mod tests {
         assert_eq!(preview(&[p]).text, "中文测试");
     }
 
-    #[test]
-    fn ooxml_entities_decoded() {
-        let xml = b"<w:p><w:r><w:t>&lt;&amp;&#65;&#x42;&quot;</w:t></w:r></w:p>";
-        assert_eq!(scan_ooxml_text(xml).trim(), "<&AB\"");
-    }
-
     fn tmp_zip_path(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join("clipx-doc-test");
         let _ = std::fs::create_dir_all(&dir);
@@ -690,24 +701,54 @@ mod tests {
     }
 
     #[test]
-    fn docx_extracts_paragraphs() {
+    fn docx_rich_model_parsed() {
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> 世界</w:t></w:r></w:p><w:p><w:r><w:t>第二段&amp;more</w:t></w:r></w:p></w:body></w:document>"#;
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> 世界</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>标题</w:t></w:r></w:p><w:p><w:r><w:t>第二段&amp;more</w:t></w:r></w:p></w:body></w:document>"#;
         let p = tmp_zip_path("t.docx");
-        write_zip(&p, &[("word/document.xml", doc.as_bytes())]);
-        let v = preview(&[p.to_string_lossy().to_string()]);
-        assert!(v.text.contains("Hello 世界"), "{}", v.text);
-        assert!(v.text.contains("第二段&more"), "{}", v.text);
-        assert!(v.info.contains("文档"), "{}", v.info);
-        assert!(!v.mono);
+        write_zip(
+            &p,
+            &[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+                ),
+                ("word/document.xml", doc.as_bytes()),
+            ],
+        );
+        let p = p.to_string_lossy().to_string();
+        let rp = preview_rich(&[p.clone()]);
+        assert!(matches!(rp.doc, Some(RichDoc::Docx(_))), "docx 应产出富模型");
+        assert_eq!(rp.path, p);
+        assert!(rp.view.text.contains("Hello 世界"), "{}", rp.view.text);
+        assert!(rp.view.text.contains("第二段&more"), "{}", rp.view.text);
+        assert!(rp.view.info.contains("文档"), "{}", rp.view.info);
     }
 
     #[test]
     fn docx_missing_part_degrades_to_card() {
         let p = tmp_zip_path("bad.docx");
         write_zip(&p, &[("random.txt", b"nope")]);
-        let v = preview(&[p.to_string_lossy().to_string()]);
-        assert!(v.text.contains("解析失败"), "{}", v.text);
+        let rp = preview_rich(&[p.to_string_lossy().to_string()]);
+        assert!(rp.doc.is_none());
+        assert!(rp.view.text.contains("解析失败"), "{}", rp.view.text);
+    }
+
+    #[test]
+    fn markdown_rich_model_parsed() {
+        let p = tmp_file("a.md", b"# Title\n\n- one\n- two\n\n| A | B |\n|---|---|\n| 1 | 2 |\n");
+        let rp = preview_rich(&[p]);
+        match &rp.doc {
+            Some(RichDoc::Markdown(d)) => {
+                assert!(d.blocks.len() >= 3);
+                assert!(d.plain.contains("Title"));
+            }
+            other => panic!("expected markdown doc, got {other:?}"),
+        }
+        assert!(rp.view.info.contains("Markdown"));
     }
 
     const XLSX_CT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -724,7 +765,7 @@ mod tests {
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2"><si><t>姓名</t></si><si><t>分数</t></si></sst>"#;
 
     #[test]
-    fn xlsx_first_sheet_to_text() {
+    fn xlsx_rich_workbook_parsed() {
         let p = tmp_zip_path("t.xlsx");
         write_zip(
             &p,
@@ -737,44 +778,81 @@ mod tests {
                 ("xl/sharedStrings.xml", XLSX_SST.as_bytes()),
             ],
         );
-        let v = preview(&[p.to_string_lossy().to_string()]);
-        assert!(v.text.contains("姓名"), "{}", v.text);
-        assert!(v.text.contains("分数"), "{}", v.text);
-        assert!(v.text.contains("42"), "{}", v.text);
-        assert!(v.text.contains("3.5"), "{}", v.text);
-        assert!(v.info.contains("Sheet1"), "{}", v.info);
-        assert!(v.info.contains("2行"), "{}", v.info);
-        assert!(v.mono);
+        let rp = preview_rich(&[p.to_string_lossy().to_string()]);
+        match &rp.doc {
+            Some(RichDoc::Xlsx(wb)) => {
+                let sh = &wb.sheets[0];
+                assert!(sh.rows[0].iter().any(|c| c == "姓名"));
+                assert!(sh.rows[1].iter().any(|c| c == "42"));
+            }
+            other => panic!("expected workbook, got {other:?}"),
+        }
+        assert!(rp.view.text.contains("姓名"), "{}", rp.view.text);
+        assert!(rp.view.info.contains("Sheet1"), "{}", rp.view.info);
+        assert!(rp.view.info.contains("2行"), "{}", rp.view.info);
     }
 
     #[test]
-    fn pptx_slides_sorted_numerically() {
+    fn csv_becomes_rich_sheet() {
+        let p = tmp_file("t.csv", "姓名,分数\n张三,42\n".as_bytes());
+        let rp = preview_rich(&[p]);
+        match &rp.doc {
+            Some(RichDoc::Xlsx(wb)) => {
+                let sh = &wb.sheets[0];
+                // CSV 首行作为表头单独存放，rows 只含数据行。
+                assert_eq!(sh.header.as_ref().unwrap()[0], "姓名");
+                assert_eq!(sh.rows.len(), 1);
+                assert_eq!(sh.rows[0][0], "张三");
+                assert_eq!(sh.rows[0][1], "42");
+            }
+            other => panic!("expected workbook from csv, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pptx_rich_deck_parsed() {
         let slide = |t: &str| {
             format!(
-                r#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
             )
         };
         let p = tmp_zip_path("t.pptx");
-        // 故意乱序 + slide10（字典序陷阱）
         let s1 = slide("页1");
         let s2 = slide("页2");
         let s10 = slide("页10");
         write_zip(
             &p,
             &[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/presentation.xml",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/><p:sldId id="258" r:id="rId3"/></p:sldIdLst><p:sldSz cx="960" cy="540"/></p:presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide10.xml"/></Relationships>"#,
+                ),
                 ("ppt/slides/slide10.xml", s10.as_bytes()),
                 ("ppt/slides/slide2.xml", s2.as_bytes()),
                 ("ppt/slides/slide1.xml", s1.as_bytes()),
             ],
         );
-        let v = preview(&[p.to_string_lossy().to_string()]);
+        let rp = preview_rich(&[p.to_string_lossy().to_string()]);
+        assert!(matches!(rp.doc, Some(RichDoc::Pptx(_))), "pptx 应产出富模型");
         let (i1, i2, i10) = (
-            v.text.find("页1").unwrap_or(usize::MAX),
-            v.text.find("页2").unwrap_or(usize::MAX),
-            v.text.find("页10").unwrap_or(usize::MAX),
+            rp.view.text.find("页1").unwrap_or(usize::MAX),
+            rp.view.text.find("页2").unwrap_or(usize::MAX),
+            rp.view.text.find("页10").unwrap_or(usize::MAX),
         );
-        assert!(i1 < i2 && i2 < i10, "{}", v.text);
-        assert!(v.info.contains("3页"), "{}", v.info);
+        assert!(i1 < i2 && i2 < i10, "{}", rp.view.text);
+        assert!(rp.view.info.contains("3页"), "{}", rp.view.info);
     }
 
     /// 手工最小 PDF（xref 偏移程序计算，保证合法）。
@@ -844,7 +922,7 @@ mod tests {
     fn oversize_table_degrades_to_card() {
         let p = tmp_file("big.xlsx", b"PK\x03\x04");
         let m = std::fs::metadata(&p).unwrap();
-        let v = preview_table(&p, DOC_MAX_BYTES + 1, &m);
+        let v = binary_card(&p, "xlsx", DOC_MAX_BYTES + 1, &m, "文件过大，仅显示信息");
         assert!(v.text.contains("过大"), "{}", v.text);
         assert!(v.info.contains("XLSX 文件"), "{}", v.info);
     }

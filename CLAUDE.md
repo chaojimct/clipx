@@ -4,10 +4,10 @@
 
 ## 项目状态
 
-- 当前版本：**v0.10.44**（2026-12-21）。主力平台 Windows 10/11 x64，Rust 2021 + **GPUI（gpui-kit 0.9.1）** + SQLite（WAL + FTS5，schema **v12**）。
+- 当前版本：**v0.10.45**（2026-12-21）。主力平台 Windows 10/11 x64，Rust 2021 + **GPUI（gpui-kit 0.9.1）** + SQLite（WAL + FTS5，schema **v12**）。
 - 平台：Windows 完整；**macOS 核心支持已落地**（AppKit/GPUI 无焦点浮层与菜单栏、CGEventTap 键鼠、AX 光标与文件跳转、Vision OCR、Spotlight、Touch ID/钥匙串快速解锁、Cmd+V/AX 直填、登录项自启、ad-hoc dmg）；Linux 仅构建骨架。
-- 12 个 crate：`clipx-core` / `clipx-store` / `clipx-monitor` / `clipx-ocr` / `clipx-doc` / `clipx-everything` / `clipx-filejump` / `clipx-jump` / `clipx-tsf` / `clipx-host` / `clipx-vault` / `clipx-app`。
-- 近期能力线：分页 + 搜索下推、融合排序 / 拼音 v2、OCR 词框选复制 + RapidOCR / Vision、文档预览、密码库只读填充（Windows Hello / Touch ID）、行内补全、TSF 真光标（x64/x86 信标）/ macOS AX、队列 HUD 独立锚点 + 行内卡片贴右、只读选区锚点、浮窗平滑跟随动画、macOS 核心支持。
+- 15 个 crate：`clipx-core` / `clipx-store` / `clipx-monitor` / `clipx-ocr` / `clipx-doc` / `xdoc-model` / `xdoc-gpui` / `findx2-pinyin` / `clipx-everything` / `clipx-filejump` / `clipx-jump` / `clipx-tsf` / `clipx-host` / `clipx-vault` / `clipx-app`。
+- 近期能力线：分页 + 搜索下推、融合排序 / 拼音 v2、OCR 词框选复制 + RapidOCR / Vision、富文档原生预览（xdoc-model/xdoc-gpui：docx/xlsx/pptx/md/odf/msg/csv；RTF/PDF 文本）、密码库只读填充（Windows Hello / Touch ID）、行内补全、TSF 真光标（x64/x86 信标）/ macOS AX、队列 HUD 独立锚点 + 行内卡片贴右、只读选区锚点、浮窗平滑跟随动画、macOS 核心支持。
 - 老版 WPF ClipboardX 仅保留首启自动导入 / `--import-wpf <db>`，不再是规格与路线基线。
 
 ## 必读文档
@@ -23,7 +23,8 @@
 
 - 图片 blob 懒加载、用后即释，禁止长生命周期缓存；OCR 必须保留且有界队列，OCR 后立即释放图片 bytes。
 - 去重哈希用 **blake3**，禁止弱哈希（`DefaultHasher` 等）。
-- `clipx-core` / `clipx-store` / `clipx-monitor` / `clipx-ocr` / `clipx-doc` / `clipx-host` / `clipx-vault` 不依赖 UI 框架；平台差异放 `#[cfg]` 模块或 `clipx-host::platform` trait 后。
+- `clipx-core` / `clipx-store` / `clipx-monitor` / `clipx-ocr` / `clipx-doc` / `xdoc-model` / `findx2-pinyin` / `clipx-host` / `clipx-vault` 不依赖 UI 框架；`xdoc-gpui` 只依赖 `gpui-kit`（配色/图片解码由宿主注入）；平台差异放 `#[cfg]` 模块或 `clipx-host::platform` trait 后。
+- **文档预览约束**：`xdoc-model` 不启用 `pdf` feature（避免打包 pdfium）；PDF 仍走 `clipx-doc` 的 `pdf-extract` 文本摘录。预览解析只在 worker 线程，不进 FTS、不缓存文档模型；单文档 64 MB（Markdown 16 MB）上限，失败降级元数据卡。`xdoc-gpui` 的 `gpui-kit` 版本必须与 `xdoc-gpui::GPUI_KIT_VERSION` 精确一致（当前 `=0.9.1`）。
 - 线程通信只用 channel（worker 持 Sender，消费侧持 Receiver）；禁止跨线程共享 Mutex 状态机。
 - 按应用特判优先加 `clipx-host::quirks` 表行，禁止在逻辑层散写 `exe.contains(...)`。
 - 边界代码禁止裸 `unwrap` 与静默 `.ok()`：剪贴板/OCR/IO/探测失败必须降级为日志或可见状态，不能崩。
@@ -67,7 +68,7 @@ cargo build --release --locked -p clipx-app --bin clipx
 2. **浮窗位置**：`gpui_float.rs` 提供 `prepare_float*` / `set_float_pos*`；落位坐标需按实际窗口尺寸与工作区钳制；GPUI 侧缓存实际位置并去重，坐标未变不重复 `SetWindowPos`。
 3. **跟随动画**：`follow_anim.rs` 的 `FollowAnim`（150ms 三次缓出、16ms tick）+ `anim_gen` 代际取消；中途新目标从当前插值位置接续。HUD/卡片允许逐帧移动 HWND，但主面板入场不要逐帧移动 HWND；设置 `follow_anim_enabled` 可关闭。
 4. **HUD 与行内卡片**：HUD 按独立锚点 `queue_hud_rect` 原地落位；行内卡片贴 HUD 右侧 8px 上下居中（右侧不足翻左）。不要按“两者整体居中”布局（会导致 HUD 左移闪烁）。输入法避让走共享 `obstruction_avoid_step`（上抬 6px，其次右移 8px，最多 2 层），候选窗弹/收即使锚点未变也要重算。
-5. **主面板入场/滚动**：列表滚动保持整条吸附、点击无闪烁；图片预览需真实色彩（WIC 解码）；细滚动条保留。
+5. **主面板入场/滚动与富文档预览**：列表滚动保持整条吸附、点击无闪烁；图片预览需真实色彩（WIC 解码）；细滚动条保留。富文档（`gpui_popup.rs::PreviewFloat::render_rich_body`）：docx/markdown 用 `gpui_kit::list` 按块虚拟滚动（必须持有稳定的 `ListState`，块数变化先 `reset_with_uniform_height`，首次布局后补一次 `with_uniform_item_height` 防滚动条比例失真）；xlsx 用 `render_sheet` 虚拟网格（外层必须有确定高度）+ 多 sheet 标签/选中格；docx 内嵌图片经 `DocImageCache` 按 key 解码缓存。切换文件时按 `doc_path` 重置滚动/工作表/选中/图片缓存；富文档预览宽度固定 520（可手动调整）。`--preview-demo`（配 `--uitest --shell-demo`）是隐藏视觉自检入口，启动后自动弹主面板并打开预览浮层。
 6. **对话框/弹层**：`gpui_filejump` / `gpui_quickfind` / `gpui_vault*` 都是独立浮窗；显示/隐藏后首帧要完整，必要时重新布局/刷新，避免复用缓冲残影。
 7. **视觉自检**：改 UI 后构建并在真实交互桌面验证；CLI 提供 `--uitest`、`--snapshot`、`--anchor-probe`、demo 参数（以 `main.rs` 实际解析为准），并注意 `run_as_admin=true` 时提权重启可能丢命令行参数。
 

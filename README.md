@@ -2,7 +2,7 @@
 
 Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + GPUI（gpui-kit）原生渲染**，常驻系统托盘/菜单栏，热键呼出**不抢焦点**的浮窗，SQLite（WAL + FTS5）本地存储，支持拼音搜索、批量队列粘贴、行内补全、OCR、文件对话框跳转与密码库只读填充。Windows 功能最完整；macOS 已实现核心链路（AppKit/AX/CGEventTap/Vision/Spotlight/Touch ID）；Linux 目前为构建骨架。
 
-当前版本：**v0.10.44**（2026-12-21）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.10.45**（2026-12-21）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -18,7 +18,7 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 ### 主面板（GPUI）
 - 无焦点置顶窗：呼出时不夺走前台应用焦点，键盘输入走低级键盘钩子 + 独立键映射表。
 - 外观可配置：亮/暗/跟随系统、材质（Acrylic / Glass）、列表 / 平铺布局、三档密度、自定义主题色、透明度。
-- 预览面板：文本、图片（真实色彩）、OCR 文本与图上文字框选复制、文档摘录（文本 / 表格 / docx / pptx / PDF）、链接元数据。
+- 预览面板：文本、图片（真实色彩）、OCR 文本与图上文字框选复制、富文档原生渲染（Word / Excel / PowerPoint / Markdown / ODF / MSG / CSV / TSV，另有 RTF 与 PDF 文本摘录）、链接元数据。
 - 多选粘贴、双击粘贴、时间戳/来源展示、托盘菜单、主弹窗位置跟随光标或居中可选。
 
 ### 批量队列（FIFO / LIFO）
@@ -36,7 +36,10 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 ### OCR 与文档预览
 - 默认启用 `ocr-rapid`（RapidOCR ONNX / PP-OCRv6 small，DirectML 加速）；模型按需下载到 `Data/ocr-models/`，失败或未启用时回退 Windows Media OCR；macOS 使用系统 Vision（accurate，zh-Hans/zh-Hant/en-US）。
 - 识别结果保留行框与词框，支持预览图上悬停高亮、单击选词、框选多行按阅读序复制，预览正文支持原生拖选复制。
-- `clipx-doc` 纯 Rust 解析纯文本、CSV/表格（calamine）、docx/pptx（zip 直读）与 PDF 文本摘录；预览在 worker 线程解析、不进 FTS 索引。
+- `clipx-doc` 在 worker 线程解析文件，预览不进 FTS 索引；富文档复用 FindX 抽出的两个独立库：
+  - **`xdoc-model`**：纯解析/版式模型，无 UI 依赖。docx/doc/odt/ott/msg → 文档块模型（标题、段落、表格、列表、图片）；xlsx/xlsm 走首屏快照，xls/ods/ots/csv/tsv → 工作簿模型；pptx/ppt/odp/otp → 幻灯片模型；md/markdown/mdown → Markdown 块模型；RTF 走文本摘录；PDF 保留 `pdf-extract` 文本摘录（不打包 pdfium）。
+  - **`xdoc-gpui`**：GPUI 原生渲染（配色与图片解码由宿主注入）。docx/markdown 按块虚拟滚动、自带右侧细滚动条；xlsx 虚拟表格 + 多工作表标签 + 单元格选中 + 横向滚动；pptx 按页渲染标题、正文与备注；docx 内嵌图片按需解码、缓存并限制最大边 1600px。
+  - 解析上限：结构化文档 64 MB、Markdown 16 MB；超限或解析失败自动降级元数据卡，预览永不 panic。纯文本/代码仍走 64 KB 头部摘录（UTF-8/BOM/UTF-16LE/GBK 回退）。
 
 ### 文件跳转、快速查找与密码库
 - **文件对话框跳转**：热键呼出，收藏/最近文件夹与模糊搜索。Windows 通过 `ClipboardXShellNavigate` 原生 DLL 驱动打开/保存对话框切目录；macOS 通过 AX 识别打开/存储面板，用系统 `Cmd+Shift+G` 跳转（不注入宿主）。
@@ -88,7 +91,7 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 # 开发构建
 cargo build -p clipx-app --bin clipx
 
-# 全量单测（Windows 基线当前 319+ passed）
+# 全量单测（Windows 基线当前 322+ passed）
 cargo test --workspace --locked
 cargo test -p clipx-app --bin clipx --quiet
 
@@ -101,14 +104,17 @@ bash scripts/build_macos.sh
 
 Windows 完整发布还包括 64 位与 32 位 `clipx-tsf` 信标 DLL（32 位宿主需要 `clipx_caret_beacon32.dll`）、`ClipboardXShellNavigate*.dll` 与 DirectML 运行库；这些由 `.github/workflows/release.yml` 打包进安装版与便携包。macOS 产物为 ad-hoc 签名 dmg（未公证，首次需右键打开，并在系统设置授予辅助功能权限）。版本号由 tag `v*` 驱动。
 
-仓库结构（12 个 crate）：
+仓库结构（15 个 crate）：
 
 ```
 clipx-core       纯逻辑：条目模型、去重、搜索语义、拼音、容量与配置
 clipx-store      SQLite（WAL + FTS5）、分页查询、迁移、WPF 历史导入
 clipx-monitor    剪贴板监听（Windows 事件驱动 / macOS changeCount）
 clipx-ocr        OCR trait 与调度（Windows Media/RapidOCR；macOS Vision）
-clipx-doc        文档型预览摘录（纯 Rust）
+clipx-doc        文档型预览解析与摘录（worker 线程解析，不进 FTS）
+xdoc-model       文档解析/版式模型库（docx/xlsx/pptx/markdown/odf/msg/csv，无 UI 依赖）
+xdoc-gpui        GPUI 文档渲染组件库（docx/markdown/pptx/xlsx，配色与图片由宿主注入）
+findx2-pinyin    xdoc-model 依赖的拼音检索库
 clipx-everything 全盘检索（Windows Everything / macOS Spotlight / FindX）
 clipx-filejump   文件对话框跳转（Windows / macOS 后端）
 clipx-jump       跨平台 open/reveal
