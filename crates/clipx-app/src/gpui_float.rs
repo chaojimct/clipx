@@ -128,7 +128,12 @@ pub(crate) fn prepare_float(raw: isize, w: f32, h: f32) {
     crate::win_popup::resize_hwnd(raw, w, h);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_float(raw: isize, w: f32, h: f32) {
+    crate::mac_win::resize(raw, w, h);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn prepare_float(_raw: isize, _w: f32, _h: f32) {}
 
 /// 跟随动画逐帧挪窗：不换尺寸、不重设样式，只改位置。
@@ -154,7 +159,13 @@ pub(crate) fn set_float_pos(raw: isize, x: i32, y: i32) {
     }
 }
 
-#[cfg(not(windows))]
+/// mac：`y` 是 AppKit 顶边（与 `show_float` / `move_float` 同口径）。
+#[cfg(target_os = "macos")]
+pub(crate) fn set_float_pos(raw: isize, x: i32, y: i32) {
+    crate::mac_win::set_top_left(raw, x, y);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn set_float_pos(_raw: isize, _x: i32, _y: i32) {}
 
 /// 「素窗」显示：不带亚克力/系统阴影，窗口区域裁成圆角胶囊。
@@ -260,7 +271,12 @@ pub(crate) fn move_float_plain(raw: isize, x: i32, y: i32, w: f32, h: f32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn move_float_plain(raw: isize, x: i32, y: i32, w: f32, h: f32) {
+    crate::mac_win::move_float(raw, x, y, w, h);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn move_float_plain(_raw: isize, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
 /// 胶囊 HUD 动画开始前：换尺寸 + 按目标位置所在屏重算圆角 region，
@@ -277,7 +293,12 @@ pub(crate) fn prepare_float_plain(raw: isize, w: f32, h: f32, ax: i32, ay: i32) 
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_float_plain(raw: isize, w: f32, h: f32, _ax: i32, _ay: i32) {
+    crate::mac_win::resize(raw, w, h);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn prepare_float_plain(_raw: isize, _w: f32, _h: f32, _ax: i32, _ay: i32) {}
 
 /// 胶囊 HUD 跟随动画逐帧挪窗：只改位置（尺寸与 region 已由 prepare 设好）。
@@ -303,7 +324,12 @@ pub(crate) fn set_float_plain_pos(raw: isize, x: i32, y: i32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn set_float_plain_pos(raw: isize, x: i32, y: i32) {
+    crate::mac_win::set_top_left(raw, x, y);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn set_float_plain_pos(_raw: isize, _x: i32, _y: i32) {}
 
 /// 把窗口裁成胶囊（圆角 = 半高）。region 交给系统管理，不手动 DeleteObject。

@@ -3947,7 +3947,27 @@ pub fn queue_hud_rect(
     (x, y, pw, ph)
 }
 
-#[cfg(not(windows))]
+/// macOS：HUD 落在插入点所在文本行上方（放不下翻到下方）；返回 AppKit `(x, 顶边, w, h)`。
+/// 全程只用 CG 显示器查询，逻辑线程也能调（算 beside_hud / 帧签名都在那条线程）。
+#[cfg(target_os = "macos")]
+pub fn queue_hud_rect(
+    logical_w: f32,
+    logical_h: f32,
+    ax: i32,
+    ay: i32,
+) -> (i32, i32, i32, i32) {
+    mac_hud_geom(
+        logical_w,
+        logical_h,
+        ax,
+        ay,
+        mac_caret_h().round() as i32,
+        mac_work_cg(ax, ay),
+        crate::mac_ax::main_screen_height(),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn queue_hud_rect(
     _logical_w: f32,
     _logical_h: f32,
@@ -3955,6 +3975,55 @@ pub fn queue_hud_rect(
     _ay: i32,
 ) -> (i32, i32, i32, i32) {
     (0, 0, 1, 1)
+}
+
+/// macOS 菜单栏高度（pt）：CG 显示器边界不扣它，落位时手动让开。
+#[cfg(target_os = "macos")]
+const MAC_MENU_BAR: i32 = 25;
+
+/// 点 `(x, y)`（CG）所在屏的工作区 `(l, t, r, b)`（CG，已让开菜单栏）；查不到为 None。
+#[cfg(target_os = "macos")]
+fn mac_work_cg(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+    crate::mac_ax::display_bounds_at(x as f64 + 1.0, y as f64 + 1.0).map(|(l, t, r, b)| {
+        (l as i32, t as i32 + MAC_MENU_BAR, r as i32, b as i32)
+    })
+}
+
+/// HUD 几何纯计算（CG 坐标进，AppKit `(x, 顶边, w, h)` 出，便于单测）。
+/// `(ax, ay)` 为插入点左缘/顶边（CG，y 向下），`caret_h` 为行高；
+/// 规则与 Windows `queue_hud_rect` 同口径：光标上方 8px 起再抬 HUD_LIFT，
+/// 右侧放不下翻左侧，顶部放不下翻到插入点下方。
+#[cfg(any(target_os = "macos", test))]
+fn mac_hud_geom(
+    logical_w: f32,
+    logical_h: f32,
+    ax: i32,
+    ay: i32,
+    caret_h: i32,
+    work: Option<(i32, i32, i32, i32)>,
+    main_h: f64,
+) -> (i32, i32, i32, i32) {
+    let pw = (logical_w.round() as i32).max(1);
+    let ph = (logical_h.round() as i32).max(1);
+    let gap = 10;
+    let lift = crate::queue_hud::HUD_LIFT.round() as i32;
+    let mut x = ax + gap;
+    let mut y = ay - 8 - ph - lift;
+    if let Some((wl, wt, wr, wb)) = work {
+        if x + pw > wr {
+            x = ax - pw - gap;
+        }
+        if x < wl {
+            x = wl;
+        }
+        if y < wt {
+            y = ay + caret_h.max(8) + 6;
+        }
+        if y + ph > wb {
+            y = (wb - ph).max(wt);
+        }
+    }
+    (x, (main_h - y as f64).round() as i32, pw, ph)
 }
 
 /// 行内补全卡片贴到队列 HUD 的**右侧、上下居中**（HUD 位置保持不动，卡片从
@@ -3993,13 +4062,54 @@ pub fn inline_rect_beside_hud(
     (x, y, pw, ph)
 }
 
-#[cfg(not(windows))]
+/// macOS：补全卡片贴 HUD 右侧、上下居中（右侧放不下翻左侧）。
+/// 入参 `hud` 是 `queue_hud_rect` 的 AppKit `(x, 顶边, w, h)`；返回同口径。
+#[cfg(target_os = "macos")]
+pub fn inline_rect_beside_hud(
+    hud: (i32, i32, i32, i32),
+    logical_w: f32,
+    logical_h: f32,
+) -> (i32, i32, i32, i32) {
+    let main_h = crate::mac_ax::main_screen_height();
+    let cg_top = (main_h - hud.1 as f64).round() as i32;
+    mac_beside_hud_geom(hud, logical_w, logical_h, mac_work_cg(hud.0, cg_top))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn inline_rect_beside_hud(
     _hud: (i32, i32, i32, i32),
     _logical_w: f32,
     _logical_h: f32,
 ) -> (i32, i32, i32, i32) {
     (0, 0, 1, 1)
+}
+
+/// 贴 HUD 的几何纯计算：`work` 只用左右边界（CG 与 AppKit 横坐标相同）。
+#[cfg(any(target_os = "macos", test))]
+fn mac_beside_hud_geom(
+    hud: (i32, i32, i32, i32),
+    logical_w: f32,
+    logical_h: f32,
+    work: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32, i32, i32) {
+    let (hx, htop, hw, hh) = hud;
+    let pw = (logical_w.round() as i32).max(1);
+    let ph = (logical_h.round() as i32).max(1);
+    let gap = 8;
+    let mut x = hx + hw + gap;
+    if let Some((wl, _, wr, _)) = work {
+        if x + pw > wr {
+            x = hx - pw - gap;
+        }
+        if x < wl {
+            x = wl;
+        }
+        if x + pw > wr {
+            x = (wr - pw).max(wl);
+        }
+    }
+    // 上下居中：卡片顶边 = HUD 顶边 - (HUD 高 - 卡片高)/2（AppKit y 向上）。
+    (x, htop - (hh - ph) / 2, pw, ph)
 }
 
 /// HUD 旁的水平落位纯计算：**优先右侧**，右侧越出工作区才翻到左侧。
@@ -4421,9 +4531,48 @@ pub fn last_selection_gesture_in_foreground() -> Option<(isize, i32, i32, std::t
     Some((fg, x, y, at))
 }
 
-#[cfg(not(windows))]
+/// macOS：手势发生在当前前台应用里（pid 相同），且不是自家窗口。
+/// 不再校验落点是否在前台窗内：mac 鼠标监听记账时已排除自家窗口，
+/// 而取前台窗矩形要走 AX，不值得在逻辑线程上为它付一次 IPC。
+#[cfg(target_os = "macos")]
+pub fn last_selection_gesture_in_foreground() -> Option<(isize, i32, i32, std::time::Instant)> {
+    let (gesture_fg, x, y, at) = crate::mouse_hook::last_selection_gesture()?;
+    let fg = foreground_hwnd();
+    if fg == 0 || gesture_fg != fg || window_is_own_process(fg) {
+        return None;
+    }
+    Some((fg, x, y, at))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn last_selection_gesture_in_foreground() -> Option<(isize, i32, i32, std::time::Instant)> {
     None
+}
+
+/// macOS：最近左键落点（同一前台应用、非自家、30 分钟内）。
+#[cfg(target_os = "macos")]
+pub fn last_click_in_foreground() -> Option<(isize, i32, i32, std::time::Instant)> {
+    let (click_fg, x, y, at) = crate::mouse_hook::last_click_stamp()?;
+    let fg = foreground_hwnd();
+    if fg == 0 || click_fg != fg || window_is_own_process(fg) {
+        return None;
+    }
+    if at.elapsed() > std::time::Duration::from_secs(30 * 60) {
+        return None;
+    }
+    Some((fg, x, y, at))
+}
+
+/// macOS 没有微信/企业微信自绘输入框的几何估算：点击落点一律认。
+#[cfg(target_os = "macos")]
+pub fn session_click_in_estimated_input(_x: i32, _y: i32) -> bool {
+    true
+}
+
+/// macOS 没有 Windows 的 Shell 前台概念（开始菜单/任务栏搜索）。
+#[cfg(target_os = "macos")]
+pub(crate) fn is_shell_foreground() -> bool {
+    false
 }
 
 /// 微信/企业微信主聊天窗的通用输入会话是否落在估算输入框内。
@@ -4496,7 +4645,13 @@ pub fn hwnd_summary(_raw: isize) -> String {
     String::new()
 }
 
-#[cfg(not(windows))]
+/// macOS：`hwnd` 是前台应用 pid；是本进程（自家浮窗/设置窗）就算自家。
+#[cfg(target_os = "macos")]
+pub fn window_is_own_process(hwnd: isize) -> bool {
+    hwnd > 0 && hwnd as u32 == std::process::id()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn window_is_own_process(_hwnd: isize) -> bool {
     false
 }
@@ -5246,6 +5401,42 @@ mod tests {
         assert!(path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_hud_goes_above_caret_and_flips_when_cramped() {
+        // 屏 1440x900（CG），菜单栏已让开 → 工作区 top=25。主屏高 900。
+        let work = Some((0, 25, 1440, 900));
+        // 插入点 (500, 400)：HUD 上边 = 400-8-22-44 = 326；AppKit 顶边 = 900-326 = 574。
+        assert_eq!(
+            mac_hud_geom(60.0, 22.0, 500, 400, 18, work, 900.0),
+            (510, 574, 60, 22)
+        );
+        // 贴顶放不下（上边 < 工作区顶）→ 翻到插入点下方：y = 40+18+6 = 64 → 836。
+        assert_eq!(
+            mac_hud_geom(60.0, 22.0, 500, 40, 18, work, 900.0),
+            (510, 836, 60, 22)
+        );
+        // 右侧放不下翻到插入点左侧。
+        let (x, _, _, _) = mac_hud_geom(60.0, 22.0, 1420, 400, 18, work, 900.0);
+        assert_eq!(x, 1420 - 60 - 10);
+        // 查不到屏幕：不钳制，仍按上抬规则出值。
+        assert_eq!(
+            mac_hud_geom(60.0, 22.0, 500, 400, 18, None, 900.0),
+            (510, 574, 60, 22)
+        );
+    }
+
+    #[test]
+    fn mac_card_sits_right_of_hud_and_flips_left_at_edge() {
+        let work = Some((0, 25, 1440, 900));
+        let hud = (510, 574, 60, 22);
+        // 右侧：x = 510+60+8 = 578；上下居中：顶边 = 574 - (22-32)/2 = 579。
+        assert_eq!(mac_beside_hud_geom(hud, 200.0, 32.0, work), (578, 579, 200, 32));
+        // 右缘放不下 → 翻到 HUD 左侧：x = 1300 - 200 - 8。
+        let hud = (1300, 574, 60, 22);
+        let (x, _, _, _) = mac_beside_hud_geom(hud, 200.0, 32.0, work);
+        assert_eq!(x, 1300 - 200 - 8);
     }
 
     #[test]

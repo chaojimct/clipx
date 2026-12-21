@@ -481,7 +481,8 @@ impl Render for VaultDialogFloat {
             .child({
                 let tx_close = self.evt_tx.clone();
                 div()
-                    .h(px(40.))
+                    // mac 有原生红绿灯：标题栏压到系统标题栏高度（28），标题居中且与红绿灯同一水平线。
+                    .h(px(if cfg!(target_os = "macos") { 28. } else { 40. }))
                     .px(px(14.))
                     .flex_shrink_0()
                     .flex()
@@ -489,12 +490,26 @@ impl Render for VaultDialogFloat {
                     .gap(px(8.))
                     .border_b_1()
                     .border_color(rgba_hex(pal.separator, 0xA0))
-                    .child(
-                        div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(text)
-                            .child(title),
-                    )
-                    .child(div().flex_1())
-                    .child(
+                    .child({
+                        let t = div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(text)
+                            .child(title);
+                        if cfg!(target_os = "macos") {
+                            // 居中显示（对齐系统窗口标题的位置）。
+                            t.flex_1().text_center()
+                        } else {
+                            t
+                        }
+                    })
+                    .children(if cfg!(target_os = "macos") {
+                        None
+                    } else {
+                        Some(div().flex_1())
+                    })
+                    // mac 用原生红灯关闭（已拦截成「只隐藏」），不再画右侧 ×。
+                    .children(if cfg!(target_os = "macos") {
+                        None
+                    } else {
+                        Some(
                         div()
                             .id("vault-dialog-close")
                             .w(px(24.))
@@ -512,7 +527,8 @@ impl Render for VaultDialogFloat {
                                 let _ = tx_close.send(AppEvt::VaultDialogClose);
                                 cx.stop_propagation();
                             }),
-                    )
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, _| this.begin_drag(window)),

@@ -1927,7 +1927,7 @@ impl BrowsePaging {
 
 /// 通用 Windows「文本输入会话」：无真实 caret 的宿主（自绘/Flutter/Qt 等）用
 /// 「最近左键落点 + 正在打字」决定浮窗位置与显隐，不再按应用布局估输入框。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 struct TextInputSession {
     fg: isize,
@@ -1939,12 +1939,12 @@ struct TextInputSession {
 
 /// 键盘停止输入后会话的闲置上限：超过即视为离开输入状态（防止界面静止时
 /// HUD 永久钉在旧位置）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const TEXT_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// 只读宿主「选区会话」：鼠标拖选/双击选词后 Ctrl+C 复制了文本，队列 HUD
 /// 以选区收笔点为锚点展示（没有输入框/caret 也能看到 HUD，并跟到下一次选区复制）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 struct SelectionHudSession {
     fg: isize,
@@ -1958,11 +1958,11 @@ struct SelectionHudSession {
 }
 
 /// 选区收笔到剪贴板文本变更之间允许的最大间隔：用户可能选好后读一会儿才 Ctrl+C。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const SELECTION_COPY_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 选区 HUD 会话闲置上限：复制后停留多久；期间无新选区复制则视为离开。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const SELECTION_HUD_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 
 struct State {
@@ -2116,16 +2116,16 @@ struct State {
     /// 呼出时的粘贴目标：Windows 为前台 HWND，macOS 为前台应用 pid，其余平台恒 0。
     foreground_at_show: isize,
     /// 通用文本输入会话（最近点击落点 + 最近文本活动）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     text_session: Option<TextInputSession>,
     /// 只读选区会话（鼠标选词复制 → HUD 跟随选区收笔点）。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     selection_session: Option<SelectionHudSession>,
     /// 队列 HUD 的真实 caret 探测记账：同一个前台窗探测 miss 后短暂退避，
     /// 避免在无 caret 的原生宿主里每 200ms 都等满 UIA 超时。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     caret_probe_fg: isize,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     caret_probe_miss_until: Option<std::time::Instant>,
     /// 行内补全 buffer 与小窗态（实验性，默认关）
     inline_buffer: String,
@@ -2317,13 +2317,13 @@ impl State {
             },
             legacy_wpf: None,
             foreground_at_show: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             text_session: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             selection_session: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             caret_probe_fg: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             caret_probe_miss_until: None,
             inline_buffer: String::new(),
             inline_items: Vec::new(),
@@ -3197,7 +3197,7 @@ fn handle(
                     state.visible, state.settings.hide_on_click_outside, state.window_pinned
                 ),
             );
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 state.text_session = None;
                 state.selection_session = None;
@@ -3230,7 +3230,7 @@ fn handle(
         }
         AppEvt::ListChanged => {
             // 只读宿主：鼠标选中文字后 Ctrl+C 复制 → 记选区会话（HUD 锚定选区终点）。
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             note_selection_copy(state, deps);
             if state.settings.batch_mode != "Off" {
                 batch_enqueue_latest(state, deps, clipboard);
@@ -3591,7 +3591,7 @@ fn handle(
                 return;
             }
             if matches!(k, KeyEvt::TextActivity) {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 note_text_activity(state);
                 return;
             }
@@ -7242,7 +7242,7 @@ fn request_window_thumbs(state: &mut State, deps: &LogicDeps) {
 
 fn show_popup(state: &mut State, deps: &LogicDeps) {
     // 主弹窗呼出即结束上一段输入会话：隐藏期间不保留旧锚点，避免复活。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         state.text_session = None;
         state.selection_session = None;
@@ -9572,7 +9572,7 @@ fn push_after_queue_change(state: &mut State, focus: Option<ItemId>) {
 /// 可见性见 `queue_hud::should_show`：弹窗可见 / 队列空 / 模式 Off 都不显示；
 /// 行内补全**不再互斥** —— 卡片显示时贴到它左侧、上下居中。
 /// 处理一次文本输入活动：把最近左键落点记成通用输入会话锚点。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn note_text_activity(state: &mut State) {
     let now = std::time::Instant::now();
     let Some((fg, click_x, click_y, click_at)) = crate::win_popup::last_click_in_foreground() else {
@@ -9597,7 +9597,7 @@ fn note_text_activity(state: &mut State) {
 
 /// 当前输入会话仍有效则返回通用锚点（最近点击点 + 8，与既有 caret 语义一致）。
 /// 同一前台窗、未发生新点击、未超时才可以继续用。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn session_anchor_from(
     sess: Option<TextInputSession>,
     now: std::time::Instant,
@@ -9623,7 +9623,7 @@ fn session_anchor_from(
     Some((sess.click_x, sess.click_y + 8))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn live_text_session_anchor(state: &mut State) -> Option<(i32, i32)> {
     let now = std::time::Instant::now();
     let cur_fg = crate::win_popup::foreground_hwnd();
@@ -9644,7 +9644,7 @@ fn live_text_session_anchor(state: &mut State) -> Option<(i32, i32)> {
 
 /// 只读选区会话仍有效则返回 HUD 锚点（选区收笔点 + 8，与点击会话同口径）。
 /// 同一前台窗、之后没再点过别处（`LAST_CLICK` 仍是该选区收笔）、未超时才有效。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn selection_anchor_from(
     sess: Option<SelectionHudSession>,
     now: std::time::Instant,
@@ -9666,7 +9666,7 @@ fn selection_anchor_from(
     Some((sess.x, sess.y + 8))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn live_selection_anchor(state: &mut State) -> Option<(i32, i32)> {
     if crate::win_popup::is_shell_foreground() {
         return None;
@@ -9684,7 +9684,7 @@ fn live_selection_anchor(state: &mut State) -> Option<(i32, i32)> {
 
 /// 只读/无插入点场景：剪贴板新增文本（Ctrl+C）且刚有鼠标选区手势（拖选/双击选词），
 /// 记一段选区会话供队列 HUD 跟随选区收笔点。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn note_selection_copy(state: &mut State, deps: &LogicDeps) {
     // 只认文本类剪贴板变更（富文本也带纯文本投影；图片/文件不算选区文字）。
     let Some(latest) = deps.store.list_recent(1).into_iter().next() else {
@@ -9729,7 +9729,7 @@ fn inline_rect_if_shown(state: &State) -> Option<(i32, i32, i32, i32)> {
 /// 行内补全卡片出现时，队列 HUD 仍按自己的独立锚点落位；这里算出 HUD 的
 /// 矩形（与 `gpui_queue_hud::hud_xy` 同一条 `queue_hud_rect` 公式和同一锚点），
 /// 供行内卡片贴在它右侧，避免补全卡片出现/消失把 HUD 挤得横跳。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn inline_beside_hud_rect(state: &State, ax: i32, ay: i32) -> Option<(i32, i32, i32, i32)> {
     let count = state.batch_queue.len();
     if !crate::queue_hud::should_show(
@@ -9749,7 +9749,7 @@ fn inline_beside_hud_rect(state: &State, ax: i32, ay: i32) -> Option<(i32, i32, 
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn inline_beside_hud_rect(
     _state: &State,
     _ax: i32,
@@ -9759,7 +9759,7 @@ fn inline_beside_hud_rect(
 }
 
 /// 记录一次通用 caret 探测结果：命中真 caret 清零退避；落到鼠标/窗口兜底则短暂退避。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn note_caret_probe_branch(state: &mut State, branch: &str) {
     let fg = crate::win_popup::foreground_hwnd();
     state.caret_probe_fg = fg;
@@ -9780,7 +9780,7 @@ fn note_caret_probe_branch(state: &mut State, branch: &str) {
 
 /// 队列 HUD 用真实插入点：走通用探测链（不碰 TSF，不阻塞输入）。
 /// 同一前台窗 miss 后 2.5s 内不再重复等 UIA 超时，直接交给输入会话点击落点。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn probe_hud_real_caret(state: &mut State) -> Option<(i32, i32)> {
     let fg = crate::win_popup::foreground_hwnd();
     if fg == 0 || crate::win_popup::window_is_own_process(fg) {
@@ -9809,7 +9809,7 @@ fn probe_hud_real_caret(state: &mut State) -> Option<(i32, i32)> {
 }
 
 /// 当前可用的 HUD 锚点：真实插入点优先；没有时退回输入会话的最近点击落点。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn current_hud_anchor(state: &mut State) -> Option<(i32, i32)> {
     // 桌面/任务栏/开始菜单不是文本输入宿主：既不用真实 caret，也不用鼠标会话兜底。
     if crate::win_popup::is_shell_foreground() {
@@ -9861,7 +9861,7 @@ fn queue_hud_sync(state: &mut State) {
     }
     let mut probed_hud_anchor = false;
     let anchor = if right_of.is_none() {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             // 同窗口且上次探测仍在复用窗口内就直接复用：连续打字时避免每个键
             // 都跑一遍 UIA。Edge 里逐键探测会积压事件，HUD 晚好几秒才出来。
@@ -9879,7 +9879,7 @@ fn queue_hud_sync(state: &mut State) {
                 current_hud_anchor(state)
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             None
         }
@@ -9975,9 +9975,9 @@ fn queue_hud_follow(state: &mut State) {
         return;
     }
     state.queue_hud_resolved_at = Some(now);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let anchor = current_hud_anchor(state);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let anchor: Option<(i32, i32)> = None;
     let Some((ax, ay)) = anchor else {
         // 真实插入点与会话都失效（点了别处 / 切窗 / 空闲超时）：立刻收起。
@@ -14156,7 +14156,7 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             let t0 = std::time::Instant::now();
             #[cfg_attr(not(windows), allow(unused_mut))]
             let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             note_caret_probe_branch(state, &branch);
             if branch.starts_with("inline:unfocused") {
                 state.inline_items.clear();
@@ -14275,7 +14275,7 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
             let t0 = std::time::Instant::now();
             #[cfg_attr(not(windows), allow(unused_mut))]
             let (mut ax, mut ay, mut branch) = crate::win_popup::resolve_inline_anchor();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             note_caret_probe_branch(state, &branch);
             if branch.starts_with("inline:unfocused") {
                 hide_inline(state, deps);
@@ -14428,7 +14428,7 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
     crate::inline::publish_inline(crate::inline::InlineMsg::Frame(Box::new(frame)));
     // 记录行内卡片实际窗口矩形（HUD 帧 sig 同源使用）：HUD 在左侧固定，
     // 卡片贴在 HUD 右侧；无 HUD 时才按老规则贴光标。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         state.inline_rect = Some(match beside_hud {
             Some(hud) => crate::win_popup::inline_rect_beside_hud(hud, 340.0, h),
@@ -18253,7 +18253,7 @@ mod tests {
         assert_eq!(demo_queue_for("Lifo", &items), vec![Db(1), Db(2)]);
         assert!(demo_queue_for("Fifo", &[]).is_empty());
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn text_session_anchor_requires_same_fg_same_click_and_fresh_activity() {
         use std::time::{Duration, Instant};
@@ -18312,7 +18312,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn selection_anchor_requires_same_fg_same_gesture_click_and_freshness() {
         use std::time::{Duration, Instant};
