@@ -1,6 +1,6 @@
 # clipx 技术架构
 
-> 状态：v2.2 · 2026-12-21 · 对应版本 **v0.10.45**，数据库 schema **v12**。配套：[PRD.md](PRD.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
+> 状态：v2.3 · 2026-12-21 · 对应版本 **v0.10.46**，数据库 schema **v12**。配套：[PRD.md](PRD.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
 
 ## 1. 总体结构
 
@@ -13,9 +13,9 @@ clipx/
 │   ├── clipx-store/      SQLite（WAL + FTS5）、keyset 分页、迁移、WPF 历史导入
 │   ├── clipx-monitor/    剪贴板监听（Windows 事件驱动 / macOS changeCount 轮询）
 │   ├── clipx-ocr/        OCR trait、引擎选择、有界队列（Windows Media/RapidOCR；macOS Vision）
-│   ├── clipx-doc/        文档型文件预览：富解析调度、文本/RTF/PDF 摘录与元数据卡（纯 Rust，无 UI）
-│   ├── xdoc-model/       文档解析/版式模型库（docx/xlsx/pptx/markdown/odf/msg/csv；无 UI 依赖）
-│   ├── xdoc-gpui/        GPUI 文档渲染组件（docx/markdown/pptx/xlsx；主题与图片解码由宿主注入）
+│   ├── clipx-doc/        文档型文件预览：富解析调度、PDF 首页预热/文本摘录与元数据卡（纯 Rust，无 UI）
+│   ├── xdoc-model/       文档解析/版式模型 + PDF 跨平台页面光栅（docx/xlsx/pptx/markdown/odf/msg/csv/pdf；无 UI 依赖）
+│   ├── xdoc-gpui/        GPUI 文档渲染组件（docx/markdown/pptx/xlsx/pdf；主题与图片解码由宿主注入）
 │   ├── findx2-pinyin/    xdoc-model 依赖的拼音检索库
 │   ├── clipx-everything/ 全盘检索：Windows Everything WM_COPYDATA / macOS Spotlight `mdfind`
 │   ├── clipx-filejump/   文件对话框跳转采集/注入调度（Windows / macOS 后端）
@@ -40,8 +40,8 @@ clipx/
 | clipx-monitor | core；平台 crate 隔离 | 剪贴板采集事件流 |
 | clipx-ocr | core；平台引擎在 cfg/feature 后 | 引擎抽象、队列线程、模型/引擎降级 |
 | clipx-doc | core + xdoc-model；纯 Rust 解析依赖 | 富预览调度（模型或文本/元数据卡）、类型嗅探，不进 FTS |
-| xdoc-model | 纯解析库；无 UI 依赖（可选 feature `docx/xlsx/pptx/markdown/csv/odf/msg/text/pinyin`，**不启用 `pdf`**） | 结构化模型：`DocxDoc` / `Workbook` / `Deck` / `MdDoc`；流式文件解析，可跨线程 |
-| xdoc-gpui | `gpui-kit =0.9.1` + xdoc-model | 文档渲染：docx/md 单块渲染、pptx 页流、xlsx 虚拟表格；`DocTheme` / `ImageProvider` 宿主注入 |
+| xdoc-model | 纯解析/光栅库；无 UI 依赖（feature `docx/xlsx/pptx/markdown/csv/odf/msg/text/pdf/pinyin` 均启用；`pdf` 为纯 Rust `hayro`，MSRV 1.92） | 结构化模型：`DocxDoc` / `Workbook` / `Deck` / `MdDoc`；`pdf::PdfDocument` 页面光栅（RGBA/PNG，Send+Sync，CJK 系统字体回退）；流式文件解析，可跨线程 |
+| xdoc-gpui | `gpui-kit =0.9.1` + xdoc-model；默认 feature `pdf` | 文档渲染：docx/md 单块渲染、pptx 页流、xlsx 虚拟表格、PDF 单页纸张样式；`DocTheme` / `ImageProvider` 宿主注入 |
 | findx2-pinyin | 无 UI 依赖 | xdoc-model 的拼音匹配依赖 |
 | clipx-vault | core；serde_json + zeroize；外部 `bw` | 只读会话与搜索/get，缺失即降级 |
 | clipx-tsf | windows（仅 Windows 编译为 DLL） | 宿主进程内 TSF 观察者，写共享内存光标矩形 |
@@ -61,7 +61,7 @@ clipx/
 | 搜索与排序 | LIKE 子串 + FTS5 前缀 + 融合排序位域 | 拼音 blob v2（全拼/首字母/次读音，音节级模糊归一）存 `payload_search` 窄表，触发器同步；排序维度 pinned / match / affinity / freq / recency 打包 `u64` 位域。 |
 | 分页 | 时间序 keyset（游标 `(pinned, created_ms, id)`） | 索引 `idx_entries_time_id` 支撑深页；搜索/排序/分页下推 store（schema v12 完成）。 |
 | OCR | Windows：Media OCR + RapidOCR ONNX（`ocr-rapid` 默认开）；macOS：Vision | 精度引擎优先，失败/缺模型回退 Media OCR；模型下载到 `Data/ocr-models/`（约 32MB，SHA256 校验）。macOS 用 `VNRecognizeTextRequest`（accurate，zh-Hans/zh-Hant/en-US）+ `boundingBoxForRange:` 词框。 |
-| 文档预览 | `clipx-doc` + `xdoc-model` / `xdoc-gpui`（自 FindX 抽库迁入） | **worker 线程解析**，不进 FTS、不缓存文档模型。富模型：docx/doc/odt/ott/msg → `DocxDoc`；xlsx/xlsm（`parse_fast` 首屏）/xls/ods/ots/csv/tsv → `Workbook`；pptx/ppt/odp/otp → `Deck`；md/markdown/mdown → `MdDoc`；RTF 走 xdoc-model 文本摘录；PDF 保留 `pdf-extract` 文本（不打包 pdfium）。上限 64 MB（Markdown 16 MB），失败/超限降级元数据卡。UI 在 `PreviewFloat` 原生渲染：docx/markdown 按块虚拟滚动 + 细滚动条，xlsx 虚拟网格 + 多表标签/选中格 + 横向滚动，pptx 页流；docx 内嵌图片按 key 解码缓存、最大边 1600px；富文档默认宽 520。 |
+| 文档预览 | `clipx-doc` + `xdoc-model` / `xdoc-gpui`（自 FindX 抽库迁入） | **worker 线程解析**，不进 FTS、不缓存文档模型。富模型：docx/doc/odt/ott/msg → `DocxDoc`；xlsx/xlsm（`parse_fast` 首屏）/xls/ods/ots/csv/tsv → `Workbook`；pptx/ppt/odp/otp → `Deck`；md/markdown/mdown → `MdDoc`；RTF 走 xdoc-model 文本摘录；PDF 走 `xdoc-model::pdf`（纯 Rust `hayro` 跨平台页面光栅，不打包 pdfium），并保留 `pdf-extract` 文本摘录/信息栏；超过 64 MB 的 PDF 仍降级元数据卡。上限 64 MB（Markdown 16 MB），失败/超限降级元数据卡。UI 在 `PreviewFloat` 原生渲染：docx/markdown 按块虚拟滚动 + 细滚动条，xlsx 虚拟网格 + 多表标签/选中格 + 横向滚动，pptx 页流，PDF 白底纸张单页 + 顶栏 `‹ 上一页 / 第 N / M 页 / 下一页 ›` + 长页纵向滚动；PDF 首页在解析 worker 预热进 `PdfPreview`，翻页在 UI 线程同步调用 `render_page` 并缓存单页 `RenderImage`；docx 内嵌图片按 key 解码缓存、最大边 1600px；富文档默认宽 520。 |
 | 文档预览数据流 | `load_files_preview_at` → `PreviewReady { doc, doc_path }` | worker 调 `clipx_doc::preview_rich` 得到 `RichDoc`（`Arc` 包裹、跨线程 Send+Sync），经 `PreviewReady` 入 `PreviewData`，随 `PopupFrame`/`UiBundle` 送到 `gpui_popup::PreviewFloat`；`doc_path` 变化时重置滚动/工作表选中/图片缓存。 |
 | 浮窗定位（Win） | TSF 信标 + 通用回退链 | x64/x86 两个 `clipx_caret_beacon` DLL 注入宿主读取 `ITfContextView::GetTextExt`；共享内存协议 `Local\clipx-tsf-caret`（64 槽环 + 控制块）；通用 UIA/光标/几何回退。 |
 | 浮窗定位（mac） | AX 辅助功能 | `mac_ax.rs` 以 `AXUIElement` 直调承担 UIA 角色：行内补全用 `AXBoundsForRange`，密码框 `AXSecureTextField`，坐标统一 CG 全局坐标（左上原点），落窗前换 AppKit。 |

@@ -4,6 +4,20 @@
 
 ## Unreleased
 
+## v0.10.46 — 2026-12-21
+
+跨平台 PDF 页面预览版：`xdoc-model` 的 `pdf` feature 从 pdfium 切换为纯 Rust `hayro`，`xdoc-gpui` 新增 PDF 单页组件，clipx 接通 PDF 原生页面预览与翻页，FindX 等其他调用方也可直接复用。
+
+- **去 pdfium，改纯 Rust `hayro`**：`xdoc-model` 依赖由 `pdfium-render` 改为 `hayro = "=0.10.0"`（启用默认 `embed-fonts` / `embed-cmaps`），`pdf` feature = `["dep:hayro", "dep:image"]`；`xdoc-model` / `xdoc-gpui` 的 `rust-version` 由 1.75 升为 **1.92**（hayro MSRV）；`Cargo.lock` 移除 pdfium 相关依赖。Windows / macOS / Linux 共用同一份代码，不再需要随包分发原生 PDF 库。
+- **`xdoc-model::pdf`（新增）**：`PdfDocument::load` / `from_bytes`（512 MB 上限、加密/结构损坏友好报错、`catch_unwind` 防第三方解析 panic）；`page_count` / `page_size_pt` / `render_page(idx, max_edge)` / `render_page_png`，输出非预乘 RGBA8 白底 `PdfPage`（含 `aspect_ratio` / `to_png`），限制单页像素防极端尺寸；顶层便捷函数 `render_page` / `render_first_page` / `page_count`；`PdfDocument` 为 `Send + Sync`，支持 worker 缓存后连续翻页。
+- **PDF 字体回退**：内嵌字体直接解析；未嵌入的 CJK 标准字体（如 `STSong-Light`）按需加载系统字体（Windows 微软雅黑/黑体/宋体，macOS PingFang/华文黑体/宋体，Linux Noto CJK/WenQuanYi），结果 `OnceLock` 缓存，可用 `XDOC_PDF_FALLBACK_FONT=/path/font.ttc#0` 覆盖。
+- **兼容旧接口**：`extract::pdf_page` / `pdf_first_page` 保留原签名并委托 `hayro`，解除 Windows 限定；新增 `xdoc-model` 示例 `examples/pdf_render.rs`（`cargo run -p xdoc-model --example pdf_render -- in.pdf out.png [page] [max_edge]`）供 FindX 等调用方验收。
+- **`xdoc-gpui` PDF 组件**：默认 feature `pdf`（转发 `xdoc-model/pdf`）；新增 `pdf_page_image(&PdfPage)`（RGBA→BGRA 转 `RenderImage`）、`render_pdf_image(image, w, h, max_w, theme)`（白底纸张 + `border_soft` 细边 + 圆角 + 等比缩放）、`render_pdf_page` 便捷入口；坏数据返回占位而不 panic。
+- **`clipx-doc` 原生 PDF 预览**：新增 `PdfPreview { doc, first_page }` 与 `RichDoc::Pdf`；`preview_pdf_rich` 在 worker 一次读入并解析、预热首页，同时保留 `pdf-extract` 文本摘录用于信息栏（`PDF · 名称 · N页 · 大小 · chars字` / `· 无文本层` / `· 无文本层，页面渲染仍可用`）；超过 64 MB 仍只显示信息卡，解析/光栅失败回退旧文本/元数据卡。
+- **`clipx-app` `PreviewFloat` PDF UI**：解析出的 `Arc<PdfDocument>` 送到 UI，首页直接转图不占 UI 线程；其余页按需 `render_page` 并缓存单页 `RenderImage`（含错误缓存避免逐帧重试）；多页顶部显示 `‹ 上一页` / `第 N / M 页` / `下一页 ›`，内容区独立纵向滚动，支持长页浏览；渲染失败显示原因 + 重试按钮；切换文件或文档对象变化时重置页码/缓存/滚动。
+- **验证**：`xdoc-model` 72 passed、`xdoc-gpui` 4 passed、`clipx-doc` 17 passed、`clipx-app` 323 passed / 6 ignored；新增真实中文两页 PDF（`testdocs/pdf_demo.pdf`）与未嵌入 CJK 字体样本（`testdocs/fallback_cjk.pdf`）验证 hayro 光栅、系统字体回退；debug 实机验证 PDF 预览页、翻页按钮与第 2 页渲染正常。
+- **文档与版本同步**：版本号升至 0.10.46（Cargo.toml / Cargo.lock / scripts/clipx.iss / release.yml 默认值）；更新 README、CLAUDE、PRD、ARCHITECTURE、CROSSPLATFORM、ROADMAP、VISUAL_SPEC、各 docs 状态头与 `xdoc-model` / `xdoc-gpui` README（PDF 支持矩阵、feature 依赖、API 与字体回退说明）。
+
 ## v0.10.45 — 2026-12-21
 
 富文档原生预览版：把 FindX 已抽出的文档预览库迁入 clipx，文件条目预览由纯文本摘录升级为 GPUI 原生渲染。

@@ -2,7 +2,7 @@
 
 Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + GPUI（gpui-kit）原生渲染**，常驻系统托盘/菜单栏，热键呼出**不抢焦点**的浮窗，SQLite（WAL + FTS5）本地存储，支持拼音搜索、批量队列粘贴、行内补全、OCR、文件对话框跳转与密码库只读填充。Windows 功能最完整；macOS 已实现核心链路（AppKit/AX/CGEventTap/Vision/Spotlight/Touch ID）；Linux 目前为构建骨架。
 
-当前版本：**v0.10.45**（2026-12-21）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.10.46**（2026-12-21）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -18,7 +18,7 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 ### 主面板（GPUI）
 - 无焦点置顶窗：呼出时不夺走前台应用焦点，键盘输入走低级键盘钩子 + 独立键映射表。
 - 外观可配置：亮/暗/跟随系统、材质（Acrylic / Glass）、列表 / 平铺布局、三档密度、自定义主题色、透明度。
-- 预览面板：文本、图片（真实色彩）、OCR 文本与图上文字框选复制、富文档原生渲染（Word / Excel / PowerPoint / Markdown / ODF / MSG / CSV / TSV，另有 RTF 与 PDF 文本摘录）、链接元数据。
+- 预览面板：文本、图片（真实色彩）、OCR 文本与图上文字框选复制、富文档原生渲染（Word / Excel / PowerPoint / Markdown / ODF / MSG / CSV / TSV / PDF 页面预览，另有 RTF 文本摘录）、链接元数据。
 - 多选粘贴、双击粘贴、时间戳/来源展示、托盘菜单、主弹窗位置跟随光标或居中可选。
 
 ### 批量队列（FIFO / LIFO）
@@ -37,8 +37,8 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 - 默认启用 `ocr-rapid`（RapidOCR ONNX / PP-OCRv6 small，DirectML 加速）；模型按需下载到 `Data/ocr-models/`，失败或未启用时回退 Windows Media OCR；macOS 使用系统 Vision（accurate，zh-Hans/zh-Hant/en-US）。
 - 识别结果保留行框与词框，支持预览图上悬停高亮、单击选词、框选多行按阅读序复制，预览正文支持原生拖选复制。
 - `clipx-doc` 在 worker 线程解析文件，预览不进 FTS 索引；富文档复用 FindX 抽出的两个独立库：
-  - **`xdoc-model`**：纯解析/版式模型，无 UI 依赖。docx/doc/odt/ott/msg → 文档块模型（标题、段落、表格、列表、图片）；xlsx/xlsm 走首屏快照，xls/ods/ots/csv/tsv → 工作簿模型；pptx/ppt/odp/otp → 幻灯片模型；md/markdown/mdown → Markdown 块模型；RTF 走文本摘录；PDF 保留 `pdf-extract` 文本摘录（不打包 pdfium）。
-  - **`xdoc-gpui`**：GPUI 原生渲染（配色与图片解码由宿主注入）。docx/markdown 按块虚拟滚动、自带右侧细滚动条；xlsx 虚拟表格 + 多工作表标签 + 单元格选中 + 横向滚动；pptx 按页渲染标题、正文与备注；docx 内嵌图片按需解码、缓存并限制最大边 1600px。
+  - **`xdoc-model`**：纯解析/版式模型，无 UI 依赖。docx/doc/odt/ott/msg → 文档块模型（标题、段落、表格、列表、图片）；xlsx/xlsm 走首屏快照，xls/ods/ots/csv/tsv → 工作簿模型；pptx/ppt/odp/otp → 幻灯片模型；md/markdown/mdown → Markdown 块模型；RTF 走文本摘录；PDF 走纯 Rust `hayro` 页面光栅（跨平台、不打包 pdfium，未嵌入的 CJK 字体自动回退系统字体），并保留 `pdf-extract` 文本摘录用于信息栏与降级。
+  - **`xdoc-gpui`**：GPUI 原生渲染（配色与图片解码由宿主注入）。docx/markdown 按块虚拟滚动、自带右侧细滚动条；xlsx 虚拟表格 + 多工作表标签 + 单元格选中 + 横向滚动；pptx 按页渲染标题、正文与备注；PDF 以纸张样式渲染单页（首页在 worker 线程预热，支持上一页/下一页与长页纵向滚动）；docx 内嵌图片按需解码、缓存并限制最大边 1600px。
   - 解析上限：结构化文档 64 MB、Markdown 16 MB；超限或解析失败自动降级元数据卡，预览永不 panic。纯文本/代码仍走 64 KB 头部摘录（UTF-8/BOM/UTF-16LE/GBK 回退）。
 
 ### 文件跳转、快速查找与密码库

@@ -4,7 +4,8 @@
 //! - 结构化文档：docx/doc/odt/ott/msg → `DocxDoc`；xlsx/xlsm/xls/ods/ots/csv/tsv → `Workbook`；
 //!   pptx/ppt/odp/otp → `Deck`；md/markdown → `MdDoc`。模型交给 clipx-app 用 `xdoc-gpui` 富文本渲染。
 //! - RTF：`xdoc-model` 文本摘录。
-//! - PDF：`pdf-extract` 提文本（只提文本不渲染；扫描件无文本属正常）。
+//! - PDF：`xdoc-model::pdf`（hayro 纯 Rust 后端，跨平台）加载页树并光栅渲染页面；
+//!   文本摘录仍由 `pdf-extract` 提供，用于信息栏字数与纯文本降级；渲染失败自动回退文本/元数据卡。
 //! - 纯文本/代码：头部 64KB 摘录（UTF-8/BOM/UTF-16LE/GBK 回退）。
 //! - 解析上限 64MB，超限与失败一律降级为元数据卡，预览永不 panic。
 
@@ -51,8 +52,19 @@ pub struct FileView {
 pub enum RichDoc {
     Docx(Arc<xdoc_model::docx::DocxDoc>),
     Markdown(Arc<xdoc_model::markdown::MdDoc>),
+    Pdf(Arc<PdfPreview>),
     Pptx(Arc<xdoc_model::pptx::Deck>),
     Xlsx(Arc<xdoc_model::xlsx::Workbook>),
+}
+
+/// PDF 富预览：已加载的页树 + 首页光栅。
+///
+/// 首页在后台解析线程里就渲染好，UI 首次展示不用等 CPU 光栅；翻页时 UI 再调用
+/// `doc.render_page(idx, DEFAULT_MAX_EDGE)` 按需渲染其它页。
+#[derive(Clone, Debug)]
+pub struct PdfPreview {
+    pub doc: Arc<xdoc_model::pdf::PdfDocument>,
+    pub first_page: Arc<xdoc_model::pdf::PdfPage>,
 }
 
 /// 单文件富预览结果：`view` 是信息栏/纯文本降级数据，`doc` 非空时由 `xdoc-gpui` 原生绘制。
@@ -183,7 +195,13 @@ fn preview_single(path: &str) -> RichFilePreview {
         };
     }
     if ext == "pdf" {
-        return plain_preview(preview_pdf(path, size, &meta));
+        if size > DOC_MAX_BYTES {
+            return plain_preview(binary_card(path, &ext, size, &meta, "PDF 过大，仅显示信息"));
+        }
+        return match preview_pdf_rich(path, size) {
+            Ok(rp) => rp,
+            Err(_) => plain_preview(preview_pdf(path, size, &meta)),
+        };
     }
     let head = read_head(path);
     if ext_hit(&ext) || sniff_text(&head) {
@@ -467,6 +485,44 @@ fn collapse_blank_lines(s: &str) -> String {
         }
     }
     out
+}
+
+/// PDF 富预览：`xdoc-model::pdf` 解析页树（供 UI 光栅翻页），再用 `pdf-extract` 提文本做信息栏与降级。
+/// 渲染模型失败返回 Err，由调用方回退到旧文本/元数据卡路径。
+fn preview_pdf_rich(path: &str, size: u64) -> Result<RichFilePreview, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let doc = xdoc_model::pdf::PdfDocument::from_bytes(bytes.clone())?;
+    let pages = doc.page_count();
+    let first_page = doc.render_page(0, xdoc_model::pdf::DEFAULT_MAX_EDGE)?;
+    let name = file_name(path);
+    let text = pdf_extract::extract_text_from_mem(&bytes)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+    let mut info = format!("PDF · {name} · {pages}页 · {}", fmt_size(size));
+    if chars > 0 {
+        info.push_str(&format!(" · {chars}字"));
+    } else {
+        info.push_str(" · 无文本层");
+    }
+    let text = if text.is_empty() {
+        "（未提取到文本，可能是扫描图片型 PDF；页面渲染仍可用）".to_string()
+    } else {
+        text
+    };
+    Ok(RichFilePreview {
+        view: FileView {
+            text: text_head(&text),
+            info,
+            mono: false,
+        },
+        doc: Some(RichDoc::Pdf(Arc::new(PdfPreview {
+            doc: Arc::new(doc),
+            first_page: Arc::new(first_page),
+        }))),
+        path: path.to_string(),
+    })
 }
 
 /// PDF 文本提取（只提文本不渲染；扫描件无文本属正常）。失败降级元数据卡。
@@ -905,6 +961,23 @@ mod tests {
         assert!(v.text.contains("Hello PDF"), "{}", v.text);
         assert!(v.text.contains("Second Line"), "{}", v.text);
         assert!(v.info.contains("PDF"), "{}", v.info);
+    }
+
+    #[test]
+    fn pdf_rich_preview_provides_renderable_document() {
+        let p = tmp_file("rich.pdf", &minimal_pdf());
+        let rp = preview_rich(&[p.clone()]);
+        assert!(rp.view.info.contains("PDF"), "{}", rp.view.info);
+        assert!(rp.view.info.contains("1页"), "{}", rp.view.info);
+        let Some(RichDoc::Pdf(p)) = rp.doc else {
+            panic!("PDF 应产出 RichDoc::Pdf");
+        };
+        assert_eq!(p.doc.page_count(), 1);
+        assert!(p.first_page.width > 0 && p.first_page.height > 0);
+        let page = p.doc.render_page(0, 600).expect("render pdf page");
+        assert!(page.width > 0 && page.height > 0);
+        assert_eq!(page.rgba.len(), page.width as usize * page.height as usize * 4);
+        assert!(rp.path.ends_with("rich.pdf"));
     }
 
     #[test]

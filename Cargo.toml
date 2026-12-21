@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.45"
+version = "0.10.46"
 edition = "2021"
 license = "MIT"
 
@@ -36,7 +36,7 @@ clipx-doc = { path = "crates/clipx-doc" }
 clipx-jump = { path = "crates/clipx-jump" }
 clipx-everything = { path = "crates/clipx-everything" }
 clipx-filejump = { path = "crates/clipx-filejump" }
-xdoc-model = { path = "crates/xdoc-model", default-features = false, features = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin"] }
+xdoc-model = { path = "crates/xdoc-model", default-features = false, features = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin", "pdf"] }
 xdoc-gpui = { path = "crates/xdoc-gpui" }
 findx2-pinyin = { path = "crates/findx2-pinyin" }
 
@@ -44,3 +44,4 @@ findx2-pinyin = { path = "crates/findx2-pinyin" }
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+

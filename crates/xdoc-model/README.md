@@ -7,7 +7,8 @@
 1. **这个文件里有什么？** — 结构 + 样式 + 文本 + 内嵌图片字节
 2. **某个查询词落在哪些字节区间？** — 字面命中 / 拼音对齐命中的精确 `Range<usize>`
 
-渲染交给调用方：画成 GPUI、HTML、纯文本、缩略图都行，库不产生像素。
+结构化文档只产出模型与文本，渲染交给调用方：画成 GPUI、HTML、纯文本都行；
+PDF 额外提供跨平台页面光栅（纯 Rust `hayro`），产出 RGBA 像素 / PNG，不绑定任何 UI。
 
 ## 为什么单独成库
 
@@ -36,7 +37,7 @@
 | `odp` / `otp` | ✅ | — | ODF 演示 → `Deck`（绝对坐标文本框） |
 | `msg` | ✅ | — | Outlook 邮件 → `MailDoc`（主题/发件人/收件人/时间/正文/附件名） |
 | `rtf` | — | ✅ | 文本摘录（跳过 `\pict` 等对象） |
-| `pdf` | — | ✅ | **仅页面光栅** + 首屏快照；文本请用索引管线 |
+| `pdf` | — | ✅（文本由内容索引管线） | **跨平台页面光栅**（`hayro`，RGBA + PNG，可缓存 `PdfDocument` 连续翻页）；未嵌入的 CJK 字体按需回退系统字体 |
 
 本库**不做**：分页/文本绕排、图表/SmartArt/公式/动画、epub、压缩包内嵌（另有 archive 库）、OCR；
 邮件的 RTF 压缩正文（LZFu）也只取纯文本/HTML 兜底，不解压。
@@ -62,7 +63,7 @@ xdoc-model = { version = "*", default-features = false, features = ["docx", "pin
 | `odf`（默认） | zip | odt/ods/odp（复用三套模型） |
 | `msg`（默认） | cfb | Outlook .msg |
 | `text`（默认） | — | RTF 文本摘录 |
-| `pdf`（默认） | pdfium-render | PDF 光栅（运行时需要 libpdfium） |
+| `pdf`（默认） | hayro / image(png) | PDF 页面光栅（纯 Rust，无原生动态库） |
 | `pinyin`（默认） | findx2-pinyin | 拼音命中定位 |
 
 基础依赖只有 `quick-xml` 和 `encoding_rs`（体积很小）。
@@ -90,7 +91,22 @@ if let Some(doc) = parse_structured(std::path::Path::new("report.docx")) {
 
 // 只想要文本（RTF 等无结构化模型的格式）
 let text = extract::load_text(std::path::Path::new("letter.rtf"), "rtf")?;
+
+// PDF 页面光栅（跨平台，无原生依赖；连续翻页时先建 PdfDocument 复用解析结果）
+use xdoc_model::pdf::{PdfDocument, DEFAULT_MAX_EDGE};
+let pdf = PdfDocument::load(std::path::Path::new("report.pdf"))?;
+let page = pdf.render_page(0, DEFAULT_MAX_EDGE)?; // RGBA8，白底
+let png: Vec<u8> = page.to_png()?;                // worker / IPC 场景可直接传 PNG
+// 兼容旧调用方：extract::pdf_page(path, page, max_edge) -> (png, count, w_pt, h_pt)
 ```
+
+### PDF 光栅说明
+
+- 后端为纯 Rust [`hayro`](https://crates.io/crates/hayro)（Apache-2.0 / MIT），Windows / macOS / Linux 同一份代码，不再需要随包分发 `pdfium.dll` / `.dylib` / `.so`。
+- `PdfDocument` 只读一次文件并解析页树，可跨线程 `Send + Sync`，适合宿主在预览 worker 里缓存后连续渲染多页；`render_page(path, idx, edge)` 是单页便捷入口。
+- 渲染长边夹在 `200..=3072`（默认 1600），限制单页像素上限，损坏/加密/异常 PDF 返回 `Err` 而不是 panic。
+- 内嵌字体会被直接解析；未嵌入的 CJK 字体（如 `STSong-Light`）按需加载系统回退字体（Windows 优先微软雅黑，macOS PingFang，Linux Noto CJK / WenQuanYi），也可用环境变量 `XDOC_PDF_FALLBACK_FONT=/path/to/font.ttc#0` 指定。
+- 命令行验证：`cargo run -p xdoc-model --example pdf_render -- input.pdf out.png [page=0] [max_edge=1600]`。
 
 ### 命中定位为什么在库里
 
@@ -100,9 +116,10 @@ let text = extract::load_text(std::path::Path::new("letter.rtf"), "rtf")?;
 
 ## 线程与隔离
 
-解析是**同步 CPU 活**（docx 约 90ms，大 xlsx 十几秒）。调用方自行决定放哪个线程 /
-是否放进子进程。FindX 把 RTF+PDF 放进独立 worker 进程，是为了解析卡死时不冻 UI——
-那层壳属于宿主，不属于本库。
+解析/光栅是**同步 CPU 活**（docx 约 90ms，大 xlsx 十几秒，PDF 单页光栅约 50–200ms）。
+调用方自行决定放哪个线程 / 是否放进子进程。FindX 把 RTF+PDF 放进独立 worker 进程，
+是为了解析卡死时不冻 UI——那层壳属于宿主，不属于本库；`hayro` 本身无原生状态，
+不会像旧 `pdfium` 那样存在进程级线程安全/多线程挂起问题。
 
 ## 还原度边界
 

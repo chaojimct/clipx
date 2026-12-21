@@ -185,78 +185,25 @@ fn rtf_text(bytes: &[u8]) -> Result<String, String> {
     Ok(capped(out))
 }
 
-#[cfg(all(windows, feature = "pdf"))]
+/// PDF 单页光栅（PNG 输出，跨平台 hayro 后端）。
+///
+/// 保留旧签名给 FindX 等调用方：`(png, 总页数, 页面宽 pt, 页面高 pt)`。
+/// 需要 RGBA 原始像素或连续翻页缓存时请直接使用 [`crate::pdf`]。
+#[cfg(feature = "pdf")]
 pub fn pdf_page(
     path: &Path,
     page_index: u32,
     max_edge: u32,
 ) -> Result<(Vec<u8>, u32, f32, f32), String> {
-    // pdfium 渲染（与命中框 boxes 同引擎，保证光栅与字符坐标同源）。
-    // 独立预览 worker 进程内串行使用，规避 pdfium 多线程挂起问题。
-    let file_len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if file_len > MAX_FILE {
-        return Err("PDF 超过 32 MiB 预览上限".into());
-    }
-    let pdfium = bind_pdfium().ok_or_else(|| {
-        "PDF 引擎不可用（pdfium.dll 缺失）；请确认安装目录完整。".to_string()
-    })?;
-    let document = pdfium
-        .load_pdf_from_file(path, None)
-        .map_err(|e| format!("PDF 解析失败：{e}"))?;
-    let count = document.pages().len() as u32;
-    if count == 0 {
-        return Err("此 PDF 没有可显示的页面".into());
-    }
-    let idx = page_index.min(count.saturating_sub(1)) as i32;
-    let page = document
-        .pages()
-        .get(idx)
-        .map_err(|e| format!("PDF 取页失败：{e}"))?;
-    let (page_w, page_h) = (page.width().value, page.height().value);
-    if !(page_w > 0.0 && page_h > 0.0) {
-        return Err("PDF 页面尺寸无效".into());
-    }
-    let edge = max_edge.clamp(400, 3072) as f32;
-    let scale = (edge / page_w.max(1.0)).min(edge / page_h.max(1.0)).max(0.1);
-    let target_w = (page_w * scale).round().clamp(1.0, 3072.0) as i32;
-    let config = pdfium_render::prelude::PdfRenderConfig::new().set_target_width(target_w);
-    let bitmap = page
-        .render_with_config(&config)
-        .map_err(|e| format!("PDF 渲染失败：{e}"))?;
-    let img = bitmap
-        .as_image()
-        .map_err(|e| format!("PDF 位图转换失败：{e}"))?;
-    let mut png = Vec::new();
-    {
-        let mut cursor = std::io::Cursor::new(&mut png);
-        img.write_to(&mut cursor, image::ImageFormat::Png)
-            .map_err(|e| format!("PDF 编码失败：{e}"))?;
-    }
-    if png.is_empty() || png.len() > 24 * 1024 * 1024 {
-        return Err("PDF 渲染输出异常".into());
-    }
-    Ok((png, count, page_w, page_h))
+    let doc = crate::pdf::PdfDocument::load(path)?;
+    let page = doc.render_page(page_index, max_edge)?;
+    let png = page.to_png()?;
+    Ok((png, page.page_count, page.page_width_pt, page.page_height_pt))
 }
 
-#[cfg(all(windows, feature = "pdf"))]
-fn bind_pdfium() -> Option<pdfium_render::prelude::Pdfium> {
-    use pdfium_render::prelude::Pdfium;
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let dll = dir.join("pdfium.dll");
-            if dll.is_file() {
-                if let Ok(b) = Pdfium::bind_to_library(&dll) {
-                    return Some(Pdfium::new(b));
-                }
-            }
-        }
-    }
-    Pdfium::bind_to_system_library().ok().map(Pdfium::new)
-}
-
-#[cfg(all(windows, feature = "pdf"))]
+#[cfg(feature = "pdf")]
 pub fn pdf_first_page(path: &Path) -> Result<(Vec<u8>, u32), String> {
-    pdf_page(path, 0, 1600).map(|(bytes, count, _, _)| (bytes, count))
+    pdf_page(path, 0, crate::pdf::DEFAULT_MAX_EDGE).map(|(bytes, count, _, _)| (bytes, count))
 }
 
 #[cfg(test)]

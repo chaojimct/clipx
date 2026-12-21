@@ -1,13 +1,15 @@
 //! # xdoc-gpui
 //!
-//! GPUI 文档视图组件：把 [`xdoc_model`] 解析出来的文档模型画成 GPUI 元素树。
+//! GPUI 文档视图组件：把 [`xdoc_model`] 解析出来的文档模型画成 GPUI 元素树，
+//! 并支持把 `xdoc_model::pdf` 光栅出的 PDF 单页转成纸张样式贴图（feature `pdf`，默认开启）。
 //!
 //! 零业务依赖——不碰 IPC、搜索、会话、设置。宿主只需要提供两样东西：
 //!
-//! 1. [`DocTheme`]：9 个颜色（正文/次要/弱化文字、边框、卡片底、强调、命中底色/字色）。
+//! 1. [`DocTheme`]：10 个颜色（正文/次要/弱化文字、边框、卡片底、强调、选中、命中底色/字色）。
 //!    其余排版（字号、行高、缩进、表格网格尺寸）是组件自身的视觉设计，内置为常量。
 //! 2. [`ImageProvider`]：内嵌图片的**解码**。FindX 的图元栅格化（EMF→PNG）、异步
-//!    解码与缓存都是宿主资产，所以这里只定义三态接口，由宿主实现。
+//!    解码与缓存都是宿主资产，所以这里只定义三态接口，由宿主实现。PDF 光栅图由
+//!    [`pdf_page_image`] 直接转换，无需宿主图片解码器。
 //!
 //! ## 版本约束
 //!
@@ -27,11 +29,15 @@
 //! 详细边界见 `README.md`，各格式还原度边界见 `xdoc-model` 对应模块文档。
 
 mod render;
+#[cfg(feature = "pdf")]
+mod pdf;
 
 pub use render::{
     SHEET_CELL_W, SHEET_GUTTER_W,
     render_docx, render_docx_block, render_md, render_md_block, render_pptx, render_sheet,
 };
+#[cfg(feature = "pdf")]
+pub use pdf::{pdf_page_image, render_pdf_image, render_pdf_page};
 
 use gpui_kit::*;
 

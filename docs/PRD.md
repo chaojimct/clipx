@@ -1,6 +1,6 @@
 # clipx 产品需求文档（PRD）
 
-> 状态：v2.1 · 2026-12-21 · 对应版本 **v0.10.45** · 配套：[ARCHITECTURE.md](ARCHITECTURE.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
+> 状态：v2.2 · 2026-12-21 · 对应版本 **v0.10.46** · 配套：[ARCHITECTURE.md](ARCHITECTURE.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
 
 ## 1. 产品定位
 
@@ -84,8 +84,8 @@ clipx 是常驻系统托盘的剪贴板管理器与输入增强工具：持续�
 |---|---|---|
 | OCR 调度 | P0 | Windows Media OCR + RapidOCR ONNX（默认 feature `ocr-rapid`，模型按需下载）；失败或缺失回落；有界队列、即用即释 |
 | 行框/词框 | P1 | 保存归一化框；预览图上叠加可交互文字层（单击词/行、框选按阅读序复制）；旧数据兼容 |
-| 富文档原生预览 | P1 | 复用 FindX 抽库 `xdoc-model` + `xdoc-gpui` 在 `PreviewFloat` 原生渲染（默认宽 520）：docx/doc/odt/ott/msg（标题/段落/列表/表格/图片）；xlsx/xlsm/xls/ods/ots/csv/tsv（虚拟网格、多工作表标签、选中单元格、横向滚动）；pptx/ppt/odp/otp（按页标题/正文/备注）；md/markdown/mdown（块级富文本，按块虚拟滚动）；仅预览不索引 |
-| 文本与元数据回退 | P2 | 纯文本/代码 64 KB 头部摘录（UTF-8/BOM/UTF-16LE/GBK 回退）；RTF 与 PDF 文本摘录；文件夹清单；二进制/超限/解析失败降级元数据卡；结构化文档 64 MB、Markdown 16 MB 上限，永不 panic |
+| 富文档原生预览 | P1 | 复用 FindX 抽库 `xdoc-model` + `xdoc-gpui` 在 `PreviewFloat` 原生渲染（默认宽 520）：docx/doc/odt/ott/msg（标题/段落/列表/表格/图片）；xlsx/xlsm/xls/ods/ots/csv/tsv（虚拟网格、多工作表标签、选中单元格、横向滚动）；pptx/ppt/odp/otp（按页标题/正文/备注）；md/markdown/mdown（块级富文本，按块虚拟滚动）；PDF（纯 Rust `hayro` 跨平台页面光栅，白底纸张预览、多页翻页、长页纵向滚动、未嵌入 CJK 字体系统回退）；仅预览不索引 |
+| 文本与元数据回退 | P2 | 纯文本/代码 64 KB 头部摘录（UTF-8/BOM/UTF-16LE/GBK 回退）；RTF 文本摘录；PDF 文本摘录用于信息栏/无文本层提示，页面渲染失败或加密/损坏/超过 64 MB 时回退文本摘录或元数据卡；文件夹清单；二进制/超限/解析失败降级元数据卡；结构化文档 64 MB、Markdown 16 MB 上限，永不 panic |
 
 ### 3.6 粘贴回写
 

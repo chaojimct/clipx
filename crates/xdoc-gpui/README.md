@@ -1,12 +1,12 @@
 # xdoc-gpui
 
-用 [GPUI](https://crates.io/crates/gpui-kit) 渲染文档：`docx` / `markdown` / `pptx` / `xlsx`。
-数据和命中区间来自 [`xdoc-model`](../xdoc-model)，本库只负责**画**。
+用 [GPUI](https://crates.io/crates/gpui-kit) 渲染文档：`docx` / `markdown` / `pptx` / `xlsx` / `pdf`（单页光栅图）。
+结构化数据与命中区间来自 [`xdoc-model`](../xdoc-model)，PDF 页面像素来自 `xdoc_model::pdf`，本库只负责**画**。
 
 零业务依赖 —— 不碰 IPC、搜索、会话、设置。宿主要提供的只有两样：
 
 1. **配色**：[`DocTheme`]（10 个颜色）
-2. **图片解码**：[`ImageProvider`]（三态：Ready / Pending / Failed）
+2. **图片解码**：[`ImageProvider`]（三态：Ready / Pending / Failed；PDF 光栅图由本库直接转 `RenderImage`，不需要该接口）
 
 其余排版（字号、行高、缩进、表格网格尺寸、幻灯片标题条）都是组件自身的视觉设计，内置常量。
 
@@ -127,9 +127,15 @@ assert_eq!(xdoc_gpui::GPUI_KIT_VERSION, "0.9.1");   // 启动时可自检/打日
 | `render_sheet(book, theme, selected, vscroll, hscroll, hit_words, popup_close, popup_max_h, on_select_cell) -> AnyElement` | 表格：虚拟滚动 + 选中格 + 命中格子 + 列头菜单 |
 | `render_md(doc, hits, theme) -> Vec<AnyElement>` | 整篇 markdown |
 | `render_md_block(doc, ix, hits, theme) -> AnyElement` | 单个 markdown 块 |
+| `pdf_page_image(&PdfPage) -> Option<Arc<RenderImage>>` | RGBA 光栅页 → GPUI `RenderImage`（BGRA 转换；宿主缓存它可避免逐帧重编码） |
+| `render_pdf_image(image, page_w, page_h, max_w, theme) -> AnyElement` | 用已缓存 `RenderImage` 渲染单页纸张样式（按 `max_w` 等比缩放，放进宿主滚动容器） |
+| `render_pdf_page(&PdfPage, max_w, theme) -> AnyElement` | 便捷入口：内部 `pdf_page_image` + `render_pdf_image`（每次调用会转一次 RGBA） |
 
 `hits` 是 `xdoc_model` 的 `plain` 字节区间（`&[Range<usize>]`），由宿主的搜索引擎给出；
 本库负责把它映射到块/段落内的文本范围并高亮。
+
+PDF 支持由 `xdoc-gpui` 的默认 feature `pdf` 开启（转发 `xdoc-model/pdf`）；不需要 PDF 时可用
+`default-features = false` 裁掉 `hayro` 编译开销。PDF 的翻页按钮、页码、缩放、首页预热属于宿主外壳（如 clipx 的 `PreviewFloat`、FindX 的预览 worker），本库只画单页。
 
 **布局常量**：`SHEET_CELL_W` / `SHEET_GUTTER_W`（表格列宽、行号槽宽）导出，
 宿主做"滚动到命中格"时要用它算横向偏移。
@@ -166,10 +172,10 @@ pub trait ImageProvider {
 
 ## 不在本库范围
 
-- 预览外壳：文件头、系统版式切换、上下页、命中编号列表（与宿主搜索/IPC 强耦合）
-- 图片解码调度、缓存、EMF→PNG 栅格化
+- 预览外壳：文件头、系统版式切换、PDF 翻页/页码/缩放/首页预热、命中编号列表（与宿主搜索/IPC 强耦合）
+- 图片解码调度、缓存、EMF→PNG 栅格化（PDF 光栅由 `xdoc-model::pdf` 完成）
 - 搜索结果联动、滚动同步到选中行
-- 分页渲染、文本绕排、图表/SmartArt/公式/动画（`xdoc-model` 也不支持）
+- 流式文档的分页渲染、文本绕排、图表/SmartArt/公式/动画（`xdoc-model` 也不支持）
 
 ## 还原度
 
@@ -179,6 +185,7 @@ pub trait ImageProvider {
 - **markdown**：标题/段落/列表/引用/代码块/表格 ✓
 - **pptx**：每页标题条 + 段落流 + 命中 ✓；绝对坐标版式模型在 `xdoc-model` 里，本库暂按流式渲染
 - **xlsx**：虚拟滚动表格 + 命中格 + 合并区 ✓（列头/行号固定）
+- **pdf**：按页光栅图（白底纸张 + 细边框，`max_w` 等比缩放，保真还原字体/表格/底色/图片）✓；翻页与缩放由宿主控制
 
 ## 迁移历史
 

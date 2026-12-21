@@ -19,9 +19,9 @@
 //! | md / markdown | ✅ 块模型 | — |
 //! | csv / tsv | ✅ 表格（→ Workbook） | — |
 //! | rtf | — | ✅ |
-//! | pdf | — | ✅（pdfium，feature `pdf`） |
+//! | pdf | — | ✅（文本抽取 + hayro 页面光栅，feature `pdf`，跨平台） |
 //!
-//! 明确不支持：分页/文本绕排、图表/SmartArt/公式/动画、ODF、epub、邮件、
+//! 明确不支持：分页/文本绕排、图表/SmartArt/公式/动画、epub、邮件、
 //! 压缩包内嵌（另有独立 archive 模块处理）。
 //!
 //! ## feature 开关
@@ -45,6 +45,8 @@ pub mod markdown;
 pub mod msg;
 #[cfg(feature = "odf")]
 pub mod odf;
+#[cfg(feature = "pdf")]
+pub mod pdf;
 #[cfg(feature = "pptx")]
 pub mod pptx;
 pub mod text;

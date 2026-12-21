@@ -4,10 +4,10 @@
 
 ## 项目状态
 
-- 当前版本：**v0.10.45**（2026-12-21）。主力平台 Windows 10/11 x64，Rust 2021 + **GPUI（gpui-kit 0.9.1）** + SQLite（WAL + FTS5，schema **v12**）。
+- 当前版本：**v0.10.46**（2026-12-21）。主力平台 Windows 10/11 x64，Rust 2021 + **GPUI（gpui-kit 0.9.1）** + SQLite（WAL + FTS5，schema **v12**）。
 - 平台：Windows 完整；**macOS 核心支持已落地**（AppKit/GPUI 无焦点浮层与菜单栏、CGEventTap 键鼠、AX 光标与文件跳转、Vision OCR、Spotlight、Touch ID/钥匙串快速解锁、Cmd+V/AX 直填、登录项自启、ad-hoc dmg）；Linux 仅构建骨架。
 - 15 个 crate：`clipx-core` / `clipx-store` / `clipx-monitor` / `clipx-ocr` / `clipx-doc` / `xdoc-model` / `xdoc-gpui` / `findx2-pinyin` / `clipx-everything` / `clipx-filejump` / `clipx-jump` / `clipx-tsf` / `clipx-host` / `clipx-vault` / `clipx-app`。
-- 近期能力线：分页 + 搜索下推、融合排序 / 拼音 v2、OCR 词框选复制 + RapidOCR / Vision、富文档原生预览（xdoc-model/xdoc-gpui：docx/xlsx/pptx/md/odf/msg/csv；RTF/PDF 文本）、密码库只读填充（Windows Hello / Touch ID）、行内补全、TSF 真光标（x64/x86 信标）/ macOS AX、队列 HUD 独立锚点 + 行内卡片贴右、只读选区锚点、浮窗平滑跟随动画、macOS 核心支持。
+- 近期能力线：分页 + 搜索下推、融合排序 / 拼音 v2、OCR 词框选复制 + RapidOCR / Vision、富文档原生预览（xdoc-model/xdoc-gpui：docx/xlsx/pptx/md/odf/msg/csv + PDF 页面预览；RTF 文本）、密码库只读填充（Windows Hello / Touch ID）、行内补全、TSF 真光标（x64/x86 信标）/ macOS AX、队列 HUD 独立锚点 + 行内卡片贴右、只读选区锚点、浮窗平滑跟随动画、macOS 核心支持。
 - 老版 WPF ClipboardX 仅保留首启自动导入 / `--import-wpf <db>`，不再是规格与路线基线。
 
 ## 必读文档
@@ -24,7 +24,7 @@
 - 图片 blob 懒加载、用后即释，禁止长生命周期缓存；OCR 必须保留且有界队列，OCR 后立即释放图片 bytes。
 - 去重哈希用 **blake3**，禁止弱哈希（`DefaultHasher` 等）。
 - `clipx-core` / `clipx-store` / `clipx-monitor` / `clipx-ocr` / `clipx-doc` / `xdoc-model` / `findx2-pinyin` / `clipx-host` / `clipx-vault` 不依赖 UI 框架；`xdoc-gpui` 只依赖 `gpui-kit`（配色/图片解码由宿主注入）；平台差异放 `#[cfg]` 模块或 `clipx-host::platform` trait 后。
-- **文档预览约束**：`xdoc-model` 不启用 `pdf` feature（避免打包 pdfium）；PDF 仍走 `clipx-doc` 的 `pdf-extract` 文本摘录。预览解析只在 worker 线程，不进 FTS、不缓存文档模型；单文档 64 MB（Markdown 16 MB）上限，失败降级元数据卡。`xdoc-gpui` 的 `gpui-kit` 版本必须与 `xdoc-gpui::GPUI_KIT_VERSION` 精确一致（当前 `=0.9.1`）。
+- **文档预览约束**：`xdoc-model` 启用 `pdf` feature，走纯 Rust `hayro` 跨平台页面光栅（**禁止重新引入 pdfium 原生库/随包 DLL**）；`pdf-extract` 只负责文本摘录与降级。PDF 首页在解析 worker 中预热进 `RichDoc::Pdf(Arc<PdfPreview>)`，UI 翻页时按需调用 `PdfDocument::render_page` 并缓存单页 `RenderImage`；`xdoc-gpui` 的默认 `pdf` feature 仅负责把 `PdfPage` 转 GPUI 位图/纸张样式，不承载翻页外壳。未嵌入的 CJK 字体按需回退系统字体（`XDOC_PDF_FALLBACK_FONT` 可覆盖）。预览解析只在 worker 线程，不进 FTS、不缓存文档模型；单文档 64 MB（Markdown 16 MB）上限，失败降级元数据卡。`xdoc-gpui` 的 `gpui-kit` 版本必须与 `xdoc-gpui::GPUI_KIT_VERSION` 精确一致（当前 `=0.9.1`）。
 - 线程通信只用 channel（worker 持 Sender，消费侧持 Receiver）；禁止跨线程共享 Mutex 状态机。
 - 按应用特判优先加 `clipx-host::quirks` 表行，禁止在逻辑层散写 `exe.contains(...)`。
 - 边界代码禁止裸 `unwrap` 与静默 `.ok()`：剪贴板/OCR/IO/探测失败必须降级为日志或可见状态，不能崩。

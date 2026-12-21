@@ -4083,6 +4083,19 @@ fn doc_theme(pal: Pal) -> DocTheme {
     }
 }
 
+/// PDF 单页渲染缓存：同一文档同一页只做一次 RGBA 光栅与 GPUI 贴图转换。
+struct PdfRendered {
+    image: Arc<RenderImage>,
+    page_w: u32,
+    page_h: u32,
+}
+
+struct PdfRenderCache {
+    src: usize,
+    page: u32,
+    result: Result<PdfRendered, String>,
+}
+
 struct PreviewFloat {
     active: bool,
     loading: bool,
@@ -4135,6 +4148,11 @@ struct PreviewFloat {
     doc_sheet_book: Option<xdoc_model::xlsx::Workbook>,
     doc_sheet_book_src: usize,
     doc_images: DocImageCache,
+    /// PDF 翻页状态：当前文档指针、页码、单页光栅缓存与滚动句柄。
+    doc_pdf_src: usize,
+    doc_pdf_page: u32,
+    doc_pdf_cache: Option<PdfRenderCache>,
+    doc_pdf_scroll: ScrollHandle,
     /// 用户拖左缘定下的宽；None 则按内容比例自适应。
     user_w: Option<f32>,
     /// 当前已提交的逻辑宽（跟 HWND / PREVIEW_LOGICAL_W 对齐）。
@@ -4201,6 +4219,10 @@ impl PreviewFloat {
             gallery: Vec::new(),
             doc: None,
             doc_path: String::new(),
+            doc_pdf_src: 0,
+            doc_pdf_page: 0,
+            doc_pdf_cache: None,
+            doc_pdf_scroll: ScrollHandle::new(),
             doc_scroll: ScrollHandle::new(),
             doc_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
             doc_avg_h: 40.0,
@@ -4325,6 +4347,10 @@ impl PreviewFloat {
         self.doc_path = snap.doc_path;
         if doc_changed {
             self.doc_scroll = ScrollHandle::new();
+            self.doc_pdf_src = 0;
+            self.doc_pdf_page = 0;
+            self.doc_pdf_cache = None;
+            self.doc_pdf_scroll = ScrollHandle::new();
             self.doc_list = gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.));
             self.doc_avg_h = 40.0;
             self.doc_hint_restored = false;
@@ -4378,7 +4404,28 @@ impl PreviewFloat {
         slow_span("preview.apply", _span);
     }
 
-    /// 结构化文档富预览正文：xdoc-gpui 原生绘制 docx / markdown / pptx / xlsx。
+    /// 切换 PDF 当前页（越界夹紧）；清掉单页缓存让 render 重新光栅。
+    fn set_pdf_page(&mut self, page: u32, cx: &mut Context<Self>) {
+        let count = match self.doc.as_ref() {
+            Some(clipx_doc::RichDoc::Pdf(p)) => p.doc.page_count(),
+            _ => return,
+        };
+        let next = page.min(count.saturating_sub(1));
+        let already_ok = self.doc_pdf_page == next
+            && self
+                .doc_pdf_cache
+                .as_ref()
+                .is_some_and(|c| c.page == next && c.result.is_ok());
+        if already_ok {
+            return;
+        }
+        self.doc_pdf_page = next;
+        self.doc_pdf_cache = None;
+        self.doc_pdf_scroll = ScrollHandle::new();
+        cx.notify();
+    }
+
+    /// 结构化文档富预览正文：xdoc-gpui 原生绘制 docx / markdown / pdf / pptx / xlsx。
     fn render_rich_body(&mut self, doc: &clipx_doc::RichDoc, cx: &mut Context<Self>) -> AnyElement {
         let pal = self.pal();
         let theme = doc_theme(pal);
@@ -4508,6 +4555,181 @@ impl PreviewFloat {
                             .child(scrollbar),
                     )
                     .into_any_element()
+            }
+            clipx_doc::RichDoc::Pdf(p) => {
+                let src = Arc::as_ptr(&p.doc) as usize;
+                if self.doc_pdf_src != src {
+                    self.doc_pdf_src = src;
+                    self.doc_pdf_page = 0;
+                    self.doc_pdf_cache = None;
+                    self.doc_pdf_scroll = ScrollHandle::new();
+                }
+                let count = p.doc.page_count().max(1);
+                let page = self.doc_pdf_page.min(count.saturating_sub(1));
+                self.doc_pdf_page = page;
+                let need = self
+                    .doc_pdf_cache
+                    .as_ref()
+                    .map_or(true, |c| c.src != src || c.page != page);
+                if need {
+                    let result = if page == 0 {
+                        // 首页已在解析线程里预热，这里只做 RGBA→GPUI 位图转换。
+                        let raster = p.first_page.as_ref();
+                        xdoc_gpui::pdf_page_image(raster)
+                            .map(|image| PdfRendered {
+                                image,
+                                page_w: raster.width,
+                                page_h: raster.height,
+                            })
+                            .ok_or_else(|| "PDF 位图数据无效".to_string())
+                    } else {
+                        p.doc
+                            .render_page(page, xdoc_model::pdf::DEFAULT_MAX_EDGE)
+                            .and_then(|raster| {
+                                let (page_w, page_h) = (raster.width, raster.height);
+                                xdoc_gpui::pdf_page_image(&raster)
+                                    .map(|image| PdfRendered {
+                                        image,
+                                        page_w,
+                                        page_h,
+                                    })
+                                    .ok_or_else(|| "PDF 位图数据无效".to_string())
+                            })
+                    };
+                    self.doc_pdf_cache = Some(PdfRenderCache { src, page, result });
+                }
+                let entity = cx.entity();
+                let mut root = div().w_full().flex_1().min_h(px(0.)).flex().flex_col();
+                if count > 1 {
+                    let nav_btn =
+                        |id: &'static str, label: &'static str, enabled: bool, target: u32| -> AnyElement {
+                            let base = div()
+                                .id(id)
+                                .flex_shrink_0()
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(if enabled {
+                                    rgba_hex(pal.accent_ink, 0x55)
+                                } else {
+                                    rgba_hex(pal.border, 0x33)
+                                })
+                                .bg(if enabled {
+                                    rgba_hex(pal.mode, 0x26)
+                                } else {
+                                    transparent_black()
+                                })
+                                .text_size(px(11.))
+                                .text_color(if enabled {
+                                    paint(pal.accent_ink)
+                                } else {
+                                    ink_muted(pal)
+                                });
+                            let el = if enabled {
+                                let ent = entity.clone();
+                                base.cursor_pointer()
+                                    .hover(|s| s.bg(rgba_hex(pal.mode, 0x3A)))
+                                    .on_click(move |_, _, cx| {
+                                        ent.update(cx, |this, cx| this.set_pdf_page(target, cx));
+                                    })
+                            } else {
+                                base.opacity(0.55)
+                            };
+                            el.child(label).into_any_element()
+                        };
+                    let prev = nav_btn(
+                        "clipx-pdf-prev",
+                        "‹ 上一页",
+                        page > 0,
+                        page.saturating_sub(1),
+                    );
+                    let next = nav_btn("clipx-pdf-next", "下一页 ›", page + 1 < count, page + 1);
+                    root = root.child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .pt(px(8.))
+                            .pb(px(2.))
+                            .child(prev)
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(ink_secondary(pal))
+                                    .child(format!("第 {} / {} 页", page + 1, count)),
+                            )
+                            .child(next),
+                    );
+                }
+                let avail_w = (self.layout_width() - 48.0).max(160.0);
+                let body = div()
+                    .id("clipx-pdf-scroll")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.doc_pdf_scroll)
+                    .px(px(12.))
+                    .py(px(10.));
+                let body = match self.doc_pdf_cache.as_ref().map(|c| &c.result) {
+                    Some(Ok(r)) => body.child(xdoc_gpui::render_pdf_image(
+                        r.image.clone(),
+                        r.page_w,
+                        r.page_h,
+                        avail_w,
+                        &theme,
+                    )),
+                    Some(Err(msg)) => {
+                        let msg = msg.clone();
+                        let ent = entity.clone();
+                        let retry = div()
+                            .id("clipx-pdf-retry")
+                            .mt(px(10.))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgba_hex(pal.accent_ink, 0x55))
+                            .bg(rgba_hex(pal.mode, 0x26))
+                            .text_size(px(11.))
+                            .text_color(paint(pal.accent_ink))
+                            .hover(|s| s.bg(rgba_hex(pal.mode, 0x3A)))
+                            .child("重试")
+                            .on_click(move |_, _, cx| {
+                                ent.update(cx, |this, cx| {
+                                    this.doc_pdf_cache = None;
+                                    cx.notify();
+                                });
+                            });
+                        body.child(
+                            div()
+                                .w_full()
+                                .py(px(22.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(2.))
+                                .text_size(px(12.))
+                                .text_color(ink_secondary(pal))
+                                .child("PDF 页面渲染失败")
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(ink_muted(pal))
+                                        .child(msg),
+                                )
+                                .child(retry),
+                        )
+                    }
+                    None => body.child("PDF 页面不可用"),
+                };
+                root.child(body).into_any_element()
             }
             clipx_doc::RichDoc::Pptx(d) => div()
                 .id("clipx-rich-doc-scroll")
