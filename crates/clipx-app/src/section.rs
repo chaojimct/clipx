@@ -744,7 +744,7 @@ fn about_section(
         .into_owned();
     let busy = win.update_busy();
     let mut rows = vec![
-        info("Rust + Slint 写成的 Windows 剪贴板管理器。前身是 WPF 版 ClipboardX —— 它的交互行为是本项目的规格书，老数据可在首次启动时自动导入。".to_string()),
+        info("Rust + GPUI 写成的 Windows 剪贴板管理器，支持文本/图片/文件历史、批量队列、行内补全与 OCR；老数据可在首次启动时自动导入。".to_string()),
         info(format!("当前版本：{}", crate::ux_status::version_label(env!("CARGO_PKG_VERSION")))),
         info(format!("构建：{}", crate::settings_win::build_label())),
         info(format!("数据目录：{data_dir}")),

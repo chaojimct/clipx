@@ -1,4 +1,4 @@
-//! 原生托盘（Win32 Shell_NotifyIconW），替代 Slint 的 SystemTrayIcon。
+//! 原生托盘（Win32 Shell_NotifyIconW）。
 //!
 //! 独立线程建一个隐藏顶层窗 + 消息泵；逻辑线程通过 mpsc 推状态（提示文案 /
 //! 菜单文案 / 图标），菜单动作回投 `AppEvt`。不引入新依赖，沿用 windows crate。

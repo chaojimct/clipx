@@ -1,5 +1,7 @@
 # TSF 输入法光标定位研究（微信输入法悬浮框是怎么做到的）
 
+> 归档说明（2026-12-21）：本文为 TSF 信标研究底稿，记录当时调研与 spike 过程；现行实现（x64/x86 信标、共享内存协议、DPI 归一化）以 [ARCHITECTURE.md](ARCHITECTURE.md) §6 与 `crates/clipx-tsf` 为准。
+
 状态：研究结论 + spike 实测（2026-10-22，小满；spike 工程在仓库外 `C:\Users\chaoj\dev\tools\caret-beacon-spike`）
 动机：面板呼出位置跟随输入光标，在 Electron 类应用上一直是难点（见 `CLAUDE.md` 输入定位章、`docs/electron-uia-research.md`）。微信输入法（WeType 3.0.0.37）在 WorkBuddy（Electron）里能把候选/联想悬浮框精确钉在光标下方，本文取证它是怎么做到的，以及 clipx 能不能抄。
 

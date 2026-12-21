@@ -1,5 +1,7 @@
 # 待深挖的参考（2026-11-24 随记）
 
+> 归档说明（2026-12-21）：历史参考备忘，当前路线以 [ROADMAP.md](../ROADMAP.md) 为准。
+
 Listary 逆向（T120–T122 + 本仓 `listary-reference.md`）覆盖的是搜索/索引/文件跳转。
 弹窗定位是自研（`tsf-caret-research.md` + v0.10.11/12/13/21），Listary 那边没有。
 

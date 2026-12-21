@@ -1,40 +1,144 @@
 # clipx
 
-跨平台剪贴板管理器：Rust + Slint 原生渲染，常驻托盘，热键呼出不抢焦点弹窗，SQLite 持久化，拼音搜索，内建 OCR（Windows Media OCR / macOS Vision / Linux Tesseract）。
+Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + GPUI（gpui-kit）原生渲染**，常驻系统托盘/菜单栏，热键呼出**不抢焦点**的浮窗，SQLite（WAL + FTS5）本地存储，支持拼音搜索、批量队列粘贴、行内补全、OCR、文件对话框跳转与密码库只读填充。Windows 功能最完整；macOS 已实现核心链路（AppKit/AX/CGEventTap/Vision/Spotlight/Touch ID）；Linux 目前为构建骨架。
 
-目标：Windows / macOS / Linux 全平台，常驻内存 10-30MB。
+当前版本：**v0.10.44**（2026-12-21）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
+## 核心能力
+
+### 剪贴板历史
+- 采集文本、富文本（HTML）、图片与文件列表；blake3 强哈希去重；单次原子快照避免并发剪贴板竞争把富文本误判为纯文本。
+- SQLite（WAL + FTS5）持久化，schema **v12**；列表采用 **keyset 分页**，搜索下推 store，不把全量历史读进内存。
+- 中文搜索支持全拼、首字母、次读音与常见模糊音（`z/zh`、`c/ch`、`s/sh`、`an/ang`、`en/eng`、`in/ing`），英文/数字走 FTS 前缀匹配。
+- `payload_search` 窄表 + 触发器同步拼音字段，列表查询不触碰图片大字段；图片缩略图与载荷按需加载、用后即释。
+- 置顶、常用短语、来源应用、保留天数、应用/标题/内容排除规则、敏感内容过滤；总条数与图片条数分别按容量裁剪。
+
+### 主面板（GPUI）
+- 无焦点置顶窗：呼出时不夺走前台应用焦点，键盘输入走低级键盘钩子 + 独立键映射表。
+- 外观可配置：亮/暗/跟随系统、材质（Acrylic / Glass）、列表 / 平铺布局、三档密度、自定义主题色、透明度。
+- 预览面板：文本、图片（真实色彩）、OCR 文本与图上文字框选复制、文档摘录（文本 / 表格 / docx / pptx / PDF）、链接元数据。
+- 多选粘贴、双击粘贴、时间戳/来源展示、托盘菜单、主弹窗位置跟随光标或居中可选。
+
+### 批量队列（FIFO / LIFO）
+- `Alt+/` 全局切换 普通 / FIFO / LIFO；切到队列模式即实时显示队列胶囊（`F 0` / `L 0`），入队数量实时更新。
+- 队列 HUD 始终按**独立锚点**原地落位；行内补全卡片从 HUD **右侧**出现（右侧放不下才翻到左侧），避免两者整体居中导致 HUD 左移闪烁。
+- 普通模式的选中标记与队列兼容：`Ctrl+Enter` 按队列顺序粘贴全部并清空；`Enter` 粘贴队首；`Ctrl+Shift+V` 全局批量粘贴；`Alt+点击` 入队/出队。
+- 队列 HUD 与行内卡片共用输入法候选窗避让规则（优先抬到候选窗上方，上方不足挪到右侧）。
+
+### 行内补全与浮窗跟随
+- 行内补全（默认关闭，可在设置开启）：在输入位置就地预览匹配的剪贴板/短语条目，`Tab` 补全，支持前缀、拼音与模糊音匹配；对 IME 组合输入与终端做兼容处理。
+- 光标定位栈：TSF 信标 DLL 注入（x64 / x86，`clipx-tsf`）+ `ITfContextView::GetTextExt` 真实插入点，配合 UIA / 传统光标 / 控件几何回退；TSF 坐标按宿主窗口 DPI 与所在屏 DPI 精确归一化，支持多屏与混合缩放。
+- 只读场景选区锚点：无法输入光标的应用/网页中，拖选或双击选词并 `Ctrl+C` 后，队列 HUD 以选区收笔点为锚点展示；点击别处、切换前台窗口、开始打字或闲置超时后自动失效。
+- **浮窗跟随平滑动画**（默认开启，可配置关闭）：HUD 与行内卡片跟随插入点/选区变化时约 150ms 缓出滑动；目标连续变化从当前插值位置接续，不回跳。
+
+### OCR 与文档预览
+- 默认启用 `ocr-rapid`（RapidOCR ONNX / PP-OCRv6 small，DirectML 加速）；模型按需下载到 `Data/ocr-models/`，失败或未启用时回退 Windows Media OCR；macOS 使用系统 Vision（accurate，zh-Hans/zh-Hant/en-US）。
+- 识别结果保留行框与词框，支持预览图上悬停高亮、单击选词、框选多行按阅读序复制，预览正文支持原生拖选复制。
+- `clipx-doc` 纯 Rust 解析纯文本、CSV/表格（calamine）、docx/pptx（zip 直读）与 PDF 文本摘录；预览在 worker 线程解析、不进 FTS 索引。
+
+### 文件跳转、快速查找与密码库
+- **文件对话框跳转**：热键呼出，收藏/最近文件夹与模糊搜索。Windows 通过 `ClipboardXShellNavigate` 原生 DLL 驱动打开/保存对话框切目录；macOS 通过 AX 识别打开/存储面板，用系统 `Cmd+Shift+G` 跳转（不注入宿主）。
+- **全盘/快速查找**：资源管理器/桌面上下文下的快速定位。Windows 支持 Everything、FindX 与当前目录 `read_dir` 降级；macOS 使用 Spotlight（`mdfind`）与 `read_dir`；`clipx-jump` 提供跨平台 reveal/open。
+- **密码库只读填充（可选）**：对接 Bitwarden / Vaultwarden CLI（`bw`），主密码与会话内存化（`zeroize`），支持解锁 / 同步 / 检索 / 填充、快速解锁与内置 `bw` 一键下载；不建库、不落盘明文密码。Windows 快速解锁用 Windows Hello（DPAPI 保护会话），macOS 用 Touch ID / 登录密码（`LAContext` + 登录钥匙串）。
+
+### 系统集成
+- 托盘/菜单栏常驻与菜单、全局热键、开机自启（Windows 计划任务 / macOS 登录项）、Win+V 替换（Windows 可选）、通知、GitHub Release 更新检查与可选自动更新。
+- 便携数据布局：所有数据位于 exe 同级 `Data/`（`clipx.db`、`settings.json`、OCR 模型、日志等），整个目录可随盘迁移。
+
+---
+
+## 平台状态
+
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| Windows 10/11 x64 | **主力平台，完整功能** | 安装版 / 便携版；全部 Windows 增强能力可用 |
+| macOS | **核心功能支持（CI 出 ad-hoc 签名 dmg）** | AppKit/GPUI 无焦点浮层与菜单栏、CGEventTap 键鼠、AX 光标与文件跳转、Cmd+V/AX 直填、Vision OCR、Spotlight、Touch ID 快速解锁、登录项自启；无 TSF 信标/Win+V 接管/管理员提权/WPF 导入等 Windows 无对位能力 |
+| Linux | 构建骨架（CI 构建） | 纯 Rust crate 跨平台检查与 release 构建通过；剪贴板监听/粘贴等桌面后端尚未落地 |
+
+---
+
+## 快速开始
+
+1. **Windows**：从 GitHub Releases 下载 `clipx-<version>-setup.exe` 安装，或解压 `clipx-<version>-win-x64-portable.zip` 即用（便携版目录需可写）。
+    **macOS**：下载 `clipx-<version>-macos.dmg`，将 `clipx.app` 拖入应用程序；dmg 为 ad-hoc 签名未公证，首次需右键「打开」，并在「系统设置 → 隐私与安全性 → 辅助功能」授予权限（键盘监听/粘贴/光标定位依赖该权限）。
+2. 首次启动常驻托盘（Windows）/菜单栏（macOS）；设置中可调整热键、外观、容量、队列、行内补全、OCR 与密码库等分组。
+3. 默认热键（均可在「设置 → 常规 / 文件跳转 / 密码库」修改）：
+
+| 热键 | 作用 |
+|---|---|
+| Ctrl + 反引号（可改为 Alt + 反引号） | 呼出 / 隐藏主面板 |
+| `Alt+/` | 全局切换 普通 / FIFO / LIFO 模式，并实时显示队列 HUD |
+| `Ctrl+Shift+V` | 全局批量粘贴当前队列 |
+| `Ctrl+G` | 呼出文件对话框跳转（Windows 注入 / macOS `Cmd+Shift+G`） |
+| `Ctrl+Alt+L` | 密码库自动填充（启用后） |
+
+老版 Windows ClipboardX（WPF）历史库在首次启动时自动导入，也可用 `clipx --import-wpf <clipboard_history.db>` 手动重跑；其余不再展开。
+
+详细交互与键位见 [docs/INTERACTIONS.md](docs/INTERACTIONS.md)、[docs/KEYMAP.md](docs/KEYMAP.md)。
+
+---
+
+## 构建与测试
+
+环境：Rust stable；Windows 使用 MSVC 工具链 + PowerShell 7，macOS 使用 `scripts/build_macos.sh`（Xcode Command Line Tools）。
+
+```powershell
+# 开发构建
+cargo build -p clipx-app --bin clipx
+
+# 全量单测（Windows 基线当前 319+ passed）
+cargo test --workspace --locked
+cargo test -p clipx-app --bin clipx --quiet
+
+# Release 构建（Windows 含 icon 资源与随包 DLL staging）
+cargo build --release --locked -p clipx-app --bin clipx
+
+# macOS 打包（clipx.app + ad-hoc 签名 dmg）
+bash scripts/build_macos.sh
+```
+
+Windows 完整发布还包括 64 位与 32 位 `clipx-tsf` 信标 DLL（32 位宿主需要 `clipx_caret_beacon32.dll`）、`ClipboardXShellNavigate*.dll` 与 DirectML 运行库；这些由 `.github/workflows/release.yml` 打包进安装版与便携包。macOS 产物为 ad-hoc 签名 dmg（未公证，首次需右键打开，并在系统设置授予辅助功能权限）。版本号由 tag `v*` 驱动。
+
+仓库结构（12 个 crate）：
+
+```
+clipx-core       纯逻辑：条目模型、去重、搜索语义、拼音、容量与配置
+clipx-store      SQLite（WAL + FTS5）、分页查询、迁移、WPF 历史导入
+clipx-monitor    剪贴板监听（Windows 事件驱动 / macOS changeCount）
+clipx-ocr        OCR trait 与调度（Windows Media/RapidOCR；macOS Vision）
+clipx-doc        文档型预览摘录（纯 Rust）
+clipx-everything 全盘检索（Windows Everything / macOS Spotlight / FindX）
+clipx-filejump   文件对话框跳转（Windows / macOS 后端）
+clipx-jump       跨平台 open/reveal
+clipx-tsf        x64/x86 TSF 光标信标 DLL（Windows）
+clipx-host       输入增强 runtime 底座：quirks / 窄腰模型 / 平台 trait
+clipx-vault      Bitwarden/Vaultwarden 只读填充（bw CLI）
+clipx-app        GPUI UI、托盘/菜单栏、热键、逻辑状态机与平台装配
+```
+
+---
+
+## 文档索引
 
 | 文档 | 内容 |
 |---|---|
-| [docs/PRD.md](docs/PRD.md) | 产品需求、功能清单（P0/P1/P2）、验收指标 |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构、选型决策（ADR）、数据流、数据库设计、平台矩阵 |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | 里程碑 M0-M7、验收标准、风险跟踪 |
-| [CLAUDE.md](CLAUDE.md) | AI 辅助开发规约与硬约束 |
+| [docs/PRD.md](docs/PRD.md) | 产品定位、场景、功能清单、非目标与验收口径 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 当前架构、crate 分层、数据流、schema v12、输入/定位/粘贴链路 |
+| [docs/INTERACTIONS.md](docs/INTERACTIONS.md) | 主面板、队列、HUD、行内补全、选区锚点与粘贴的交互规格 |
+| [docs/KEYMAP.md](docs/KEYMAP.md) | 键盘与鼠标路由规则、按键分级、文本编辑语义 |
+| [docs/VISUAL_SPEC.md](docs/VISUAL_SPEC.md) | 视觉 token、模式色、组件与动效规范 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 当前状态、已交付里程碑、后续计划与发版检查 |
+| [docs/CROSSPLATFORM.md](docs/CROSSPLATFORM.md) | 平台现状与跨平台演进边界 |
+| [docs/PAGINATION_FTS_PLAN.md](docs/PAGINATION_FTS_PLAN.md) | 分页 + 搜索下推重构记录（已完成） |
+| [docs/runtime-design.md](docs/runtime-design.md) | 输入增强 runtime 与内部插件事件模型（当前落地范围 + 演进） |
+| [CLAUDE.md](CLAUDE.md) | 开发与真机验证规约、硬约束、常见坑 |
 
-状态：**v0.10.41**（2026-12-17，正式发版）。队列 HUD 位置固定不变，行内补全卡片出现时贴到 HUD 右侧、上下居中（右侧放不下才翻左侧），消除仅有 HUD 与卡片出现之间 HUD 左移闪烁。上一版 v0.10.39：队列 HUD 在行内补全卡片可见时改为贴卡片左侧（放不下才翻右侧）；并修复 Edge 等 Chromium 宿主里队列 HUD 出现慢/不跟手：独立锚点探测成功后刷新复用时刻、250ms 节流，不再每键重跑 UIA 导致逻辑线程积压。上一版 v0.10.38：队列 HUD 在输入法候选窗出现时与行内补全卡片走同一避让规则（优先抬到候选窗上方，上方放不下挪到右侧），单独显示时也能避开候选窗；同时补上候选窗弹/收时的落位重算触发链。上一版 v0.10.37：企业微信定位彻底改用 32 位 TSF 信标真光标（DLL 注入 + `GetTextExt`），移除窗口几何/最近点击点估算：有真光标才显示主弹窗/行内补全/队列 HUD，失焦或拿不到直接隐藏；TSF 坐标按宿主窗口 DPI 与所在屏 DPI 精确归一化，修复 system-aware 企业微信在 100% 副屏上坐标翻倍导致跟不住的问题；另含 x86 信标后台预热。微信继续使用 UIA/TSF 优先 + 空框 BBox/输入区几何兜底。详见 CHANGELOG。
+研究底稿归档（保留作参考，部分版本描述早于当前实现）：[electron-uia-research.md](docs/electron-uia-research.md)、[tsf-caret-research.md](docs/tsf-caret-research.md)、[listary-reference.md](docs/listary-reference.md)、[perf-baseline.md](docs/perf-baseline.md)、[search-scoring.md](docs/search-scoring.md)、[migration-research.md](docs/migration-research.md)、[research/next-references.md](docs/research/next-references.md)。
 
-待办：macOS 真机验证（M6a）与几项交互手动点验，清单见 [docs/ROADMAP.md](docs/ROADMAP.md) 的「遗留手动验证登记」。
+---
 
-前身：Windows 版 ClipboardX（WPF，../clipboard），其交互行为是本项目的规格书。老版历史**首次启动自动导入**（自动发现 WPF 数据目录，随后写标记不再重复；手动重跑 `clipx --import-wpf <db>`），容量设置一并跟随。
+## 许可证
 
-## 从老版 WPF ClipboardX 迁移
-
-老版历史在 clipx 首启时**自动导入**，无需手工操作。导入之后还有一件事要做：**让老版退休**——它若仍在运行或开机自启，会出现两套剪贴板监听并行、热键相撞、历史双写的分叉。
-
-clipx 会探测老版状态（安装目录 / 数据根 / 是否在跑 / 是否仍自启），并在「设置 → 关于」给出「老版 ClipboardX 迁移收尾」卡片：
-
-1. 点**「停用老版开机自启」**——只删自启项（HKCU Run 值 + 登录计划任务），**不动老版的程序与历史数据**。
-   - 老版以**管理员模式**启动时，其自启任务为最高权限注册，普通权限删不掉。此时提示会告知「需管理员权限」并保留按钮，**以管理员身份重新运行 clipx 再点一次**即可（或直接运行老版卸载程序）。
-2. 确认 clipx 里能查到老数据后，运行**老版自己的卸载程序**。
-   - ⚠️ 卸载向导会问「是否同时删除配置与历史记录」，**必须选「否」**——选「是」会递归删除 `%LocalAppData%\ClipboardX`（历史库就在这里）。
-
-老版路径参考（Windows）：程序 `%LocalAppData%\Programs\ClipboardX`，数据 `%LocalAppData%\ClipboardX`。迁移路径与老版更新通道的可行性研究见 [docs/migration-research.md](docs/migration-research.md)。
-
-## 便携版（解压即用，U盘随身带）
-
-clipx 默认就是便携数据布局：**所有数据都在 exe 同级 `Data/` 目录**（历史库 `clipx.db`、设置 `settings.json`、预览图、OCR 模型、密码库会话），不写注册表、不依赖用户目录。
-
-- **安装版**：`clipx-*-setup.exe`，装到 `%LocalAppData%\clipx`，`Data/` 自然就在它下面。
-- **便携版**：`clipx-*-win-x64-portable.zip`，解压即用（首次启动自动建 `Data/`，需目录可写——U盘/任意文件夹都行，`Program Files` 下会失败）。
-- **迁移**：整个文件夹（含 `Data/`）整体拷走、换盘符即完成迁移，开机自启除外（计划任务里记的是绝对路径，换位置后重设一次）。
-- 便携版**不自动更新**（避免多份拷贝分叉），有新版时手动下载覆盖即可，`Data/` 原地保留。
+MIT

@@ -1,5 +1,7 @@
 # 搜索融合排序（u64 分段分）
 
+> 归档说明（2026-12-21）：融合排序位域与规则自 v0.10.x 起沿用，现行摘要同步在 [ARCHITECTURE.md](ARCHITECTURE.md) §5。
+
 对应 listary 计划表 #1（`CombinedScore`）+ §5.3（app 亲和）。
 落点：`clipx-app/src/logic.rs::rank_score`（Rust 侧精排）；
 `clipx-store` 只供数（`use_count`/`last_used_ms` 进 `EntryMeta`）与 SQL 预排。

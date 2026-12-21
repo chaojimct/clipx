@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+## v0.10.44 — 2026-12-21
+
+macOS 核心支持 + 文档与工程同步版：
+
+- **macOS 核心支持**：新增 AppKit/GPUI 无焦点浮层与菜单栏状态项（`mac_win.rs`）、会话级主动 `CGEventTap` 键盘与 listen-only 鼠标（`keyboard_hook_mac.rs` / `mouse_hook_mac.rs`，Cmd 未命中映射 Ctrl 重路由、修饰键只记账放行）、AX 公共层（`mac_ax.rs`：`AXBoundsForRange` 行内光标、`AXSecureTextField` 密码框、`AXValue` 直填、Finder 目录）、文件对话框跳转（`mac_filejump.rs`，`Cmd+Shift+G`）、Cmd+V 粘贴（`paste.rs`）、Touch ID/登录密码快速解锁与登录钥匙串会话（`hello.rs`）、Vision OCR（`clipx-ocr/src/vision.rs`，行/词框）、Spotlight 检索（`clipx-everything/src/spotlight.rs`）、登录项自启与 `clipx-monitor` macOS 后端；CI 新增 macOS 构建与 `scripts/build_macos.sh` ad-hoc 签名 dmg 发布。
+- **重写项目文档**：README 全面重写为当前 **Rust + GPUI** 实现（12 crate、schema v12、分页/FTS、TSF 定位栈、队列 HUD、行内补全、OCR、密码库、macOS 核心支持等），老版 WPF ClipboardX 迁移仅保留一句历史导入说明。
+- **同步 docs/**：重写 `PRD.md`、`ARCHITECTURE.md`（v2.1，含 macOS 架构）、`INTERACTIONS.md`、`VISUAL_SPEC.md`、`ROADMAP.md`、`CROSSPLATFORM.md`（v2.1，含 macOS 现状矩阵与对位实现）、`PAGINATION_FTS_PLAN.md`（标记完成）、`runtime-design.md`、`migration-research.md`（归档精简）；更新 `KEYMAP.md` 并补充鼠标路由与 macOS 键位差异；研究底稿统一加归档说明。
+- **重写 CLAUDE.md**：改为当前 GPUI 架构、构建/发布/测试规约与输入定位/队列/剪贴板/密码库陷阱，新增 macOS 平台陷阱，移除过时的 Slint 软件渲染器开发指南与 WPF 规格书表述。
+- **代码同步**：版本号升至 0.10.44（Cargo.toml / Cargo.lock / iss / release.yml）；设置「关于」页软件描述由 Slint 更新为 GPUI；清理部分过时注释。
+
 ## v0.10.43 — 2026-12-18
 
 - **浮窗跟随平滑动画（可配置，默认开）**：行内补全卡片与队列 HUD 在插入点/选区变化时不再瞬移，改为约 150ms 三次缓出（60fps）从当前位置平滑滑到新目标；中途目标连续变化从当前插值位置接续，避免回跳。设置新增 `follow_anim_enabled`（设置页「浮窗跟随平滑动画」/ `followanim` 开关），关闭后恢复直接跳位。HUD 与卡片落位增加目标去重，避免重复 `SetWindowPos`。

@@ -1,5 +1,7 @@
 # clipx 性能基线（v0.10.26，2026-11-24）
 
+> 归档说明（2026-12-21）：数据为 v0.10.26 时点基线，后续版本（分页/拼音/OCR 等）未重新采集；仅作趋势参考，不代表 v0.10.44 当前性能。
+
 来源：`cargo run --release -p clipx-store --example perf_suite`
 （`ROUNDS=9` 九轮中位数；`SCALES=1000,5000,20000`；本机 Windows 沙箱）。
 入口脚本：`scripts/perf.ps1`。对应 `docs/listary-reference.md` §5.6。

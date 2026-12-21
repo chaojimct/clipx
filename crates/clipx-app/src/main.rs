@@ -493,7 +493,6 @@ fn main() -> Result<()> {
         // 浮窗出生即挂 message-only owner：任务栏从头到尾看不见它们，
         // 根治 show→apply_style race 造成的一闪（winit show 会重置 EXSTYLE，
         // 事后补 TOOLWINDOW 永远慢一帧，见 win_popup::ensure_owner_window）。
-        // renderer 显式 pin 软件渲染（与默认后端选择一致，见 slint features）。
         let owner = win_popup::ensure_owner_window();
     }
 

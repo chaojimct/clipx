@@ -1,5 +1,7 @@
 ﻿# Listary 参考手册（clipx 开发用，自包含）
 
+> 归档说明（2026-12-21）：本文为竞品研究/设计参考，其中已落地的搜索排序、拼音、分页等以 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [search-scoring.md](search-scoring.md) 的现行实现为准。
+
 日期：2026-11-24 ｜ 状态：可直接开工 ｜ 跨仓索引：findx `docs/research/t120,t121,t122`
 目标：把 Listary 6（文件搜索 + Explorer/对话框集成的标杆）验证过的思路，逐项复用到 clipx。
 本文件自包含：新会话只读本文即可开工，不必回找聊天记录。

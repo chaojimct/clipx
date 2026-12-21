@@ -1,8 +1,10 @@
 # 键路由（keymap）
 
-> 这份文档回答一个问题：**用户按下一个键，程序是怎么决定「它归谁」的。**
-> 行为规格（呼出、轮选、松手粘贴、入队）在 `docs/INTERACTIONS.md`；
-> 这里只讲**结构**：绑定写在哪儿、优先级怎么定、新增一个键要改哪些地方。
+> 状态：v2.0 · 2026-12-21 · 对应 **v0.10.44**。
+>
+> 这份文档回答一个问题：**用户按下一个键/鼠标点击，程序是怎么决定「它归谁」的。**
+> 行为规格（呼出、轮选、松手粘贴、入队、HUD/卡片）在 `docs/INTERACTIONS.md`；
+> 这里讲**结构**：绑定写在哪儿、优先级怎么定、新增一个键要改哪些地方。
 
 ## 0. 为什么键盘要自己实现
 
@@ -97,10 +99,10 @@
 ## 5. 面板内的文本编辑
 
 搜索框的文字模型是 `State::query: String`，界面上那个框是 `gpui-component` 的 `Input`
-（`gpui_popup::sync_search`），但因为窗口 `NOACTIVATE` **它一个键都收不到**，
+（`gpui_popup::sync_search`），但因为浮窗不抢焦点（Windows `NOACTIVATE` / macOS AppKit 浮层）**它一个键都收不到**，
 现在只被当显示控件：每帧 `set_value(frame.search_text)` 覆盖一遍。
 
-`←/→` 是列表翻页、`Home/End` 是列表首尾（对齐 WPF `ScrollPage`），所以**没有逐字符光标**。
+`←/→` 是列表翻页、`Home/End` 是列表首尾（列表滚动翻页语义），所以**没有逐字符光标**。
 当前已实现的是不依赖光标位置的语义（`edit.rs`，5 条单测）：
 
 | 键 | 语义 |
@@ -117,6 +119,27 @@
 **仍未做**：`Ctrl+←/→` 按词移动、`Shift+←/→/Home/End` 选区、`Ctrl+Home/End` 光标到首尾。
 它们需要在 `logic` 侧建 caret + 选区模型，并把 caret 回写给 `Input` 才画得出光标——
 只做一半会出现「选中了但看不见」的错觉，所以留作下一阶段整体做。
+
+## 5.1 鼠标路由（摘要）
+
+| 手势 | 路由/语义 |
+|---|---|
+| 单击列表行 | 按 `paste_double_click` 选中或粘贴；队列模式下按列表交互入队，不改变列表顺序 |
+| `Alt/Win + 点击行` | 入队 / 出队（由 `keyboard_hook::row_click_enqueues()` 判定功能键按着；逻辑层不重算） |
+| 双击列表行 | 粘贴（`paste_double_click=false` 时同单击） |
+| 右键列表行 | 上下文菜单（粘贴 / 复制 / 置顶 / 删除 / 入队等） |
+| 点击队列 HUD | 打开主面板并直达队列视图 |
+| 面板外点击 | 隐藏面板（清理选区 HUD 会话） |
+| 拖选（≥4px）或双击选词 | 记录选区手势到 `mouse_hook`；随后文本复制且同前台窗口时建立只读选区 HUD 锚点（`last_selection_gesture_in_foreground`） |
+
+## 5.2 macOS 键位差异
+
+macOS 复用同一张 `keymap.rs` 路由表与同一套 `KeyEvt` 语义，差异只在采集层（`keyboard_hook_mac.rs` 的会话级主动 `CGEventTap`）：
+
+- 按键码映射为 Windows VK 物理等价，字符用 `CGEventKeyboardGetUnicodeString`；需要辅助功能授权，未授权时每 2s 重试并弹授权框，期间不接管键盘。
+- 普通键吞 down 必吞 up；修饰键 `flagsChanged` 只记账并放行（不存在 Windows 单按 Alt 进菜单的断链问题，也不伪造按键）。
+- **Cmd 当 Ctrl 用**：`Cmd` 组合先按系统语义原样路由，未命中时映射为 `Ctrl` 再路由（`Cmd+C/V/A/Z` 等在面板内按 Ctrl 家族生效）；`Control/Cmd` 未命中绑定放行给系统。
+- 鼠标 `mouse_hook_mac.rs` 为 listen-only tap，用 `CGWindowListCopyWindowInfo` 枚举本进程在屏窗口判断点击内外，语义同「面板外点击隐藏」。
 
 ## 6. 别再做这些
 
