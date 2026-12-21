@@ -9,6 +9,31 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+/// 预览文档正文（docx/md/pptx/xlsx/纯文本/代码）的当前文字选区。
+/// GPUI 侧在鼠标松开时写入；钩子据此决定 Ctrl+C 是吞掉（交给预览复制）
+/// 还是放行给前台应用原生复制。
+static PREVIEW_TEXT_SEL: Mutex<Option<String>> = Mutex::new(None);
+static PREVIEW_HAS_TEXT_SEL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_preview_text_selection(text: Option<String>) {
+    let text = text.filter(|t| !t.trim().is_empty());
+    PREVIEW_HAS_TEXT_SEL.store(text.is_some(), Ordering::Release);
+    if let Ok(mut g) = PREVIEW_TEXT_SEL.lock() {
+        *g = text;
+    }
+}
+
+pub fn clear_preview_text_selection() {
+    set_preview_text_selection(None);
+}
+
+pub fn preview_text_selection() -> Option<String> {
+    if !PREVIEW_HAS_TEXT_SEL.load(Ordering::Acquire) {
+        return None;
+    }
+    PREVIEW_TEXT_SEL.lock().ok().and_then(|g| g.clone())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyEvt {
     Char(char),
@@ -1598,9 +1623,13 @@ mod platform {
     /// 绑定表（`keymap.rs`）没命中就给下一条 rung。
     fn rung_keymap_emit(_s: &Snap, kb: &KBDLLHOOKSTRUCT) -> Option<Act> {
         let evt = translate(kb.vkCode, kb.scanCode)?;
-        // Ctrl+C 上报但不吞：聚焦的 TextInput 原生复制继续生效，
-        // 逻辑层按图上选区决定是否再拷一份（两者互斥，见 handle_key）。
+        // Ctrl+C 上报但不吞：聚焦的 TextInput 原生复制继续生效；
+        // 但预览文档正文有文字选区时必须吞掉，交给逻辑层复制预览选区，
+        // 否则前台应用会把剪贴板又改回去。
         if matches!(evt, KeyEvt::CtrlC) {
+            if super::preview_text_selection().is_some() {
+                return Some(Act::Emit(evt));
+            }
             return Some(Act::EmitNoSwallow(evt));
         }
         Some(Act::Emit(evt))

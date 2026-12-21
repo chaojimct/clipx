@@ -20,8 +20,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use hayro::hayro_interpret::font::FontQuery;
-use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::font::{FontQuery, GlyphRun};
+use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::kurbo::{BezPath, Rect};
+use hayro::hayro_interpret::{
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, TransformExt,
+};
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -35,6 +40,27 @@ pub const DEFAULT_MAX_EDGE: u32 = 1600;
 pub const MIN_MAX_EDGE: u32 = 200;
 /// 渲染长边上限，限制单页内存（3072² × 4 ≈ 36 MiB）。
 pub const MAX_MAX_EDGE: u32 = 3072;
+
+/// PDF 文本层里的一个词（坐标均为相对页面的 0..1 归一化值，原点左上）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfTextWord {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// PDF 文本层的一行（归一化页面坐标）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfTextLine {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub words: Vec<PdfTextWord>,
+}
 
 /// 单页光栅结果。像素为行主序、非预乘 RGBA8，页面背景已填充白色。
 #[derive(Clone)]
@@ -171,6 +197,37 @@ impl PdfDocument {
         Ok((w, h))
     }
 
+    /// 抽取指定页的文本层（按行 + 词，坐标为相对页面的 0..1 归一化值，原点左上，
+    /// 与 [`PdfDocument::render_page`] 的位图坐标一致）。
+    ///
+    /// 不需要字体嵌入或系统 OCR：直接解释 PDF 文本绘制指令，拿到每个字形的
+    /// `to_unicode` 与设备空间位置；扫描版 PDF（整页只有图片）返回空列表。
+    pub fn extract_text_lines(&self, page_index: u32) -> Result<Vec<PdfTextLine>, String> {
+        catch_unwind(AssertUnwindSafe(|| self.extract_text_lines_inner(page_index)))
+            .map_err(|_| "PDF 文本抽取失败：文件内容异常".to_string())?
+    }
+
+    fn extract_text_lines_inner(&self, page_index: u32) -> Result<Vec<PdfTextLine>, String> {
+        let pages = self.pdf.pages();
+        if pages.is_empty() {
+            return Err("此 PDF 没有可显示的页面".into());
+        }
+        let idx = (page_index as usize).min(pages.len() - 1);
+        let page = &pages[idx];
+        let (page_w, page_h) = page.render_dimensions();
+        if !(page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0) {
+            return Err("PDF 页面尺寸无效".into());
+        }
+        let initial = page.initial_transform(true).to_kurbo();
+        let cache = InterpreterCache::new();
+        let settings = interpreter_settings();
+        let target = Rect::new(0.0, 0.0, page_w as f64, page_h as f64);
+        let mut ctx = Context::new(initial, target, &cache, page.xref(), settings);
+        let mut dev = TextDevice::default();
+        interpret_page(page, &mut ctx, &mut dev);
+        Ok(build_text_lines(dev.glyphs, page_w, page_h))
+    }
+
     /// 渲染指定页（从 0 开始，越界夹紧到最后一页），长边不超过 `max_edge`。
     pub fn render_page(&self, page_index: u32, max_edge: u32) -> Result<PdfPage, String> {
         catch_unwind(AssertUnwindSafe(|| self.render_page_inner(page_index, max_edge)))
@@ -239,6 +296,297 @@ impl PdfDocument {
         let png = page.to_png()?;
         Ok((png, page))
     }
+}
+
+#[derive(Clone, Debug)]
+struct RawGlyphBox {
+    text: String,
+    x0: f32,
+    x1: f32,
+    cy: f32,
+    top: f32,
+    bottom: f32,
+    size: f32,
+}
+
+#[derive(Default)]
+struct TextDevice {
+    glyphs: Vec<RawGlyphBox>,
+}
+
+impl<'a> Device<'a> for TextDevice {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<hayro::hayro_interpret::SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &GlyphRun<'_, 'a>,
+        props: DrawProps<'a>,
+        _draw_mode: &DrawMode,
+    ) {
+        let glyphs = glyph_run.glyphs();
+        for (i, g) in glyphs.iter().enumerate() {
+            let text = match g.as_unicode() {
+                Some(BfString::Char(c)) => {
+                    if c.is_control() {
+                        continue;
+                    }
+                    c.to_string()
+                }
+                Some(BfString::String(s)) => {
+                    if s.is_empty() || s.chars().any(|c| c == '\0') {
+                        continue;
+                    }
+                    s
+                }
+                None => continue,
+            };
+            // 空格只用来断词：不建字盒，靠相邻字形 x 间距就能断。
+            if text.chars().all(|c| c.is_whitespace()) {
+                continue;
+            }
+            let t = props.transform * g.transform();
+            let c = t.as_coeffs();
+            let ox = c[4] as f32;
+            let oy = c[5] as f32;
+            if !(ox.is_finite() && oy.is_finite()) {
+                continue;
+            }
+            // hayro 的字形轮廓单位是 1/1000 em（见 hayro::glyph::fill_outline 的
+            // ppem = d.abs() * 1000），所以缩放系数乘以 1000 就是设备空间字号。
+            let mut size = ((c[2] as f32).powi(2) + (c[3] as f32).powi(2)).sqrt() * 1000.0;
+            if !size.is_finite() || size <= 0.5 {
+                size = 10.0;
+            }
+            let mut adv = -1.0f32;
+            if let Some(next) = glyphs.get(i + 1) {
+                let nt = props.transform * next.transform();
+                let nx = nt.as_coeffs()[4] as f32;
+                let d = nx - ox;
+                if d.is_finite() && d > 0.0 && d <= size * 2.4 {
+                    adv = d;
+                }
+            }
+            if adv <= 0.0 {
+                let wide = text.chars().any(is_wide_pdf_char);
+                adv = size * if wide { 0.95 } else { 0.52 };
+            }
+            // 基线在 oy：上伸 0.86em、下伸 0.20em，覆盖常见拉丁与 CJK 字面。
+            self.glyphs.push(RawGlyphBox {
+                text,
+                x0: ox,
+                x1: ox + adv,
+                cy: oy - size * 0.32,
+                top: oy - size * 0.86,
+                bottom: oy + size * 0.20,
+                size,
+            });
+        }
+    }
+
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+
+    fn pop_clip(&mut self) {}
+
+    fn pop_transparency_group(&mut self) {}
+}
+
+fn is_wide_pdf_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD
+    )
+}
+
+#[derive(Default)]
+struct RawWordBox {
+    text: String,
+    x0: f32,
+    x1: f32,
+    top: f32,
+    bottom: f32,
+    size: f32,
+}
+
+struct RawLineBox {
+    cy: f32,
+    size: f32,
+    glyphs: Vec<RawGlyphBox>,
+}
+
+fn build_text_lines(mut glyphs: Vec<RawGlyphBox>, page_w: f32, page_h: f32) -> Vec<PdfTextLine> {
+    // 只保留落在页面范围内的字形（裁掉的页外内容不该被选中）。
+    glyphs.retain(|g| {
+        let cx = (g.x0 + g.x1) * 0.5;
+        cx >= -g.size && cx <= page_w + g.size && g.cy >= -g.size && g.cy <= page_h + g.size
+    });
+    if glyphs.is_empty() {
+        return Vec::new();
+    }
+    glyphs.sort_by(|a, b| {
+        a.cy
+            .partial_cmp(&b.cy)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                a.x0
+                    .partial_cmp(&b.x0)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    // 按基线/字高聚类成行。
+    let mut lines: Vec<RawLineBox> = Vec::new();
+    for g in glyphs {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, l) in lines.iter().enumerate() {
+            let d = (g.cy - l.cy).abs();
+            let tol = l.size.max(g.size) * 0.55;
+            if d <= tol && best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        if let Some((i, _)) = best {
+            let l = &mut lines[i];
+            let n = l.glyphs.len() as f32;
+            l.cy = (l.cy * n + g.cy) / (n + 1.0);
+            l.size = l.size.max(g.size);
+            l.glyphs.push(g);
+        } else {
+            lines.push(RawLineBox {
+                cy: g.cy,
+                size: g.size,
+                glyphs: vec![g],
+            });
+        }
+    }
+    let mut out = Vec::new();
+    for mut line in lines {
+        line.glyphs.sort_by(|a, b| {
+            a.x0
+                .partial_cmp(&b.x0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        // 同一行内按字距并词：中日韩一字一词（保证逐字盒精确），拉丁连续字符合并成词。
+        let mut words: Vec<RawWordBox> = Vec::new();
+        for g in line.glyphs {
+            let g_wide = g.text.chars().any(is_wide_pdf_char);
+            let mut joined = false;
+            if let Some(w) = words.last_mut() {
+                let prev_wide = w
+                    .text
+                    .chars()
+                    .last()
+                    .map(is_wide_pdf_char)
+                    .unwrap_or(false);
+                let gap = g.x0 - w.x1;
+                let tol = g.size.max(w.size) * 0.18;
+                if !prev_wide && !g_wide && gap >= -g.size * 0.35 && gap <= tol {
+                    w.text.push_str(&g.text);
+                    w.x1 = w.x1.max(g.x1);
+                    w.top = w.top.min(g.top);
+                    w.bottom = w.bottom.max(g.bottom);
+                    joined = true;
+                }
+            }
+            if !joined {
+                words.push(RawWordBox {
+                    x0: g.x0,
+                    x1: g.x1,
+                    top: g.top,
+                    bottom: g.bottom,
+                    size: g.size,
+                    text: g.text,
+                });
+            }
+        }
+        if words.is_empty() {
+            continue;
+        }
+        let mut text = String::new();
+        for (i, w) in words.iter().enumerate() {
+            if i > 0 {
+                let prev = &words[i - 1];
+                let gap = w.x0 - prev.x1;
+                let prev_last = prev.text.chars().last().unwrap_or(' ');
+                let next_first = w.text.chars().next().unwrap_or(' ');
+                if gap > w.size * 0.18
+                    && !is_wide_pdf_char(prev_last)
+                    && !is_wide_pdf_char(next_first)
+                {
+                    text.push(' ');
+                }
+            }
+            text.push_str(&w.text);
+        }
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let x0 = words.iter().map(|w| w.x0).fold(f32::INFINITY, f32::min);
+        let x1 = words.iter().map(|w| w.x1).fold(f32::NEG_INFINITY, f32::max);
+        let top = words.iter().map(|w| w.top).fold(f32::INFINITY, f32::min);
+        let bottom = words
+            .iter()
+            .map(|w| w.bottom)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let nx = (x0 / page_w).clamp(0.0, 1.0);
+        let ny = (top / page_h).clamp(0.0, 1.0);
+        let nx1 = (x1 / page_w).clamp(0.0, 1.0);
+        let ny1 = (bottom / page_h).clamp(0.0, 1.0);
+        if nx1 - nx < 0.0005 || ny1 - ny < 0.0005 {
+            continue;
+        }
+        let norm_words: Vec<PdfTextWord> = words
+            .iter()
+            .filter_map(|w| {
+                let wx0 = (w.x0 / page_w).clamp(0.0, 1.0);
+                let wx1 = (w.x1 / page_w).clamp(0.0, 1.0);
+                let wy0 = (w.top / page_h).clamp(0.0, 1.0);
+                let wy1 = (w.bottom / page_h).clamp(0.0, 1.0);
+                if wx1 - wx0 < 0.0005 || wy1 - wy0 < 0.0005 {
+                    return None;
+                }
+                Some(PdfTextWord {
+                    text: w.text.clone(),
+                    x: wx0,
+                    y: wy0,
+                    w: wx1 - wx0,
+                    h: wy1 - wy0,
+                })
+            })
+            .collect();
+        out.push(PdfTextLine {
+            text,
+            x: nx,
+            y: ny,
+            w: nx1 - nx,
+            h: ny1 - ny,
+            words: norm_words,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.y.partial_cmp(&b.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    out
 }
 
 /// 单页便捷入口：加载并渲染指定页。需要连续翻页时请改用 [`PdfDocument`]。
@@ -416,5 +764,34 @@ mod tests {
 
         assert!(PdfDocument::from_bytes(b"not a pdf".to_vec()).is_err());
         assert!(PdfDocument::from_bytes(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn extracts_text_lines_with_normalized_boxes() {
+        let doc = PdfDocument::from_bytes(minimal_pdf()).expect("parse minimal pdf");
+        let lines = doc.extract_text_lines(0).expect("extract text");
+        let joined = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Hello PDF"), "got {joined:?}");
+        assert!(joined.contains("Second Line"), "got {joined:?}");
+        // 标题两行应分属不同行、按从上到下排序，且框落在页面内。
+        let first = lines.iter().find(|l| l.text.contains("Hello PDF")).unwrap();
+        let second = lines.iter().find(|l| l.text.contains("Second Line")).unwrap();
+        assert!(first.y < second.y, "lines should be top-down");
+        for l in &lines {
+            assert!(l.x >= 0.0 && l.x <= 1.0 && l.y >= 0.0 && l.y <= 1.0);
+            assert!(l.w > 0.0 && l.h > 0.0);
+            assert!(!l.words.is_empty());
+            for w in &l.words {
+                assert!(w.x >= 0.0 && w.x + w.w <= 1.0001);
+                assert!(w.y >= 0.0 && w.y + w.h <= 1.0001);
+            }
+        }
+        // 越界页夹紧到最后一页，仍能抽到文本。
+        let clamped = doc.extract_text_lines(99).expect("clamped text");
+        assert!(clamped.iter().any(|l| l.text.contains("Hello PDF")));
     }
 }

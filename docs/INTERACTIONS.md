@@ -1,6 +1,6 @@
 # clipx 交互规范（呼出 / 轮选 / 队列 / 行内 / 浮窗）
 
-> 状态：v2.1 · 2026-12-21 · 对应 **v0.10.46**。本文是**行为规格书**，覆盖主面板呼出、轮选、入队出队、队列 HUD、行内补全与选区锚点。实现必须与本文对齐；变更交互需同步更新本文与单测。
+> 状态：v2.2 · 2026-12-21 · 对应 **v0.10.47**。本文是**行为规格书**，覆盖主面板呼出、轮选、入队出队、队列 HUD、行内补全、选区锚点与预览交互。实现必须与本文对齐；变更交互需同步更新本文与单测。
 
 ## 1. 术语
 
@@ -98,6 +98,12 @@
 - `current_hud_anchor` 优先使用选区会话锚点；否则走正常光标探测链。
 - 浮窗跟随（HUD 与行内卡片）默认开启平滑动画（约 150ms 三次缓出）；设置 `follow_anim_enabled` 可关闭恢复直接跳位。目标连续变化时从当前插值位置接续，不回跳。
 
+### R12 预览交互（文档选区 / 多文件切换 / 文件图片 OCR）
+- **文本选区**：预览打开时 docx / Markdown / pptx / xlsx 正文与 PDF 文本层支持拖选高亮、双击选词；PDF 框选按阅读序高亮。选区互斥于预览切换（切文件/翻页/切工作表/关闭预览时清除选区）。xlsx 单元格拖选不得触发列表自动滚动，也不得在拖选后弹出单元格浮层；单击单元格打开完整内容浮层，点浮层 `×` 关闭后不得穿透重开。
+- **复制**：任意文档存在窗口选区时顶栏按钮文案由「复制文字」变为「复制选区」；点击后复制选区文本并写入剪贴板历史（`PreviewDocCopied`）。预览打开且有选区时，全局 `Ctrl+C` 钩子直接复制选区文本并入库，不依赖系统默认复制。
+- **多文件条目**：Files 条目含多个文件时，预览底部显示缩略图切换条（`‹` / 缩略图 / `›`）；`Left/Right`、`PgUp/PgDn` 逐文件切换；顶栏显示当前序号 `i / n`。支持图片与文档/PDF 混合：图片文件按需加载缩略图并读取独立 OCR 结果（选词/框选复制），文档/PDF 重新走对应富预览。切换时重置滚动、工作表选区/缓存、PDF 页码与文本选区。
+- **文件图片 OCR**：Files 条目内图片自动逐文件入队 OCR，完成后预览内可直接选词/框选复制，并可按图中文字搜索命中该 Files 条目。
+
 ## 4. 键态仲裁（实现约束）
 
 唯一回答「功能键现在是否按着」的模块是 `modifier.rs`：
@@ -145,6 +151,11 @@ held = 可见会话 session && !up_seen && (latch || physical)
 | 15 | 队列清空（模式仍开启） | HUD 变为 `F 0`/`L 0`，不消失 |
 | 16 | 企业微信主屏/副屏、Cursor/Electron、zen/Firefox 中文组字 | 有真光标才显示；不丢拼音、不错段、不出现幽灵浮窗 |
 | 17 | FIFO 下从列表点选入队多项再粘贴 | 粘贴顺序与列表队列顺序一致，无首项被末项替换 |
+| 18 | Files 条目含多张图片，预览逐文件切换 | 底部缩略条/左右键切换，每张图独立加载与独立 OCR，选词/框选复制只作用于当前文件 |
+| 19 | 预览 docx/Markdown/pptx 正文拖选、双击选词 | 蓝色选区按阅读序高亮，顶栏变「复制选区」，Ctrl+C 复制选区文本并入库 |
+| 20 | 预览 xlsx 在长文本单元格内拖选 | 选区高亮与可见截断文本一致，列表不自动滚动、不弹格浮层；单击格出完整内容浮层，点 × 关闭不复开 |
+| 21 | 预览 PDF 第 1/2 页分别拖选/框选文字并点「复制选区」 | 选区高亮贴合字形，翻页后选区清空，复制文本与选区一致 |
+| 22 | 打开预览后切到其他条目/关闭预览 | 旧选区清除，按钮恢复「复制文字」，全局 Ctrl+C 回退普通复制行为 |
 
 ## 7. 实现落点
 
@@ -157,3 +168,5 @@ held = 可见会话 session && !up_seen && (latch || physical)
 | 锚点与避让几何 | `win_popup.rs`（`resolve_inline_anchor` / `queue_hud_rect` / `inline_rect_beside_hud` / `obstruction_avoid_step`） |
 | 平滑动画 | `follow_anim.rs` + `gpui_float.rs` |
 | 选区 HUD 会话 | `logic.rs`（`SelectionHudSession` / `note_selection_copy` / `live_selection_anchor`） |
+| 预览文本选区 | `xdoc-gpui/src/selectable.rs`（`SelectableStyledText`）+ `gpui_popup.rs`（`window_has_sel` / 复制选区）+ `keyboard_hook.rs`（`set_preview_text_selection` / `preview_text_selection`）+ `logic.rs`（Ctrl+C） |
+| 多文件切换 / 文件图片 OCR | `logic.rs`（`dispatch_preview_load_at` / `preview_show_file_index` / `preview_step_image`）+ `gpui_popup.rs`（缩略图条）+ `clipx-store`（`file_ocr`）+ `clipx-ocr`（`OcrJob::FileImage`） |

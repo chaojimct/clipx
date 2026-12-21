@@ -4,6 +4,27 @@
 
 ## Unreleased
 
+## v0.10.47 — 2026-12-21
+
+预览体验三合一：文件条目内图片逐文件自动 OCR、多文件条目逐文件切换与富预览、全套文档预览文字可选中复制。
+
+- **文件图片自动 OCR（schema v13）**：
+  - `clipx-store` 新增 `file_ocr(entry_id, path, state, text, boxes, updated_ms)` 表与索引（单条 Files 条目内多张图各自独立 OCR 状态/文本/行框），迁移 v12→v13 自动为历史文件条目的图片插入待处理行；OCR 结果按 `file_paths_json` 顺序聚合写入 `payloads.ocr_text` 并重建 `pinyin_blob`，文件条目因此可被图片内文字搜索命中（`get_ocr_text` 区分图片原图 OCR 与文件聚合 OCR）。
+  - `clipx-ocr` 队列任务扩展为 `OcrJob::Entry` / `OcrJob::FileImage`，新增 `enqueue_file_image(s)`；worker 直接读磁盘图片（0 < size ≤ 96 MB），空结果存 `[]` 作为完成标记，队列满/缺失/失败降级不阻塞。
+  - 新采集与启动回填的 Files 条目图片自动入队；`PreviewFloat` 文件图片预览读取该文件独立的 `file_ocr` 行，显示 OCR 文本与图上选词/框选复制，与单图条目体验一致。
+- **多文件条目逐文件预览**：
+  - `PreviewData` / `PopupFrame` / `UiBundle` 增加 `preview_file_paths`、`preview_gallery`、`preview_file_idx`；`dispatch_preview_load_at` / `preview_show_file_index` / `preview_step_image` 在条目内文件间切换，图像按需加载缩略图，文档/PDF/纯文本各自重新走对应富预览。
+  - `PreviewFloat` 底部新增自适应缩略图切换条（`<` / `>` 与缩略图点击，`PreviewStepImage(-1/1)` / `PreviewSelectImage(i)`），`Left/Right`、`PgUp/PgDn` 在预览打开时逐文件切换；`content_width` 为多文件预留切换条高度，顶栏显示当前 `i / n`；切换时重置滚动、工作表选中/缓存、PDF 页码与文本选区。
+  - 支持同一 Files 条目混合类型（图片 + 文档 + PDF 等）逐个预览；文档/图片/OCR/PDF 原有单文件路径保持不变。
+- **文档预览文字可选中与复制**：
+  - `xdoc-gpui` 新增 `SelectableStyledText`（`selectable.rs`，基于 `gpui_kit::base::TextSelection` 注册可跨块阅读序的文本片段），`lib.rs` 导出；docx 段落/表格/列表、Markdown 段落/标题/列表/引用/代码、pptx 段落、xlsx 单元格全部接入窗口选区。
+  - xlsx 单元格修复两处选区缺陷：去掉 `overflow_hidden` 避免 `content_mask` 被缩成 22px 小格导致拖选自动纵向滚动；新增 `fit_sheet_cell_text`（`SHEET_FONT_PX=12.0`，ASCII ≈0.62em、非 ASCII =1em）在渲染前预截断并加 `…`，让选区分片与可见文本一致（不再出现截断后选区高亮丢失/复制错位）；格浮层加 `.occlude()` 防止点击/拖选穿透到单元格，关闭按钮可正常关闭，拖选后不弹格浮层。
+  - PDF 文本层：`xdoc-model::pdf` 新增 `PdfTextWord` / `PdfTextLine` 与 `PdfDocument::extract_text_lines(page)`（基于 hayro 文本绘制回调收集字形框，按页宽高归一化、行内按阅读序合并），`xdoc-gpui`/clipx 复用 OCR 现有的图上文字交互；PDF 页支持拖选、双击选词、框选按阅读序高亮，顶栏「复制选区」与 `Ctrl+C` 走同一选区文本。
+  - 统一顶栏按钮：任意文档/纯文本/代码在存在窗口选区时显示「复制选区」，PDF 选区同样显示「复制选区」；`copy_doc_text` 优先 PDF 选区、否则 `TextSelection::selected_text`，经 `PreviewDocCopied` → `copy_text_and_record` 写入剪贴板并记录历史；`keyboard_hook` 新增 `set_preview_text_selection` / `preview_text_selection` / `clear_preview_text_selection`，预览打开且有选区时全局钩子吞 `Ctrl+C` 复制选区并入库；预览关闭/切换文档/翻页/切表时清除选区。
+- **验证**：新增 `fit_sheet_cell_text` 4 项单测、`file_image_ocr_roundtrip_and_aggregate_search`、`pdf_text_layer_reuses_ocr_selection`、`extracts_text_lines_with_normalized_boxes` 等；全量 `cargo test --workspace --locked` 通过（`clipx-app` 325 passed / 6 ignored、`xdoc-model` 73 passed、`xdoc-gpui` 8 passed、`clipx-store` 47 passed）。debug 真机验证：多图 Files 条目缩略条切换、图片文件 OCR 选词、docx/md/xlsx/pptx/PDF 选区高亮、xlsx B2 内拖选高亮且不自动滚动、格浮层 × 关闭不再穿透、选区后按钮变「复制选区」。
+- **文档与版本同步**：版本号升至 0.10.47（Cargo.toml / Cargo.lock / scripts/clipx.iss / release.yml 默认值）；更新 README、CLAUDE、PRD、ARCHITECTURE（schema v13 / 文件图片 OCR / 选区架构）、INTERACTIONS（预览交互规格与验收用例）、VISUAL_SPEC、ROADMAP、CROSSPLATFORM 状态头与 `xdoc-model` / `xdoc-gpui` README（文本层与选区 API）。
+- **FindX 同步**：`xdoc-model`（PDF 文本层）与 `xdoc-gpui`（`SelectableStyledText`、xlsx 预截断/选区、格浮层 occlude）同步到 FindX 仓库，FindX 预览壳接入新的 `render_sheet` 选区回调签名。
+
 ## v0.10.46 — 2026-12-21
 
 跨平台 PDF 页面预览版：`xdoc-model` 的 `pdf` feature 从 pdfium 切换为纯 Rust `hayro`，`xdoc-gpui` 新增 PDF 单页组件，clipx 接通 PDF 原生页面预览与翻页，FindX 等其他调用方也可直接复用。

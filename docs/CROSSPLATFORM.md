@@ -1,6 +1,6 @@
 # clipx 跨平台现状与演进边界
 
-> 状态：v2.3 · 2026-12-21 · 对应 **v0.10.46**。本文描述当前真实平台能力与后续跨平台边界。
+> 状态：v2.4 · 2026-12-21 · 对应 **v0.10.47**。本文描述当前真实平台能力与后续跨平台边界。
 
 ## 1. 现状矩阵
 
@@ -14,8 +14,8 @@
 | 粘贴模拟 | `SendInput` + 粘贴模式 + Gate + 高 IL 降级 + 落文件 | `CGEvent` Cmd+V / 粘贴键 + 密码框 AXValue 直填 + Gate | 未落地 |
 | 全局键盘/鼠标 | `WH_KEYBOARD_LL` / `WH_MOUSE_LL` | `keyboard_hook_mac.rs` 主动 tap / `mouse_hook_mac.rs` listen-only tap（需辅助功能授权） | 未落地 |
 | 光标定位 / 行内补全 / 队列 HUD | TSF 信标注入 + UIA + 几何 + 选区锚点 + 平滑跟随 | `mac_ax.rs` AX 定位（`AXBoundsForRange`/安全框/控件框）+ 共用 GPUI 浮层与动画 | 未移植 |
-| OCR | Windows Media OCR + RapidOCR（默认） | Vision `VNRecognizeTextRequest`（行/词框，zh-Hans/zh-Hant/en-US） | 未接引擎（RapidOCR 计划） |
-| 文档预览 `clipx-doc` + `xdoc-model`/`xdoc-gpui` | 支持：富文档原生渲染（docx/xlsx/pptx/md/odf/msg/csv）+ PDF 页面光栅预览（hayro）+ 文本/RTF 摘录 | 同上（纯 Rust 解析 + `hayro` 光栅 + GPUI 渲染，跨平台共享；CJK 回退 PingFang/华文黑体） | 同上（纯 Rust 解析/光栅；UI 随 GPUI 构建；CJK 回退 Noto CJK/WenQuanYi） |
+| OCR | Windows Media OCR + RapidOCR（默认）；剪贴板图片与 Files 条目内图片逐文件 OCR（`file_ocr`，schema v13） | Vision `VNRecognizeTextRequest`（行/词框，zh-Hans/zh-Hant/en-US）；同一 `OcrJob::FileImage` 队列逐文件 OCR | 未接引擎（RapidOCR 计划） |
+| 文档预览 `clipx-doc` + `xdoc-model`/`xdoc-gpui` | 支持：富文档原生渲染（docx/xlsx/pptx/md/odf/msg/csv）+ PDF 页面光栅预览与文本层选区（hayro）+ 文本/RTF 摘录；多文件条目缩略条逐文件切换；正文文字可拖选/选词/复制选区 | 同上（纯 Rust 解析 + `hayro` 光栅 + GPUI 渲染 + `SelectableStyledText`，跨平台共享；CJK 回退 PingFang/华文黑体） | 同上（纯 Rust 解析/光栅；UI 随 GPUI 构建；CJK 回退 Noto CJK/WenQuanYi） |
 | 文件对话框跳转 | FileJump + ShellNavigate DLL + Everything | `mac_filejump.rs`：AX 识别 open/save panel、Finder 目录、`Cmd+Shift+G` 跳转 | 无 |
 | 全盘/快速查找 | Everything / FindX / read_dir 降级 | Spotlight `mdfind`（`spotlight.rs`）/ `read_dir` | 无 |
 | 密码库只读填充 | 支持（Windows Hello / DPAPI + 内建 bw） | 支持（Touch ID / 登录密码 + 登录钥匙串存会话）；`bw` CLI 需自备 | `clipx-vault` 可编译，未验证 |

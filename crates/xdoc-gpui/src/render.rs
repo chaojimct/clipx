@@ -17,7 +17,22 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use xdoc_model::docx::{Align, DocxBlock, DocxDoc, StyledParagraph, StyledRun, TableBlock};
-use crate::{DocTheme, ImageProvider, ImageState};
+use crate::{DocTheme, ImageProvider, ImageState, SelectableStyledText};
+
+/// 文档内可选中文本的阅读序分配器。块级渲染按块号播种（高位），块内递增，
+/// 保证跨块顺序稳定且不同虚拟列表块不会撞车。
+#[derive(Default)]
+struct OrderCounter(u64);
+
+impl OrderCounter {
+    fn seeded(n: u64) -> Self {
+        Self(n.saturating_mul(1_000_000))
+    }
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.saturating_add(1);
+        self.0
+    }
+}
 
 /// 正文基准字号（px）。Word 默认 12pt ≈ 16px（96 DPI 逻辑像素）。
 const BASE_PX: f32 = 16.0;
@@ -45,9 +60,10 @@ pub fn render_docx_block(
         return div().into_any_element();
     };
     let start = doc.block_starts.get(index).copied().unwrap_or(0);
+    let mut ord = OrderCounter::seeded(index as u64);
     match block {
-        DocxBlock::Paragraph(p) => render_paragraph(p, start, hit_ranges, theme),
-        DocxBlock::Table(t) => render_table(t, start, hit_ranges, theme),
+        DocxBlock::Paragraph(p) => render_paragraph(p, start, hit_ranges, theme, &mut ord),
+        DocxBlock::Table(t) => render_table(t, start, hit_ranges, theme, &mut ord),
         DocxBlock::Image(ib) => render_docx_image(ib, theme, images),
         DocxBlock::Section(label) => div()
             .w_full()
@@ -209,6 +225,7 @@ pub fn render_pptx(
 ) -> Vec<AnyElement> {
     let mut out: Vec<AnyElement> = Vec::with_capacity(deck.slides.len() * 4);
     let mut para_idx = 0usize;
+    let mut ord = OrderCounter::default();
     for slide in &deck.slides {
         out.push(
             div()
@@ -236,6 +253,7 @@ pub fn render_pptx(
                     .first()
                     .is_some_and(|f| std::ptr::eq(f, para));
             let size = if is_title { BASE_PX * 1.25 } else { BASE_PX };
+            let o = ord.next();
             out.push(
                 div()
                     .w_full()
@@ -244,7 +262,12 @@ pub fn render_pptx(
                     .line_height(px(size * 1.55))
                     .when(is_title, |d| d.font_weight(FontWeight::BOLD))
                     .text_color(theme.text_primary)
-                    .child(StyledText::new(para.clone()).with_highlights(spans))
+                    .child(SelectableStyledText::new(
+                        ("xdoc-pptx-t", o),
+                        para.clone(),
+                        spans,
+                        o,
+                    ))
                     .into_any_element(),
             );
         }
@@ -261,6 +284,46 @@ pub const SHEET_CELL_W: f32 = 112.0;
 pub const SHEET_GUTTER_W: f32 = 46.0;
 const CELL_W: f32 = SHEET_CELL_W;
 const GUTTER_W: f32 = SHEET_GUTTER_W;
+/// 表格单元格正文字号（px，与 `text_xs` 的 0.75rem 对应），用于截断估算。
+const SHEET_FONT_PX: f32 = 12.0;
+
+fn sheet_char_width(ch: char, font_px: f32) -> f32 {
+    if ch.is_ascii() {
+        font_px * 0.62
+    } else {
+        font_px
+    }
+}
+
+/// 单元格显示文本：放不下时按估算宽度截断并加省略号。
+///
+/// 不依赖 `overflow_hidden` + `text_overflow` 的原因：
+/// - `overflow_hidden` 会把文字选区的 `content_mask` 缩成 22px 高的小格，
+///   GPUI 拖选时 `update_auto_scroll` 误判贴边而自动纵向滚动；
+/// - `text_overflow(Truncate)` 截断的是内部 layout，元素文本仍是原文，选区偏移
+///   与截断后的字形索引不一致，高亮丢失、复制也可能截错。
+/// 直接把可见文本截好再交给选区元素，命中/高亮/复制都一致。
+fn fit_sheet_cell_text(text: &str, max_w: f32) -> Option<String> {
+    fn text_width(s: &str) -> f32 {
+        s.chars().map(|c| sheet_char_width(c, SHEET_FONT_PX)).sum()
+    }
+    if text_width(text) <= max_w {
+        return None;
+    }
+    let ellipsis_w = sheet_char_width('…', SHEET_FONT_PX);
+    let mut out = String::new();
+    let mut w = 0.0;
+    for ch in text.chars() {
+        let cw = sheet_char_width(ch, SHEET_FONT_PX);
+        if w + cw + ellipsis_w > max_w {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    Some(out)
+}
 
 /// 渲染当前 sheet 网格：列标行（固定）+ 虚拟滚动数据区。
 /// 数据区用 `uniform_list`，只渲染可见行——上万行 sheet 也不卡。
@@ -275,7 +338,7 @@ pub fn render_sheet(
     hit_words: &[String],
     popup_close: Option<std::rc::Rc<dyn Fn(&mut gpui_kit::App)>>,
     popup_max_h: f32,
-    on_select_cell: Option<std::rc::Rc<dyn Fn(usize, usize, &mut gpui_kit::App)>>,
+    on_select_cell: Option<std::rc::Rc<dyn Fn(usize, usize, &mut gpui_kit::Window, &mut gpui_kit::App)>>,
 ) -> AnyElement {
     let Some(sheet) = book.sheets.get(book.focus_sheet) else {
         return div().into_any_element();
@@ -400,6 +463,11 @@ pub fn render_sheet(
                 } else {
                     row.and_then(|x| x.get(c)).map(|s| s.as_str()).unwrap_or("")
                 };
+                // 单元格可见文本：超宽时预先截断并加省略号（详见 fit_sheet_cell_text），
+                // 既不使用 overflow_hidden（避免选区 auto-scroll 误触发），也不依赖
+                // text_overflow（避免截断 layout 与原文索引错位）。
+                let fitted = fit_sheet_cell_text(text, CELL_W * span as f32 - 8.0);
+                let text = fitted.as_deref().unwrap_or(text);
                 // hits 行主序 → 二分查找（O(log n)，无每帧 HashSet 分配）。
                 let is_hit = sheet_arc.hits.binary_search(&(r, c)).is_ok();
                 let is_sel = selected == Some((r, c));
@@ -411,7 +479,6 @@ pub fn render_sheet(
                     .px_1()
                     .flex()
                     .items_center()
-                    .overflow_hidden()
                     .whitespace_nowrap()
                     .border_r_1()
                     .border_b_1()
@@ -419,9 +486,12 @@ pub fn render_sheet(
                     .text_xs()
                     .text_color(tokens_copy.text_primary);
                 // 直接点单元格也能选中（显示高亮 + 展开浮层）。
+                // 点击选中单元格；但如果刚才是在单元格内拖选文字，保留文字选区，不弹格浮层。
                 if let Some(cb) = on_select_cell.as_ref() {
                     let cb = cb.clone();
-                    cell = cell.cursor_pointer().on_click(move |_, _, cx| cb(r, c, cx));
+                    cell = cell
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| cb(r, c, window, cx));
                 }
                 if is_sel {
                     // 选中格：主题强调色描边 + 淡底（AnyTXT 的蓝框效果）
@@ -430,14 +500,15 @@ pub fn render_sheet(
                         .border_color(tokens_copy.accent)
                         .bg(tokens_copy.row_selected);
                 }
-                // 命中：只高亮**单元格内匹配到的文字**（不再是整格铺底色）。
-                let content: AnyElement = if is_hit && !text.is_empty() {
-                    let ranges = xdoc_model::docx::match_hits_multi(text, &words);
-                    if ranges.is_empty() {
-                        text.to_string().into_any_element()
-                    } else {
-                        StyledText::new(text.to_string())
-                            .with_highlights(ranges.into_iter().map(|range| {
+                // 命中：只高亮**单元格内匹配到的文字**（不再是整格铺底色）；
+                // 非空文本都接入窗口选区，支持跨单元格拖选复制。
+                let content: AnyElement = if text.is_empty() {
+                    text.to_string().into_any_element()
+                } else {
+                    let spans: Vec<(Range<usize>, HighlightStyle)> = if is_hit {
+                        xdoc_model::docx::match_hits_multi(text, &words)
+                            .into_iter()
+                            .map(|range| {
                                 (
                                     range,
                                     HighlightStyle {
@@ -446,11 +517,25 @@ pub fn render_sheet(
                                         ..Default::default()
                                     },
                                 )
-                            }))
-                            .into_any_element()
-                    }
-                } else {
-                    text.to_string().into_any_element()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            SelectableStyledText::new(
+                                SharedString::from(format!("xdoc-xlsx-t-{r}-{c}")),
+                                text.to_string(),
+                                spans,
+                                (r as u64)
+                                    .saturating_mul(1_000_000)
+                                    .saturating_add(c as u64 + 1),
+                            ),
+                        )
+                        .into_any_element()
                 };
                 row_el = row_el.child(cell.child(content));
             }
@@ -503,6 +588,7 @@ pub fn render_sheet(
                             .flex()
                             .flex_col()
                             .overflow_hidden()
+                            .occlude()
                             .rounded_sm()
                             .border_2()
                             .border_color(tokens_copy.accent)
@@ -669,10 +755,12 @@ pub fn render_md_block(
     use xdoc_model::markdown::MdBlock;
     let block = &doc.blocks[ix];
     let start = doc.block_starts.get(ix).copied().unwrap_or(0);
+    let mut ord = OrderCounter::seeded(ix as u64);
     let el: AnyElement = match block {
             MdBlock::Heading { level, text } => {
                 let px_size = heading_px(*level);
                 let spans = simple_spans(text, start, hit_ranges, theme);
+                let o = ord.next();
                 div()
                     .w_full()
                     .pt(px(10.))
@@ -681,22 +769,34 @@ pub fn render_md_block(
                     .line_height(px(px_size * 1.45))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.text_primary)
-                    .child(StyledText::new(text.clone()).with_highlights(spans))
+                    .child(SelectableStyledText::new(
+                        ("xdoc-md-t", o),
+                        text.clone(),
+                        spans,
+                        o,
+                    ))
                     .into_any_element()
             }
             MdBlock::Paragraph { text } => {
                 let spans = simple_spans(text, start, hit_ranges, theme);
+                let o = ord.next();
                 div()
                     .w_full()
                     .py(px(3.))
                     .text_size(px(BASE_PX))
                     .line_height(px(BASE_PX * 1.6))
                     .text_color(theme.text_primary)
-                    .child(StyledText::new(text.clone()).with_highlights(spans))
+                    .child(SelectableStyledText::new(
+                        ("xdoc-md-t", o),
+                        text.clone(),
+                        spans,
+                        o,
+                    ))
                     .into_any_element()
             }
             MdBlock::Code { lang, text } => {
                 let spans = simple_spans(text, start, hit_ranges, theme);
+                let o = ord.next();
                 let mut body = v_flex()
                     .w_full()
                     .my(px(4.))
@@ -721,7 +821,12 @@ pub fn render_md_block(
                         .line_height(px(BASE_PX * 1.45))
                         .font_family("Consolas")
                         .text_color(theme.text_primary)
-                        .child(StyledText::new(text.clone()).with_highlights(spans)),
+                        .child(SelectableStyledText::new(
+                            ("xdoc-md-t", o),
+                            text.clone(),
+                            spans,
+                            o,
+                        )),
                 )
                 .into_any_element()
             }
@@ -742,6 +847,7 @@ pub fn render_md_block(
                         "•".to_string()
                     };
                     let spans = simple_spans(text, off, hit_ranges, theme);
+                    let o = ord.next();
                     let indent = 8.0 + depth as f32 * 16.0;
                     list = list.child(
                         h_flex()
@@ -764,7 +870,12 @@ pub fn render_md_block(
                                     .text_size(px(BASE_PX))
                                     .line_height(px(BASE_PX * 1.55))
                                     .text_color(theme.text_primary)
-                                    .child(StyledText::new(text.to_string()).with_highlights(spans)),
+                                    .child(SelectableStyledText::new(
+                                        ("xdoc-md-t", o),
+                                        text.to_string(),
+                                        spans,
+                                        o,
+                                    )),
                             ),
                     );
                     off += text.len() + 1;
@@ -793,7 +904,15 @@ pub fn render_md_block(
                             .bg(theme.surface_raised)
                             .text_size(px(BASE_PX * 0.92))
                             .font_weight(FontWeight::BOLD)
-                            .child(StyledText::new(hcell.clone()).with_highlights(spans)),
+                            .child({
+                                let o = ord.next();
+                                SelectableStyledText::new(
+                                    ("xdoc-md-t", o),
+                                    hcell.clone(),
+                                    spans,
+                                    o,
+                                )
+                            }),
                     );
                     off += hcell.len() + 1;
                 }
@@ -812,7 +931,15 @@ pub fn render_md_block(
                                 .border_b_1()
                                 .border_color(theme.border_soft)
                                 .text_size(px(BASE_PX * 0.92))
-                                .child(StyledText::new(cell.clone()).with_highlights(spans)),
+                                .child({
+                                    let o = ord.next();
+                                    SelectableStyledText::new(
+                                        ("xdoc-md-t", o),
+                                        cell.clone(),
+                                        spans,
+                                        o,
+                                    )
+                                }),
                         );
                         off += cell.len() + 1;
                     }
@@ -875,6 +1002,7 @@ fn render_paragraph(
     plain_start: usize,
     hits: &[Range<usize>],
     theme: &DocTheme,
+    ord: &mut OrderCounter,
 ) -> AnyElement {
     let body = p.text();
     if body.trim().is_empty() {
@@ -975,7 +1103,8 @@ fn render_paragraph(
         }
     }
 
-    let styled = StyledText::new(text).with_highlights(spans);
+    let o = ord.next();
+    let styled = SelectableStyledText::new(("xdoc-docx-t", o), text, spans, o);
     let mut el = div()
         .w_full()
         .text_size(px(font_px))
@@ -1049,6 +1178,7 @@ fn render_table(
     plain_start: usize,
     hits: &[Range<usize>],
     theme: &DocTheme,
+    ord: &mut OrderCounter,
 ) -> AnyElement {
     let mut table = v_flex().w_full().border_1().border_color(theme.border);
     let mut off = plain_start;
@@ -1085,7 +1215,7 @@ fn render_table(
                 cell_el = cell_el.child(div().h(px(BASE_PX)));
             } else {
                 for p in &cell.paragraphs {
-                    let el = render_paragraph(p, off, hits, theme);
+                    let el = render_paragraph(p, off, hits, theme, ord);
                     off += p.text().len() + 1;
                     cell_el = cell_el.child(el);
                 }
@@ -1097,4 +1227,47 @@ fn render_table(
         off += 1;
     }
     table.into_any_element()
+}
+
+#[cfg(test)]
+mod sheet_fit_tests {
+    use super::{fit_sheet_cell_text, sheet_char_width, SHEET_FONT_PX};
+
+    fn est_w(s: &str) -> f32 {
+        s.chars().map(|c| sheet_char_width(c, SHEET_FONT_PX)).sum()
+    }
+
+    #[test]
+    fn short_text_is_not_truncated() {
+        assert_eq!(fit_sheet_cell_text("试卷ID", 104.0), None);
+        assert_eq!(fit_sheet_cell_text("", 104.0), None);
+        assert_eq!(fit_sheet_cell_text("800001", 104.0), None);
+    }
+
+    #[test]
+    fn long_cjk_text_fits_width_with_ellipsis() {
+        let fitted = fit_sheet_cell_text("高二物理同步练习001", 104.0).expect("超宽应截断");
+        assert_eq!(fitted, "高二物理同步练…");
+        assert!(est_w(&fitted) <= 104.0);
+    }
+
+    #[test]
+    fn ascii_uses_narrow_advance() {
+        // ASCII 按 0.62em 估算：12 个 ASCII 字符约 74.4px，小于 104px 不截断；
+        // 18 个约 111.6px 超宽，应截断并满足宽度上限。
+        assert_eq!(fit_sheet_cell_text("123456789012", 104.0), None);
+        let fitted = fit_sheet_cell_text("123456789012345678", 104.0).expect("超宽应截断");
+        assert!(fitted.ends_with('…'));
+        assert!(est_w(&fitted) <= 104.0);
+    }
+
+    #[test]
+    fn exactly_at_limit_is_untouched() {
+        // 8 个 CJK = 96px <= 96px，刚好放下不截断。
+        assert_eq!(fit_sheet_cell_text("高二物理同步练习", 96.0), None);
+        // 上限 95px 时 7 字+省略号=96px 超限，只能放 6 字+省略号=84px。
+        let fitted = fit_sheet_cell_text("高二物理同步练习", 95.0).expect("应截断");
+        assert_eq!(fitted, "高二物理同步…");
+        assert!(est_w(&fitted) <= 95.0);
+    }
 }

@@ -130,8 +130,8 @@ pub enum AppEvt {
         text: String,
         info: String,
         mono: bool,
-        file_images: Vec<String>,
-        file_image_idx: usize,
+        file_paths: Vec<String>,
+        file_idx: usize,
         ocr_lines: Vec<OcrLineView>,
         /// 结构化文档富预览模型（docx/md/pptx/xlsx 等），None = 纯文本/图片/链接预览。
         doc: Option<clipx_doc::RichDoc>,
@@ -228,6 +228,8 @@ pub enum AppEvt {
     PreviewSelectOcrRect(f32, f32, f32, f32),
     /// 复制当前图上选区（右键/复制条/Ctrl+C）：弹窗与选区都保留
     PreviewCopySelection,
+    /// 预览文档正文选区复制完成：逻辑层写剪贴板并记入历史。
+    PreviewDocCopied(String),
     /// 用当前图上选区文本打开系统默认浏览器搜索。
     PreviewSearchSelection,
     /// 阅读序词区间选中（含端点）；from/to 为扁平词下标。
@@ -2376,8 +2378,9 @@ struct PreviewData {
     info: String,
     /// JSON 等结构化文本用等宽字体。
     mono: bool,
-    file_images: Vec<String>,
-    file_image_idx: usize,
+    /// 多文件条目当前预览的文件下标（文件条目专用；单条/图条为空）。
+    file_paths: Vec<String>,
+    file_idx: usize,
     /// OCR 行框（P1a：行列表单击复制；P1b 图上叠加层复用同一数据）。
     ocr_lines: Vec<OcrLineView>,
     /// 结构化文档富预览模型（交给 xdoc-gpui 原生绘制）。
@@ -3256,16 +3259,18 @@ fn handle(
             text,
             info,
             mono,
-            file_images,
-            file_image_idx,
+            file_paths,
+            file_idx,
             ocr_lines,
             doc,
             doc_path,
         } => {
-            // 先按路径收下（含邻居预取 / 过期 gen），切图才跟手。高清不进路径缓存。
-            if !file_images.is_empty() && tier < 4 {
-                if let Some(path) = file_images.get(file_image_idx) {
-                    remember_file_preview(state, path.clone(), image.clone());
+            // 先按路径收下（含邻居预取 / 过期 gen），切文件才跟手。高清不进路径缓存。
+            if !file_paths.is_empty() && tier < 4 {
+                if let Some(path) = file_paths.get(file_idx) {
+                    if clipx_core::path_looks_like_image(path) {
+                        remember_file_preview(state, path.clone(), image.clone());
+                    }
                 }
             }
             if !state.visible || !state.preview_open || gen != state.preview_gen {
@@ -3274,11 +3279,19 @@ fn handle(
             if state.items.get(state.selected).map(|m| m.meta.id) != Some(id) {
                 return;
             }
-            // 邻居预取：只进缓存，不把正在看的图换掉。
-            if !file_images.is_empty() {
-                let cur = state.preview.as_ref().map(|p| p.file_image_idx).unwrap_or(0);
-                if cur != file_image_idx {
-                    return;
+            // 邻居预取：只进缓存，不把正在看的文件换掉。
+            if !file_paths.is_empty() {
+                let cur = state.preview.as_ref().and_then(|p| {
+                    if p.file_paths == file_paths {
+                        Some(p.file_idx)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cur) = cur {
+                    if cur != file_idx {
+                        return;
+                    }
                 }
             }
             let preview = PreviewData {
@@ -3287,8 +3300,8 @@ fn handle(
                 text,
                 info,
                 mono,
-                file_images,
-                file_image_idx,
+                file_paths,
+                file_idx,
                 ocr_lines,
                 preview_doc: doc,
                 preview_doc_path: doc_path,
@@ -4403,6 +4416,15 @@ fn handle(
         }
         AppEvt::PreviewTextFocus(focused) => {
             state.preview_text_focused = focused && state.preview_open;
+            if !focused {
+                crate::keyboard_hook::clear_preview_text_selection();
+            }
+        }
+        AppEvt::PreviewDocCopied(text) => {
+            if !state.visible || !state.preview_open || text.trim().is_empty() {
+                return;
+            }
+            copy_text_and_record(state, deps, clipboard, &text, "已复制选区");
         }
         AppEvt::PreviewSelectOcrPoint(x, y) => {
             if !state.visible || !state.preview_open {
@@ -4553,12 +4575,10 @@ fn handle(
                 return;
             }
             let Some(p) = state.preview.as_ref() else { return };
-            if p.file_images.is_empty() { return; }
-            let cur = p.file_image_idx as i32;
-            let target = idx.min(p.file_images.len() - 1) as i32;
-            let delta = target - cur;
-            if delta != 0 {
-                let _ = preview_step_image(state, deps, delta);
+            if p.file_paths.is_empty() { return; }
+            let target = idx.min(p.file_paths.len() - 1);
+            if target != p.file_idx {
+                let _ = preview_show_file_index(state, deps, target);
             }
         }
         AppEvt::CopyPlain(text) => {
@@ -5112,9 +5132,14 @@ fn handle_key(
         }
         return;
     }
-    // Ctrl+C（钩子上报不吞）：聚焦的 TextInput（含图上文本块卡片）走 Slint 原生复制；
-    // 其余情况 Slint 无焦点即空操作。永不进搜索。
+    // Ctrl+C：预览文档正文（docx/md/pptx/xlsx/纯文本/代码）有选区时复制选区并入库；
+    // 其余情况钩子只上报不吞，交给前台原生复制。永不进搜索。
     if matches!(k, KeyEvt::CtrlC) {
+        if state.visible && state.preview_open {
+            if let Some(text) = crate::keyboard_hook::preview_text_selection() {
+                copy_text_and_record(state, deps, clipboard, &text, "已复制选区");
+            }
+        }
         return;
     }
     // 非输入键先把挂起的查询刷了，保证导航/粘贴看到最新列表。
@@ -5621,6 +5646,7 @@ fn toggle_preview(state: &mut State, deps: &LogicDeps) {
         state.preview_text_focused = false;
         state.preview_sel = None;
         state.preview_sel_text = None;
+        crate::keyboard_hook::clear_preview_text_selection();
     } else {
         // 用 get() 而非裸索引：selected 理论上被 clamp_selection 钳位，
         // 但任何漏钳路径都不应 panic 闪退（2026-10-22 用户实测闪退排查）。
@@ -5645,8 +5671,18 @@ fn reload_preview_if_open(state: &mut State, deps: &LogicDeps) {
         state.preview_loading = false;
         return;
     };
+    // 文件条目重载（如 OCR 完成）保留当前文件下标，不跳回第一个。
+    let keep_file = if item.meta.kind == EntryKind::Files {
+        state
+            .preview
+            .as_ref()
+            .filter(|p| !p.file_paths.is_empty())
+            .map(|p| (p.file_idx, p.file_paths.clone()))
+    } else {
+        None
+    };
     begin_preview_nav(state, &item);
-    dispatch_preview_load(state, deps, &item);
+    dispatch_preview_load_at(state, deps, &item, keep_file);
 }
 
 /// 切条：bump 代际、进入加载态（不阻塞 UI）。
@@ -5665,6 +5701,15 @@ fn begin_preview_nav(state: &mut State, item: &ListItem) {
 }
 
 fn dispatch_preview_load(state: &mut State, deps: &LogicDeps, item: &ListItem) {
+    dispatch_preview_load_at(state, deps, item, None);
+}
+
+fn dispatch_preview_load_at(
+    state: &mut State,
+    deps: &LogicDeps,
+    item: &ListItem,
+    keep_file: Option<(usize, Vec<String>)>,
+) {
     let gen = state.preview_gen;
     let meta = &item.meta;
     match meta.kind {
@@ -5675,13 +5720,26 @@ fn dispatch_preview_load(state: &mut State, deps: &LogicDeps, item: &ListItem) {
                     return;
                 }
             }
+            // 文件条目在 OCR 完成等重载场景保持当前文件下标，不跳回第 1 个。
+            let (file_idx, file_paths) = if meta.kind == EntryKind::Files {
+                keep_file.unwrap_or_else(|| {
+                    state
+                        .preview
+                        .as_ref()
+                        .filter(|p| !p.file_paths.is_empty())
+                        .map(|p| (p.file_idx, p.file_paths.clone()))
+                        .unwrap_or((0, Vec::new()))
+                })
+            } else {
+                (0, Vec::new())
+            };
             state.preview_loader.request(PreviewReq {
                 gen,
                 id: item.id,
                 meta: meta.clone(),
                 settings: state.settings.clone(),
-                file_idx: 0,
-                file_images: Vec::new(),
+                file_idx,
+                file_paths,
                 decode_width: PREVIEW_DECODE_WIDTH,
             });
         }
@@ -5707,8 +5765,8 @@ fn emit_cached_preview(deps: &LogicDeps, gen: u64, id: i64, p: PreviewData) {
         text: p.text,
         info: p.info,
         mono: p.mono,
-        file_images: p.file_images,
-        file_image_idx: p.file_image_idx,
+        file_paths: p.file_paths,
+        file_idx: p.file_idx,
         ocr_lines: p.ocr_lines,
         doc: p.preview_doc,
         doc_path: p.preview_doc_path,
@@ -5742,8 +5800,8 @@ fn request_preview_hires(state: &mut State, zoom: f32) {
         id: item.id,
         meta: item.meta,
         settings: state.settings.clone(),
-        file_idx: p.file_image_idx,
-        file_images: p.file_images.clone(),
+        file_idx: p.file_idx,
+        file_paths: p.file_paths.clone(),
         decode_width: PREVIEW_ZOOM_WIDTH,
     });
 }
@@ -5754,10 +5812,10 @@ struct PreviewReq {
     id: ItemId,
     meta: EntryMeta,
     settings: Settings,
-    /// 多图文件当前要解的下标；单图忽略。
+    /// 文件条目当前要预览的文件下标（全部文件中的下标，含非图片）。
     file_idx: usize,
-    /// 非空则 worker 不再查 sqlite 文件列表（切图路径）。
-    file_images: Vec<String>,
+    /// 非空则 worker 不再查 sqlite 文件列表（切文件/重载路径）。
+    file_paths: Vec<String>,
     /// 解码目标宽度：首屏 520，滚轮放大 1600。
     decode_width: u32,
 }
@@ -5791,12 +5849,12 @@ fn preview_worker(
             }
             let hires = req.decode_width > PREVIEW_DECODE_WIDTH;
             if req.meta.kind == EntryKind::Files {
-                let Some(images) = preview_send_file(&req, &store, &evt_tx) else {
+                let Some(paths) = preview_send_file(&req, &store, &evt_tx) else {
                     break;
                 };
-                let idx = req.file_idx.min(images.len().saturating_sub(1));
-                let n = images.len() as i32;
-                // 高清只解当前图；邻居仍按 520 预取，避免放大时内存和 IO 爆炸。
+                let idx = req.file_idx.min(paths.len().saturating_sub(1));
+                let n = paths.len() as i32;
+                // 高清只解当前图；邻居只预取相邻的图片文件（520），避免放大时内存/IO 爆炸。
                 if !hires && n > 1 {
                     for delta in [1i32, -1] {
                         if let Ok(newer) = rx.try_recv() {
@@ -5804,8 +5862,16 @@ fn preview_worker(
                             continue 'nav;
                         }
                         let nidx = (idx as i32 + delta).rem_euclid(n) as usize;
-                        if nidx != idx {
-                            preview_send_file_at(&req, &images, nidx, PREVIEW_DECODE_WIDTH, &evt_tx);
+                        if nidx != idx
+                            && clipx_core::path_looks_like_image(&paths[nidx])
+                        {
+                            preview_send_file_at(
+                                &req,
+                                &paths,
+                                nidx,
+                                PREVIEW_DECODE_WIDTH,
+                                &evt_tx,
+                            );
                         }
                     }
                 }
@@ -5843,8 +5909,8 @@ fn preview_tier3(
         text: p.text,
         info: p.info,
         mono: p.mono,
-        file_images: p.file_images,
-        file_image_idx: p.file_image_idx,
+        file_paths: p.file_paths,
+        file_idx: p.file_idx,
         ocr_lines: p.ocr_lines,
         doc: p.preview_doc,
         doc_path: p.preview_doc_path,
@@ -5858,8 +5924,8 @@ fn preview_placeholder(_meta: &EntryMeta, _thumbs: &HashMap<i64, ImageData>) -> 
         text: String::new(),
         info: "加载中…".into(),
         mono: false,
-        file_images: Vec::new(),
-        file_image_idx: 0,
+        file_paths: Vec::new(),
+        file_idx: 0,
         ocr_lines: Vec::new(),
         preview_doc: None,
         preview_doc_path: String::new(),
@@ -5974,8 +6040,8 @@ fn image_preview_data(
         text,
         info,
         mono: false,
-        file_images: Vec::new(),
-        file_image_idx: 0,
+        file_paths: Vec::new(),
+        file_idx: 0,
         ocr_lines,
         preview_doc: None,
         preview_doc_path: String::new(),
@@ -6172,6 +6238,34 @@ pub(crate) fn flatten_ocr_words(lines: &[OcrLineView]) -> Vec<OcrFlatWord> {
     }
     // 保留 OCR 原始行号与字盒几何；不要按坐标重聚类，否则高亮框会错位/被撑歪。
     out
+}
+
+/// PDF 矢量文本层 → 预览 OCR 行模型（坐标同为页面归一化 0..1），
+/// 让 PDF 页直接复用 OCR 的选区高亮（`ocr_selection_runs`）与阅读序拼文本。
+pub(crate) fn pdf_text_to_ocr_lines(
+    lines: &[xdoc_model::pdf::PdfTextLine],
+) -> Vec<OcrLineView> {
+    lines
+        .iter()
+        .map(|l| OcrLineView {
+            text: l.text.clone(),
+            x: l.x,
+            y: l.y,
+            w: l.w,
+            h: l.h,
+            words: l
+                .words
+                .iter()
+                .map(|w| OcrWordView {
+                    text: w.text.clone(),
+                    x: w.x,
+                    y: w.y,
+                    w: w.w,
+                    h: w.h,
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 fn push_char_cells(
@@ -6562,8 +6656,8 @@ fn preview_text_only(text: String, info: String) -> PreviewData {
         text,
         info,
         mono,
-        file_images: Vec::new(),
-        file_image_idx: 0,
+        file_paths: Vec::new(),
+        file_idx: 0,
         ocr_lines: Vec::new(),
         preview_doc: None,
         preview_doc_path: String::new(),
@@ -6759,6 +6853,27 @@ fn load_files_preview(meta: &EntryMeta, store: &Store, decode_width: u32) -> Pre
     load_files_preview_at(meta, store, 0, &[], decode_width)
 }
 
+/// OCR 行框/文本/底栏状态片段（剪贴板图片与文件图片共用）。
+fn ocr_preview_parts(ocr: Option<clipx_store::OcrRow>) -> (Vec<OcrLineView>, String, String) {
+    let state = ocr.as_ref().map(|o| o.state).unwrap_or(0);
+    let ocr_boxes = ocr.as_ref().and_then(|o| o.boxes.clone()).unwrap_or_default();
+    let ocr_text = ocr.and_then(|o| o.text).unwrap_or_default();
+    let ocr_lines = parse_ocr_lines(&ocr_boxes);
+    let (text, nblocks) = if ocr_lines.is_empty() {
+        (ocr_text.clone(), 0)
+    } else {
+        grouped_ocr_text(&ocr_lines)
+    };
+    let suffix = match state {
+        2 if ocr_text.trim().is_empty() => " · 无文字".to_string(),
+        2 if ocr_lines.is_empty() => String::new(),
+        2 => format!(" · {nblocks} 行"),
+        3 => " · 识别失败".to_string(),
+        _ => " · 识别中…".to_string(),
+    };
+    (ocr_lines, text, suffix)
+}
+
 fn load_files_preview_at(
     meta: &EntryMeta,
     store: &Store,
@@ -6766,48 +6881,73 @@ fn load_files_preview_at(
     preloaded: &[String],
     decode_width: u32,
 ) -> PreviewData {
-    let paths = store.get_files(meta.id).unwrap_or_default();
-    let n = paths.len();
-    let images: Vec<String> = if preloaded.is_empty() {
-        paths
-            .iter()
-            .filter(|p| clipx_core::path_looks_like_image(p))
-            .cloned()
-            .collect()
+    let paths = if preloaded.is_empty() {
+        store.get_files(meta.id).unwrap_or_default()
     } else {
         preloaded.to_vec()
     };
-    let text = paths.join("\n");
-    if images.is_empty() {
-        // 无图文件：单文件走 clipx-doc 富预览（结构化文档模型/文本摘录/目录清单/元数据卡），
-        // 多文件保持路径清单。
-        let rp = clipx_doc::preview_rich(&paths);
+    let n = paths.len();
+    if n == 0 {
         return PreviewData {
             has_image: false,
             image: ImageData::default(),
-            text: truncate_preview_text(&rp.view.text),
-            info: rp.view.info,
-            mono: rp.view.mono,
-            file_images: Vec::new(),
-            file_image_idx: 0,
+            text: String::new(),
+            info: "文件 · 无路径".into(),
+            mono: false,
+            file_paths: paths,
+            file_idx: 0,
             ocr_lines: Vec::new(),
-            preview_doc: rp.doc,
-            preview_doc_path: rp.path,
+            preview_doc: None,
+            preview_doc_path: String::new(),
         };
     }
-    let idx = idx.min(images.len() - 1);
-    let image = decode_image_limited_path(&images[idx], decode_width);
+    let idx = idx.min(n - 1);
+    let path = paths[idx].clone();
+    if clipx_core::path_looks_like_image(&path) {
+        let image = decode_image_limited_path(&path, decode_width);
+        let ocr = store.get_file_ocr(meta.id, &path);
+        let (ocr_lines, ocr_text, ocr_suffix) = ocr_preview_parts(ocr);
+        let seg = if n > 1 {
+            format!(" · {}/{}", idx + 1, n)
+        } else {
+            String::new()
+        };
+        let dims = if image.w > 0 {
+            format!("{}×{}", image.w, image.h)
+        } else {
+            "无法解码".into()
+        };
+        return PreviewData {
+            has_image: image.w > 0,
+            image,
+            text: ocr_text,
+            info: format!("文件 · {n} 项{seg} · {dims}{ocr_suffix}"),
+            mono: false,
+            file_paths: paths,
+            file_idx: idx,
+            ocr_lines,
+            preview_doc: None,
+            preview_doc_path: String::new(),
+        };
+    }
+    // 非图片：逐文件走 clipx-doc 富预览（结构化文档模型/文本摘录/目录清单/元数据卡）。
+    let rp = clipx_doc::preview_rich(std::slice::from_ref(&path));
+    let info = if n > 1 {
+        format!("文件 · {n} 项 · {}/{} · {}", idx + 1, n, rp.view.info)
+    } else {
+        rp.view.info
+    };
     PreviewData {
-        has_image: image.w > 0,
-        image,
-        text,
-        info: format!("文件 · {n} 项 · {}/{} 图", idx + 1, images.len()),
-        mono: false,
-        file_images: images,
-        file_image_idx: idx,
+        has_image: false,
+        image: ImageData::default(),
+        text: truncate_preview_text(&rp.view.text),
+        info,
+        mono: rp.view.mono,
+        file_paths: paths,
+        file_idx: idx,
         ocr_lines: Vec::new(),
-        preview_doc: None,
-        preview_doc_path: String::new(),
+        preview_doc: rp.doc,
+        preview_doc_path: rp.path,
     }
 }
 
@@ -6820,30 +6960,30 @@ fn preview_send_file(
         &req.meta,
         store,
         req.file_idx,
-        &req.file_images,
+        &req.file_paths,
         req.decode_width,
     );
-    let images = p.file_images.clone();
+    let paths = p.file_paths.clone();
     send_preview_ready(req, evt_tx, preview_ready_tier(req.decode_width), p);
-    if images.is_empty() {
+    if paths.is_empty() {
         None
     } else {
-        Some(images)
+        Some(paths)
     }
 }
 
 fn preview_send_file_at(
     req: &PreviewReq,
-    images: &[String],
+    paths: &[String],
     idx: usize,
     decode_width: u32,
     evt_tx: &std::sync::mpsc::Sender<AppEvt>,
 ) {
-    if images.is_empty() {
+    if paths.is_empty() {
         return;
     }
-    let idx = idx.min(images.len() - 1);
-    let image = decode_image_limited_path(&images[idx], decode_width);
+    let idx = idx.min(paths.len() - 1);
+    let image = decode_image_limited_path(&paths[idx], decode_width);
     let _ = evt_tx.send(AppEvt::PreviewReady {
         gen: req.gen,
         id: req.meta.id,
@@ -6853,8 +6993,8 @@ fn preview_send_file_at(
         text: String::new(),
         info: String::new(),
         mono: false,
-        file_images: images.to_vec(),
-        file_image_idx: idx,
+        file_paths: paths.to_vec(),
+        file_idx: idx,
         ocr_lines: Vec::new(),
         doc: None,
         doc_path: String::new(),
@@ -6876,18 +7016,18 @@ fn send_preview_ready(
         text: p.text,
         info: p.info,
         mono: p.mono,
-        file_images: p.file_images,
-        file_image_idx: p.file_image_idx,
+        file_paths: p.file_paths,
+        file_idx: p.file_idx,
         ocr_lines: p.ocr_lines,
         doc: p.preview_doc,
         doc_path: p.preview_doc_path,
     });
 }
 
-/// 预览打开且多图文件：←→ 切图。返回 true 表示已消费，不再翻页。
+/// 预览打开且多文件条目：←→ 逐个文件切换。返回 true 表示已消费，不再翻页。
 fn preview_step_image(
     state: &mut State,
-    _deps: &LogicDeps,
+    deps: &LogicDeps,
     delta: i32,
 ) -> bool {
     if !state.preview_open {
@@ -6896,42 +7036,55 @@ fn preview_step_image(
     let Some(p) = state.preview.as_ref() else {
         return false;
     };
-    if p.file_images.len() <= 1 {
+    if p.file_paths.len() <= 1 {
         return false;
     }
-    let len = p.file_images.len() as i32;
-    let next = (p.file_image_idx as i32 + delta).rem_euclid(len) as usize;
-    let path = p.file_images[next].clone();
-    let paths = p.file_images.clone();
-    let n_files = p.text.lines().count();
-    let info = format!("文件 · {n_files} 项 · {}/{} 图", next + 1, paths.len());
+    let len = p.file_paths.len() as i32;
+    let next = (p.file_idx as i32 + delta).rem_euclid(len) as usize;
+    preview_show_file_index(state, deps, next)
+}
+
+fn preview_show_file_index(state: &mut State, _deps: &LogicDeps, next: usize) -> bool {
+    if !state.preview_open {
+        return false;
+    }
+    let Some(p) = state.preview.as_ref() else {
+        return false;
+    };
+    if next >= p.file_paths.len() {
+        return false;
+    }
+    let path = p.file_paths[next].clone();
+    let paths = p.file_paths.clone();
+    let n = paths.len();
     let cached = state.file_preview_cache.get(&path).cloned();
     let decode_width = if state.preview_hires_requested {
         PREVIEW_ZOOM_WIDTH
     } else {
         PREVIEW_DECODE_WIDTH
     };
-
     {
         let p = state.preview.as_mut().unwrap();
-        p.file_image_idx = next;
-        p.info = info;
+        p.file_idx = next;
+        p.info = format!("文件 · {n} 项 · {}/{}", next + 1, n);
+        p.ocr_lines.clear();
+        p.preview_doc = None;
+        p.preview_doc_path.clear();
+        p.text.clear();
+        p.mono = false;
+        p.image = ImageData::default();
+        p.has_image = false;
         if let Some(img) = cached.as_ref() {
-            p.image = img.clone();
-            p.has_image = p.image.w > 0;
+            if img.w > 0 {
+                p.image = img.clone();
+                p.has_image = true;
+            }
         }
     }
-    if cached.is_some() {
-        state.preview_loading = false;
-        push_preview_image(state, false);
-        if decode_width <= PREVIEW_DECODE_WIDTH {
-            return true;
-        }
-        // 已放大：520 缓存先顶上，再补当前图高清。
-    } else {
-        state.preview_loading = true;
-        push_preview_loading_shell(state);
-    }
+    state.preview_sel = None;
+    state.preview_sel_text = None;
+    state.preview_loading = !state.preview.as_ref().is_some_and(|p| p.has_image);
+    push_ui(state);
     if let Some(item) = state.items.get(state.selected).cloned() {
         state.preview_loader.request(PreviewReq {
             gen: state.preview_gen,
@@ -6939,7 +7092,7 @@ fn preview_step_image(
             meta: item.meta,
             settings: state.settings.clone(),
             file_idx: next,
-            file_images: paths,
+            file_paths: paths,
             decode_width,
         });
     }
@@ -7700,8 +7853,9 @@ fn hide_popup(state: &mut State) {
     state.preview_hires_requested = false;
     state.preview_loading = false;
     state.preview_text_focused = false;
+    crate::keyboard_hook::clear_preview_text_selection();
     state.preview_sel = None;
-        state.preview_sel_text = None;
+    state.preview_sel_text = None;
     state.file_preview_cache.clear();
     state.menu_open = false;
     state.menu_index = -1;
@@ -10258,11 +10412,10 @@ fn build_menu_rows(state: &State, deps: &LogicDeps) -> Vec<(String, String, bool
         rows.push(("👤 复制账号".into(), "copyuser".into(), false));
     }
 
-    let ocr_ok = meta.kind == EntryKind::Image
+    let ocr_ok = matches!(meta.kind, EntryKind::Image | EntryKind::Files)
         && deps
             .store
-            .get_ocr(meta.id)
-            .and_then(|o| o.text)
+            .get_ocr_text(meta.id)
             .is_some_and(|t| !t.trim().is_empty());
     if ocr_ok {
         rows.push(("📝 粘贴文字（OCR）".into(), "ocr".into(), false));
@@ -10758,8 +10911,8 @@ pub(crate) struct PopupFrame {
     pub preview_sel: [f32; 4],
     pub preview_sel_active: bool,
     /// 多图文件预览：路径列表 / 当前下标 / 缩略图条。
-    pub preview_file_images: Vec<String>,
-    pub preview_file_image_idx: usize,
+    pub preview_file_paths: Vec<String>,
+    pub preview_file_idx: usize,
     pub preview_gallery: Vec<ImageData>,
     /// 结构化文档富预览模型与源文件路径（None = 纯文本/图片/链接预览）。
     pub preview_doc: Option<clipx_doc::RichDoc>,
@@ -10858,8 +11011,8 @@ impl PopupFrame {
             preview_img_h: 1.0,
             preview_sel: [0.0; 4],
             preview_sel_active: false,
-            preview_file_images: Vec::new(),
-            preview_file_image_idx: 0,
+            preview_file_paths: Vec::new(),
+            preview_file_idx: 0,
             preview_gallery: Vec::new(),
             preview_doc: None,
             preview_doc_path: String::new(),
@@ -11036,8 +11189,8 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         preview_img_h: bundle.preview_img_h,
         preview_sel: bundle.preview_sel,
         preview_sel_active: bundle.preview_sel_active,
-        preview_file_images: bundle.preview_file_images,
-        preview_file_image_idx: bundle.preview_file_image_idx,
+        preview_file_paths: bundle.preview_file_paths,
+        preview_file_idx: bundle.preview_file_idx,
         preview_gallery: bundle.preview_gallery,
         preview_doc: bundle.preview_doc,
         preview_doc_path: bundle.preview_doc_path,
@@ -11111,8 +11264,8 @@ struct UiBundle {
     preview_img_h: f32,
     preview_sel: [f32; 4],
     preview_sel_active: bool,
-    preview_file_images: Vec<String>,
-    preview_file_image_idx: usize,
+    preview_file_paths: Vec<String>,
+    preview_file_idx: usize,
     preview_gallery: Vec<ImageData>,
     preview_doc: Option<clipx_doc::RichDoc>,
     preview_doc_path: String,
@@ -11174,27 +11327,34 @@ fn vault_is_unlocked(state: &State) -> bool {
 
 fn ensure_preview_gallery(state: &mut State) -> Vec<ImageData> {
     const THUMB: u32 = 56;
-    const CAP: usize = 12;
+    const CAP: usize = 32;
     let Some(p) = state.preview.as_ref() else {
         state.preview_gallery.clear();
         state.preview_gallery_key.clear();
         return Vec::new();
     };
-    if p.file_images.len() <= 1 {
+    if p.file_paths.len() <= 1 {
         state.preview_gallery.clear();
         state.preview_gallery_key.clear();
         return Vec::new();
     }
-    if state.preview_gallery_key == p.file_images && !state.preview_gallery.is_empty() {
+    if state.preview_gallery_key == p.file_paths && !state.preview_gallery.is_empty() {
         return state.preview_gallery.clone();
     }
+    // 与 file_paths 一一对齐：图片给缩略图，非图片/超出上限给空占位（UI 画扩展名角标）。
     let thumbs: Vec<ImageData> = p
-        .file_images
+        .file_paths
         .iter()
-        .take(CAP)
-        .map(|path| decode_image_limited_path(path, THUMB))
+        .enumerate()
+        .map(|(i, path)| {
+            if i < CAP && clipx_core::path_looks_like_image(path) {
+                decode_image_limited_path(path, THUMB)
+            } else {
+                ImageData::default()
+            }
+        })
         .collect();
-    state.preview_gallery_key = p.file_images.clone();
+    state.preview_gallery_key = p.file_paths.clone();
     state.preview_gallery = thumbs.clone();
     thumbs
 }
@@ -11240,8 +11400,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         preview_ocr_lines,
         preview_img_w,
         preview_img_h,
-        preview_file_images,
-        preview_file_image_idx,
+        preview_file_paths,
+        preview_file_idx,
         preview_doc,
         preview_doc_path,
     ) = match state.preview.as_ref() {
@@ -11255,8 +11415,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
             p.ocr_lines.clone(),
             p.image.w.max(1) as f32,
             p.image.h.max(1) as f32,
-            p.file_images.clone(),
-            p.file_image_idx,
+            p.file_paths.clone(),
+            p.file_idx,
             p.preview_doc.clone(),
             p.preview_doc_path.clone(),
         ),
@@ -11381,8 +11541,8 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         preview_sel_active: state.preview_sel.is_some(),
         preview_img_w,
         preview_img_h,
-        preview_file_images,
-        preview_file_image_idx,
+        preview_file_paths,
+        preview_file_idx,
         preview_gallery,
         preview_doc,
         preview_doc_path,
@@ -15677,14 +15837,18 @@ fn paste_ocr(
     let Some(ctx) = clipboard else {
         return;
     };
-    let text = if meta.kind == EntryKind::Image {
+    let preview_image = state.preview_open
+        && state.items.get(state.selected).map(|m| m.meta.id) == Some(meta.id)
+        && state.preview.as_ref().is_some_and(|p| p.has_image);
+    let text = if meta.kind == EntryKind::Image
+        || (meta.kind == EntryKind::Files && preview_image)
+    {
         // 预览开着且同条目：用展示合并文本（所见即所得），否则库原文。
-        preview_image_text(state, meta.id).unwrap_or_else(|| {
-            deps.store
-                .get_ocr(meta.id)
-                .and_then(|o| o.text)
-                .unwrap_or_default()
-        })
+        preview_image_text(state, meta.id)
+            .or_else(|| deps.store.get_ocr_text(meta.id))
+            .unwrap_or_default()
+    } else if meta.kind == EntryKind::Files {
+        deps.store.get_ocr_text(meta.id).unwrap_or_default()
     } else {
         deps.store.get_text(meta.id).unwrap_or_default()
     };
@@ -15729,13 +15893,23 @@ fn copy_ocr(
     let Some(ctx) = clipboard else {
         return;
     };
+    let preview_image = state.preview_open
+        && state.items.get(state.selected).map(|m| m.meta.id) == Some(meta.id)
+        && state.preview.as_ref().is_some_and(|p| p.has_image);
     let text = if meta.kind == EntryKind::Image {
+        // 预览开着且同条目：用展示合并文本（所见即所得），否则库原文。
         preview_image_text(state, meta.id).unwrap_or_else(|| {
             deps.store
                 .get_ocr(meta.id)
                 .and_then(|o| o.text)
                 .unwrap_or_default()
         })
+    } else if meta.kind == EntryKind::Files {
+        if preview_image {
+            preview_image_text(state, meta.id).unwrap_or_default()
+        } else {
+            deps.store.get_ocr_text(meta.id).unwrap_or_default()
+        }
     } else {
         deps.store.get_text(meta.id).unwrap_or_default()
     };
@@ -15759,16 +15933,29 @@ fn copy_preview_sel(
     if text.trim().is_empty() {
         return;
     }
+    copy_text_and_record(state, deps, clipboard, &text, "已复制选区");
+}
+
+fn copy_text_and_record(
+    state: &mut State,
+    deps: &LogicDeps,
+    clipboard: Option<&ClipboardContext>,
+    text: &str,
+    toast: &str,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
     let Some(ctx) = clipboard else {
         return;
     };
     // 门挡监控自采；选区复制是用户主动「拷进历史」，这里显式入库。
     deps.gate.arm();
-    if paste::write_text(ctx, &text).is_err() {
+    if paste::write_text(ctx, text).is_err() {
         notify_error(state, deps, "复制失败");
         return;
     }
-    let inserted_id = match deps.store.insert(NewEntry::from_text(text.clone())) {
+    let inserted_id = match deps.store.insert(NewEntry::from_text(text.to_string())) {
         Ok(InsertOutcome::Inserted(id) | InsertOutcome::Bumped(id)) => Some(id),
         Err(e) => {
             eprintln!("选区复制入库失败: {e}");
@@ -15784,7 +15971,7 @@ fn copy_preview_sel(
         let snip: String = text.chars().take(48).collect();
         state.pending_list_insert = Some((id, snip));
     }
-    // 保住当前预览条目（多半是正在 OCR 的那张图），只让列表顶上冒出新行。
+    // 保住当前预览条目（多半是正在 OCR 的那张图 / 正在看的文档），只让列表顶上冒出新行。
     let stay = state.items.get(state.selected).map(|it| it.id);
     state.first_visible = 0;
     if state.visible {
@@ -15802,7 +15989,7 @@ fn copy_preview_sel(
     } else {
         push_ui(state);
     }
-    notify(state, deps, "已复制选区");
+    notify(state, deps, toast);
 }
 fn preview_sel_text_now(state: &State) -> String {
     if let Some(t) = state.preview_sel_text.as_ref() {
@@ -17541,6 +17728,59 @@ mod tests {
         // 框选拼接（行内全中用行文本）
         assert_eq!(ocr_lines_in_rect(&lines, 0.0, 0.05, 0.5, 0.25), "你好世界");
         assert_eq!(ocr_lines_in_rect(&lines, 0.0, 0.05, 0.12, 0.25), "你");
+    }
+
+    #[test]
+    fn pdf_text_layer_reuses_ocr_selection() {
+        let lines = vec![xdoc_model::pdf::PdfTextLine {
+            text: "Clipx 跨平台".into(),
+            x: 0.1,
+            y: 0.1,
+            w: 0.5,
+            h: 0.05,
+            words: vec![
+                xdoc_model::pdf::PdfTextWord {
+                    text: "Clipx".into(),
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.15,
+                    h: 0.05,
+                },
+                xdoc_model::pdf::PdfTextWord {
+                    text: "跨".into(),
+                    x: 0.3,
+                    y: 0.1,
+                    w: 0.05,
+                    h: 0.05,
+                },
+                xdoc_model::pdf::PdfTextWord {
+                    text: "平".into(),
+                    x: 0.35,
+                    y: 0.1,
+                    w: 0.05,
+                    h: 0.05,
+                },
+                xdoc_model::pdf::PdfTextWord {
+                    text: "台".into(),
+                    x: 0.4,
+                    y: 0.1,
+                    w: 0.05,
+                    h: 0.05,
+                },
+            ],
+        }];
+        let views = pdf_text_to_ocr_lines(&lines);
+        let flat = flatten_ocr_words(&views);
+        // Latin 词按字拆成 5 格，CJK 每字 1 格。
+        assert_eq!(flat.len(), 8);
+        assert_eq!(flat[0].text, "C");
+        assert_eq!(flat[5].text, "跨");
+        assert_eq!(ocr_text_in_word_range(&flat, 5, 7), "跨平台");
+        assert_eq!(ocr_text_in_word_range(&flat, 0, 4), "Clipx");
+        let runs = ocr_selection_runs(&flat, 5, 7);
+        assert_eq!(runs.len(), 1);
+        let idx = ocr_nearest_word(&flat, 0.22, 0.12).expect("hit PDF word");
+        assert!((0..=4).contains(&idx));
     }
 
     #[test]

@@ -80,7 +80,7 @@ use std::sync::mpsc;
 use anyhow::{Context, Result};
 
 use clipx_core::event::ClipEvent;
-use clipx_core::{ClipboardGate, EntryKind, NewEntry};
+use clipx_core::{ClipboardGate, EntryKind, NewEntry, Payload};
 use clipx_ocr::OcrQueue;
 use clipx_store::{InsertOutcome, Store, StoreLimits};
 
@@ -1458,11 +1458,24 @@ fn spawn_processor(
                     }
                 };
                 let is_image = entry.kind == EntryKind::Image;
+                let file_image_paths: Vec<String> = match &entry.payload {
+                    Payload::Files { paths } => paths
+                        .iter()
+                        .filter(|p| clipx_core::path_looks_like_image(p))
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 match store.insert(entry) {
                     Ok(InsertOutcome::Inserted(id)) => {
-                        if is_image && crate::policy::is_ocr_enabled() {
+                        if crate::policy::is_ocr_enabled() {
                             if let Some(q) = ocr.as_ref() {
-                                q.enqueue(id);
+                                if is_image {
+                                    q.enqueue(id);
+                                }
+                                for path in &file_image_paths {
+                                    q.enqueue_file_image(id, path);
+                                }
                             }
                         }
                         let _ = evt_tx.send(AppEvt::ListChanged);

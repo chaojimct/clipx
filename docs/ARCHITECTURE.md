@@ -1,6 +1,6 @@
 # clipx 技术架构
 
-> 状态：v2.3 · 2026-12-21 · 对应版本 **v0.10.46**，数据库 schema **v12**。配套：[PRD.md](PRD.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
+> 状态：v2.4 · 2026-12-21 · 对应版本 **v0.10.47**，数据库 schema **v13**。配套：[PRD.md](PRD.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
 
 ## 1. 总体结构
 
@@ -15,7 +15,7 @@ clipx/
 │   ├── clipx-ocr/        OCR trait、引擎选择、有界队列（Windows Media/RapidOCR；macOS Vision）
 │   ├── clipx-doc/        文档型文件预览：富解析调度、PDF 首页预热/文本摘录与元数据卡（纯 Rust，无 UI）
 │   ├── xdoc-model/       文档解析/版式模型 + PDF 跨平台页面光栅（docx/xlsx/pptx/markdown/odf/msg/csv/pdf；无 UI 依赖）
-│   ├── xdoc-gpui/        GPUI 文档渲染组件（docx/markdown/pptx/xlsx/pdf；主题与图片解码由宿主注入）
+│   ├── xdoc-gpui/        GPUI 文档渲染组件（docx/markdown/pptx/xlsx/pdf + 可选中文字；主题与图片解码由宿主注入）
 │   ├── findx2-pinyin/    xdoc-model 依赖的拼音检索库
 │   ├── clipx-everything/ 全盘检索：Windows Everything WM_COPYDATA / macOS Spotlight `mdfind`
 │   ├── clipx-filejump/   文件对话框跳转采集/注入调度（Windows / macOS 后端）
@@ -41,7 +41,7 @@ clipx/
 | clipx-ocr | core；平台引擎在 cfg/feature 后 | 引擎抽象、队列线程、模型/引擎降级 |
 | clipx-doc | core + xdoc-model；纯 Rust 解析依赖 | 富预览调度（模型或文本/元数据卡）、类型嗅探，不进 FTS |
 | xdoc-model | 纯解析/光栅库；无 UI 依赖（feature `docx/xlsx/pptx/markdown/csv/odf/msg/text/pdf/pinyin` 均启用；`pdf` 为纯 Rust `hayro`，MSRV 1.92） | 结构化模型：`DocxDoc` / `Workbook` / `Deck` / `MdDoc`；`pdf::PdfDocument` 页面光栅（RGBA/PNG，Send+Sync，CJK 系统字体回退）；流式文件解析，可跨线程 |
-| xdoc-gpui | `gpui-kit =0.9.1` + xdoc-model；默认 feature `pdf` | 文档渲染：docx/md 单块渲染、pptx 页流、xlsx 虚拟表格、PDF 单页纸张样式；`DocTheme` / `ImageProvider` 宿主注入 |
+| xdoc-gpui | `gpui-kit =0.9.1` + xdoc-model；默认 feature `pdf` | 文档渲染：docx/md 单块渲染、pptx 页流、xlsx 虚拟表格（列宽估算预截断 + 格浮层 occlude）、PDF 单页纸张样式；`SelectableStyledText`（`selectable.rs`）把正文接入 `gpui_kit::base::TextSelection` 窗口选区；`DocTheme` / `ImageProvider` 宿主注入 |
 | findx2-pinyin | 无 UI 依赖 | xdoc-model 的拼音匹配依赖 |
 | clipx-vault | core；serde_json + zeroize；外部 `bw` | 只读会话与搜索/get，缺失即降级 |
 | clipx-tsf | windows（仅 Windows 编译为 DLL） | 宿主进程内 TSF 观察者，写共享内存光标矩形 |
@@ -59,10 +59,10 @@ clipx/
 | 剪贴板监听 | `clipboard-rs 0.3.5` + 自建平台抽象 | Windows `WM_CLIPBOARDUPDATE` 事件驱动；macOS changeCount 轮询；采集使用一次 `OpenClipboard` 原子快照。 |
 | 存储 | SQLite（bundled）+ WAL + FTS5 | 本地单文件，免系统依赖；列表查询永不触碰图片大字段。 |
 | 搜索与排序 | LIKE 子串 + FTS5 前缀 + 融合排序位域 | 拼音 blob v2（全拼/首字母/次读音，音节级模糊归一）存 `payload_search` 窄表，触发器同步；排序维度 pinned / match / affinity / freq / recency 打包 `u64` 位域。 |
-| 分页 | 时间序 keyset（游标 `(pinned, created_ms, id)`） | 索引 `idx_entries_time_id` 支撑深页；搜索/排序/分页下推 store（schema v12 完成）。 |
-| OCR | Windows：Media OCR + RapidOCR ONNX（`ocr-rapid` 默认开）；macOS：Vision | 精度引擎优先，失败/缺模型回退 Media OCR；模型下载到 `Data/ocr-models/`（约 32MB，SHA256 校验）。macOS 用 `VNRecognizeTextRequest`（accurate，zh-Hans/zh-Hant/en-US）+ `boundingBoxForRange:` 词框。 |
-| 文档预览 | `clipx-doc` + `xdoc-model` / `xdoc-gpui`（自 FindX 抽库迁入） | **worker 线程解析**，不进 FTS、不缓存文档模型。富模型：docx/doc/odt/ott/msg → `DocxDoc`；xlsx/xlsm（`parse_fast` 首屏）/xls/ods/ots/csv/tsv → `Workbook`；pptx/ppt/odp/otp → `Deck`；md/markdown/mdown → `MdDoc`；RTF 走 xdoc-model 文本摘录；PDF 走 `xdoc-model::pdf`（纯 Rust `hayro` 跨平台页面光栅，不打包 pdfium），并保留 `pdf-extract` 文本摘录/信息栏；超过 64 MB 的 PDF 仍降级元数据卡。上限 64 MB（Markdown 16 MB），失败/超限降级元数据卡。UI 在 `PreviewFloat` 原生渲染：docx/markdown 按块虚拟滚动 + 细滚动条，xlsx 虚拟网格 + 多表标签/选中格 + 横向滚动，pptx 页流，PDF 白底纸张单页 + 顶栏 `‹ 上一页 / 第 N / M 页 / 下一页 ›` + 长页纵向滚动；PDF 首页在解析 worker 预热进 `PdfPreview`，翻页在 UI 线程同步调用 `render_page` 并缓存单页 `RenderImage`；docx 内嵌图片按 key 解码缓存、最大边 1600px；富文档默认宽 520。 |
-| 文档预览数据流 | `load_files_preview_at` → `PreviewReady { doc, doc_path }` | worker 调 `clipx_doc::preview_rich` 得到 `RichDoc`（`Arc` 包裹、跨线程 Send+Sync），经 `PreviewReady` 入 `PreviewData`，随 `PopupFrame`/`UiBundle` 送到 `gpui_popup::PreviewFloat`；`doc_path` 变化时重置滚动/工作表选中/图片缓存。 |
+| 分页 | 时间序 keyset（游标 `(pinned, created_ms, id)`） | 索引 `idx_entries_time_id` 支撑深页；搜索/排序/分页下推 store（schema v12 完成；v13 增加文件图片 OCR 表）。 |
+| OCR | Windows：Media OCR + RapidOCR ONNX（`ocr-rapid` 默认开）；macOS：Vision | 精度引擎优先，失败/缺模型回退 Media OCR；模型下载到 `Data/ocr-models/`（约 32MB，SHA256 校验）。macOS 用 `VNRecognizeTextRequest`（accurate，zh-Hans/zh-Hant/en-US）+ `boundingBoxForRange:` 词框。`OcrJob::Entry` 处理剪贴板图片条目；`OcrJob::FileImage` 处理 Files 条目内图片文件（磁盘读取、≤96 MB、逐文件 `file_ocr` 行，空结果存 `[]`），结果按 `file_paths_json` 顺序聚合回 `payloads.ocr_text`/`pinyin_blob` 供搜索。 |
+| 文档预览 | `clipx-doc` + `xdoc-model` / `xdoc-gpui`（自 FindX 抽库迁入） | **worker 线程解析**，不进 FTS、不缓存文档模型。富模型：docx/doc/odt/ott/msg → `DocxDoc`；xlsx/xlsm（`parse_fast` 首屏）/xls/ods/ots/csv/tsv → `Workbook`；pptx/ppt/odp/otp → `Deck`；md/markdown/mdown → `MdDoc`；RTF 走 xdoc-model 文本摘录；PDF 走 `xdoc-model::pdf`（纯 Rust `hayro` 跨平台页面光栅，不打包 pdfium），并保留 `pdf-extract` 文本摘录/信息栏；超过 64 MB 的 PDF 仍降级元数据卡。上限 64 MB（Markdown 16 MB），失败/超限降级元数据卡。`xdoc_model::pdf::PdfDocument::extract_text_lines(page)` 用 hayro 文本绘制回调生成归一化 `PdfTextLine`/`PdfTextWord`，供 PDF 预览选词/框选与「复制选区」。UI 在 `PreviewFloat` 原生渲染：docx/markdown 按块虚拟滚动 + 细滚动条，xlsx 虚拟网格 + 多表标签/选中格 + 横向滚动，pptx 页流，PDF 白底纸张单页 + 顶栏 `‹ 上一页 / 第 N / M 页 / 下一页 ›` + 长页纵向滚动；PDF 首页在解析 worker 预热进 `PdfPreview`，翻页在 UI 线程同步调用 `render_page` 并缓存单页 `RenderImage`；docx 内嵌图片按 key 解码缓存、最大边 1600px；富文档默认宽 520。正文文字经 `SelectableStyledText` 接入窗口选区（拖选高亮/双击选词），xlsx 用 `fit_sheet_cell_text` 按估算宽度预截断使选区索引与可见文本一致，格浮层 `.occlude()` 防止事件穿透；顶栏在有选区时显示「复制选区」，`PreviewDocCopied` / `Ctrl+C` 钩子（`preview_text_selection`）统一写剪贴板并入库。 |
+| 文档预览数据流 | `load_files_preview_at` → `PreviewReady { doc, doc_path, file_paths, file_idx, gallery }` | worker 调 `clipx_doc::preview_rich` 得到 `RichDoc`（`Arc` 包裹、跨线程 Send+Sync），经 `PreviewReady` 入 `PreviewData`，随 `PopupFrame`/`UiBundle` 送到 `gpui_popup::PreviewFloat`；Files 条目多文件时 `preview_file_paths` / `preview_gallery` / `preview_file_idx` 驱动缩略图条与逐文件切换（`dispatch_preview_load_at` / `preview_show_file_index`），`doc_path` 变化时重置滚动/工作表选中/PDF 页码/选区/图片缓存。 |
 | 浮窗定位（Win） | TSF 信标 + 通用回退链 | x64/x86 两个 `clipx_caret_beacon` DLL 注入宿主读取 `ITfContextView::GetTextExt`；共享内存协议 `Local\clipx-tsf-caret`（64 槽环 + 控制块）；通用 UIA/光标/几何回退。 |
 | 浮窗定位（mac） | AX 辅助功能 | `mac_ax.rs` 以 `AXUIElement` 直调承担 UIA 角色：行内补全用 `AXBoundsForRange`，密码框 `AXSecureTextField`，坐标统一 CG 全局坐标（左上原点），落窗前换 AppKit。 |
 | 粘贴 | 写剪贴板 + 模拟粘贴 | Windows：`SendInput` Ctrl+V（可配 Shift+Insert 等）、高 IL 降级提示、Explorer/桌面落文件；macOS：`CGEvent` Cmd+V/粘贴键，AXValue 直填密码框。`ClipboardGate` 防自环。 |
@@ -77,7 +77,7 @@ clipx/
 |---|---|---|
 | 入口与装配 | `main.rs` | 单实例、数据目录、热键注册/事件循环、CLI（`--import-wpf`/`--anchor-probe` 等）、模块组装与平台分支 |
 | 核心逻辑 | `logic.rs` | 应用状态机（最大模块）：采集入库、搜索/选中、队列、粘贴推进、行内/HUD 同步、锚点选择、密码库流程、事件分发 |
-| UI（GPUI） | `gpui_popup.rs` | 主面板：列表/平铺、预览（文本/图片/OCR/富文档 `render_rich_body`）、搜索框、分段控件、外观 token（`Pal`） |
+| UI（GPUI） | `gpui_popup.rs` | 主面板：列表/平铺、预览（文本/图片/OCR/文件图片 OCR/多文件缩略条切换/富文档 `render_rich_body`/文本选区与 PDF 文本层选区）、搜索框、分段控件、外观 token（`Pal`） |
 | | `gpui_settings.rs` / `section.rs` | 设置窗与分组定义（`clipboard` / `search` / `regular` / `filejump` / `qf` / `inline` / `ocr` / `vault` / `advanced` / `about`） |
 | | `gpui_inline.rs` / `inline.rs` | 行内补全卡片渲染与帧模型（`InlineFrame`、`beside_hud`、`follow_anim`） |
 | | `gpui_queue_hud.rs` / `queue_hud.rs` | 队列 HUD 胶囊渲染/点击与显示条件、落位模型（`QueueHudFrame`） |
@@ -112,6 +112,7 @@ clipx-store（entries 元数据 + payloads 载荷 + entries_fts + payload_search
 clipx-app（GPUI 逻辑/UI 线程增量刷新，分页只取当前页 preview + 缩略图）
 
 图片条目 ──► clipx-ocr 有界队列 ──► ocr_text/ocr_boxes 回填 store ──► UI 刷新
+Files 条目内图片 ──► OcrJob::FileImage ──► file_ocr 行（逐文件）──► 聚合 payloads.ocr_text / pinyin_blob ──► UI/搜索刷新
 
 Enter/队列粘贴 ──► ClipboardGate 置位 ──► 写剪贴板 ──► 模拟 Ctrl+V/Cmd+V ──► Gate 复位
 ```
@@ -124,10 +125,10 @@ Enter/队列粘贴 ──► ClipboardGate 置位 ──► 写剪贴板 ──�
 
 channel 约定：worker 持 Sender，消费侧持 Receiver；状态机集中在逻辑层，不用共享 Mutex 跨线程改 UI 状态。
 
-## 5. 数据库设计（schema v12）
+## 5. 数据库设计（schema v13）
 
 ```sql
-PRAGMA user_version = 12;
+PRAGMA user_version = 13;
 
 -- 元数据表：列表页只查这张
 CREATE TABLE entries (
@@ -168,6 +169,18 @@ CREATE TABLE payloads (
 
 CREATE VIRTUAL TABLE entries_fts USING fts5(entry_id UNINDEXED, text, ocr);
 
+-- v13：文件条目内图片逐文件 OCR（一个 Files 条目可含多张图，各自独立状态/文本/行框）
+CREATE TABLE file_ocr (
+  entry_id   INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  path       TEXT NOT NULL,
+  state      INTEGER NOT NULL DEFAULT 0,   -- 0=未做 1=进行中 2=完成 3=失败
+  text       TEXT,
+  boxes      TEXT,                         -- OCR 行/词框 JSON（归一化坐标）
+  updated_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (entry_id, path)
+);
+CREATE INDEX idx_file_ocr_state ON file_ocr(state, entry_id);
+
 -- 检索窄表（v8）：拼音 LIKE 子串不扫含图片的 payloads 溢出页
 CREATE TABLE payload_search (entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE, pinyin_blob TEXT);
 -- payloads 上 INSERT/UPDATE(pinyin_blob)/DELETE 三个触发器自动同步 payload_search
@@ -176,7 +189,7 @@ CREATE TABLE payload_search (entry_id INTEGER PRIMARY KEY REFERENCES entries(id)
 ### 迁移
 
 - `migrate()` 自动按 `PRAGMA user_version` 升级，拒绝打开高于当前支持版本的库。
-- schema v1→v12：v4 OCR 文本、v5 HTML、v6 来源应用、v7 OCR 框、v8 `payload_search` 窄表、v9 `use_count`、v10 `last_used_ms` + 融合索引、v11 拼音 blob v2 回填、v12 keyset 翻页索引。
+- schema v1→v13：v4 OCR 文本、v5 HTML、v6 来源应用、v7 OCR 框、v8 `payload_search` 窄表、v9 `use_count`、v10 `last_used_ms` + 融合索引、v11 拼音 blob v2 回填、v12 keyset 翻页索引、v13 `file_ocr` 逐文件 OCR 表并回填历史 Files 条目中的图片为待处理。
 - 能用 `ALTER TABLE + 回填` 就不重建 FTS；每步有迁移单测覆盖。
 - 设置存 `Data/settings.json`，不入库；兼容读取老版 JSON 字段别名。
 - Windows 老版 WPF `clipboard_history.db` 首次启动后台分批导入（`BatchReader` 每批 ≤200 行/≤24MB、批间让位），写 `.wpf-import.json` 后不再自动触发；macOS 无此路径。

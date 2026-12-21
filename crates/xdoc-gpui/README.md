@@ -1,7 +1,7 @@
 # xdoc-gpui
 
-用 [GPUI](https://crates.io/crates/gpui-kit) 渲染文档：`docx` / `markdown` / `pptx` / `xlsx` / `pdf`（单页光栅图）。
-结构化数据与命中区间来自 [`xdoc-model`](../xdoc-model)，PDF 页面像素来自 `xdoc_model::pdf`，本库只负责**画**。
+用 [GPUI](https://crates.io/crates/gpui-kit) 渲染文档：`docx` / `markdown` / `pptx` / `xlsx` / `pdf`（单页光栅图），正文文字支持窗口级选区（拖选高亮、双击选词、跨块按阅读序复制）。
+结构化数据与命中区间来自 [`xdoc-model`](../xdoc-model)，PDF 页面像素与文本行来自 `xdoc_model::pdf`，本库只负责**画**与**文本选区注册**。
 
 零业务依赖 —— 不碰 IPC、搜索、会话、设置。宿主要提供的只有两样：
 
@@ -124,12 +124,13 @@ assert_eq!(xdoc_gpui::GPUI_KIT_VERSION, "0.9.1");   // 启动时可自检/打日
 | `render_docx(doc, hits, focus, theme, images) -> Vec<AnyElement>` | 整篇 docx（长文建议按块） |
 | `render_docx_block(doc, index, hits, theme, images) -> AnyElement` | 单块（配合虚拟滚动） |
 | `render_pptx(deck, hits, theme) -> Vec<AnyElement>` | 幻灯片：每页标题条 + 段落流 |
-| `render_sheet(book, theme, selected, vscroll, hscroll, hit_words, popup_close, popup_max_h, on_select_cell) -> AnyElement` | 表格：虚拟滚动 + 选中格 + 命中格子 + 列头菜单 |
+| `render_sheet(book, theme, selected, vscroll, hscroll, hit_words, popup_close, popup_max_h, on_select_cell) -> AnyElement` | 表格：虚拟滚动 + 选中格 + 命中格子 + 列头菜单；`on_select_cell: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>` 在单击非拖选时回调（可配合 `TextSelection::has_selection(window, cx)` 避免拖选/已有选区时弹格浮层）；格浮层已 `.occlude()` 不穿透；单元格渲染前按估算宽度预截断（`fit_sheet_cell_text`）以对齐文本选区索引与可见文本 |
 | `render_md(doc, hits, theme) -> Vec<AnyElement>` | 整篇 markdown |
 | `render_md_block(doc, ix, hits, theme) -> AnyElement` | 单个 markdown 块 |
 | `pdf_page_image(&PdfPage) -> Option<Arc<RenderImage>>` | RGBA 光栅页 → GPUI `RenderImage`（BGRA 转换；宿主缓存它可避免逐帧重编码） |
 | `render_pdf_image(image, page_w, page_h, max_w, theme) -> AnyElement` | 用已缓存 `RenderImage` 渲染单页纸张样式（按 `max_w` 等比缩放，放进宿主滚动容器） |
 | `render_pdf_page(&PdfPage, max_w, theme) -> AnyElement` | 便捷入口：内部 `pdf_page_image` + `render_pdf_image`（每次调用会转一次 RGBA） |
+| `SelectableStyledText::new(id, text, highlights, document_order)` | 可选中、可复制的富文本元素：在 `StyledText` + `HighlightStyle` 行内样式之上注册窗口级 `gpui_kit::base::TextSelection` 参与者；相邻块用 `document_order` 排阅读序，宿主用 `TextSelection::selected_text(window, cx)` / `selected_texts(window, cx)` 取选区文本。docx / Markdown / pptx / xlsx 正文已全部改用它渲染；xlsx 单元格预截断保证选区索引与可见文本一致 |
 
 `hits` 是 `xdoc_model` 的 `plain` 字节区间（`&[Range<usize>]`），由宿主的搜索引擎给出；
 本库负责把它映射到块/段落内的文本范围并高亮。
@@ -185,7 +186,7 @@ pub trait ImageProvider {
 - **markdown**：标题/段落/列表/引用/代码块/表格 ✓
 - **pptx**：每页标题条 + 段落流 + 命中 ✓；绝对坐标版式模型在 `xdoc-model` 里，本库暂按流式渲染
 - **xlsx**：虚拟滚动表格 + 命中格 + 合并区 ✓（列头/行号固定）
-- **pdf**：按页光栅图（白底纸张 + 细边框，`max_w` 等比缩放，保真还原字体/表格/底色/图片）✓；翻页与缩放由宿主控制
+- **pdf**：按页光栅图（白底纸张 + 细边框，`max_w` 等比缩放，保真还原字体/表格/底色/图片）✓；翻页、缩放与文本层选词/框选高亮由宿主控制（`xdoc_model::pdf::extract_text_lines` 提供归一化文本行/词框）
 
 ## 迁移历史
 

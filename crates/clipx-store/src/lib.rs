@@ -7,7 +7,7 @@ use std::thread;
 
 pub mod wpf;
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE entries (
@@ -56,6 +56,18 @@ CREATE VIRTUAL TABLE entries_fts USING fts5(
     text,
     ocr
 );
+
+-- v13：文件条目内的图片逐文件 OCR（一个 Files 条目可含多张图，各自独立状态/行框）。
+CREATE TABLE file_ocr (
+    entry_id   INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    state      INTEGER NOT NULL DEFAULT 0,
+    text       TEXT,
+    boxes      TEXT,
+    updated_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (entry_id, path)
+);
+CREATE INDEX idx_file_ocr_state ON file_ocr(state, entry_id);
 "#;
 
 /// 检索窄表（v8）：只放 entry_id + pinyin_blob。
@@ -230,6 +242,10 @@ enum Cmd {
         id: i64,
         reply: mpsc::Sender<Option<OcrRow>>,
     },
+    GetOcrText {
+        id: i64,
+        reply: mpsc::Sender<Option<String>>,
+    },
     MarkOcrPending {
         id: i64,
     },
@@ -248,6 +264,29 @@ enum Cmd {
     ListOcrBackfill {
         limit: i64,
         reply: mpsc::Sender<Vec<i64>>,
+    },
+    GetFileOcr {
+        entry_id: i64,
+        path: String,
+        reply: mpsc::Sender<Option<OcrRow>>,
+    },
+    MarkFileOcrPending {
+        entry_id: i64,
+        path: String,
+    },
+    MarkFileOcrFailed {
+        entry_id: i64,
+        path: String,
+    },
+    SetFileOcrResult {
+        entry_id: i64,
+        path: String,
+        text: String,
+        boxes: String,
+    },
+    ListFileOcrBackfill {
+        limit: i64,
+        reply: mpsc::Sender<Vec<(i64, String)>>,
     },
     Delete {
         id: i64,
@@ -452,6 +491,9 @@ impl Store {
                         Cmd::GetOcr { id, reply } => {
                             let _ = reply.send(handle_get_ocr(&conn, id));
                         }
+                        Cmd::GetOcrText { id, reply } => {
+                            let _ = reply.send(handle_get_ocr_text(&conn, id));
+                        }
                         Cmd::MarkOcrPending { id } => {
                             let _ = conn.execute(
                                 "UPDATE entries SET ocr_state = 1 WHERE id = ?1 AND kind = 1",
@@ -473,6 +515,39 @@ impl Store {
                         }
                         Cmd::ListOcrBackfill { limit, reply } => {
                             let _ = reply.send(handle_ocr_backfill(&conn, limit));
+                        }
+                        Cmd::GetFileOcr {
+                            entry_id,
+                            path,
+                            reply,
+                        } => {
+                            let _ = reply.send(handle_get_file_ocr(&conn, entry_id, &path));
+                        }
+                        Cmd::MarkFileOcrPending { entry_id, path } => {
+                            let _ = conn.execute(
+                                "UPDATE file_ocr SET state = 1, updated_ms = ?3
+                                 WHERE entry_id = ?1 AND path = ?2",
+                                params![entry_id, path, clipx_core::now_ms()],
+                            );
+                        }
+                        Cmd::MarkFileOcrFailed { entry_id, path } => {
+                            let _ = conn.execute(
+                                "UPDATE file_ocr SET state = 3, updated_ms = ?3
+                                 WHERE entry_id = ?1 AND path = ?2",
+                                params![entry_id, path, clipx_core::now_ms()],
+                            );
+                        }
+                        Cmd::SetFileOcrResult {
+                            entry_id,
+                            path,
+                            text,
+                            boxes,
+                        } => {
+                            let _ =
+                                handle_set_file_ocr_result(&mut conn, entry_id, &path, &text, &boxes);
+                        }
+                        Cmd::ListFileOcrBackfill { limit, reply } => {
+                            let _ = reply.send(handle_file_ocr_backfill(&conn, limit));
                         }
                         Cmd::Delete { id, reply } => {
                             let _ = reply.send(handle_delete(&mut conn, id));
@@ -844,6 +919,15 @@ impl Store {
         rx.recv().unwrap_or(None)
     }
 
+    /// 条目已聚合的 OCR 文本（图片条目 = 原图 OCR；文件条目 = 各图片 OCR 聚合）。
+    pub fn get_ocr_text(&self, id: i64) -> Option<String> {
+        let (reply, rx) = mpsc::channel();
+        if self.tx.send(Cmd::GetOcrText { id, reply }).is_err() {
+            return None;
+        }
+        rx.recv().unwrap_or(None)
+    }
+
     pub fn mark_ocr_pending(&self, id: i64) {
         let _ = self.tx.send(Cmd::MarkOcrPending { id });
     }
@@ -865,6 +949,59 @@ impl Store {
     pub fn list_ocr_backfill(&self, limit: i64) -> Vec<i64> {
         let (reply, rx) = mpsc::channel();
         if self.tx.send(Cmd::ListOcrBackfill { limit, reply }).is_err() {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    /// 文件条目内指定图片的 OCR 状态/文本/行框。
+    pub fn get_file_ocr(&self, entry_id: i64, path: &str) -> Option<OcrRow> {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(Cmd::GetFileOcr {
+                entry_id,
+                path: path.to_string(),
+                reply,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        rx.recv().unwrap_or(None)
+    }
+
+    pub fn mark_file_ocr_pending(&self, entry_id: i64, path: &str) {
+        let _ = self.tx.send(Cmd::MarkFileOcrPending {
+            entry_id,
+            path: path.to_string(),
+        });
+    }
+
+    pub fn mark_file_ocr_failed(&self, entry_id: i64, path: &str) {
+        let _ = self.tx.send(Cmd::MarkFileOcrFailed {
+            entry_id,
+            path: path.to_string(),
+        });
+    }
+
+    pub fn set_file_ocr_result(&self, entry_id: i64, path: &str, text: String, boxes: String) {
+        let _ = self.tx.send(Cmd::SetFileOcrResult {
+            entry_id,
+            path: path.to_string(),
+            text,
+            boxes,
+        });
+    }
+
+    /// 待 OCR 回填的文件图片（未处理或上次中断在队列中的）。
+    pub fn list_file_ocr_backfill(&self, limit: i64) -> Vec<(i64, String)> {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(Cmd::ListFileOcrBackfill { limit, reply })
+            .is_err()
+        {
             return Vec::new();
         }
         rx.recv().unwrap_or_default()
@@ -1035,6 +1172,28 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 [],
             )?;
         }
+        // v12 → v13：文件条目内图片逐文件 OCR 表。旧库按 file_paths_json 回填图片行
+        // （state=0，worker 启动后自动按需识别；非图片路径不建行）。
+        let has_file_ocr: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'file_ocr'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_file_ocr == 0 {
+            conn.execute_batch(
+                "CREATE TABLE file_ocr (
+                    entry_id   INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                    path       TEXT NOT NULL,
+                    state      INTEGER NOT NULL DEFAULT 0,
+                    text       TEXT,
+                    boxes      TEXT,
+                    updated_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (entry_id, path)
+                );
+                CREATE INDEX idx_file_ocr_state ON file_ocr(state, entry_id);",
+            )?;
+            backfill_file_ocr_rows(conn)?;
+        }
         // FTS 重建 + 全量拼音重算只在 v1/v2 → v3 那次结构变更时需要（pinyin_blob 是那次加的）。
         // 后续各版都不再触碰 FTS：避免每次升级都付「重建 7000 行 + 逐行重算拼音」的代价 ——
         // 对 111MB 的生产库是秒级，而且这段跑在 `Store::open` 的同步路径上 = 启动卡住。
@@ -1068,6 +1227,43 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
     }
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    Ok(())
+}
+
+fn backfill_file_ocr_rows(conn: &Connection) -> Result<()> {
+    let has_paths: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('payloads') WHERE name = 'file_paths_json'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_paths == 0 {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT e.id, p.file_paths_json
+             FROM entries e JOIN payloads p ON p.entry_id = e.id
+             WHERE e.kind = 2 AND p.file_paths_json IS NOT NULL",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        mapped.filter_map(|r| r.ok()).collect()
+    };
+    for (entry_id, json) in rows {
+        let Ok(paths) = serde_json::from_str::<Vec<String>>(&json) else {
+            continue;
+        };
+        for path in paths {
+            if clipx_core::path_looks_like_image(&path) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO file_ocr (entry_id, path, state, updated_ms)
+                     VALUES (?1, ?2, 0, 0)",
+                    params![entry_id, path],
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2633,6 +2829,16 @@ fn insert_payload(tx: &Transaction, id: i64, payload: &Payload) -> Result<()> {
                 "INSERT INTO entries_fts (entry_id, text) VALUES (?1, ?2)",
                 params![id, joined],
             )?;
+            // 文件条目中的图片自动进入 OCR 队列（逐路径记录，独立状态/行框）。
+            for path in paths {
+                if clipx_core::path_looks_like_image(path) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO file_ocr (entry_id, path, state, updated_ms)
+                         VALUES (?1, ?2, 0, 0)",
+                        params![id, path],
+                    )?;
+                }
+            }
         }
     }
     Ok(())
@@ -2674,6 +2880,19 @@ fn handle_get_image(conn: &Connection, id: i64) -> Option<ImageRow> {
     )
     .optional()
     .ok()
+    .flatten()
+}
+
+fn handle_get_ocr_text(conn: &Connection, id: i64) -> Option<String> {
+    conn.query_row(
+        "SELECT p.ocr_text FROM payloads p JOIN entries e ON e.id = p.entry_id
+         WHERE e.id = ?1 AND e.kind IN (1, 2)",
+        params![id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
     .flatten()
 }
 
@@ -2783,6 +3002,118 @@ fn handle_set_ocr_result(conn: &mut Connection, id: i64, text: &str, boxes: &str
     }
     tx.commit()?;
     Ok(())
+}
+
+fn handle_get_file_ocr(conn: &Connection, entry_id: i64, path: &str) -> Option<OcrRow> {
+    conn.query_row(
+        "SELECT state, text, boxes FROM file_ocr WHERE entry_id = ?1 AND path = ?2",
+        params![entry_id, path],
+        |r| {
+            Ok(OcrRow {
+                state: r.get(0)?,
+                text: r.get::<_, Option<String>>(1)?,
+                boxes: r.get::<_, Option<String>>(2)?,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// 文件图片 OCR 完成：更新该路径行，并把该条目所有完成图片的文本聚合进
+/// payloads.ocr_text / pinyin_blob / FTS（搜索与预览/OCR 粘贴共用）。
+fn handle_set_file_ocr_result(
+    conn: &mut Connection,
+    entry_id: i64,
+    path: &str,
+    text: &str,
+    boxes: &str,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
+        "UPDATE file_ocr SET state = 2, text = ?3, boxes = ?4, updated_ms = ?5
+         WHERE entry_id = ?1 AND path = ?2",
+        params![entry_id, path, text, boxes, clipx_core::now_ms()],
+    )?;
+    if changed > 0 {
+        rebuild_file_ocr_aggregate(&tx, entry_id)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn rebuild_file_ocr_aggregate(tx: &Transaction, entry_id: i64) -> Result<()> {
+    let payload: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT full_text, file_paths_json FROM payloads WHERE entry_id = ?1",
+            params![entry_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((full_text, paths_json)) = payload else {
+        return Ok(());
+    };
+    let paths: Vec<String> = paths_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default();
+    let mut stmt = tx.prepare(
+        "SELECT path, text FROM file_ocr
+         WHERE entry_id = ?1 AND state = 2 AND text IS NOT NULL AND trim(text) <> ''",
+    )?;
+    let mut by_path: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let rows = stmt.query_map(params![entry_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows.flatten() {
+        by_path.insert(row.0, row.1);
+    }
+    drop(stmt);
+    let mut parts: Vec<String> = Vec::new();
+    for p in &paths {
+        if let Some(t) = by_path.get(p) {
+            if !t.trim().is_empty() {
+                parts.push(t.clone());
+            }
+        }
+    }
+    let aggregated = parts.join("\n");
+    let paths_text = full_text.unwrap_or_default();
+    let pinyin_blob = if aggregated.trim().is_empty() {
+        clipx_core::pinyin::to_pinyin_blob(&paths_text)
+    } else if paths_text.trim().is_empty() {
+        clipx_core::pinyin::to_pinyin_blob(&aggregated)
+    } else {
+        clipx_core::pinyin::to_pinyin_blob(&format!("{paths_text}\n{aggregated}"))
+    };
+    tx.execute(
+        "UPDATE payloads SET ocr_text = ?2, pinyin_blob = ?3 WHERE entry_id = ?1",
+        params![entry_id, aggregated.clone(), pinyin_blob],
+    )?;
+    tx.execute("DELETE FROM entries_fts WHERE entry_id = ?1", params![entry_id])?;
+    tx.execute(
+        "INSERT INTO entries_fts (entry_id, text, ocr) VALUES (?1, ?2, ?3)",
+        params![entry_id, paths_text, aggregated],
+    )?;
+    Ok(())
+}
+
+fn handle_file_ocr_backfill(conn: &Connection, limit: i64) -> Vec<(i64, String)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT f.entry_id, f.path FROM file_ocr f
+         JOIN entries e ON e.id = f.entry_id
+         WHERE f.state IN (0, 1)
+         ORDER BY e.created_ms DESC, f.path ASC LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![limit], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(|r| r.ok()).collect()
 }
 
 fn handle_ocr_backfill(conn: &Connection, limit: i64) -> Vec<i64> {
@@ -3945,5 +4276,45 @@ mod tests {
         // 伴生行同步消失：FTS 搜不到，payload 取不到。
         assert_eq!(store.search_ex("很久以前", None, None, true, 10).len(), 0);
         assert!(store.get_text(old).is_none());
+    }
+
+    #[test]
+    fn file_image_ocr_roundtrip_and_aggregate_search() {
+        let (store, dir) = temp_store();
+        let img_path = dir.path().join("scan img.png");
+        let fake_png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        std::fs::write(&img_path, fake_png).unwrap();
+        let txt_path = dir.path().join("note.txt");
+        std::fs::write(&txt_path, b"hi").unwrap();
+        let entry = NewEntry::from_files(vec![
+            img_path.to_string_lossy().to_string(),
+            txt_path.to_string_lossy().to_string(),
+        ]);
+        let id = match store.insert(entry).unwrap() {
+            InsertOutcome::Inserted(id) => id,
+            InsertOutcome::Bumped(id) => id,
+        };
+        let p = img_path.to_string_lossy().to_string();
+        assert_eq!(store.list_file_ocr_backfill(10), vec![(id, p.clone())]);
+        let o = store.get_file_ocr(id, &p).unwrap();
+        assert_eq!(o.state, 0);
+        store.mark_file_ocr_pending(id, &p);
+        assert_eq!(store.get_file_ocr(id, &p).unwrap().state, 1);
+        store.set_file_ocr_result(
+            id,
+            &p,
+            "扫描文档 关键词 Zebra".into(),
+            r#"[{"text":"扫描文档 关键词 Zebra","x":0.0,"y":0.0,"w":1.0,"h":0.2}]"#.into(),
+        );
+        let o = store.get_file_ocr(id, &p).unwrap();
+        assert_eq!(o.state, 2);
+        assert!(o.boxes.as_deref().unwrap_or_default().contains("扫描文档"));
+        assert!(store.list_file_ocr_backfill(10).is_empty());
+        // 聚合进 payloads.ocr_text / pinyin_blob / FTS：可被搜索命中
+        assert_eq!(store.search_ex("关键词", None, None, true, 10).len(), 1);
+        assert_eq!(store.search_ex("Zebra", None, None, true, 10).len(), 1);
+        // 删除条目级联清理 file_ocr
+        assert!(store.delete(id));
+        assert!(store.get_file_ocr(id, &p).is_none());
     }
 }

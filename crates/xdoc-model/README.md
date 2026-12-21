@@ -37,7 +37,7 @@ PDF 额外提供跨平台页面光栅（纯 Rust `hayro`），产出 RGBA 像素
 | `odp` / `otp` | ✅ | — | ODF 演示 → `Deck`（绝对坐标文本框） |
 | `msg` | ✅ | — | Outlook 邮件 → `MailDoc`（主题/发件人/收件人/时间/正文/附件名） |
 | `rtf` | — | ✅ | 文本摘录（跳过 `\pict` 等对象） |
-| `pdf` | — | ✅（文本由内容索引管线） | **跨平台页面光栅**（`hayro`，RGBA + PNG，可缓存 `PdfDocument` 连续翻页）；未嵌入的 CJK 字体按需回退系统字体 |
+| `pdf` | ✅（文本层 `extract_text_lines`） | ✅（文本由内容索引管线） | **跨平台页面光栅**（`hayro`，RGBA + PNG，可缓存 `PdfDocument` 连续翻页）+ **归一化文本层**（`PdfTextLine`/`PdfTextWord`，供预览选词/框选/复制）；未嵌入的 CJK 字体按需回退系统字体 |
 
 本库**不做**：分页/文本绕排、图表/SmartArt/公式/动画、epub、压缩包内嵌（另有 archive 库）、OCR；
 邮件的 RTF 压缩正文（LZFu）也只取纯文本/HTML 兜底，不解压。
@@ -92,11 +92,12 @@ if let Some(doc) = parse_structured(std::path::Path::new("report.docx")) {
 // 只想要文本（RTF 等无结构化模型的格式）
 let text = extract::load_text(std::path::Path::new("letter.rtf"), "rtf")?;
 
-// PDF 页面光栅（跨平台，无原生依赖；连续翻页时先建 PdfDocument 复用解析结果）
+// PDF 页面光栅与文本层（跨平台，无原生依赖；连续翻页时先建 PdfDocument 复用解析结果）
 use xdoc_model::pdf::{PdfDocument, DEFAULT_MAX_EDGE};
 let pdf = PdfDocument::load(std::path::Path::new("report.pdf"))?;
 let page = pdf.render_page(0, DEFAULT_MAX_EDGE)?; // RGBA8，白底
 let png: Vec<u8> = page.to_png()?;                // worker / IPC 场景可直接传 PNG
+let lines = pdf.extract_text_lines(0)?;           // 归一化文本行/词框（x/y/w/h ∈ 0..=1）
 // 兼容旧调用方：extract::pdf_page(path, page, max_edge) -> (png, count, w_pt, h_pt)
 ```
 
@@ -106,6 +107,7 @@ let png: Vec<u8> = page.to_png()?;                // worker / IPC 场景可直�
 - `PdfDocument` 只读一次文件并解析页树，可跨线程 `Send + Sync`，适合宿主在预览 worker 里缓存后连续渲染多页；`render_page(path, idx, edge)` 是单页便捷入口。
 - 渲染长边夹在 `200..=3072`（默认 1600），限制单页像素上限，损坏/加密/异常 PDF 返回 `Err` 而不是 panic。
 - 内嵌字体会被直接解析；未嵌入的 CJK 字体（如 `STSong-Light`）按需加载系统回退字体（Windows 优先微软雅黑，macOS PingFang，Linux Noto CJK / WenQuanYi），也可用环境变量 `XDOC_PDF_FALLBACK_FONT=/path/to/font.ttc#0` 指定。
+- **文本层**：`PdfDocument::extract_text_lines(page_index) -> Result<Vec<PdfTextLine>, String>` 复用 `hayro` 的文本绘制回调收集字形位置，按页宽高归一化到 `0..=1`，行内按阅读序合并为 `PdfTextWord { text, x, y, w, h }`，行结构为 `PdfTextLine { text, x, y, w, h, words }`；损坏/异常 PDF 返回 `Err` 不 panic。宿主（clipx / FindX）用它实现 PDF 预览双击选词、框选按阅读序高亮与「复制选区」，无需另接 OCR 或 `pdf-extract` 坐标。
 - 命令行验证：`cargo run -p xdoc-model --example pdf_render -- input.pdf out.png [page=0] [max_edge=1600]`。
 
 ### 命中定位为什么在库里

@@ -29,6 +29,7 @@
 //! 详细边界见 `README.md`，各格式还原度边界见 `xdoc-model` 对应模块文档。
 
 mod render;
+mod selectable;
 #[cfg(feature = "pdf")]
 mod pdf;
 
@@ -36,6 +37,7 @@ pub use render::{
     SHEET_CELL_W, SHEET_GUTTER_W,
     render_docx, render_docx_block, render_md, render_md_block, render_pptx, render_sheet,
 };
+pub use selectable::SelectableStyledText;
 #[cfg(feature = "pdf")]
 pub use pdf::{pdf_page_image, render_pdf_image, render_pdf_page};
 

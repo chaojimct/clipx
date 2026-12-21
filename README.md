@@ -2,7 +2,7 @@
 
 Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + GPUI（gpui-kit）原生渲染**，常驻系统托盘/菜单栏，热键呼出**不抢焦点**的浮窗，SQLite（WAL + FTS5）本地存储，支持拼音搜索、批量队列粘贴、行内补全、OCR、文件对话框跳转与密码库只读填充。Windows 功能最完整；macOS 已实现核心链路（AppKit/AX/CGEventTap/Vision/Spotlight/Touch ID）；Linux 目前为构建骨架。
 
-当前版本：**v0.10.46**（2026-12-21）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.10.47**（2026-12-21）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -10,7 +10,7 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 
 ### 剪贴板历史
 - 采集文本、富文本（HTML）、图片与文件列表；blake3 强哈希去重；单次原子快照避免并发剪贴板竞争把富文本误判为纯文本。
-- SQLite（WAL + FTS5）持久化，schema **v12**；列表采用 **keyset 分页**，搜索下推 store，不把全量历史读进内存。
+- SQLite（WAL + FTS5）持久化，schema **v13**；列表采用 **keyset 分页**，搜索下推 store，不把全量历史读进内存。
 - 中文搜索支持全拼、首字母、次读音与常见模糊音（`z/zh`、`c/ch`、`s/sh`、`an/ang`、`en/eng`、`in/ing`），英文/数字走 FTS 前缀匹配。
 - `payload_search` 窄表 + 触发器同步拼音字段，列表查询不触碰图片大字段；图片缩略图与载荷按需加载、用后即释。
 - 置顶、常用短语、来源应用、保留天数、应用/标题/内容排除规则、敏感内容过滤；总条数与图片条数分别按容量裁剪。
@@ -19,6 +19,8 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 - 无焦点置顶窗：呼出时不夺走前台应用焦点，键盘输入走低级键盘钩子 + 独立键映射表。
 - 外观可配置：亮/暗/跟随系统、材质（Acrylic / Glass）、列表 / 平铺布局、三档密度、自定义主题色、透明度。
 - 预览面板：文本、图片（真实色彩）、OCR 文本与图上文字框选复制、富文档原生渲染（Word / Excel / PowerPoint / Markdown / ODF / MSG / CSV / TSV / PDF 页面预览，另有 RTF 文本摘录）、链接元数据。
+- 多文件条目预览：Files 条目内多个文件逐个切换（缩略图条、`<`/`>`、`Left/Right`、`PgUp/PgDn`），每个文件独立加载图片/OCR/富文档/PDF/纯文本预览；支持图片与文档混合。
+- 文档文字可选中复制：docx / Markdown / pptx / xlsx / PDF（文本层）/ 纯文本 / 代码均支持拖选高亮、双击选词；有选区时顶栏按钮变为「复制选区」，预览打开时 `Ctrl+C` 直接复制选区并入库。
 - 多选粘贴、双击粘贴、时间戳/来源展示、托盘菜单、主弹窗位置跟随光标或居中可选。
 
 ### 批量队列（FIFO / LIFO）
@@ -36,9 +38,11 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 ### OCR 与文档预览
 - 默认启用 `ocr-rapid`（RapidOCR ONNX / PP-OCRv6 small，DirectML 加速）；模型按需下载到 `Data/ocr-models/`，失败或未启用时回退 Windows Media OCR；macOS 使用系统 Vision（accurate，zh-Hans/zh-Hant/en-US）。
 - 识别结果保留行框与词框，支持预览图上悬停高亮、单击选词、框选多行按阅读序复制，预览正文支持原生拖选复制。
+- **文件条目图片自动 OCR**：Files 条目里的图片文件自动进入 OCR 队列，按文件独立保存状态/文本/行框（schema v13 `file_ocr` 表），聚合后的 OCR 文本写入 `payloads.ocr_text` 并可被搜索命中；预览时与单图条目一样支持选词/框选复制。历史文件条目升级后自动回填待处理图片。
 - `clipx-doc` 在 worker 线程解析文件，预览不进 FTS 索引；富文档复用 FindX 抽出的两个独立库：
-  - **`xdoc-model`**：纯解析/版式模型，无 UI 依赖。docx/doc/odt/ott/msg → 文档块模型（标题、段落、表格、列表、图片）；xlsx/xlsm 走首屏快照，xls/ods/ots/csv/tsv → 工作簿模型；pptx/ppt/odp/otp → 幻灯片模型；md/markdown/mdown → Markdown 块模型；RTF 走文本摘录；PDF 走纯 Rust `hayro` 页面光栅（跨平台、不打包 pdfium，未嵌入的 CJK 字体自动回退系统字体），并保留 `pdf-extract` 文本摘录用于信息栏与降级。
+  - **`xdoc-model`**：纯解析/版式模型，无 UI 依赖。docx/doc/odt/ott/msg → 文档块模型（标题、段落、表格、列表、图片）；xlsx/xlsm 走首屏快照，xls/ods/ots/csv/tsv → 工作簿模型；pptx/ppt/odp/otp → 幻灯片模型；md/markdown/mdown → Markdown 块模型；RTF 走文本摘录；PDF 走纯 Rust `hayro` 页面光栅（跨平台、不打包 pdfium，未嵌入的 CJK 字体自动回退系统字体），并提供 `extract_text_lines(page)` 归一化文本行/词框供预览选区；`pdf-extract` 仍用于信息栏文本摘录与降级。
   - **`xdoc-gpui`**：GPUI 原生渲染（配色与图片解码由宿主注入）。docx/markdown 按块虚拟滚动、自带右侧细滚动条；xlsx 虚拟表格 + 多工作表标签 + 单元格选中 + 横向滚动；pptx 按页渲染标题、正文与备注；PDF 以纸张样式渲染单页（首页在 worker 线程预热，支持上一页/下一页与长页纵向滚动）；docx 内嵌图片按需解码、缓存并限制最大边 1600px。
+  - **文本可选区**：`SelectableStyledText` 把 docx/Markdown/pptx/xlsx 的文本接入 `gpui_kit::base::TextSelection` 窗口选区（跨块按阅读序），预览内可拖选高亮、双击选词；xlsx 单元格在渲染前按估算宽度预截断加 `…`，保证选区高亮/复制与可见文本一致且不误触发列表自动滚动；PDF 文本层复刻同一套选词/框选高亮与「复制选区」。
   - 解析上限：结构化文档 64 MB、Markdown 16 MB；超限或解析失败自动降级元数据卡，预览永不 panic。纯文本/代码仍走 64 KB 头部摘录（UTF-8/BOM/UTF-16LE/GBK 回退）。
 
 ### 文件跳转、快速查找与密码库
@@ -91,7 +95,7 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 # 开发构建
 cargo build -p clipx-app --bin clipx
 
-# 全量单测（Windows 基线当前 322+ passed）
+# 全量单测（Windows 基线当前 325+ passed）
 cargo test --workspace --locked
 cargo test -p clipx-app --bin clipx --quiet
 
@@ -108,12 +112,12 @@ Windows 完整发布还包括 64 位与 32 位 `clipx-tsf` 信标 DLL（32 位�
 
 ```
 clipx-core       纯逻辑：条目模型、去重、搜索语义、拼音、容量与配置
-clipx-store      SQLite（WAL + FTS5）、分页查询、迁移、WPF 历史导入
+clipx-store      SQLite（WAL + FTS5）、分页查询、迁移、文件图片 OCR 表、WPF 历史导入
 clipx-monitor    剪贴板监听（Windows 事件驱动 / macOS changeCount）
-clipx-ocr        OCR trait 与调度（Windows Media/RapidOCR；macOS Vision）
+clipx-ocr        OCR trait 与调度（Windows Media/RapidOCR；macOS Vision；支持剪贴板图片与文件内图片）
 clipx-doc        文档型预览解析与摘录（worker 线程解析，不进 FTS）
-xdoc-model       文档解析/版式模型库（docx/xlsx/pptx/markdown/odf/msg/csv，无 UI 依赖）
-xdoc-gpui        GPUI 文档渲染组件库（docx/markdown/pptx/xlsx，配色与图片由宿主注入）
+xdoc-model       文档解析/版式模型库（docx/xlsx/pptx/markdown/odf/msg/csv/pdf，含 PDF 页面光栅与文本层，无 UI 依赖）
+xdoc-gpui        GPUI 文档渲染组件库（docx/markdown/pptx/xlsx/pdf 与可选中文字，配色与图片由宿主注入）
 findx2-pinyin    xdoc-model 依赖的拼音检索库
 clipx-everything 全盘检索（Windows Everything / macOS Spotlight / FindX）
 clipx-filejump   文件对话框跳转（Windows / macOS 后端）
@@ -131,7 +135,7 @@ clipx-app        GPUI UI、托盘/菜单栏、热键、逻辑状态机与平台�
 | 文档 | 内容 |
 |---|---|
 | [docs/PRD.md](docs/PRD.md) | 产品定位、场景、功能清单、非目标与验收口径 |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 当前架构、crate 分层、数据流、schema v12、输入/定位/粘贴链路 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 当前架构、crate 分层、数据流、schema v13、输入/定位/粘贴链路 |
 | [docs/INTERACTIONS.md](docs/INTERACTIONS.md) | 主面板、队列、HUD、行内补全、选区锚点与粘贴的交互规格 |
 | [docs/KEYMAP.md](docs/KEYMAP.md) | 键盘与鼠标路由规则、按键分级、文本编辑语义 |
 | [docs/VISUAL_SPEC.md](docs/VISUAL_SPEC.md) | 视觉 token、模式色、组件与动效规范 |

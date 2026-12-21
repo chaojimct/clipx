@@ -1,12 +1,12 @@
 # clipx 路线图
 
-> 状态：v2.3 · 2026-12-21 · 当前版本 **v0.10.46**（跨平台 PDF 页面预览：`xdoc-model` 的 `pdf` feature 切换纯 Rust `hayro`，`xdoc-gpui` 新增 PDF 页面组件，clipx 接通 PDF 原生预览与翻页；上一版 v0.10.45 为富文档原生预览版，v0.10.44 为文档与工程同步 + macOS 核心支持）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 状态：v2.4 · 2026-12-21 · 当前版本 **v0.10.47**（预览体验三合一：文件图片自动 OCR（schema v13）、多文件条目逐文件切换预览、文档/PDF 文字可选中复制；上一版 v0.10.46 为跨平台 PDF 页面预览，v0.10.45 为富文档原生预览版）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 1. 当前状态
 
 clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用形态：
 
-- **剪贴板核心**：文本/富文本/图片/文件采集、blake3 去重、SQLite WAL + FTS5、schema v12、keyset 分页、搜索下推、拼音模糊搜索、置顶/短语/过滤/保留/容量。
+- **剪贴板核心**：文本/富文本/图片/文件采集、blake3 去重、SQLite WAL + FTS5、schema v13（含 `file_ocr` 文件图片 OCR）、keyset 分页、搜索下推、拼音模糊搜索、置顶/短语/过滤/保留/容量。
 - **GPUI 主面板**：无焦点置顶、键盘钩子路由、预览（文本/图片/OCR/富文档原生渲染/链接）、主题/材质/布局/密度/主题色/透明度。
 - **批量队列**：FIFO/LIFO、`Alt+/` 切换、队列 HUD 独立锚点固定落位、行内卡片贴 HUD 右侧、候选窗避让、队列空 `F0/L0` 常显、列表入队顺序与出队一致性回归。
 - **行内补全与定位栈**：Windows TSF 信标 x64/x86 注入 + `GetTextExt`、UIA/光标/几何回退、多屏混合 DPI 归一化、只读选区锚点、150ms 平滑跟随动画（可配置）；macOS AX 定位（`AXBoundsForRange`/安全框/控件框）与共用浮层/动画。
@@ -31,6 +31,7 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 | macOS 核心支持（2026-12-20，随 v0.10.44 发布） | AppKit/GPUI 无焦点浮层与菜单栏、CGEventTap 键鼠、AX 光标/密码框/文件跳转、Vision OCR、Spotlight、Touch ID/钥匙串、Cmd+V/AX 直填、登录项自启、`scripts/build_macos.sh` dmg |
 | 富文档原生预览（2026-12-21，v0.10.45） | 迁入 FindX 抽库 `xdoc-model`/`xdoc-gpui`/`findx2-pinyin`；`PreviewFloat` 原生渲染 docx/xlsx/pptx/md，docx/md 虚拟滚动、xlsx 多表/选中格、docx 内嵌图片缓存；RTF/PDF 文本摘录保留；修复 Markdown 嵌套列表块顺序与编号 |
 | 跨平台 PDF 页面预览（2026-12-21，v0.10.46） | `xdoc-model` 的 `pdf` feature 从 pdfium 切换为纯 Rust `hayro =0.10.0`（MSRV 1.92），删除所有 pdfium 依赖；新增 `pdf::PdfDocument`/`PdfPage` 光栅与 CJK 系统字体回退、`examples/pdf_render`；`xdoc-gpui` 新增 `pdf_page_image`/`render_pdf_image`/`render_pdf_page`；`clipx-doc` 新增 `RichDoc::Pdf` 首页预热 + 文本摘录降级；`PreviewFloat` 原生 PDF 页面 + 上一页/下一页 + 错误重试；FindX 等其他调用方可直接复用 |
+| 预览体验三合一（2026-12-21，v0.10.47） | 文件条目内图片逐文件自动 OCR（schema v13 `file_ocr`，聚合参与搜索）；多文件条目缩略条/左右键逐文件切换与富预览；`SelectableStyledText` 让 docx/Markdown/pptx/xlsx/PDF 文本层可拖选/双击选词/复制选区，xlsx 预截断 + 格浮层 occlude，PDF 文本层 `PdfTextLine`/`extract_text_lines`，顶栏「复制选区」+ 全局 Ctrl+C 入库；同步 `xdoc-model`/`xdoc-gpui` 到 FindX |
 
 ## 3. 后续计划
 

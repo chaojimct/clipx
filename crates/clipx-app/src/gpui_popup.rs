@@ -80,7 +80,7 @@ use gpui_kit::*;
 use crate::logic::{self, AppEvt, PopupFrame, PopupMsg, PopupRow};
 use xdoc_gpui::{
     render_docx_block, render_md_block, render_pptx, render_sheet, DocTheme, ImageProvider,
-    ImageState,
+    ImageState, SelectableStyledText,
 };
 
 /// 一帧的配色。和 settings_win::palette 同源：基色对齐 WPF，选中/悬停按
@@ -1276,31 +1276,21 @@ impl Popup {
         }
         let has_ocr = !self.frame.preview_ocr_lines.is_empty();
         let actions = preview_actions_for(kind, pinned, has_ocr);
-        let mut file_images = self.frame.preview_file_images.clone();
-        if file_images.len() <= 1 && kind == 2 {
-            // 兜底：逻辑帧漏带 file_images 时，从路径清单里抠图片。
-            file_images = self
-                .frame
-                .preview_text
-                .lines()
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && clipx_core::path_looks_like_image(p))
-                .map(str::to_string)
-                .collect();
-        }
-        let file_image_idx = self
+        let file_paths = self.frame.preview_file_paths.clone();
+        let file_idx = self
             .frame
-            .preview_file_image_idx
-            .min(file_images.len().saturating_sub(1));
-        let gallery = if !self.frame.preview_gallery.is_empty() {
-            self.frame
-                .preview_gallery
+            .preview_file_idx
+            .min(file_paths.len().saturating_sub(1));
+        let gallery: Vec<Option<Arc<RenderImage>>> = if file_paths.len() > 1
+            && !self.frame.preview_gallery.is_empty()
+        {
+            file_paths
                 .iter()
-                .map(|img| raster(img))
+                .enumerate()
+                .map(|(i, _)| self.frame.preview_gallery.get(i).and_then(raster))
                 .collect()
         } else {
-            // 无预解码缩略图时仍占位，保证轮播条可见。
-            file_images.iter().map(|_| None).collect()
+            file_paths.iter().map(|_| None).collect()
         };
         let snap = PreviewSnap {
             active: self.visible && self.frame.preview_active,
@@ -1324,8 +1314,8 @@ impl Popup {
             meta_time,
             meta_detail: self.frame.preview_info.clone(),
             actions,
-            file_images,
-            file_image_idx,
+            file_paths,
+            file_idx,
             gallery,
             doc: self.frame.preview_doc.clone(),
             doc_path: self.frame.preview_doc_path.clone(),
@@ -3916,6 +3906,15 @@ fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAct
             });
         }
         2 => {
+            if has_ocr {
+                out.push(PreviewAction {
+                    action: "ocr",
+                    label: "OCR",
+                    icon_only: false,
+                    danger: false,
+                    primary: false,
+                });
+            }
             out.push(PreviewAction {
                 action: "openfile",
                 label: "打开",
@@ -4011,8 +4010,8 @@ struct PreviewSnap {
     meta_time: String,
     meta_detail: String,
     actions: Vec<PreviewAction>,
-    file_images: Vec<String>,
-    file_image_idx: usize,
+    file_paths: Vec<String>,
+    file_idx: usize,
     gallery: Vec<Option<Arc<RenderImage>>>,
     /// 结构化文档富预览模型（docx/md/pptx/xlsx）与源路径。
     doc: Option<clipx_doc::RichDoc>,
@@ -4084,6 +4083,7 @@ fn doc_theme(pal: Pal) -> DocTheme {
 }
 
 /// PDF 单页渲染缓存：同一文档同一页只做一次 RGBA 光栅与 GPUI 贴图转换。
+/// 矢量文本层（归一化坐标）在预览浮层里另存 `pdf_flat`，翻页时一并抽取。
 struct PdfRendered {
     image: Arc<RenderImage>,
     page_w: u32,
@@ -4120,8 +4120,8 @@ struct PreviewFloat {
     meta_time: String,
     meta_detail: String,
     actions: Vec<PreviewAction>,
-    file_images: Vec<String>,
-    file_image_idx: usize,
+    file_paths: Vec<String>,
+    file_idx: usize,
     gallery: Vec<Option<Arc<RenderImage>>>,
     /// 结构化文档富预览模型（docx/md/pptx/xlsx）与源路径。
     doc: Option<clipx_doc::RichDoc>,
@@ -4153,6 +4153,13 @@ struct PreviewFloat {
     doc_pdf_page: u32,
     doc_pdf_cache: Option<PdfRenderCache>,
     doc_pdf_scroll: ScrollHandle,
+    /// 当前 PDF 页的文本层扁平字表（归一化页面坐标），与 OCR 选区机制共用。
+    pdf_flat: Arc<Vec<logic::OcrFlatWord>>,
+    /// PDF 文本选区（锚点..当前字下标）与拖选锚点。
+    pdf_sel: Option<(usize, usize)>,
+    pdf_drag: Option<usize>,
+    /// PDF 页面在窗口坐标下的 bounds，用于把鼠标位置换算成 0..1 页面坐标。
+    pdf_bounds: Option<(f32, f32, f32, f32)>,
     /// 用户拖左缘定下的宽；None 则按内容比例自适应。
     user_w: Option<f32>,
     /// 当前已提交的逻辑宽（跟 HWND / PREVIEW_LOGICAL_W 对齐）。
@@ -4214,8 +4221,8 @@ impl PreviewFloat {
             meta_time: String::new(),
             meta_detail: String::new(),
             actions: Vec::new(),
-            file_images: Vec::new(),
-            file_image_idx: 0,
+            file_paths: Vec::new(),
+            file_idx: 0,
             gallery: Vec::new(),
             doc: None,
             doc_path: String::new(),
@@ -4223,6 +4230,10 @@ impl PreviewFloat {
             doc_pdf_page: 0,
             doc_pdf_cache: None,
             doc_pdf_scroll: ScrollHandle::new(),
+            pdf_flat: Arc::new(Vec::new()),
+            pdf_sel: None,
+            pdf_drag: None,
+            pdf_bounds: None,
             doc_scroll: ScrollHandle::new(),
             doc_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
             doc_avg_h: 40.0,
@@ -4282,9 +4293,36 @@ impl PreviewFloat {
         Pal::new(self.dark, &self.batch_mode, self.ui_accent, self.glass)
     }
 
+    /// 复制预览文档里的文字选区；没有选区时回退为整份预览文本。
+    fn copy_doc_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut text = self.pdf_selected_text().unwrap_or_default();
+        if text.trim().is_empty() {
+            text = gpui_kit::base::TextSelection::selected_text(window, cx);
+        }
+        if text.trim().is_empty() {
+            // PDF 的 `text` 可能只是“未提取到文本”的占位说明，别把它当正文复制。
+            let t = self.text.trim();
+            if !(t.starts_with("（未提取到文本") && t.ends_with('）')) {
+                text = self.text.clone();
+            }
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        let _ = self.evt_tx.send(AppEvt::PreviewDocCopied(text));
+    }
+
+    /// PDF 文本层的本地选区文本（按锚点..当前字下标拼阅读序文本）。
+    fn pdf_selected_text(&self) -> Option<String> {
+        let (a, b) = self.pdf_sel?;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let text = logic::ocr_text_in_word_range(&self.pdf_flat, lo, hi);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     /// 按图片比例推宽；无图时用默认宽。去掉元信息行后 chrome 更矮。
     fn content_width(&self) -> f32 {
-        let show_gallery = self.gallery.len() > 1 || self.file_images.len() > 1;
+        let show_gallery = self.gallery.len() > 1 || self.file_paths.len() > 1;
         let chrome = if show_gallery { 170.0 } else { 100.0 };
         let content_h = (self.main_h - chrome).clamp(100.0, 620.0);
         if self.image.is_some() && self.img_w > 1.0 && self.img_h > 1.0 {
@@ -4316,6 +4354,7 @@ impl PreviewFloat {
     fn apply(&mut self, snap: PreviewSnap, window: &mut Window, cx: &mut Context<Self>) {
         let _span = std::time::Instant::now();
         let was = self.active && self.visible;
+        let content_changed = self.doc_path != snap.doc_path || self.text != snap.text;
         self.active = snap.active;
         self.loading = snap.loading;
         self.info = snap.info;
@@ -4339,18 +4378,28 @@ impl PreviewFloat {
         self.meta_time = snap.meta_time;
         self.meta_detail = snap.meta_detail;
         self.actions = snap.actions;
-        self.file_images = snap.file_images;
-        self.file_image_idx = snap.file_image_idx;
+        self.file_paths = snap.file_paths;
+        self.file_idx = snap.file_idx;
         self.gallery = snap.gallery;
         let doc_changed = self.doc_path != snap.doc_path;
         self.doc = snap.doc;
         self.doc_path = snap.doc_path;
+        if content_changed || (!was && self.active) || !self.active {
+            gpui_kit::base::TextSelection::clear(window, cx);
+            crate::keyboard_hook::clear_preview_text_selection();
+            self.pdf_sel = None;
+            self.pdf_drag = None;
+        }
         if doc_changed {
             self.doc_scroll = ScrollHandle::new();
             self.doc_pdf_src = 0;
             self.doc_pdf_page = 0;
             self.doc_pdf_cache = None;
             self.doc_pdf_scroll = ScrollHandle::new();
+            self.pdf_flat = Arc::new(Vec::new());
+            self.pdf_sel = None;
+            self.pdf_drag = None;
+            self.pdf_bounds = None;
             self.doc_list = gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.));
             self.doc_avg_h = 40.0;
             self.doc_hint_restored = false;
@@ -4422,6 +4471,11 @@ impl PreviewFloat {
         self.doc_pdf_page = next;
         self.doc_pdf_cache = None;
         self.doc_pdf_scroll = ScrollHandle::new();
+        self.pdf_flat = Arc::new(Vec::new());
+        self.pdf_sel = None;
+        self.pdf_drag = None;
+        self.pdf_bounds = None;
+        crate::keyboard_hook::clear_preview_text_selection();
         cx.notify();
     }
 
@@ -4563,6 +4617,10 @@ impl PreviewFloat {
                     self.doc_pdf_page = 0;
                     self.doc_pdf_cache = None;
                     self.doc_pdf_scroll = ScrollHandle::new();
+                    self.pdf_flat = Arc::new(Vec::new());
+                    self.pdf_sel = None;
+                    self.pdf_drag = None;
+                    self.pdf_bounds = None;
                 }
                 let count = p.doc.page_count().max(1);
                 let page = self.doc_pdf_page.min(count.saturating_sub(1));
@@ -4597,6 +4655,12 @@ impl PreviewFloat {
                             })
                     };
                     self.doc_pdf_cache = Some(PdfRenderCache { src, page, result });
+                    // 同一页的矢量文本层：翻页/换文档才重抽，给选区高亮与复制用。
+                    let lines = p.doc.extract_text_lines(page).unwrap_or_default();
+                    let views = logic::pdf_text_to_ocr_lines(&lines);
+                    self.pdf_flat = Arc::new(logic::flatten_ocr_words(&views));
+                    self.pdf_sel = None;
+                    self.pdf_drag = None;
                 }
                 let entity = cx.entity();
                 let mut root = div().w_full().flex_1().min_h(px(0.)).flex().flex_col();
@@ -4677,13 +4741,181 @@ impl PreviewFloat {
                     .px(px(12.))
                     .py(px(10.));
                 let body = match self.doc_pdf_cache.as_ref().map(|c| &c.result) {
-                    Some(Ok(r)) => body.child(xdoc_gpui::render_pdf_image(
-                        r.image.clone(),
-                        r.page_w,
-                        r.page_h,
-                        avail_w,
-                        &theme,
-                    )),
+                    Some(Ok(r)) => {
+                        let page_w_px = avail_w.clamp(120.0, 4096.0);
+                        let page_h_px =
+                            (page_w_px * r.page_h as f32 / r.page_w as f32).max(1.0);
+                        let flat_pdf = self.pdf_flat.clone();
+                        let sel_runs = self
+                            .pdf_sel
+                            .map(|(a, b)| logic::ocr_selection_runs(&flat_pdf, a, b))
+                            .unwrap_or_default();
+                        let ent_canvas = entity.clone();
+                        let ent_down = entity.clone();
+                        let ent_move = entity.clone();
+                        let ent_up = entity.clone();
+                        let page_el = div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("clipx-pdf-page")
+                                    .relative()
+                                    .w(px(page_w_px))
+                                    .h(px(page_h_px))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(theme.border_soft)
+                                    .bg(theme.surface_raised)
+                                    .overflow_hidden()
+                                    .child(
+                                        img(ImageSource::Render(r.image.clone()))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, cx| {
+                                                let b = (
+                                                    bounds.origin.x.as_f32(),
+                                                    bounds.origin.y.as_f32(),
+                                                    bounds.size.width.as_f32(),
+                                                    bounds.size.height.as_f32(),
+                                                );
+                                                ent_canvas.update(cx, |this, _| {
+                                                    if this.pdf_bounds != Some(b) {
+                                                        this.pdf_bounds = Some(b);
+                                                    }
+                                                });
+                                            },
+                                            |_, (), _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full(),
+                                    )
+                                    .children(sel_runs.into_iter().enumerate().map(
+                                        |(ri, run)| {
+                                            let x = run[0] * page_w_px;
+                                            let y = run[1] * page_h_px;
+                                            let ww = ((run[2] - run[0]) * page_w_px).max(2.0);
+                                            let hh = ((run[3] - run[1]) * page_h_px).max(4.0);
+                                            div()
+                                                .id(("clipx-pdf-run", ri as u64))
+                                                .absolute()
+                                                .left(px(x))
+                                                .top(px(y))
+                                                .w(px(ww))
+                                                .h(px(hh))
+                                                .rounded(px(2.))
+                                                .bg(rgba_hex(0x3B82F6, 0x55))
+                                                .border_1()
+                                                .border_color(rgba_hex(0x60A5FA, 0x88))
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("clipx-pdf-hit")
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full()
+                                            .cursor_text()
+                                            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                                let mx = event.position.x.as_f32();
+                                                let my = event.position.y.as_f32();
+                                                let click_count = event.click_count;
+                                                ent_down.update(cx, |this, cx| {
+                                                    let Some((bx, by, bw, bh)) = this.pdf_bounds
+                                                    else {
+                                                        return;
+                                                    };
+                                                    if bw <= 1.0 || bh <= 1.0 {
+                                                        return;
+                                                    }
+                                                    let nx = ((mx - bx) / bw).clamp(0.0, 1.0);
+                                                    let ny = ((my - by) / bh).clamp(0.0, 1.0);
+                                                    if let Some(idx) = logic::ocr_nearest_word(
+                                                        &this.pdf_flat,
+                                                        nx,
+                                                        ny,
+                                                    ) {
+                                                        if click_count >= 2 {
+                                                            if let Some((a, b)) =
+                                                                logic::ocr_line_range(
+                                                                    &this.pdf_flat,
+                                                                    idx,
+                                                                )
+                                                            {
+                                                                this.pdf_sel = Some((a, b));
+                                                                this.pdf_drag = None;
+                                                            }
+                                                        } else {
+                                                            this.pdf_drag = Some(idx);
+                                                            this.pdf_sel = Some((idx, idx));
+                                                        }
+                                                        let text = this
+                                                            .pdf_selected_text()
+                                                            .unwrap_or_default();
+                                                        crate::keyboard_hook::set_preview_text_selection(
+                                                            (!text.trim().is_empty())
+                                                                .then_some(text),
+                                                        );
+                                                    } else {
+                                                        this.pdf_sel = None;
+                                                        this.pdf_drag = None;
+                                                        crate::keyboard_hook::clear_preview_text_selection();
+                                                    }
+                                                    cx.notify();
+                                                });
+                                                cx.stop_propagation();
+                                            })
+                                            .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+                                                let mx = event.position.x.as_f32();
+                                                let my = event.position.y.as_f32();
+                                                ent_move.update(cx, |this, cx| {
+                                                    let Some(anchor) = this.pdf_drag else {
+                                                        return;
+                                                    };
+                                                    let Some((bx, by, bw, bh)) = this.pdf_bounds
+                                                    else {
+                                                        return;
+                                                    };
+                                                    if bw <= 1.0 || bh <= 1.0 {
+                                                        return;
+                                                    }
+                                                    let nx = ((mx - bx) / bw).clamp(0.0, 1.0);
+                                                    let ny = ((my - by) / bh).clamp(0.0, 1.0);
+                                                    if let Some(idx) = logic::ocr_nearest_word(
+                                                        &this.pdf_flat,
+                                                        nx,
+                                                        ny,
+                                                    ) {
+                                                        let next = Some((anchor, idx));
+                                                        if this.pdf_sel != next {
+                                                            this.pdf_sel = next;
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                });
+                                            })
+                                            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                                                ent_up.update(cx, |this, cx| {
+                                                    this.pdf_drag = None;
+                                                    let text = this
+                                                        .pdf_selected_text()
+                                                        .unwrap_or_default();
+                                                    crate::keyboard_hook::set_preview_text_selection(
+                                                        (!text.trim().is_empty())
+                                                            .then_some(text),
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            );
+                        body.child(page_el)
+                    }
                     Some(Err(msg)) => {
                         let msg = msg.clone();
                         let ent = entity.clone();
@@ -4704,6 +4936,9 @@ impl PreviewFloat {
                             .on_click(move |_, _, cx| {
                                 ent.update(cx, |this, cx| {
                                     this.doc_pdf_cache = None;
+                                    this.pdf_flat = Arc::new(Vec::new());
+                                    this.pdf_sel = None;
+                                    this.pdf_drag = None;
                                     cx.notify();
                                 });
                             });
@@ -4779,8 +5014,12 @@ impl PreviewFloat {
                     });
                 }));
                 let entity_sel = entity.clone();
-                let on_select: Option<Rc<dyn Fn(usize, usize, &mut App)>> =
-                    Some(Rc::new(move |r, c, app| {
+                let on_select: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>> =
+                    Some(Rc::new(move |r, c, window, app| {
+                        // 正在拖选单元格文字时不弹格浮层，让选区保持可见、可复制。
+                        if gpui_kit::base::TextSelection::has_selection(window, app) {
+                            return;
+                        }
                         entity_sel.update(app, |this, cx| {
                             this.doc_sheet_sel = if this.doc_sheet_sel == Some((r, c)) {
                                 None
@@ -5048,7 +5287,7 @@ impl PreviewFloat {
 }
 
 impl Render for PreviewFloat {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         fps_tick("preview");
         if !self.active || !self.visible {
             self.pending_show = false;
@@ -5075,9 +5314,9 @@ impl Render for PreviewFloat {
         let actions = self.actions.clone();
         let color_hit = logic::parse_clipboard_color(&self.text).is_some();
         let gallery = self.gallery.clone();
-        let file_images = self.file_images.clone();
-        let file_image_idx = self.file_image_idx;
-        let show_gallery = gallery.len() > 1 || file_images.len() > 1;
+        let file_paths = self.file_paths.clone();
+        let file_idx = self.file_idx;
+        let show_gallery = file_paths.len() > 1;
         // 宽度补间期间按插值宽布局，文本/图片视口才会随窗口平滑 reflow。
         let preview_w = self.layout_width();
         let max_w = (preview_w - 36.0).max(160.0);
@@ -5114,10 +5353,31 @@ impl Render for PreviewFloat {
             .clone()
             .map(|d| self.render_rich_body(&d, cx));
         let has_rich_doc = rich_body.is_some();
+        let pdf_active = matches!(self.doc, Some(clipx_doc::RichDoc::Pdf(_)));
+        // PDF 文字是叠加在光栅页上的文本层（本地选区），不参与 GPUI 窗口选区。
+        let doc_selectable = has_rich_doc && !pdf_active;
+        let doc_copyable = has_rich_doc;
+        let pdf_has_sel = pdf_active && self.pdf_sel.is_some() && !self.pdf_flat.is_empty();
+        // 非 PDF 文档 / 纯文本 / 代码走 GPUI 窗口选区，选中后按钮文案同步切成「复制选区」。
+        let window_has_sel =
+            !pdf_active && gpui_kit::base::TextSelection::has_selection(window, cx);
+        let text_selectable = !has_rich_doc
+            && image.is_none()
+            && !loading
+            && !color_hit
+            && !link_active;
 
         let ui = div()
             .size_full()
             .relative()
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                // PDF 本地选区优先：GPUI 窗口选区里没有 PDF 文本层。
+                let sel = this.pdf_selected_text().or_else(|| {
+                    let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
+                    (!sel.trim().is_empty()).then_some(sel)
+                });
+                crate::keyboard_hook::set_preview_text_selection(sel);
+            }))
             .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, window, cx| {
                 let Some((sx0, w0)) = this.resize_drag else {
                     return;
@@ -5192,8 +5452,15 @@ impl Render for PreviewFloat {
                                             .child(kind_label),
                                     )
                                     .child(div().flex_1())
-                                    .when(sel_on, |this| {
+                                    .when(sel_on || doc_copyable || text_selectable, |this| {
                                         let tx = tx.clone();
+                                        let entity = entity.clone();
+                                        let ocr_copy = sel_on;
+                                        let copy_label = if ocr_copy || (pdf_active && pdf_has_sel) || window_has_sel {
+                                            "复制选区"
+                                        } else {
+                                            "复制文字"
+                                        };
                                         this.child(
                                             div()
                                                 .id("clipx-preview-copy")
@@ -5204,10 +5471,20 @@ impl Render for PreviewFloat {
                                                 .bg(rgba_hex(pal.mode, 0x33))
                                                 .text_size(px(11.))
                                                 .text_color(paint(pal.accent_ink))
-                                                .child("复制选区")
-                                                .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                                                    let _ = tx.send(AppEvt::PreviewCopySelection);
-                                                }),
+                                                .child(copy_label)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_, window, cx| {
+                                                        if ocr_copy {
+                                                            let _ = tx.send(AppEvt::PreviewCopySelection);
+                                                        } else {
+                                                            entity.update(cx, |this, cx| {
+                                                                this.copy_doc_text(window, cx);
+                                                            });
+                                                        }
+                                                        cx.stop_propagation();
+                                                    },
+                                                ),
                                         )
                                     }),
                             )
@@ -5280,7 +5557,19 @@ impl Render for PreviewFloat {
                                             tx.clone(),
                                         ))
                                     })
-                                    .when_some(rich_body, |this, body| this.child(body))
+                                    .when_some(rich_body, |this, body| {
+                                        let mut wrap = div().flex_1().min_h(px(0.)).flex().flex_col();
+                                        if doc_selectable {
+                                            let tx = tx.clone();
+                                            wrap = wrap.on_mouse_down(
+                                                MouseButton::Left,
+                                                move |_, _, _| {
+                                                    let _ = tx.send(AppEvt::PreviewTextFocus(true));
+                                                },
+                                            );
+                                        }
+                                        this.child(wrap.child(body))
+                                    })
                                     .when(link_active && image.is_none() && !loading && !has_rich_doc, |this| {
                                         this.child(preview_link_body(
                                             link_loading,
@@ -5300,7 +5589,7 @@ impl Render for PreviewFloat {
                                     .when(!color_hit && mono && image.is_none() && lines.is_empty() && !has_rich_doc, |this| {
                                         this.child(preview_code_body(text.clone(), pal, tx.clone()))
                                     })
-                                    .when(image.is_none() && !color_hit && !link_active && !show_gallery && !(mono && lines.is_empty()) && !has_rich_doc, |this| {
+                                    .when(image.is_none() && !color_hit && !link_active && !(mono && lines.is_empty()) && !has_rich_doc, |this| {
                                         this.child(
                                             div()
                                                 .id("clipx-preview-text")
@@ -5313,7 +5602,12 @@ impl Render for PreviewFloat {
                                                 .text_color(ink(pal))
                                                 .when(mono, |style| style.font_family("Consolas"))
                                                 .cursor_text()
-                                                .child(text.clone())
+                                                .child(SelectableStyledText::new(
+                                                    ("clipx-preview-plain-text", 0u64),
+                                                    SharedString::from(text.clone()),
+                                                    Vec::new(),
+                                                    0,
+                                                ))
                                                 .on_mouse_down(MouseButton::Left, {
                                                     let tx = tx.clone();
                                                     move |_, _, _| {
@@ -5325,10 +5619,11 @@ impl Render for PreviewFloat {
                             )
                             // 缩略图条放在预览内容区外，避免大图把轮播裁掉。
                             .when(show_gallery, |this| {
-                                this.child(preview_gallery_strip(
+                                this.child(preview_file_strip(
                                     gallery.clone(),
-                                    file_image_idx,
-                                    file_images.clone(),
+                                    file_idx,
+                                    file_paths.clone(),
+                                    preview_w,
                                     pal,
                                     tx.clone(),
                                 ))
@@ -5732,36 +6027,113 @@ fn preview_code_body(text: String, pal: Pal, tx: mpsc::Sender<AppEvt>) -> AnyEle
                         .min_w(px(0.))
                         .text_size(px(12.))
                         .text_color(ink(pal))
-                        .child(if line.is_empty() { " ".into() } else { line }),
+                        .child(SelectableStyledText::new(
+                            ("clipx-code-line-text", i as u64),
+                            SharedString::from(if line.is_empty() {
+                                " ".to_string()
+                            } else {
+                                line
+                            }),
+                            Vec::new(),
+                            i as u64,
+                        )),
                 ),
         );
     }
     col.into_any_element()
 }
 
-fn preview_gallery_strip(
+const FILE_STRIP_CHIP_W: f32 = 114.0;
+/// 窄预览（多图片条目按图片比例收窄）下改窄 chip，保证 2 个文件 + 省略号仍能同屏。
+const FILE_STRIP_CHIP_W_NARROW: f32 = 104.0;
+const FILE_STRIP_GAP: f32 = 6.0;
+const FILE_STRIP_ARROW_W: f32 = 26.0;
+const FILE_STRIP_PAD_X: f32 = 12.0;
+const FILE_STRIP_ELLIPSIS_W: f32 = 10.0;
+
+fn file_strip_chip_w(preview_w: f32) -> f32 {
+    if preview_w < 420.0 {
+        FILE_STRIP_CHIP_W_NARROW
+    } else {
+        FILE_STRIP_CHIP_W
+    }
+}
+
+/// 多文件缩略条在给定预览宽度下显示的下标窗口 `[start, end)`。
+/// 始终包含当前下标；优先居中，放不下再贴边收拢省略号，最后才减少可见 chip 数。
+fn preview_file_strip_range(n: usize, idx: usize, preview_w: f32) -> (usize, usize) {
+    const MAX_VISIBLE: usize = 8;
+    if n == 0 {
+        return (0, 0);
+    }
+    let idx = idx.min(n - 1);
+    let chip_w = file_strip_chip_w(preview_w);
+    // 两端箭头、外边距和各子项 gap 之外的可用宽。
+    let usable = (preview_w
+        - 2.0 * FILE_STRIP_PAD_X
+        - 2.0 * FILE_STRIP_ARROW_W
+        - 3.0 * FILE_STRIP_GAP
+        - 0.5)
+        .max(0.0);
+    let width_for = |k: usize, left: bool, right: bool| -> f32 {
+        let ind = usize::from(left) + usize::from(right);
+        let children = k + ind;
+        k as f32 * chip_w
+            + ind as f32 * FILE_STRIP_ELLIPSIS_W
+            + children.saturating_sub(1) as f32 * FILE_STRIP_GAP
+    };
+    let max_vis = n.min(MAX_VISIBLE);
+    for vis in (1..=max_vis).rev() {
+        let max_start = n - vis;
+        let mut cands: Vec<usize> = Vec::new();
+        let mut push = |s: usize| {
+            if s <= max_start && !cands.contains(&s) {
+                cands.push(s);
+            }
+        };
+        push(idx.saturating_sub(vis / 2).min(max_start));
+        push(idx.min(max_start));
+        push((idx + 1).saturating_sub(vis).min(max_start));
+        for start in cands {
+            let end = start + vis;
+            if width_for(vis, start > 0, end < n) <= usable {
+                return (start, end);
+            }
+        }
+    }
+    (idx, idx + 1)
+}
+
+fn preview_file_strip(
     gallery: Vec<Option<Arc<RenderImage>>>,
     idx: usize,
     paths: Vec<String>,
+    preview_w: f32,
     pal: Pal,
     tx: mpsc::Sender<AppEvt>,
-) -> impl IntoElement {
-    let n = gallery.len().max(paths.len());
+) -> AnyElement {
+    let n = paths.len();
+    if n == 0 {
+        return div().into_any_element();
+    }
+    let idx = idx.min(n - 1);
+    let (start, end) = preview_file_strip_range(n, idx, preview_w);
+    let chip_w = file_strip_chip_w(preview_w);
     div()
-        .id("clipx-gallery-strip")
+        .id("clipx-file-strip")
         .w_full()
         .flex_shrink_0()
-        .px(px(12.))
+        .px(px(FILE_STRIP_PAD_X))
         .pb(px(10.))
         .pt(px(2.))
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(FILE_STRIP_GAP))
         .child({
             let tx = tx.clone();
             div()
-                .id("clipx-gallery-prev")
-                .w(px(26.))
+                .id("clipx-file-prev")
+                .w(px(FILE_STRIP_ARROW_W))
                 .h(px(46.))
                 .rounded(px(7.))
                 .cursor_pointer()
@@ -5781,21 +6153,50 @@ fn preview_gallery_strip(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .overflow_x_hidden()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .children((0..n).map(|i| {
+                .when(start > 0, |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.))
+                            .text_color(ink_muted(pal))
+                            .child("…"),
+                    )
+                })
+                .children((start..end).map(|i| {
                     let on = i == idx;
                     let tx = tx.clone();
                     let thumb = gallery.get(i).and_then(|t| t.clone());
+                    let path = &paths[i];
+                    let name = std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(path)
+                        .to_string();
+                    let ext = std::path::Path::new(path)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_uppercase())
+                        .unwrap_or_default();
+                    let short_name: String = if name.chars().count() > 12 {
+                        format!("{}…", name.chars().take(11).collect::<String>())
+                    } else {
+                        name
+                    };
+                    let ext_badge: String = ext.chars().take(4).collect();
                     div()
-                        .id(("clipx-gallery-thumb", i as u64))
-                        .w(px(46.))
+                        .id(("clipx-file-chip", i as u64))
+                        .w(px(chip_w))
                         .h(px(46.))
+                        .px(px(5.))
                         .rounded(px(8.))
                         .flex_shrink_0()
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
                         .overflow_hidden()
                         .border_1()
                         .border_color(if on {
@@ -5803,33 +6204,87 @@ fn preview_gallery_strip(
                         } else {
                             rgba_hex(pal.border, if pal.dark { 0x55 } else { 0x77 })
                         })
-                        .bg(rgba_hex(pal.surface, 0x88))
+                        .bg(if on {
+                            rgba_hex(pal.surface, 0xDD)
+                        } else {
+                            rgba_hex(pal.surface, 0x88)
+                        })
                         .when(on, |this| this.border_2())
                         .child(match thumb {
-                            Some(image) => img(ImageSource::Render(image))
-                                .size_full()
-                                .object_fit(ObjectFit::Cover)
+                            Some(image) => div()
+                                .w(px(30.))
+                                .h(px(30.))
+                                .rounded(px(5.))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(
+                                    img(ImageSource::Render(image))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
                                 .into_any_element(),
                             None => div()
-                                .size_full()
+                                .w(px(30.))
+                                .h(px(30.))
+                                .rounded(px(5.))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(11.))
-                                .text_color(ink_muted(pal))
-                                .child(format!("{}", i + 1))
+                                .bg(rgba_hex(pal.surface, 0xEE))
+                                .border_1()
+                                .border_color(rgba_hex(pal.border, 0x55))
+                                .text_size(px(9.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if on { paint(pal.accent_ink) } else { ink_secondary(pal) })
+                                .child(if ext_badge.is_empty() {
+                                    "FILE".to_string()
+                                } else {
+                                    ext_badge
+                                })
                                 .into_any_element(),
                         })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .text_size(px(11.))
+                                        .text_color(ink(pal))
+                                        .child(short_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .text_color(ink_muted(pal))
+                                        .child(format!("{}/{}", i + 1, n)),
+                                ),
+                        )
                         .on_mouse_down(MouseButton::Left, move |_, _, _| {
                             let _ = tx.send(AppEvt::PreviewSelectImage(i));
                         })
-                })),
+                }))
+                .when(end < n, |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.))
+                            .text_color(ink_muted(pal))
+                            .child("…"),
+                    )
+                }),
         )
         .child({
             let tx = tx.clone();
             div()
-                .id("clipx-gallery-next")
-                .w(px(26.))
+                .id("clipx-file-next")
+                .w(px(FILE_STRIP_ARROW_W))
                 .h(px(46.))
                 .rounded(px(7.))
                 .cursor_pointer()
@@ -5845,6 +6300,7 @@ fn preview_gallery_strip(
                     let _ = tx.send(AppEvt::PreviewStepImage(1));
                 })
         })
+        .into_any_element()
 }
 
 /// 主窗两侧可用宽度的较大者（逻辑像素）。放不下时用它收窄预览。
@@ -7503,6 +7959,30 @@ mod raster_color_tests {
             "wheel input handler must not request animation frames directly"
         );
         assert!(body.contains("cx.notify()"));
+    }
+
+    #[test]
+    fn file_strip_range_fits_preview_width_and_keeps_current_visible() {
+        use super::preview_file_strip_range;
+        // 文档预览 520 宽：6 个文件时最多 3 个 chip + 省略号。
+        assert_eq!(preview_file_strip_range(6, 0, 520.0), (0, 3));
+        assert_eq!(preview_file_strip_range(6, 1, 520.0), (0, 3));
+        assert_eq!(preview_file_strip_range(6, 3, 520.0), (2, 5));
+        assert_eq!(preview_file_strip_range(6, 5, 520.0), (3, 6));
+        // 窄图片预览 352 宽：2 个 chip 也要完整显示；切到中间下标时不越界。
+        assert_eq!(preview_file_strip_range(2, 0, 352.5), (0, 2));
+        assert_eq!(preview_file_strip_range(2, 1, 352.5), (0, 2));
+        assert_eq!(preview_file_strip_range(6, 2, 352.5), (1, 3));
+        assert_eq!(preview_file_strip_range(6, 5, 352.5), (4, 6));
+        // 任意数量/宽度下窗口始终包含当前项且非空。
+        for preview_w in [280.0f32, 352.5, 520.0, 720.0] {
+            for n in 1..=10usize {
+                for idx in 0..n {
+                    let (start, end) = preview_file_strip_range(n, idx, preview_w);
+                    assert!(start <= idx && idx < end && end <= n, "n={n} idx={idx} w={preview_w} => {start}..{end}");
+                }
+            }
+        }
     }
 }
 
