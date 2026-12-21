@@ -7,7 +7,7 @@ pub mod tsf_caret;
 
 pub use entry::{
     build_preview, files_list_parts, format_files_preview, is_image_file_path,
-    make_file_list_thumbnail, make_thumbnail, now_ms, path_looks_like_image, EntryKind, EntryMeta,
+    make_file_list_thumbnail, image_file_dimensions, make_thumbnail, now_ms, path_looks_like_image, EntryKind, EntryMeta,
     NewEntry, Payload,
 };
 pub use gate::ClipboardGate;

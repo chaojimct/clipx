@@ -1356,6 +1356,19 @@ impl Popup {
         if raw == 0 {
             return;
         }
+        // mac：交给窗口服务器原生拖动（跟手、不经事件循环逐帧挪窗）；预览窗挂成子窗随动。
+        #[cfg(target_os = "macos")]
+        {
+            let preview = if self.frame.preview_active {
+                crate::mouse_hook::PREVIEW_HWND.load(std::sync::atomic::Ordering::SeqCst)
+            } else {
+                0
+            };
+            crate::mac_win::begin_native_drag(raw, preview);
+            self.placed = true;
+            return;
+        }
+        #[allow(unreachable_code)]
         let (cx, cy) = cursor_screen();
         let (ox, oy) = hwnd_origin(raw);
         self.drag_origin = Some((cx, cy, ox, oy));
@@ -2284,6 +2297,7 @@ impl Render for Popup {
             0x62
         };
         let a = (self.effective_opacity().clamp(0.45, 1.0) * f64::from(base_a)) as u8;
+        let a = backdrop_alpha(a, pal);
         let tint = if pal.dark {
             rgba_hex(0x1A1D22, a)
         } else {
@@ -2526,7 +2540,7 @@ impl Popup {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(ink_muted(pal))
+                            .text_color(header_ink(pal, false))
                             .child(count),
                     ),
             )
@@ -2654,7 +2668,7 @@ impl Popup {
                     )
                     .child(icon_button(
                         "clipx-appearance",
-                        mark(IconName::Palette, ink_muted(pal), 15.),
+                        mark(IconName::Palette, header_ink(pal, true), 15.),
                         self.appearance_open,
                         pal,
                         {
@@ -2675,7 +2689,7 @@ impl Popup {
                     ))
                     .child(icon_button(
                         "clipx-more-btn",
-                        mark(IconName::EllipsisVertical, ink_muted(pal), 15.),
+                        mark(IconName::EllipsisVertical, header_ink(pal, true), 15.),
                         self.more_menu_open,
                         pal,
                         {
@@ -4429,6 +4443,7 @@ impl Render for PreviewFloat {
         let pal = self.pal();
         // 预览卡面要比主列表略实一点，避免正文/路径透底看不清。
         let alpha = (self.opacity.clamp(0.45, 1.0) * 0xB8 as f64) as u8;
+        let alpha = backdrop_alpha(alpha, self.pal());
         let loading = self.loading;
         let text = clip_preview(&self.text);
         let mono = self.mono;
@@ -6887,6 +6902,39 @@ pub(crate) fn card_bg(pal: Pal) -> Hsla {
     }
 }
 
+/// 卡片着色的最终 alpha。Windows 的 legacy 亚克力自带一层系统着色（见
+/// `apply_acrylic_hwnd` 的 tint），卡片 alpha 叠在它上面；mac 的 Blurred 只模糊不着色，
+/// 这里把同一层着色按 alpha 合成进来，否则暗壁纸下浅色卡面发灰、灰字看不清。
+#[cfg(target_os = "macos")]
+pub(crate) fn backdrop_alpha(a: u8, pal: Pal) -> u8 {
+    let base: u32 = match (pal.dark, pal.glass) {
+        (true, true) => 0x99,
+        (true, false) => 0xA8,
+        (false, true) => 0x66,
+        (false, false) => 0x80,
+    };
+    (255 - (255 - base) * (255 - u32::from(a)) / 255) as u8
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn backdrop_alpha(a: u8, _pal: Pal) -> u8 {
+    a
+}
+
+/// 顶栏计数 / 图标按钮的墨色。mac 的模糊层比 Windows 亚克力更透，暗壁纸下
+/// muted 灰会和卡面糊成一片，图标提到正文色、计数提到次级色。
+fn header_ink(pal: Pal, icon: bool) -> Hsla {
+    if cfg!(target_os = "macos") {
+        if icon {
+            ink(pal)
+        } else {
+            ink_secondary(pal)
+        }
+    } else {
+        ink_muted(pal)
+    }
+}
+
 pub(crate) fn ink(pal: Pal) -> Hsla {
     paint(pal.text)
 }
@@ -7081,7 +7129,12 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool) {
             refresh_acrylic(window);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (editing, dark, show);
+        refresh_acrylic(window);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = (window, editing, dark, show);
     }
@@ -7292,7 +7345,16 @@ fn refresh_acrylic(window: &Window) {
             apply_acrylic_hwnd(raw, true);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // GPUI 的 Blurred 在 contentView 最底层垫一块去着色的 NSVisualEffectView；
+        // 它是直角矩形，要裁成卡片圆角，否则四角露出方形模糊。
+        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+        if let Some(raw) = hwnd_raw(window) {
+            crate::mac_win::round_blur_views(raw, 8.0);
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = window;
     }

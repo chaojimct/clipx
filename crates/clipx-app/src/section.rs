@@ -263,12 +263,8 @@ fn search_section(s: &Settings) -> SectionInfo {
 }
 
 fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) -> SectionInfo {
-    SectionInfo {
-        id: "regular",
-        name: "常规",
-        note: "启动、数据维护、危险操作。",
-        pack: None,
-        rows: vec![
+    #[allow(unused_mut)]
+    let mut rows = vec![
             tg("开机自启动", "", "startup", s.run_at_startup),
             tg(
                 "强制自绘通知",
@@ -311,7 +307,24 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
                     enabled: true,
                 },
             },
-        ],
+        ];
+    // macOS 菜单栏图标显隐（Windows 托盘不提供此开关）。
+    #[cfg(target_os = "macos")]
+    rows.insert(
+        1,
+        tg(
+            "显示菜单栏图标",
+            "关闭后图标隐藏，用热键呼出剪贴板，设置在窗口右上「更多」菜单里",
+            "menubar",
+            s.show_menubar_icon,
+        ),
+    );
+    SectionInfo {
+        id: "regular",
+        name: "常规",
+        note: "启动、数据维护、危险操作。",
+        pack: None,
+        rows,
         phrases: false,
         group: NavGroup::Settings,
         dot: "",

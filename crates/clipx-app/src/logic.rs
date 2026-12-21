@@ -2476,6 +2476,7 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "startup" => s.run_at_startup ^= true,
         "admin" => s.run_as_admin ^= true,
         "updates" => s.check_updates ^= true,
+        "menubar" => s.show_menubar_icon ^= true,
         // 强制自绘 = 关掉系统通知（同一个字段，两个入口说同一件事）。
         "force_app" => s.system_notify = !s.system_notify,
         "autoupdate" => s.auto_update ^= true,
@@ -3977,6 +3978,14 @@ fn handle(
                     }
                     if let Some(err) = apply_live_settings(state, deps) {
                         notify_error(state, deps, err);
+                    }
+                    // 图标藏起来后用户可能找不到入口：关掉那一刻就说清楚怎么呼出。
+                    if key == "menubar" && !state.settings.show_menubar_icon {
+                        notify(
+                            state,
+                            deps,
+                            "菜单栏图标已隐藏：用热键呼出剪贴板，设置在窗口右上「更多」菜单里",
+                        );
                     }
                     // 记住设备关掉=忘掉设备：删 DPAPI 会话文件（开只管开，存等下次解锁成功）。
                     if key == "hello" && !state.settings.vault_hello_remember {
@@ -13042,6 +13051,9 @@ fn apply_live_settings(
     // 不能拿返回值当失败判据，否则保存设置永远失败。
     #[cfg(not(windows))]
     let _ = crate::autostart::set(s.run_at_startup, s.run_as_admin);
+    // macOS 菜单栏图标显隐。
+    #[cfg(target_os = "macos")]
+    crate::mac_win::set_status_item_visible(s.show_menubar_icon);
     // 钩子与策略。
     crate::keyboard_hook::set_qf_enabled(s.explorer_everything_quickfind_enabled);
     crate::keyboard_hook::set_inline_enabled(s.inline_enabled);
@@ -17021,6 +17033,7 @@ mod tests {
             ("startup", |s| s.run_at_startup),
             ("admin", |s| s.run_as_admin),
             ("updates", |s| s.check_updates),
+            ("menubar", |s| s.show_menubar_icon),
             ("force_app", |s| !s.system_notify),
             ("autoupdate", |s| s.auto_update),
             ("winv", |s| s.replace_win_v),

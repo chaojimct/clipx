@@ -54,6 +54,13 @@ impl ClipboardHandler for Forwarder {
         // 文件：Finder 拷贝文件产生 public.file-url
         if let Ok(files) = self.reader.get_files() {
             if !files.is_empty() {
+                // 截图工具（PixPin 等）会同时放「临时图片文件 + 位图数据」。这类按图片采集，
+                // 才会自动 OCR、粘贴出来也是图片（对齐 Windows 的截图行为）。
+                // Finder 拷贝的图片文件没有同尺寸位图数据，仍按文件采集。
+                if self.is_screenshot_file(&files) {
+                    self.read_image();
+                    return;
+                }
                 let _ = self.tx.send(ClipEvent::Files(files));
                 return;
             }
@@ -76,6 +83,27 @@ impl ClipboardHandler for Forwarder {
 }
 
 impl Forwarder {
+    /// 单个图片文件，且剪贴板里的位图与文件同尺寸 → 视为截图（而不是用户拷贝的文件）。
+    fn is_screenshot_file(&self, files: &[String]) -> bool {
+        let [path] = files else {
+            return false;
+        };
+        if !clipx_core::path_looks_like_image(path) || !self.reader.has(ContentFormat::Image) {
+            return false;
+        }
+        let Some((fw, fh)) = clipx_core::image_file_dimensions(path) else {
+            return false;
+        };
+        let Ok(img) = self.reader.get_image() else {
+            return false;
+        };
+        if img.is_empty() {
+            return false;
+        }
+        let (w, h) = img.get_size();
+        w == fw && h == fh
+    }
+
     /// 图片解码走 clipboard-rs（NSPasteboard TIFF/PNG 多格式），
     /// 缩略图 + 预览 JPEG 从已解码位图压出（与 Windows 相同管线）。
     fn read_image(&self) {

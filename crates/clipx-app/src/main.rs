@@ -506,6 +506,10 @@ fn main() -> Result<()> {
         crate::logic::initial_tray_state(&settings),
     );
 
+    // macOS 菜单栏图标初始显隐（状态项稍后在 GPUI 主线程安装时读取）。
+    #[cfg(target_os = "macos")]
+    crate::mac_win::set_status_item_visible(settings.show_menubar_icon);
+
     // OCR 队列：启动回填（迁移图片补做）由 worker 自驱批量拉取；
     // 新图片实时入队，完成/失败一个条目即通知刷新
     let ocr_queue = spawn_ocr(

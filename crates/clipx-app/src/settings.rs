@@ -373,6 +373,9 @@ pub struct Settings {
     pub run_as_admin: bool,
     #[serde(default = "default_true", alias = "CheckUpdatesOnStartup")]
     pub check_updates: bool,
+    /// macOS 菜单栏图标显隐（默认显示）。关闭后只剩热键呼出；Windows 托盘不读此项。
+    #[serde(default = "default_true")]
+    pub show_menubar_icon: bool,
     /// 自动更新：发现新版本即自动下载安装并重启（托盘菜单开关；默认关）。
     #[serde(default, alias = "AutoUpdate")]
     pub auto_update: bool,
@@ -692,6 +695,7 @@ impl Settings {
             run_at_startup: true,
             run_as_admin: true,
             check_updates: true,
+            show_menubar_icon: true,
             auto_update: false,
             system_notify: true,
             replace_win_v: false,

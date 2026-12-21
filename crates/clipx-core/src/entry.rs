@@ -239,6 +239,11 @@ pub fn path_looks_like_image(path: &str) -> bool {
     is_image_file_path(path) || file_header_is_image(path)
 }
 
+/// 读图片文件头得到像素尺寸（不解码整图）；不是可识别的图片返回 None。
+pub fn image_file_dimensions(path: &str) -> Option<(u32, u32)> {
+    image::image_dimensions(path).ok()
+}
+
 const FILE_THUMB_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 文件列表里第一张能解码的图片 → 64px PNG 缩略图（失败空，不入库大图）。

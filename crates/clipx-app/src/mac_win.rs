@@ -71,11 +71,102 @@ pub fn show(raw: isize) {
     win.orderFrontRegardless();
 }
 
+/// 把 contentView 下的模糊层（NSVisualEffectView）裁成圆角，与卡片外缘对齐。
+pub fn round_blur_views(raw: isize, radius: f64) {
+    let Some(win) = as_window(raw) else {
+        return;
+    };
+    // SAFETY: 主线程调用；contentView / subviews 由 AppKit 持有，只读遍历并改 layer 属性。
+    unsafe {
+        let content: *mut AnyObject = msg_send![win, contentView];
+        if content.is_null() {
+            return;
+        }
+        let subviews: *mut AnyObject = msg_send![content, subviews];
+        if subviews.is_null() {
+            return;
+        }
+        let count: usize = msg_send![subviews, count];
+        for i in 0..count {
+            let view: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+            let is_blur: bool = msg_send![view, isKindOfClass: objc2::class!(NSVisualEffectView)];
+            if !is_blur {
+                continue;
+            }
+            let _: () = msg_send![view, setWantsLayer: true];
+            let layer: *mut AnyObject = msg_send![view, layer];
+            if layer.is_null() {
+                continue;
+            }
+            let _: () = msg_send![layer, setCornerRadius: radius];
+            let _: () = msg_send![layer, setMasksToBounds: true];
+        }
+    }
+    win.invalidateShadow();
+}
+
 pub fn hide(raw: isize) {
     let Some(win) = as_window(raw) else {
         return;
     };
+    detach_children(win);
+    // SAFETY: 主线程；自己是子窗（预览）时先从父窗解绑，再隐藏。
+    unsafe {
+        let parent: *mut AnyObject = msg_send![win, parentWindow];
+        if !parent.is_null() {
+            let _: () = msg_send![parent, removeChildWindow: win];
+        }
+    }
     win.orderOut(None);
+}
+
+/// 拖动挂上的子窗（预览）在主窗隐藏时解绑，免得下次呼出被连带显隐/挪位。
+fn detach_children(win: &NSWindow) {
+    // SAFETY: 主线程；childWindows 返回快照数组，遍历时解绑不影响迭代。
+    unsafe {
+        let children: *mut AnyObject = msg_send![win, childWindows];
+        if children.is_null() {
+            return;
+        }
+        let count: usize = msg_send![children, count];
+        for i in (0..count).rev() {
+            let child: *mut AnyObject = msg_send![children, objectAtIndex: i];
+            let _: () = msg_send![win, removeChildWindow: child];
+        }
+    }
+}
+
+/// 标题区按下：原生窗口拖动（`performWindowDragWithEvent`，由窗口服务器跟手移动）。
+/// 可见的预览窗挂成子窗，系统拖主窗时连带平移，不会滞后一拍。
+pub fn begin_native_drag(raw: isize, preview: isize) {
+    let Some(win) = as_window(raw) else {
+        return;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(pwin) = as_window(preview) {
+        if pwin.isVisible() {
+            // SAFETY: 主线程；NSWindowOrderingMode::Above = 1。
+            unsafe {
+                let parent: *mut AnyObject = msg_send![pwin, parentWindow];
+                if parent.is_null() {
+                    let _: () = msg_send![win, addChildWindow: pwin, ordered: 1isize];
+                }
+            }
+        }
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: 主线程；currentEvent 是触发本次 mouseDown 的事件。
+    unsafe {
+        let event: *mut AnyObject = msg_send![&*app, currentEvent];
+        if event.is_null() {
+            return;
+        }
+        // GPUI 建窗时 setMovable:NO，原生拖动需要可移动；无边框窗没有标题栏，放开无副作用。
+        let _: () = msg_send![win, setMovable: true];
+        let _: () = msg_send![win, performWindowDragWithEvent: event];
+    }
 }
 
 /// `x/y`：AppKit 屏幕坐标下窗口**顶边左角**（`setFrameTopLeftPoint`）。
@@ -678,6 +769,28 @@ impl StatusTarget {
     }
 }
 
+/// 菜单栏图标期望显隐（设置 `show_menubar_icon`）。安装前后都可设：
+/// 安装时读它决定初始态，安装后由 [`set_status_item_visible`] 派发到主线程生效。
+static STATUS_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+thread_local! {
+    /// 状态项只能在主线程碰；Retained 不是 Send，故放主线程的 thread_local。
+    static STATUS_ITEM: std::cell::RefCell<Option<Retained<objc2_app_kit::NSStatusItem>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 显示/隐藏菜单栏图标（任意线程可调）。隐藏只是不画，菜单与状态项仍在。
+pub fn set_status_item_visible(visible: bool) {
+    STATUS_VISIBLE.store(visible, std::sync::atomic::Ordering::SeqCst);
+    run_on_main_async(Box::new(|| {
+        STATUS_ITEM.with(|c| {
+            if let Some(item) = c.borrow().as_ref() {
+                item.setVisible(STATUS_VISIBLE.load(std::sync::atomic::Ordering::SeqCst));
+            }
+        });
+    }));
+}
+
 /// 在 GPUI 主线程安装菜单栏图标（须在 NSApp 跑起来之后调）。
 pub fn install_status_item(evt_tx: mpsc::Sender<AppEvt>) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -736,9 +849,10 @@ pub fn install_status_item(evt_tx: mpsc::Sender<AppEvt>) {
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
 
-    // 故意泄漏：状态项/菜单/target 须活到进程退出；Retained 不是 Send，不能进 OnceLock。
+    item.setVisible(STATUS_VISIBLE.load(std::sync::atomic::Ordering::SeqCst));
+    // 故意泄漏：菜单/target 须活到进程退出；状态项存主线程 thread_local（显隐开关要用）。
     std::mem::forget(menu);
     std::mem::forget(target);
-    std::mem::forget(item);
+    STATUS_ITEM.with(|c| *c.borrow_mut() = Some(item));
     eprintln!("clipx: 菜单栏已就绪");
 }
