@@ -313,6 +313,11 @@ fn main() -> Result<()> {
                 mac_filejump::panel_rect(pid as isize),
                 mac_filejump::intent_of(pid as isize)
             );
+            println!(
+                "finder_front={:?} finder_folders={:?}",
+                mac_filejump::finder_front_folder(),
+                mac_filejump::finder_folders()
+            );
             for w in mac_ax::windows(pid) {
                 println!(
                     "window role={} title={:?} doc={:?} frame={:?}",

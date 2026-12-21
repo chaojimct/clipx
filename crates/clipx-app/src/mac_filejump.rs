@@ -405,7 +405,108 @@ pub fn finder_folders() -> Vec<String> {
             out.push(p);
         }
     }
+    if out.is_empty() {
+        // 部分系统上 Finder 窗口不出现在 AXWindows 里（只剩桌面），改问 Finder 脚本接口。
+        let script = "tell application \"Finder\"\n\
+            set out to \"\"\n\
+            repeat with w in (get every Finder window)\n\
+            try\n\
+            set t to (get target of w)\n\
+            set out to out & POSIX path of (t as alias) & linefeed\n\
+            end try\n\
+            end repeat\n\
+            out\n\
+            end tell";
+        for line in finder_script(script).unwrap_or_default().lines() {
+            let p = normalize_dir(line);
+            if !p.is_empty() && std::path::Path::new(&p).is_dir() && !out.iter().any(|o| o == &p) {
+                out.push(p);
+            }
+        }
+    }
     out
+}
+
+/// 去掉尾部 `/`（根目录保留）。
+fn normalize_dir(p: &str) -> String {
+    let p = p.trim();
+    let t = p.trim_end_matches('/');
+    if t.is_empty() && p.starts_with('/') {
+        "/".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// 跑一段 Finder AppleScript（Apple Events；首次会弹「自动化」授权）。
+/// 带超时：授权框未处理或 Finder 卡住时不能把调用线程挂死。
+fn finder_script(script: &str) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("clipx: osascript 启动失败: {e}");
+            return None;
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                eprintln!("clipx: Finder 脚本超时（可能在等待「自动化」授权）");
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(e) => {
+                eprintln!("clipx: osascript 等待失败: {e}");
+                return None;
+            }
+        }
+    }
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("clipx: osascript 读取输出失败: {e}");
+            return None;
+        }
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.trim().is_empty() {
+            eprintln!("clipx: Finder 脚本失败: {}", err.trim());
+        }
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// 前台 Finder 窗口目录（脚本接口）；没有 Finder 窗口时返回 None。
+fn finder_front_folder_script() -> Option<String> {
+    let script = "tell application \"Finder\"\n\
+        if (count of Finder windows) is 0 then return \"\"\n\
+        POSIX path of (target of front Finder window as alias)\n\
+        end tell";
+    let p = normalize_dir(&finder_script(script)?);
+    (!p.is_empty() && std::path::Path::new(&p).is_dir()).then_some(p)
+}
+
+/// Finder 的「新建文件夹会落在哪」：前台窗口的目录，桌面激活时就是桌面。
+fn finder_insertion_folder_script() -> Option<String> {
+    let script = "tell application \"Finder\" to POSIX path of (insertion location as alias)";
+    let p = normalize_dir(&finder_script(script)?);
+    (!p.is_empty() && std::path::Path::new(&p).is_dir()).then_some(p)
 }
 
 /// 前台是不是 Finder（快速查找只在 Finder 里接管键盘）。
@@ -418,14 +519,29 @@ pub fn finder_is_frontmost() -> bool {
 /// Finder 前台窗口目录（快速查找的检索范围）；前台是桌面时为 `~/Desktop`。
 pub fn finder_front_folder() -> Option<String> {
     let pid = finder_pid()?;
-    let w = mac_ax::app(pid)?.elem("AXFocusedWindow");
+    let desktop = || {
+        std::env::var_os("HOME")
+            .map(|h| std::path::Path::new(&h).join("Desktop").to_string_lossy().into_owned())
+    };
+    let w = mac_ax::app(pid).and_then(|a| a.elem("AXFocusedWindow"));
     match w {
-        Some(w) => w
-            .url_string("AXDocument")
-            .and_then(|u| file_url_to_path(&u))
-            .filter(|p| std::path::Path::new(p).is_dir()),
-        None => std::env::var_os("HOME")
-            .map(|h| std::path::Path::new(&h).join("Desktop").to_string_lossy().into_owned()),
+        Some(w) => {
+            let ax = w
+                .url_string("AXDocument")
+                .and_then(|u| file_url_to_path(&u))
+                .filter(|p| std::path::Path::new(p).is_dir());
+            if ax.is_some() {
+                return ax;
+            }
+            // AXDocument 缺失（部分系统 Finder 窗口不暴露）→ 脚本接口；
+            // 焦点本身不是窗口（桌面那块 AXScrollArea）且脚本也拿不到时按桌面处理。
+            if w.role() == "AXWindow" {
+                finder_front_folder_script()
+            } else {
+                finder_insertion_folder_script().or_else(desktop)
+            }
+        }
+        None => desktop(),
     }
 }
 

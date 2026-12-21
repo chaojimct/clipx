@@ -925,6 +925,10 @@ fn from_scoped_and_global(
             global_kept.push(it);
         }
     }
+    // 当前文件夹之外：离当前文件夹越近越靠前（共享上级目录越多越近），先排再截，近的才保得住。
+    global_kept.sort_by(|a, b| {
+        proximity_key(&a.full_path, base).cmp(&proximity_key(&b.full_path, base))
+    });
     if !global_kept.is_empty() {
         let reserve = (max / 4).clamp(1, 40).min(global_kept.len()).min(max.saturating_sub(1));
         let local_cap = max.saturating_sub(reserve).max(1);
@@ -932,7 +936,6 @@ fn from_scoped_and_global(
         global_kept.truncate(max.saturating_sub(scoped_kept.len()));
     }
     let n_global = global_kept.len();
-    global_kept.sort_by(|a, b| a.full_path.to_lowercase().cmp(&b.full_path.to_lowercase()));
 
     let mut rows = from_full_paths(scoped_kept, base, needle);
     rows.extend(
@@ -953,6 +956,8 @@ fn from_full_paths(items: Vec<ResultItem>, base: &str, needle: Option<&str>) -> 
         item: ResultItem,
         name: String,
         rel: String,
+        /// 当前文件夹之外的结果：展示所在目录（家目录缩成 ~）；之内的沿用相对路径。
+        outside_dir: Option<String>,
     }
     let mut list: Vec<Pending> = items
         .into_iter()
@@ -963,8 +968,14 @@ fn from_full_paths(items: Vec<ResultItem>, base: &str, needle: Option<&str>) -> 
             } else {
                 it.file_name.clone()
             };
-            let rel = strip_base(trimmed, base).unwrap_or(&name).to_string();
-            Pending { item: it, name, rel }
+            let inside = strip_base(trimmed, base);
+            let rel = inside.unwrap_or(&name).to_string();
+            let outside_dir = if inside.is_none() {
+                parent_dir_display(trimmed)
+            } else {
+                None
+            };
+            Pending { item: it, name, rel, outside_dir }
         })
         .collect();
     list.sort_by(|a, b| {
@@ -975,7 +986,13 @@ fn from_full_paths(items: Vec<ResultItem>, base: &str, needle: Option<&str>) -> 
         let eb = if b.name.eq_ignore_ascii_case(kw.trim()) { 0u8 } else { 1u8 };
         let da = a.rel.matches(['\\', '/']).count();
         let db = b.rel.matches(['\\', '/']).count();
-        ea.cmp(&eb)
+        // 当前文件夹之外的按远近排（当前文件夹内的项恒为同一档，不受影响）。
+        let pa = a.outside_dir.as_ref().map(|_| proximity_key(&a.item.full_path, base));
+        let pb = b.outside_dir.as_ref().map(|_| proximity_key(&b.item.full_path, base));
+        let near = |p: &Option<(usize, usize, String)>| p.as_ref().map(|k| (k.0, k.1));
+        near(&pa)
+            .cmp(&near(&pb))
+            .then_with(|| ea.cmp(&eb))
             .then_with(|| da.cmp(&db))
             .then_with(|| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()))
     });
@@ -985,7 +1002,10 @@ fn from_full_paths(items: Vec<ResultItem>, base: &str, needle: Option<&str>) -> 
             let (name_pre, name_hit, name_post) =
                 split_name(&p.name, needle, &p.item.name_hl);
             // rel 与文件名相同（直属子项/非根下）时不重复展示（对齐 WPF）
-            let rel = if !p.rel.is_empty() && !p.rel.eq_ignore_ascii_case(&p.name) {
+            let rel = if let Some(dir) = p.outside_dir {
+                // 不在当前文件夹里：显示路径，用户才分得清是哪儿的同名文件。
+                dir
+            } else if !p.rel.is_empty() && !p.rel.eq_ignore_ascii_case(&p.name) {
                 p.rel
             } else {
                 String::new()
@@ -1015,6 +1035,47 @@ fn reindex_labels(rows: &mut [QfRowSrc]) {
             String::new()
         };
     }
+}
+
+/// 「离当前文件夹多远」的排序键：`(不共享的上级段数, 共享点往下的段数, 小写路径)`，越小越近。
+/// 共享上级目录越多越近；同样共享时，往下钻得越浅越近。比较不区分大小写。
+fn proximity_key(path: &str, base: &str) -> (usize, usize, String) {
+    let split = |s: &str| -> Vec<String> {
+        s.split(['\\', '/'])
+            .filter(|c| !c.is_empty())
+            .map(|c| c.to_lowercase())
+            .collect()
+    };
+    let p = split(path.trim_end_matches(['\\', '/']));
+    let b = split(base);
+    let shared = p.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    (
+        b.len().saturating_sub(shared),
+        p.len().saturating_sub(shared),
+        path.to_lowercase(),
+    )
+}
+
+/// 结果所在目录的展示串（家目录缩成 `~`）；取不到目录返回 None。
+fn parent_dir_display(path: &str) -> Option<String> {
+    let pos = path.rfind(['\\', '/'])?;
+    let dir = if pos == 0 { &path[..1] } else { &path[..pos] };
+    if dir.is_empty() {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if let Ok(home) = std::env::var("HOME") {
+        let home = home.trim_end_matches('/');
+        if !home.is_empty() {
+            if dir == home {
+                return Some("~".to_string());
+            }
+            if let Some(rest) = dir.strip_prefix(home).and_then(|r| r.strip_prefix('/')) {
+                return Some(format!("~/{rest}"));
+            }
+        }
+    }
+    Some(dir.to_string())
 }
 
 fn file_name_of(path: &str) -> &str {
@@ -1478,6 +1539,32 @@ mod tests {
     }
 
     #[test]
+    fn global_orders_by_distance_from_current_folder() {
+        let base = "/u/hpf/project/kqs-mini/student";
+        let scoped = vec![item(&format!("{base}/jsconfig.json"), "jsconfig.json", false)];
+        let global = vec![
+            item("/u/other/a/jsconfig.json", "jsconfig.json", false),
+            item("/u/hpf/project/english/jsconfig.json", "jsconfig.json", false),
+            item("/u/hpf/project/kqs-mini/teacher/jsconfig.json", "jsconfig.json", false),
+            item("/u/hpf/project/kqs-mini/teacher/deep/x/jsconfig.json", "jsconfig.json", false),
+        ];
+        let (rows, _) =
+            from_scoped_and_global(scoped, global, base, Some("jsconfig.json"), 10);
+        let order: Vec<&str> = rows.iter().map(|r| r.full_path.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "/u/hpf/project/kqs-mini/student/jsconfig.json",
+                "/u/hpf/project/kqs-mini/teacher/jsconfig.json",
+                "/u/hpf/project/kqs-mini/teacher/deep/x/jsconfig.json",
+                "/u/hpf/project/english/jsconfig.json",
+                "/u/other/a/jsconfig.json",
+            ],
+            "当前文件夹最前，其余由近到远"
+        );
+    }
+
+    #[test]
     fn scoped_and_global_reserves_slots_when_local_fills_max() {
         let scoped: Vec<_> = (0..10)
             .map(|i| item(&format!(r"C:\f\{i}.txt"), &format!("{i}.txt"), false))
@@ -1486,6 +1573,9 @@ mod tests {
         let (rows, n_global) = from_scoped_and_global(scoped, global, r"C:\f", None, 10);
         assert!(n_global > 0, "本地填满时仍应保留全盘槽位");
         assert!(rows.iter().any(|r| r.is_global && r.full_path.ends_with("hit.txt")));
+        // 全盘（当前文件夹之外）的结果要带所在目录，当前文件夹内的直属子项不带。
+        assert!(rows.iter().filter(|r| r.is_global).all(|r| !r.rel.is_empty()));
+        assert!(rows.iter().filter(|r| !r.is_global).all(|r| !r.rel.contains("hit.txt")));
         assert_eq!(rows.len(), 10);
     }
 
