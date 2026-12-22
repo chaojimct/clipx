@@ -78,7 +78,9 @@ clipx/
 | 入口与装配 | `main.rs` | 单实例、数据目录、热键注册/事件循环、CLI（`--import-wpf`/`--anchor-probe` 等）、模块组装与平台分支 |
 | 核心逻辑 | `logic.rs` | 应用状态机（最大模块）：采集入库、搜索/选中、队列、粘贴推进、行内/HUD 同步、锚点选择、密码库流程、事件分发 |
 | UI（GPUI） | `gpui_popup.rs` | 主面板：列表/平铺、预览（文本/图片/OCR/文件图片 OCR/多文件缩略条切换/富文档 `render_rich_body`/文本选区与 PDF 文本层选区）、搜索框、分段控件、外观 token（`Pal`） |
-| | `gpui_settings.rs` / `section.rs` | 设置窗与分组定义（`clipboard` / `search` / `regular` / `filejump` / `qf` / `inline` / `ocr` / `vault` / `advanced` / `about`） |
+| | `gpui_settings.rs` / `section.rs` | 设置窗与分组定义（`clipboard` / `search` / `regular` / `filejump` / `qf` / `inline` / `ocr` / `vault` / `shellpreview` / `spacepreview` / `advanced` / `about`） |
+| 系统预览插件 | `preview_plugins.rs` / `space_preview.rs` / `explorer_shell.rs` | 两个设置插件的启停与状态：`IPreviewHandler` 注册/反注册（HKCU + 备份恢复）、占用检测；空格预览的通道/后台加载/90ms 前台 watcher/自动收起；读取资源管理器当前选中文件（`selected_files_for_frame`） |
+| | `crates/clipx-preview-handler` | 资源管理器预览窗格 COM DLL（`clipx_preview_handler.dll`）：统一内容模型（图片/PDF/富文档/文本）、GDI 双缓冲渲染、按文件/流初始化与导出注册函数 |
 | | `gpui_inline.rs` / `inline.rs` | 行内补全卡片渲染与帧模型（`InlineFrame`、`beside_hud`、`follow_anim`） |
 | | `gpui_queue_hud.rs` / `queue_hud.rs` | 队列 HUD 胶囊渲染/点击与显示条件、落位模型（`QueueHudFrame`） |
 | | `gpui_float.rs` / `follow_anim.rs` | 浮窗窗口管理（show/hide/prepare/set_pos）与平滑跟随插值动画（150ms 三次缓出、代际取消）；`gpui_float` 内含 mac 窗口适配 |

@@ -11,6 +11,7 @@ members = [
     "crates/clipx-jump",
     "crates/clipx-app",
     "crates/clipx-tsf",
+    "crates/clipx-preview-handler",
     "crates/clipx-host",
     "crates/clipx-vault",
     "crates/xdoc-model",

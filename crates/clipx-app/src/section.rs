@@ -94,6 +94,8 @@ pub fn sections(
         inline_plugin(s),
         vault_plugin(s, win, settings_path, vault_status, vault_busy, vault_msg),
         ocr_plugin(s, win, settings_path),
+        shell_preview_plugin(s),
+        space_preview_plugin(s),
         about_section(s, win, settings_path),
     ]
 }
@@ -468,6 +470,133 @@ fn ocr_plugin(s: &Settings, win: &WinState, settings_path: &std::path::Path) -> 
         phrases: false,
         group: NavGroup::Plugins,
         dot: if s.image_ocr_enabled { "ok" } else { "off" },
+    }
+}
+
+/// 资源管理器预览窗格插件（IPreviewHandler）：开关 + 当前状态与原预览器占用说明。
+fn shell_preview_plugin(s: &Settings) -> SectionInfo {
+    let st = crate::preview_plugins::status(s);
+    let mut rows = vec![tg(
+        "资源管理器预览窗格",
+        "注册为当前用户的系统预览处理器：在资源管理器预览窗格中直接预览图片、文档与纯文本",
+        "shellprev",
+        st.handler_enabled,
+    )];
+    if st.handler_enabled {
+        if !st.handler_dll {
+            rows.push(CfgRow {
+                label: "",
+                help: "",
+                kind: CfgKind::Info {
+                    text: "缺少 clipx_preview_handler.dll，插件未生效；请重新安装完整版本。".into(),
+                    warn: true,
+                },
+            });
+        } else if !st.handler_registered {
+            rows.push(CfgRow {
+                label: "",
+                help: "",
+                kind: CfgKind::Info {
+                    text: "尚未完成注册：请尝试关闭后重新开启此插件。".into(),
+                    warn: true,
+                },
+            });
+        } else {
+            rows.push(info(format!(
+                "已注册为当前用户预览处理器 · 支持 {} 种格式（图片 / 文档 / 文本代码）",
+                crate::preview_plugins::SUPPORTED_EXTS.len()
+            )));
+        }
+    } else {
+        rows.push(info(
+            "未启用。开启后 Clipx 将接管所支持格式的资源管理器预览窗格；关闭时自动恢复原预览器映射。"
+                .into(),
+        ));
+    }
+    if let Some(sum) = st.handler_summary {
+        rows.push(info(sum));
+    }
+    let dot = if !st.handler_enabled {
+        "off"
+    } else if !st.handler_dll || !st.handler_registered {
+        "warn"
+    } else {
+        "ok"
+    };
+    SectionInfo {
+        id: "shellpreview",
+        name: "预览窗格",
+        note: "把 Clipx 的文档/图片预览能力注册为系统 IPreviewHandler，资源管理器预览窗格与预览按钮直接生效。",
+        pack: None,
+        rows,
+        phrases: false,
+        group: NavGroup::Plugins,
+        dot,
+    }
+}
+
+/// 资源管理器空格快速预览插件：开关 + 冲突软件检测提醒。
+fn space_preview_plugin(s: &Settings) -> SectionInfo {
+    let st = crate::preview_plugins::status(s);
+    let mut rows = vec![tg(
+        "空格快速预览",
+        "在资源管理器选中文件后按空格弹出预览浮窗；再按空格或 Esc 关闭，点击/切换窗口自动收起",
+        "spaceprev",
+        st.space_enabled,
+    )];
+    if st.space_enabled {
+        if let Some(ref conflict) = st.space_active_conflict {
+            rows.push(CfgRow {
+                label: "",
+                help: "",
+                kind: CfgKind::Info {
+                    text: format!(
+                        "检测到冲突：{conflict}。空格键可能被双方同时响应，建议在对方设置中关闭空格预览或关闭本插件。"
+                    ),
+                    warn: true,
+                },
+            });
+        } else if let Some(ref potential) = st.space_potential_conflict {
+            rows.push(CfgRow {
+                label: "",
+                help: "",
+                kind: CfgKind::Info {
+                    text: format!(
+                        "潜在冲突：{potential}。若两者同时响应空格，请在对方设置里关闭空格预览。"
+                    ),
+                    warn: false,
+                },
+            });
+        } else {
+            rows.push(info(
+                "未检测到正在运行的空格预览冲突软件。".into(),
+            ));
+        }
+        rows.push(info(
+            "支持资源管理器文件列表：图片、PDF、Office/Markdown/文本代码等；预览同时沿用剪贴板外观主题。"
+                .into(),
+        ));
+    } else {
+        rows.push(info(
+            "未启用。开启后在资源管理器文件列表选中任意支持格式的文件按空格即可弹出预览。".into(),
+        ));
+    }
+    let dot = if !st.space_enabled {
+        "off"
+    } else if st.space_active_conflict.is_some() {
+        "warn"
+    } else {
+        "ok"
+    };
+    SectionInfo {
+        id: "spacepreview",
+        name: "空格预览",
+        note: "Quick Look 式资源管理器空格浮窗预览；可检测 PowerToys Peek / QuickLook / Seer 等空格预览冲突软件并提醒。",
+        pack: None,
+        rows,
+        phrases: false,
+        group: NavGroup::Plugins,
+        dot,
     }
 }
 
@@ -878,9 +1007,11 @@ mod tests {
                 "inline",
                 "vault",
                 "ocr",
+                "shellpreview",
+                "spacepreview",
                 "about"
             ],
-            "顺序即导航顺序：设置4 + 插件5 + 其他1，改了同步改快照"
+            "顺序即导航顺序：设置4 + 插件7 + 其他1，改了同步改快照"
         );
         let groups: Vec<_> = secs.iter().map(|s| s.group).collect();
         assert_eq!(
@@ -890,6 +1021,8 @@ mod tests {
                 NavGroup::Settings,
                 NavGroup::Settings,
                 NavGroup::Settings,
+                NavGroup::Plugins,
+                NavGroup::Plugins,
                 NavGroup::Plugins,
                 NavGroup::Plugins,
                 NavGroup::Plugins,
@@ -1036,7 +1169,7 @@ mod tests {
     #[test]
     fn plugin_rows_start_with_toggle() {
         // 开关位置统一：插件行第一行必须是启用开关。
-        for id in ["filejump", "qf", "inline", "vault", "ocr"] {
+        for id in ["filejump", "qf", "inline", "vault", "ocr", "shellpreview", "spacepreview"] {
             let sec = secs().into_iter().find(|s| s.id == id).unwrap();
             assert!(
                 matches!(sec.rows.first(), Some(CfgRow { kind: CfgKind::Toggle { .. }, .. })),
@@ -1139,7 +1272,7 @@ mod tests {
             keys.extend(once);
         }
         // spot check：关键键必须存在。
-        for k in ["capture", "dblclick", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "fillauto", "vaultsearch", "typemode"] {
+        for k in ["capture", "dblclick", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "fillauto", "vaultsearch", "typemode"] {
             assert!(keys.contains(k), "缺键：{k}");
         }
     }

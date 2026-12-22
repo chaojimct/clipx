@@ -1111,6 +1111,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "clipx-preview-handler"
+version = "0.10.47"
+dependencies = [
+ "clipx-doc",
+ "image",
+ "windows 0.59.0",
+ "windows-core 0.59.0",
+ "xdoc-model",
+ "zip 8.6.0",
+]
+
+[[package]]
 name = "clipx-store"
 version = "0.10.47"
 dependencies = [

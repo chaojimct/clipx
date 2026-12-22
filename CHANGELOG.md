@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- **资源管理器预览双插件（设置 → 插件）**：
+  - **预览窗格（`IPreviewHandler`）**：新增 `clipx-preview-handler` crate（`clipx_preview_handler.dll`），实现 `IPreviewHandler` / `IInitializeWithFile` / `IInitializeWithStream` / `IObjectWithSite` / `IOleWindow` / `IPreviewHandlerVisuals` 与 `IClassFactory`，GDI 双缓冲子窗支持图片、PDF 按页懒渲染、富文档（docx/xlsx/pptx/md/文本）滚动与后台加载。设置里开启时写入 HKCU CLSID/`PreviewHandlers` 并按扩展名备份原处理器后接管，关闭时按备份恢复；检测并展示当前仍占用各扩展名的预览器（如 Microsoft PDF、Office、PowerToys、WPS）。
+  - **空格预览**：资源管理器文件列表裸 Space 弹出居中 GPUI 浮窗（复用 `PreviewFloat` 渲染与 `clipx-doc` 解析），Space/Esc 或失焦/切换窗口/进入编辑框自动关闭；Space 自动重复吞掉，关闭后按键继续正常路由。设置中可启停，并检测 PowerToys Peek、QuickLook、Seer 等冲突软件提醒（只提醒不自动禁用对方）；打包脚本与 release workflow 纳入 `clipx_preview_handler.dll`。
+  - 两者共用设置/插件框架、支持格式矩阵、文档解析与 PDF 光栅、元数据与主题；渲染承载层分别为 Explorer 内 GDI 子窗和 GPUI 独立浮窗。
 - **修复：Win 系统快捷键失效与 Alt 呼出穿透失焦**：
   - **Win+E/Win+I 等系统组合恢复**：替换 Win+V 走钩子接管时真实 `Win↓` 被吞，遇到非 V 键原先走 `ReplayDownThenPass`（立即放行物理键、独立线程稍后补发 `Win↓`）；物理 E/I 常先于补发的 `Win↓` 到达系统，被当成孤立按键，导致全部 Win 组合失效。现改为 `WinTake::SwallowAsChord`：吞掉该非 V 物理键，由串行 `clipx-win-inject` 线程一次 `SendInput` 合成完整有序 `Win↓ + 按键↓ + 按键↑ + Win↑`；Shift/Ctrl/Alt 仍原样放行（`Win+Shift+S` / `Win+Ctrl+D` 成立），`WIN_CONSUMED_KEYS` 成对吞掉物理 keyup（含 Win 先松、按键后松及自动重复去重）；单按 Win 仍补 `Win↓+Win↑`，Win+V 呼出/连点轮选语义不变。
   - **Alt 呼出不再穿透**：隐藏态钩子实际匹配并吞掉呼出组合（吞键后 `RegisterHotKey` 的 `WM_HOTKEY` 不会再到达），而 `Alt↓` 作为普通前缀早已放行给宿主；旧逻辑 `chord_cleanup_should_fire` 却因 `CLIP_HOTKEY_REGISTERED` 为真跳过 `Alt↑` 断链，宿主收到孤立 `Alt↓/Alt↑` 触发菜单并丢焦点。现移除该跳过条件，并在 `rung_hidden_hotkey` 匹配主呼出热键时当场武装断链（不再赌逻辑线程先跑完 show），真实 `Alt↑` 一律吞掉并补发 `Ctrl↓ Ctrl↑ Alt↑`。

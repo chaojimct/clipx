@@ -1,0 +1,44 @@
+[package]
+name = "clipx-preview-handler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Windows Shell 预览处理器（IPreviewHandler，进程内 COM DLL）。
+#
+# 由 clipx.exe 按当前用户（HKCU）注册到资源管理器预览窗格；只负责把文件
+# 解析成预览模型并用 GDI 画到 Explorer 提供的子窗口里。解析全部复用
+# `clipx-doc` / `xdoc-model`（图片、PDF/hayro、docx/xlsx/pptx/md/文本），
+# 与主面板预览、空格预览共用同一套格式支持矩阵。
+#
+# 产物：target/release/clipx_preview_handler.dll（随 clipx.exe 同目录分发）。
+
+[lib]
+name = "clipx_preview_handler"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+clipx-doc = { workspace = true }
+xdoc-model = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
+zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.59"

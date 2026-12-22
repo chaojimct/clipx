@@ -11,6 +11,8 @@ mod gesture;
 mod hello;
 mod inline;
 mod keyboard_hook;
+mod preview_plugins;
+mod space_preview;
 mod keymap;
 mod legacy_wpf;
 mod link_meta;
@@ -676,6 +678,11 @@ fn main() -> Result<()> {
     keyboard_hook::set_qf_enabled(settings.explorer_everything_quickfind_enabled);
     keyboard_hook::set_inline_enabled(settings.inline_enabled);
     keyboard_hook::set_inline_in_terminal(settings.inline_in_terminal);
+    // 系统预览插件：启动同步一次预览处理器注册状态与空格预览钩子开关。
+    keyboard_hook::set_space_preview_enabled(settings.explorer_space_preview_enabled);
+    if let Err(err) = preview_plugins::sync_handler_on_startup(settings.explorer_preview_handler_enabled) {
+        eprintln!("clipx: 同步预览处理器注册失败：{err}");
+    }
     // 密码库默认关闭：钩子/探针双门（开后设置保存走 apply_live 同步同一份）。
     keyboard_hook::set_vault_enabled(settings.vault_enabled);
     vault_inline::set_poller_enabled(settings.vault_enabled);

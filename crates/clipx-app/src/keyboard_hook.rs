@@ -50,6 +50,10 @@ pub enum KeyEvt {
     PgDn,
     /// Space：切换选中条目预览（对齐 WPF 版），不作为搜索字符
     Space,
+    /// 资源管理器空格快速预览：打开/切换（frame 为资源管理器顶层 HWND）
+    SpacePreviewOpen { frame: isize },
+    /// 资源管理器空格快速预览：关闭
+    SpacePreviewClose,
     /// Ctrl+Space：切换预览（**不受搜索态限制**，解决"搜了就没法预览"）
     PreviewToggle,
     /// Ctrl+P：切换选中条目置顶/收藏
@@ -251,6 +255,54 @@ static INLINE_ACCEPTABLE: AtomicBool = AtomicBool::new(false);
 static FILL_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// 行内补全总开关（设置页实验项，默认关）
 static INLINE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+// ===== 资源管理器空格快速预览（设置页插件）=====
+/// 插件总开关（设置页同步；默认为关）。
+static SPACE_PREVIEW_ENABLED: AtomicBool = AtomicBool::new(false);
+/// 预览当前是否打开（钩子/逻辑/watcher 共享）。
+static SPACE_PREVIEW_OPEN: AtomicBool = AtomicBool::new(false);
+/// Space 是否处于按下状态（用于忽略按住不放的自动重复，避免反复开关）。
+static SPACE_VK_DOWN: AtomicBool = AtomicBool::new(false);
+/// 已被空格预览吞掉按下的键位集合（vk & 63）：抬起时配对吞掉，防漏给 Explorer。
+static SPACE_SWALLOW_KEYS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_space_preview_enabled(v: bool) {
+    SPACE_PREVIEW_ENABLED.store(v, Ordering::SeqCst);
+    if !v {
+        SPACE_PREVIEW_OPEN.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn set_space_preview_open(v: bool) {
+    SPACE_PREVIEW_OPEN.store(v, Ordering::SeqCst);
+}
+
+pub fn is_space_preview_open() -> bool {
+    SPACE_PREVIEW_OPEN.load(Ordering::SeqCst)
+}
+
+fn space_swallow_mark(vk: u32) {
+    SPACE_SWALLOW_KEYS.fetch_or(1u64 << (vk & 63), Ordering::SeqCst);
+}
+
+fn space_swallow_take(vk: u32) -> bool {
+    let bit = 1u64 << (vk & 63);
+    let mut cur = SPACE_SWALLOW_KEYS.load(Ordering::SeqCst);
+    loop {
+        if cur & bit == 0 {
+            return false;
+        }
+        match SPACE_SWALLOW_KEYS.compare_exchange(
+            cur,
+            cur & !bit,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
 /// 行内补全是否在终端/控制台里也生效（默认开，可关）。
 static INLINE_IN_TERMINAL: AtomicBool = AtomicBool::new(true);
 
@@ -1447,6 +1499,10 @@ mod platform {
         qf_active: bool,
         inline_enabled: bool,
         fill_visible: bool,
+        space_enabled: bool,
+        space_open: bool,
+        /// 本次 Space 是按住不放的自动重复（按下前 SPACE_VK_DOWN 已为 true）。
+        space_repeat: bool,
         // ---- 桌面/Explorer（有窗口枚举开销，只在够得到时才算）----
         explorer_fg: bool,
         clicked_outside: bool,
@@ -1476,6 +1532,9 @@ mod platform {
                 qf_active: false,
                 inline_enabled: false,
                 fill_visible: false,
+                space_enabled: false,
+                space_open: false,
+                space_repeat: false,
                 explorer_fg: false,
                 clicked_outside: false,
             }
@@ -1509,6 +1568,9 @@ mod platform {
                 qf_active: QF_ACTIVE.load(Ordering::SeqCst),
                 inline_enabled: super::INLINE_ENABLED.load(Ordering::SeqCst),
                 fill_visible: super::FILL_VISIBLE.load(Ordering::SeqCst),
+                space_enabled: super::SPACE_PREVIEW_ENABLED.load(Ordering::SeqCst),
+                space_open: super::SPACE_PREVIEW_OPEN.load(Ordering::SeqCst),
+                space_repeat: false,
                 explorer_fg,
                 clicked_outside: explorer_fg && clicked_outside_after_show(),
             }
@@ -1583,6 +1645,7 @@ mod platform {
     /// 面板收起时的优先级。
     static HIDDEN_RUNGS: &[Rung] = &[
         rung_hidden_hotkey,
+        rung_hidden_space_preview,
         rung_hidden_channels,
         rung_hidden_inline_reset,
     ];
@@ -1701,6 +1764,67 @@ mod platform {
             super::arm_summon_chord_cleanup();
         }
         allowed.then_some(Act::Emit(evt))
+    }
+
+    /// 资源管理器空格快速预览（Quick Look 式）：隐藏态下裸 Space 打开，Space/Esc 关闭。
+    ///
+    /// 必须在 `rung_hidden_channels` 之前：否则 Space 会先被行内补全/文本活动观察者吃掉。
+    /// 打开后其它按键先关预览再继续走正常路由（不吞该键，避免用户按方向键/打字没反应）。
+    fn rung_hidden_space_preview(s: &Snap, kb: &KBDLLHOOKSTRUCT) -> Option<Act> {
+        if !s.space_enabled && !s.space_open {
+            return None;
+        }
+        let vk = kb.vkCode;
+        // 按住 Space 不放的自动重复：只吞掉，不反复开关预览。
+        if vk == 0x20 && s.space_repeat {
+            return Some(Act::Swallow);
+        }
+        if s.space_open {
+            if !s.down {
+                return None;
+            }
+            if vk == 0x20 || vk == 0x1B {
+                super::space_swallow_mark(vk);
+                super::SPACE_PREVIEW_OPEN.store(false, Ordering::SeqCst);
+                return Some(Act::Emit(KeyEvt::SpacePreviewClose));
+            }
+            // 其它键：先关预览，再把按键放回正常隐藏态路由（快查/行内/前台）。
+            super::SPACE_PREVIEW_OPEN.store(false, Ordering::SeqCst);
+            send(KeyEvt::SpacePreviewClose);
+            return None;
+        }
+        if !s.space_enabled || !s.plain_down || vk != 0x20 {
+            return None;
+        }
+        if ctrl_or_alt_or_win_down() || shift_down() {
+            return None;
+        }
+        if QF_ACTIVE.load(Ordering::SeqCst) || s.fill_visible {
+            return None;
+        }
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowThreadProcessId,
+            };
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == std::process::id() {
+                return None;
+            }
+            let Some(frame) = crate::explorer_shell::find_cabinet_frame(fg.0 as isize) else {
+                return None;
+            };
+            if crate::explorer_shell::focus_is_edit_box(frame) {
+                return None;
+            }
+            super::SPACE_PREVIEW_OPEN.store(true, Ordering::SeqCst);
+            super::space_swallow_mark(0x20);
+            Some(Act::Emit(KeyEvt::SpacePreviewOpen { frame }))
+        }
     }
 
     /// 三个常驻观察者：填充（密码库）→ 快查 → 行内补全。
@@ -2008,7 +2132,22 @@ mod platform {
             kb.flags & LLKHF_INJECTED != KBDLLHOOKSTRUCT_FLAGS(0),
         );
         // 现场只取一次，之后所有判定吃这一份。
-        let snap = Snap::capture(kb, wparam, alt_before);
+        let mut snap = Snap::capture(kb, wparam, alt_before);
+        // Space 自动重复追踪：必须在 repeat 判定前更新；松开时清位。
+        if kb.vkCode == 0x20 {
+            if down {
+                snap.space_repeat = super::SPACE_VK_DOWN.swap(true, Ordering::SeqCst);
+            } else if up {
+                super::SPACE_VK_DOWN.store(false, Ordering::SeqCst);
+            }
+        }
+        // 空格预览吞掉的按下（Space/Esc）对应抬起也吞掉，避免漏给 Explorer/宿主。
+        if up
+            && kb.flags & LLKHF_INJECTED == KBDLLHOOKSTRUCT_FLAGS(0)
+            && super::space_swallow_take(kb.vkCode)
+        {
+            return LRESULT(1);
+        }
         // 第一段：接管（这个键归谁）。
         if take_phases(kb, &snap) {
             return LRESULT(1);
@@ -2158,9 +2297,34 @@ mod platform {
         fn hidden_rung_order_is_the_spec() {
             let order: Vec<usize> = HIDDEN_RUNGS.iter().map(|f| *f as usize).collect();
             let idx = |f: Rung| order.iter().position(|x| *x == f as usize).unwrap();
-            // 热键必须最先：隐藏态的呼出不能被观察者抢走。
-            assert!(idx(rung_hidden_hotkey) < idx(rung_hidden_channels));
+            // 热键必须最先：隐藏态的呼出不能被观察者抢走；空格预览要早于观察者，
+            // 否则裸 Space 会被行内补全/文本活动观察者先处理。
+            assert!(idx(rung_hidden_hotkey) < idx(rung_hidden_space_preview));
+            assert!(idx(rung_hidden_space_preview) < idx(rung_hidden_channels));
             assert!(idx(rung_hidden_channels) < idx(rung_hidden_inline_reset));
+        }
+
+        #[test]
+        fn space_preview_closes_on_space_or_esc_and_ignores_repeat() {
+            let mut s = snap(0x20);
+            s.space_enabled = true;
+            s.space_open = true;
+            match rung_hidden_space_preview(&s, &kb(0x20)) {
+                Some(Act::Emit(KeyEvt::SpacePreviewClose)) => {}
+                other => panic!("Space 应关闭空格预览，实得 {other:?}"),
+            }
+            let mut e = s;
+            e.vk = 0x1B;
+            match rung_hidden_space_preview(&e, &kb(0x1B)) {
+                Some(Act::Emit(KeyEvt::SpacePreviewClose)) => {}
+                other => panic!("Esc 应关闭空格预览，实得 {other:?}"),
+            }
+            let mut r = s;
+            r.space_repeat = true;
+            assert!(matches!(
+                rung_hidden_space_preview(&r, &kb(0x20)),
+                Some(Act::Swallow)
+            ));
         }
 
         #[test]

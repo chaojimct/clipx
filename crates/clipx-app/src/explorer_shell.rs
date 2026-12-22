@@ -11,8 +11,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VariantClear, VARIANT};
 use windows::Win32::UI::Shell::{
-    Folder, Folder2, IShellFolderViewDual, IShellWindows, IWebBrowser2, ShellWindows,
-    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, FOLDERID_Desktop,
+    Folder, Folder2, FolderItem, FolderItems, IShellFolderViewDual, IShellWindows, IWebBrowser2,
+    ShellWindows, ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
+    FOLDERID_Desktop,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, IDispatch, CLSCTX_ALL,
@@ -306,6 +307,67 @@ pub fn navigate_and_select(frame: isize, target_full_path: &str) -> bool {
         return true;
     }
     reveal_in_explorer(target_full_path)
+}
+
+/// 读取指定资源管理器窗口当前选中文件的完整路径（按选中顺序，仅文件项）。
+/// 空格快速预览用：COM 失败或未选中返回空 Vec。
+pub fn selected_files_for_frame(frame: isize) -> Vec<String> {
+    let mut out = Vec::new();
+    if frame == 0 {
+        return out;
+    }
+    unsafe {
+        let Ok(windows) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+        let Ok(count) = windows.Count() else {
+            return out;
+        };
+        for i in 0..count {
+            let idx = variant_i4(i);
+            let Ok(dispatch) = windows.Item(&idx) else { continue };
+            let Ok(browser) = dispatch.cast::<IWebBrowser2>() else { continue };
+            let Ok(h) = browser.HWND() else { continue };
+            if !frame_matches(frame, h.0) {
+                continue;
+            }
+            let Ok(doc) = browser.Document() else { continue };
+            let Ok(view) = doc.cast::<IShellFolderViewDual>() else { continue };
+            let items: FolderItems = match view.SelectedItems() {
+                Ok(v) => v,
+                Err(_) => {
+                    // 某些视图 SelectedItems 偶发失败：退回焦点项。
+                    let Ok(focused) = view.FocusedItem() else { continue };
+                    let mut one = Vec::new();
+                    if let Ok(p) = focused.Path() {
+                        let s = p.to_string();
+                        if !s.is_empty() {
+                            one.push(s);
+                        }
+                    }
+                    return one;
+                }
+            };
+            let Ok(n) = items.Count() else { continue };
+            for j in 0..n {
+                let ji = variant_i4(j);
+                if let Ok(item) = items.Item(&ji) {
+                    let fi: &FolderItem = &item;
+                    if let Ok(p) = fi.Path() {
+                        let s = p.to_string();
+                        if !s.is_empty() {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn split_parent(path: &str) -> Option<(String, String)> {

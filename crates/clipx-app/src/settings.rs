@@ -578,6 +578,14 @@ pub struct Settings {
     /// 与「贴框自动弹出」（填充窗）、行内联想各自独立，可单独开关。
     #[serde(default = "default_true")]
     pub vault_search: bool,
+
+    // ===== 系统预览插件（默认关；设置页可启停）=====
+    /// 注册为 Windows Shell 预览处理器（`IPreviewHandler`），接管资源管理器预览窗格。
+    #[serde(default)]
+    pub explorer_preview_handler_enabled: bool,
+    /// 资源管理器选中文件按空格弹出 Quick Look 式预览浮窗。
+    #[serde(default)]
+    pub explorer_space_preview_enabled: bool,
 }
 
 fn default_bw() -> String {
@@ -760,6 +768,8 @@ impl Settings {
             vault_match_words: String::new(),
             vault_fill_auto: true,
             vault_search: true,
+            explorer_preview_handler_enabled: false,
+            explorer_space_preview_enabled: false,
         }
     }
 

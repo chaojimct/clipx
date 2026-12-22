@@ -259,6 +259,14 @@ enum HwndOp {
         w: f32,
         h: f32,
     },
+    /// 空格预览浮窗：按物理像素矩形直接置顶落位（不依赖主弹窗，不抢焦点）。
+    PlaceSpace {
+        raw: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
 }
 
 // ---------------- 帧率探针 ----------------
@@ -418,6 +426,7 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
             HwndOp::Hide { .. } => "hwnd.hide",
             HwndOp::Invalidate { .. } => "hwnd.invalidate",
             HwndOp::PlacePreview { .. } => "hwnd.place_preview",
+            HwndOp::PlaceSpace { .. } => "hwnd.place_space",
         };
         // 显隐类操作留诊断（只在 CLIPX_DEBUG 下写盘）：句柄对不上/隐藏无效时,
         // 「点外部不关窗」只能从这里看出到底动了哪个 HWND。
@@ -451,6 +460,7 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
                 w,
                 h,
             } => place_preview_beside(main, preview, w, h),
+            HwndOp::PlaceSpace { raw, x, y, w, h } => place_space_hwnd(raw, x, y, w, h),
         }
         if let Some(raw) = op_raw {
             crate::win_popup::append_debug_log(
@@ -474,6 +484,7 @@ struct PendingGpui {
     krx: mpsc::Receiver<crate::vault_key::VaultKeyMsg>,
     vrx: mpsc::Receiver<crate::vault_fill::FillMsg>,
     hrx: mpsc::Receiver<crate::queue_hud::QueueHudMsg>,
+    sprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
     srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
     drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
@@ -506,6 +517,9 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // 队列 HUD：独立通道（与行内补全同槽位、互斥，但窗口各开一个）。
     let (htx, hrx) = mpsc::channel();
     let _ = crate::queue_hud::install_queue_hud_sender(htx);
+    // 空格快速预览：独立通道（资源管理器 Quick Look 浮窗，复用 PreviewFloat）。
+    let (sptx, sprx) = mpsc::channel();
+    crate::space_preview::install_gpui_sender(sptx);
     // 统一设置窗：独立通道。
     let (stx, srx) = mpsc::channel();
     let _ = crate::plugin_win::install_sender(stx);
@@ -527,6 +541,7 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
             krx,
             vrx,
             hrx,
+            sprx,
             srx,
             drx,
             evt_tx,
@@ -537,7 +552,11 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     {
         std::thread::Builder::new()
             .name("clipx-gpui".into())
-            .spawn(move || run_loop(rx, trx, frx, qrx, irx, krx, vrx, hrx, srx, drx, evt_tx))
+            .spawn(move || {
+                run_loop(
+                    rx, trx, frx, qrx, irx, krx, vrx, hrx, sprx, srx, drx, evt_tx,
+                )
+            })
             .context("GPUI 线程启动失败")?;
         Ok(())
     }
@@ -552,7 +571,8 @@ pub fn run_on_main() {
         .and_then(|mut g| g.take());
     if let Some(p) = pending {
         run_loop(
-            p.rx, p.trx, p.frx, p.qrx, p.irx, p.krx, p.vrx, p.hrx, p.srx, p.drx, p.evt_tx,
+            p.rx, p.trx, p.frx, p.qrx, p.irx, p.krx, p.vrx, p.hrx, p.sprx, p.srx, p.drx,
+            p.evt_tx,
         );
     }
 }
@@ -566,6 +586,7 @@ fn run_loop(
     krx: mpsc::Receiver<crate::vault_key::VaultKeyMsg>,
     vrx: mpsc::Receiver<crate::vault_fill::FillMsg>,
     hrx: mpsc::Receiver<crate::queue_hud::QueueHudMsg>,
+    sprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
     srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
     drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
@@ -613,7 +634,7 @@ fn run_loop(
             };
             let preview_tx = evt_tx.clone();
             let preview_opened = gpui_kit::open_window(preview_options, cx, move |window, cx| {
-                cx.new(|cx| PreviewFloat::new(window, cx, preview_tx))
+                cx.new(|cx| PreviewFloat::new(window, cx, preview_tx, sprx))
             });
             let (preview_win, preview_entity) = match preview_opened {
                 Ok(pair) => pair,
@@ -4334,10 +4355,56 @@ struct PreviewFloat {
     pending_show: bool,
     hwnd_ops: Vec<HwndOp>,
     pending_logical_sync: Option<(f32, f32)>,
+    /// 空格快速预览（资源管理器 Quick Look）：复用本浮窗渲染，但独立通道、
+    /// 不依赖主弹窗定位，也不参与宽度补间/左缘拖宽。
+    space_mode: bool,
+    space_active: bool,
+    space_gen: u64,
+    space_frame: isize,
+    space_w: f32,
+    space_h: f32,
+    space_rect: Option<(i32, i32, i32, i32)>,
+    space_placed: Option<(i32, i32, i32, i32)>,
+    space_shown: bool,
 }
 
 impl PreviewFloat {
-    fn new(_window: &mut Window, _cx: &mut Context<Self>, evt_tx: mpsc::Sender<AppEvt>) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        evt_tx: mpsc::Sender<AppEvt>,
+        sprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
+    ) -> Self {
+        let handle = window.window_handle();
+        let rx = Arc::new(Mutex::new(sprx));
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait_rx = rx.clone();
+                let msg = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let g = wait_rx.lock().ok()?;
+                        g.recv().ok()
+                    })
+                    .await;
+                let Some(msg) = msg else {
+                    break;
+                };
+                let mut ops: Vec<HwndOp> = Vec::new();
+                let mut slot = Some(msg);
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    if let Some(msg) = slot.take() {
+                        let _ = this.update(cx, |ui, cx| {
+                            ui.apply_space_msg(msg, window, cx, &mut ops);
+                        });
+                    }
+                });
+                if !ops.is_empty() {
+                    run_hwnd_ops(ops);
+                }
+            }
+        })
+        .detach();
         Self {
             active: false,
             loading: false,
@@ -4422,6 +4489,15 @@ impl PreviewFloat {
             pending_show: false,
             hwnd_ops: Vec::new(),
             pending_logical_sync: None,
+            space_mode: false,
+            space_active: false,
+            space_gen: 0,
+            space_frame: 0,
+            space_w: 640.0,
+            space_h: 480.0,
+            space_rect: None,
+            space_placed: None,
+            space_shown: false,
         }
     }
 
@@ -4491,6 +4567,9 @@ impl PreviewFloat {
     }
 
     fn desired_width(&self) -> f32 {
+        if self.space_mode {
+            return self.space_w.max(1.0);
+        }
         let base = self
             .user_w
             .unwrap_or_else(|| self.content_width())
@@ -4503,6 +4582,10 @@ impl PreviewFloat {
     }
 
     fn apply(&mut self, snap: PreviewSnap, window: &mut Window, cx: &mut Context<Self>) {
+        // 空格预览占用同一浮窗时，主弹窗残留的快照不得覆盖它。
+        if self.space_active {
+            return;
+        }
         let _span = std::time::Instant::now();
         let was = self.active && self.visible;
         let content_changed = self.doc_path != snap.doc_path || self.text != snap.text;
@@ -5332,6 +5415,170 @@ impl PreviewFloat {
         }
     }
 
+    /// 处理空格快速预览消息：独立通道驱动同一 PreviewFloat，但走 space 定位与显隐。
+    fn apply_space_msg(
+        &mut self,
+        msg: crate::space_preview::SpacePreviewMsg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        ops: &mut Vec<HwndOp>,
+    ) {
+        use crate::space_preview::SpacePreviewMsg;
+        match msg {
+            SpacePreviewMsg::Hide => {
+                if self.space_active || self.space_shown {
+                    if let Some(raw) = hwnd_raw(window) {
+                        ops.push(HwndOp::Hide { raw });
+                    }
+                    self.space_active = false;
+                    self.space_mode = false;
+                    self.space_shown = false;
+                    self.space_rect = None;
+                    self.space_placed = None;
+                    self.active = false;
+                    self.visible = false;
+                    self.chrome_dark = None;
+                    cx.notify();
+                }
+            }
+            SpacePreviewMsg::Frame(f) => {
+                if self.space_active && f.gen < self.space_gen {
+                    return;
+                }
+                let gen_changed =
+                    !self.space_active || self.space_gen != f.gen || self.space_frame != f.frame;
+                let old_path = self.file_paths.first().cloned().unwrap_or_default();
+                let content_changed =
+                    self.doc_path != f.doc_path || self.text != f.text || old_path != f.path;
+                self.space_mode = true;
+                self.space_active = true;
+                self.space_gen = f.gen;
+                self.space_frame = f.frame;
+                if gen_changed {
+                    let (x, y, pw, ph, lw, lh) = space_layout_for_frame(f.frame);
+                    self.space_rect = Some((x, y, pw, ph));
+                    self.space_w = lw;
+                    self.space_h = lh;
+                    self.main_h = lh;
+                    self.space_placed = None;
+                    self.cancel_width_anim();
+                    self.width_cap = None;
+                    self.resize_drag = None;
+                    self.user_w = None;
+                }
+                self.active = true;
+                self.loading = f.loading;
+                self.info = f.info.clone();
+                self.text = f.text;
+                self.mono = f.mono;
+                let img = raster(&f.image);
+                let iw = f.image.width();
+                let ih = f.image.height();
+                self.image = img;
+                self.img_w = iw.max(1) as f32;
+                self.img_h = ih.max(1) as f32;
+                self.ocr = Vec::new();
+                self.ocr_flat = Arc::new(Vec::new());
+                self.sel = [0.0; 4];
+                self.sel_on = false;
+                self.dark = f.dark;
+                self.glass = f.glass;
+                self.opacity = f.opacity;
+                self.ui_accent = f.accent;
+                self.batch_mode = f.batch_mode;
+                self.kind_label = space_kind_label(&f.path, f.doc.as_ref(), iw > 0 && ih > 0);
+                let name = std::path::Path::new(&f.path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| f.path.clone());
+                self.meta_source = name;
+                self.meta_time = "空格快速预览 · Esc 关闭".to_string();
+                self.meta_detail = f.info.clone();
+                self.actions = Vec::new();
+                self.file_paths = vec![f.path.clone()];
+                self.file_idx = 0;
+                self.gallery = Vec::new();
+                let doc_changed = self.doc_path != f.doc_path;
+                self.doc = f.doc;
+                self.doc_path = f.doc_path;
+                self.size_text = preview_size_text(&self.file_paths, 0, &self.doc_path);
+                self.link_active = false;
+                self.link_loading = false;
+                self.link_title.clear();
+                self.link_description.clear();
+                self.link_url.clear();
+                self.link_image = None;
+                self.link_favicon = None;
+                if content_changed {
+                    gpui_kit::base::TextSelection::clear(window, cx);
+                    crate::keyboard_hook::clear_preview_text_selection();
+                    self.window_sel_text.clear();
+                    self.pdf_sel = None;
+                    self.pdf_drag = None;
+                    self.ocr_range = None;
+                    self.ocr_drag = None;
+                    self.img_zoom = 1.0;
+                    self.img_pan_x = 0.0;
+                    self.img_pan_y = 0.0;
+                    self.img_view_bounds = None;
+                }
+                if doc_changed || gen_changed {
+                    self.doc_scroll = ScrollHandle::new();
+                    self.doc_pdf_src = 0;
+                    self.doc_pdf_page = 0;
+                    self.doc_pdf_cache = None;
+                    self.doc_pdf_scroll = ScrollHandle::new();
+                    self.pdf_flat = Arc::new(Vec::new());
+                    self.pdf_bounds = None;
+                    self.doc_list = gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.));
+                    self.doc_avg_h = 40.0;
+                    self.doc_hint_restored = false;
+                    self.doc_pptx_src = 0;
+                    self.doc_pptx_w = 0.0;
+                    self.doc_sheet_scroll = UniformListScrollHandle::default();
+                    self.doc_sheet_hscroll = ScrollHandle::new();
+                    self.doc_sheet_idx = 0;
+                    self.doc_sheet_sel = None;
+                    self.doc_sheet_book = None;
+                    self.doc_sheet_book_src = 0;
+                    self.doc_images = DocImageCache::default();
+                }
+                self.present_space(window, ops);
+                cx.notify();
+            }
+        }
+    }
+
+    fn present_space(&mut self, window: &mut Window, ops: &mut Vec<HwndOp>) {
+        if self.chrome_dark != Some(self.dark) {
+            apply_popup_style(window, false, self.dark, false);
+            self.chrome_dark = Some(self.dark);
+        }
+        let Some(raw) = hwnd_raw(window) else {
+            return;
+        };
+        self.hwnd_raw = raw;
+        let Some((x, y, pw, ph)) = self.space_rect else {
+            return;
+        };
+        if self.space_placed != Some((x, y, pw, ph)) {
+            ops.push(HwndOp::PlaceSpace {
+                raw,
+                x,
+                y,
+                w: pw,
+                h: ph,
+            });
+            self.space_placed = Some((x, y, pw, ph));
+        }
+        self.pending_show = false;
+        self.visible = true;
+        if !self.space_shown {
+            ops.push(HwndOp::Show { raw });
+            self.space_shown = true;
+        }
+    }
+
     fn present(
         &mut self,
         window: &mut Window,
@@ -5966,6 +6213,9 @@ impl Render for PreviewFloat {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            if this.space_mode {
+                                return;
+                            }
                             let (sx, _) = cursor_screen();
                             let w = this.desired_width();
                             this.resize_drag = Some((sx, w));
@@ -6742,6 +6992,102 @@ fn place_preview_beside(main: isize, preview: isize, logical_w: f32, logical_h: 
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = (main, preview, logical_w, logical_h);
+    }
+}
+
+/// 空格预览浮窗落位：居中于资源管理器窗口（或所在显示器工作区），
+/// 返回物理 (x, y, w, h) 与逻辑宽高。
+#[cfg(windows)]
+fn space_layout_for_frame(frame: isize) -> (i32, i32, i32, i32, f32, f32) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rc = RECT::default();
+    let ok = frame != 0
+        && unsafe {
+            GetWindowRect(HWND(frame as *mut std::ffi::c_void), &mut rc).is_ok()
+                && rc.right > rc.left
+                && rc.bottom > rc.top
+        };
+    if !ok {
+        let (work, _) = crate::win_popup::monitor_work_and_dpi(0, 0);
+        rc = RECT {
+            left: work.0,
+            top: work.1,
+            right: work.2,
+            bottom: work.3,
+        };
+    }
+    let cx = (rc.left + rc.right) / 2;
+    let cy = (rc.top + rc.bottom) / 2;
+    let (work, (sx, sy)) = crate::win_popup::monitor_work_and_dpi(cx, cy);
+    let sx = sx.max(0.5);
+    let sy = sy.max(0.5);
+    let frame_lw = (rc.right - rc.left) as f32 / sx as f32;
+    let frame_lh = (rc.bottom - rc.top) as f32 / sy as f32;
+    let avail_lw = (work.2 - work.0) as f32 / sx as f32;
+    let avail_lh = (work.3 - work.1) as f32 / sy as f32;
+    let lw = (frame_lw * 0.62)
+        .clamp(480.0, 880.0)
+        .min((avail_lw - 40.0).max(320.0));
+    let lh = (frame_lh * 0.78)
+        .clamp(340.0, 800.0)
+        .min((avail_lh - 40.0).max(240.0));
+    let pw = (lw as f64 * sx).round().max(320.0) as i32;
+    let ph = (lh as f64 * sy).round().max(240.0) as i32;
+    let mut x = cx - pw / 2;
+    let mut y = cy - ph / 2;
+    x = x.clamp(work.0, (work.2 - pw).max(work.0));
+    y = y.clamp(work.1, (work.3 - ph).max(work.1));
+    (x, y, pw, ph, lw, lh)
+}
+
+#[cfg(not(windows))]
+fn space_layout_for_frame(_frame: isize) -> (i32, i32, i32, i32, f32, f32) {
+    (100, 100, 640, 480, 640.0, 480.0)
+}
+
+fn place_space_hwnd(raw: isize, x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE};
+        let _ = SetWindowPos(
+            HWND(raw as *mut std::ffi::c_void),
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            SWP_NOACTIVATE,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (raw, x, y, w, h);
+}
+
+fn space_kind_label(
+    path: &str,
+    doc: Option<&clipx_doc::RichDoc>,
+    has_image: bool,
+) -> String {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if has_image {
+        return "图片".into();
+    }
+    match doc {
+        Some(clipx_doc::RichDoc::Docx(_)) => "Word 文档".into(),
+        Some(clipx_doc::RichDoc::Markdown(_)) => "Markdown".into(),
+        Some(clipx_doc::RichDoc::Pdf(_)) => "PDF 文档".into(),
+        Some(clipx_doc::RichDoc::Pptx(_)) => "PowerPoint".into(),
+        Some(clipx_doc::RichDoc::Xlsx(_)) => "Excel 表格".into(),
+        None => match ext.as_str() {
+            "txt" | "log" | "json" | "xml" | "toml" | "yaml" | "yml" | "ini" | "rs" | "py"
+            | "js" | "ts" | "tsx" | "jsx" | "css" | "html" | "md" | "csv" | "tsv" => "文本".into(),
+            _ => "文件".into(),
+        },
     }
 }
 

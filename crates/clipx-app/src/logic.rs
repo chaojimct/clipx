@@ -2533,6 +2533,8 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "followanim" => s.follow_anim_enabled ^= true,
         "clearexit" => s.clear_history_on_exit ^= true,
         "ocr" => s.image_ocr_enabled ^= true,
+        "shellprev" => s.explorer_preview_handler_enabled ^= true,
+        "spaceprev" => s.explorer_space_preview_enabled ^= true,
         "simulate" => s.paste_simulate ^= true,
         "filepaste" => s.paste_to_file_enabled ^= true,
         "fj" => s.filejump_enabled ^= true,
@@ -3620,6 +3622,32 @@ fn handle(
             if matches!(k, KeyEvt::TextActivity) {
                 #[cfg(windows)]
                 note_text_activity(state);
+                return;
+            }
+            // ===== 资源管理器空格快速预览（独立浮窗，不依赖主弹窗）=====
+            if matches!(&k, KeyEvt::SpacePreviewClose) {
+                crate::space_preview::disable();
+                return;
+            }
+            if let KeyEvt::SpacePreviewOpen { frame } = &k {
+                let frame = *frame;
+                let files = crate::explorer_shell::selected_files_for_frame(frame);
+                let path = files
+                    .into_iter()
+                    .find(|p| std::path::Path::new(p).is_file());
+                if let Some(path) = path {
+                    let style = crate::space_preview::SpaceStyle {
+                        dark: theme_dark(&state.settings),
+                        glass: theme_glass(&state.settings),
+                        opacity: state.settings.popup_opacity,
+                        accent: crate::settings::parse_accent_hex(&state.settings.ui_accent),
+                        batch_mode: state.settings.batch_mode.clone(),
+                    };
+                    crate::space_preview::open(path, frame, style);
+                } else {
+                    crate::keyboard_hook::set_space_preview_open(false);
+                    crate::space_preview::disable();
+                }
                 return;
             }
             // Ctrl+Shift+V：队列一次性批量粘贴。面板可见或队列监听中（全局隐藏态）都处理。
@@ -6949,6 +6977,46 @@ fn format_preview_text(raw: String) -> (String, bool, Option<String>) {
     (truncate_preview_text(&raw), false, None)
 }
 
+/// 空格快速预览：单文件加载结果（与剪贴板预览复用同一套内容模型/解码/富文档）。
+pub(crate) struct SpaceFilePreview {
+    pub image: ImageData,
+    pub text: String,
+    pub info: String,
+    pub mono: bool,
+    pub doc: Option<clipx_doc::RichDoc>,
+    pub doc_path: String,
+}
+
+/// 资源管理器空格预览：从任意文件路径同步加载首屏（后台线程调用）。
+pub(crate) fn load_space_file_preview(path: &str, decode_width: u32) -> SpaceFilePreview {
+    if clipx_core::path_looks_like_image(path) {
+        let image = decode_image_limited_path(path, decode_width);
+        let info = if image.w > 0 && image.h > 0 {
+            format!("图片 · {}×{}", image.w, image.h)
+        } else {
+            "图片 · 无法解码".to_string()
+        };
+        return SpaceFilePreview {
+            image,
+            text: String::new(),
+            info,
+            mono: false,
+            doc: None,
+            doc_path: String::new(),
+        };
+    }
+    let paths = vec![path.to_string()];
+    let rp = clipx_doc::preview_rich(&paths);
+    SpaceFilePreview {
+        image: ImageData::default(),
+        text: truncate_preview_text(&rp.view.text),
+        info: rp.view.info,
+        mono: rp.view.mono,
+        doc: rp.doc,
+        doc_path: rp.path,
+    }
+}
+
 fn load_files_preview(meta: &EntryMeta, store: &Store, decode_width: u32) -> PreviewData {
     load_files_preview_at(meta, store, 0, &[], decode_width)
 }
@@ -7383,6 +7451,8 @@ fn request_window_thumbs(state: &mut State, deps: &LogicDeps) {
 }
 
 fn show_popup(state: &mut State, deps: &LogicDeps) {
+    // 主弹窗呼出即收起空格预览浮窗（两者不同时出现）。
+    crate::space_preview::disable();
     // 主弹窗呼出即结束上一段输入会话：隐藏期间不保留旧锚点，避免复活。
     #[cfg(windows)]
     {
@@ -13378,6 +13448,8 @@ fn apply_live_settings(
     deps: &LogicDeps,
 ) -> Option<String> {
     let vault_enabled = state.settings.vault_enabled;
+    let want_shell_preview = state.settings.explorer_preview_handler_enabled;
+    let want_space_preview = state.settings.explorer_space_preview_enabled;
     let s = &state.settings;
     // vault 可执行路径变了 → 重建会话（旧会话丢弃）并清查询缓存。
     // 按解析后路径比（默认 "bw" 且内建包就绪时跟随内建绝对路径，不用改配置）。
@@ -13476,6 +13548,19 @@ fn apply_live_settings(
     if !vault_enabled {
         set_vaultkey_visible(state, deps, false, 0, 0);
         state.vault_autotype = false;
+    }
+    // 系统预览插件：预览处理器注册/反注册 + 空格预览钩子开关。
+    // 注册失败（DLL 缺失/注册表被拒）时把开关回滚为关并存盘，避免界面显示「已开」但实际未生效。
+    if let Err(err) = crate::preview_plugins::set_handler_enabled(want_shell_preview) {
+        if want_shell_preview {
+            state.settings.explorer_preview_handler_enabled = false;
+            let _ = crate::settings::save(&deps.settings_path, &state.settings);
+            notify_error(state, deps, err);
+        }
+    }
+    crate::keyboard_hook::set_space_preview_enabled(want_space_preview);
+    if !want_space_preview {
+        crate::space_preview::disable();
     }
     // 开关/主题/队列相关的设置变化即时反映到 HUD（关掉就消失，换材质就换肤）。
     queue_hud_sync(state);
@@ -17430,6 +17515,8 @@ mod tests {
             ("followanim", |s| s.follow_anim_enabled),
             ("clearexit", |s| s.clear_history_on_exit),
             ("ocr", |s| s.image_ocr_enabled),
+            ("shellprev", |s| s.explorer_preview_handler_enabled),
+            ("spaceprev", |s| s.explorer_space_preview_enabled),
             ("simulate", |s| s.paste_simulate),
             ("filepaste", |s| s.paste_to_file_enabled),
             ("fj", |s| s.filejump_enabled),
