@@ -132,6 +132,27 @@ fn plain_preview(view: FileView) -> RichFilePreview {
     }
 }
 
+/// 大 xlsx/xlsm 后台整表补全：`preview_rich` 首屏走 `parse_fast`，只带前若干行；
+/// 首屏落地后后台线程调用本函数做 `parse_full`，返回完整行数据（无「仅前 N 行」提示）。
+/// 非 xlsx/xlsm、文件已不存在或超过预览上限返回 Err，由调用方保留首屏结果。
+pub fn xlsx_full_preview(path: &str) -> Result<RichFilePreview, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("不是文件".into());
+    }
+    let size = meta.len();
+    let ext = extension(path);
+    if !matches!(ext.as_str(), "xlsx" | "xlsm") {
+        return Err(format!("不是 xlsx/xlsm：{ext}"));
+    }
+    if size > DOC_MAX_BYTES {
+        return Err("xlsx 超过预览上限".into());
+    }
+    let name = file_name(path);
+    let wb = xdoc_model::xlsx::parse_full(path)?;
+    sheet_preview(path, name, size, &meta, wb)
+}
+
 fn preview_single(path: &str) -> RichFilePreview {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -846,6 +867,55 @@ mod tests {
         assert!(rp.view.text.contains("姓名"), "{}", rp.view.text);
         assert!(rp.view.info.contains("Sheet1"), "{}", rp.view.info);
         assert!(rp.view.info.contains("2行"), "{}", rp.view.info);
+    }
+
+    /// 首屏超出行数上限的 xlsx：`preview_rich` 走快照并标注「仅前 N 行」，
+    /// 后台 `xlsx_full_preview` 必须补齐剩余行且去掉截断提示（滚动条按全表展开）。
+    #[test]
+    fn xlsx_full_preview_fills_rows_beyond_fast_screen() {
+        let mut sheet = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        for r in 1..=5001 {
+            sheet.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#
+            ));
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let p = tmp_zip_path("big.xlsx");
+        write_zip(
+            &p,
+            &[
+                ("[Content_Types].xml", XLSX_CT.as_bytes()),
+                ("_rels/.rels", XLSX_RELS.as_bytes()),
+                ("xl/workbook.xml", XLSX_WB.as_bytes()),
+                ("xl/_rels/workbook.xml.rels", XLSX_WBRELS.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+                ("xl/sharedStrings.xml", XLSX_SST.as_bytes()),
+            ],
+        );
+        let path = p.to_string_lossy().to_string();
+        let fast = preview_rich(std::slice::from_ref(&path));
+        let (fast_rows, fast_total) = match &fast.doc {
+            Some(RichDoc::Xlsx(wb)) => (wb.sheets[0].rows.len(), wb.sheets[0].total_rows),
+            other => panic!("expected workbook, got {other:?}; info={}", fast.view.info),
+        };
+        assert_eq!((fast_rows, fast_total), (5000, 5001));
+        assert!(fast.view.info.contains("仅前5000行"), "{}", fast.view.info);
+
+        let full = xlsx_full_preview(&path).expect("full xlsx preview");
+        let (full_rows, full_total, last_cell) = match &full.doc {
+            Some(RichDoc::Xlsx(wb)) => (
+                wb.sheets[0].rows.len(),
+                wb.sheets[0].total_rows,
+                wb.sheets[0].rows[5000].first().cloned(),
+            ),
+            other => panic!("expected workbook, got {other:?}"),
+        };
+        assert_eq!((full_rows, full_total), (5001, 5001));
+        assert_eq!(last_cell.as_deref(), Some("5001"));
+        assert!(!full.view.info.contains("仅前"), "{}", full.view.info);
     }
 
     #[test]

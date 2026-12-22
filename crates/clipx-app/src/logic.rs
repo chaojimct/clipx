@@ -2435,13 +2435,22 @@ pub fn spawn(
             // 单预览 worker：导航再快也只有一个解码在跑，新的顶掉旧的。
             // 无界 channel 只装小请求（meta+设置快照），收到后吸干只留最新。
             let (preview_tx, preview_rx) = std::sync::mpsc::channel::<PreviewReq>();
+            // 大 xlsx 后台整表补全：单线程、最新优先，不阻塞首屏预览与文件切换。
+            let (xlsx_full_tx, xlsx_full_rx) = std::sync::mpsc::channel::<XlsxFullReq>();
+            {
+                let evt_tx = deps.evt_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("clipx-xlsx-full".into())
+                    .spawn(move || xlsx_full_worker(xlsx_full_rx, evt_tx));
+            }
             {
                 let rx = preview_rx;
                 let store = deps.store.clone();
                 let evt_tx = deps.evt_tx.clone();
+                let xlsx_full_tx = xlsx_full_tx.clone();
                 let _ = std::thread::Builder::new()
                     .name("clipx-preview".into())
-                    .spawn(move || preview_worker(rx, store, evt_tx));
+                    .spawn(move || preview_worker(rx, store, evt_tx, xlsx_full_tx));
             }
             let mut state = State::new(&deps, preview_tx);
             let clipboard = ClipboardContext::new().ok();
@@ -5841,12 +5850,75 @@ impl PreviewLoader {
     }
 }
 
+/// 大表整表补全请求：字段与原始首屏请求保持一致，回包沿用同一个 gen/id/file_idx，
+/// 由 PreviewReady 处理臂做时效与当前文件校验，过期结果自然丢弃。
+struct XlsxFullReq {
+    gen: u64,
+    id: i64,
+    tier: u8,
+    file_idx: usize,
+    file_paths: Vec<String>,
+    path: String,
+}
+
+/// 单线程 xlsx 整表补全：首屏 `parse_fast` 先落地，这里后台 `parse_full`；
+/// 队列里只保留最新一条（切走/切文件后旧结果被 gen/file_idx 校验拒收）。
+/// 解析期间来了更新的请求，当前结果直接丢弃，避免旧表覆盖新表。
+fn xlsx_full_worker(
+    rx: std::sync::mpsc::Receiver<XlsxFullReq>,
+    evt_tx: std::sync::mpsc::Sender<AppEvt>,
+) {
+    while let Ok(mut req) = rx.recv() {
+        loop {
+            while let Ok(newer) = rx.try_recv() {
+                req = newer;
+            }
+            let Ok(rp) = clipx_doc::xlsx_full_preview(&req.path) else {
+                break;
+            };
+            if let Ok(newer) = rx.try_recv() {
+                req = newer;
+                continue;
+            }
+            let n = req.file_paths.len();
+            let info = if n > 1 {
+                format!(
+                    "文件 · {n} 项 · {}/{} · {}",
+                    req.file_idx + 1,
+                    n,
+                    rp.view.info
+                )
+            } else {
+                rp.view.info
+            };
+            let text = truncate_preview_text(&rp.view.text);
+            let _ = evt_tx.send(AppEvt::PreviewReady {
+                gen: req.gen,
+                id: req.id,
+                tier: req.tier,
+                has_image: false,
+                image: ImageData::default(),
+                text,
+                info,
+                mono: rp.view.mono,
+                file_paths: req.file_paths,
+                file_idx: req.file_idx,
+                ocr_lines: Vec::new(),
+                doc: rp.doc,
+                doc_path: rp.path,
+            });
+            break;
+        }
+    }
+}
+
 /// 单预览 worker：同一时刻只有一个解码在跑。
 /// 首屏 520；放大请求 `decode_width=1600`。邻居预取始终 520。
 fn preview_worker(
     rx: std::sync::mpsc::Receiver<PreviewReq>,
     store: Store,
     evt_tx: std::sync::mpsc::Sender<AppEvt>,
+    xlsx_full_tx: std::sync::mpsc::Sender<XlsxFullReq>,
 ) {
     loop {
         let mut req = match rx.recv() {
@@ -5859,7 +5931,7 @@ fn preview_worker(
             }
             let hires = req.decode_width > PREVIEW_DECODE_WIDTH;
             if req.meta.kind == EntryKind::Files {
-                let Some(paths) = preview_send_file(&req, &store, &evt_tx) else {
+                let Some(paths) = preview_send_file(&req, &store, &evt_tx, &xlsx_full_tx) else {
                     break;
                 };
                 let idx = req.file_idx.min(paths.len().saturating_sub(1));
@@ -6965,6 +7037,7 @@ fn preview_send_file(
     req: &PreviewReq,
     store: &Store,
     evt_tx: &std::sync::mpsc::Sender<AppEvt>,
+    xlsx_full_tx: &std::sync::mpsc::Sender<XlsxFullReq>,
 ) -> Option<Vec<String>> {
     let p = load_files_preview_at(
         &req.meta,
@@ -6974,7 +7047,31 @@ fn preview_send_file(
         req.decode_width,
     );
     let paths = p.file_paths.clone();
-    send_preview_ready(req, evt_tx, preview_ready_tier(req.decode_width), p);
+    let tier = preview_ready_tier(req.decode_width);
+    // 大 xlsx 首屏只带了前若干行：先投首屏结果让预览秒开，再排队后台整表补全。
+    // CSV/TSV 也复用 Workbook 模型（total_rows 含表头行），不走 xlsx 补全。
+    let is_xlsx = p
+        .preview_doc_path
+        .rsplit('.')
+        .next()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx") || e.eq_ignore_ascii_case("xlsm"));
+    let needs_full = is_xlsx
+        && matches!(
+            p.preview_doc.as_ref(),
+            Some(clipx_doc::RichDoc::Xlsx(wb))
+                if wb.sheets.iter().any(|s| s.header.is_none() && s.total_rows > s.rows.len())
+        );
+    if needs_full && !p.preview_doc_path.is_empty() {
+        let _ = xlsx_full_tx.send(XlsxFullReq {
+            gen: req.gen,
+            id: req.meta.id,
+            tier,
+            file_idx: p.file_idx,
+            file_paths: paths.clone(),
+            path: p.preview_doc_path.clone(),
+        });
+    }
+    send_preview_ready(req, evt_tx, tier, p);
     if paths.is_empty() {
         None
     } else {

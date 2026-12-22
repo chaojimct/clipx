@@ -79,7 +79,7 @@ use gpui_kit::*;
 
 use crate::logic::{self, AppEvt, PopupFrame, PopupMsg, PopupRow};
 use xdoc_gpui::{
-    render_docx_block, render_md_block, render_pptx, render_sheet, DocTheme, ImageProvider,
+    render_docx_block, render_md_block, render_pptx, render_sheet_progressive, DocTheme, ImageProvider,
     ImageState, SelectableStyledText,
 };
 
@@ -5037,7 +5037,7 @@ impl PreviewFloat {
                     let Some(book) = self.doc_sheet_book.as_ref() else {
                         return div().into_any_element();
                     };
-                    render_sheet(
+                    render_sheet_progressive(
                         book,
                         &theme,
                         self.doc_sheet_sel,

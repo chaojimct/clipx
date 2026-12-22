@@ -36,6 +36,7 @@ mod pdf;
 pub use render::{
     SHEET_CELL_W, SHEET_GUTTER_W,
     render_docx, render_docx_block, render_md, render_md_block, render_pptx, render_sheet,
+    render_sheet_progressive,
 };
 pub use selectable::SelectableStyledText;
 #[cfg(feature = "pdf")]

@@ -329,6 +329,8 @@ fn fit_sheet_cell_text(text: &str, max_w: f32) -> Option<String> {
 /// 数据区用 `uniform_list`，只渲染可见行——上万行 sheet 也不卡。
 /// `cx` 用于构造行渲染闭包（闭包只捕获 `Arc<Sheet>`，无逐帧深拷贝）。
 /// `hit_words`：当前查询的命中词，用于给命中单元格做**文字级**高亮。
+///
+/// 滚动范围只覆盖已加载的 `sheet.rows`（兼容既有宿主）。
 pub fn render_sheet(
     book: &xdoc_model::xlsx::Workbook,
     theme: &DocTheme,
@@ -339,6 +341,63 @@ pub fn render_sheet(
     popup_close: Option<std::rc::Rc<dyn Fn(&mut gpui_kit::App)>>,
     popup_max_h: f32,
     on_select_cell: Option<std::rc::Rc<dyn Fn(usize, usize, &mut gpui_kit::Window, &mut gpui_kit::App)>>,
+) -> AnyElement {
+    render_sheet_inner(
+        book,
+        theme,
+        selected,
+        scroll,
+        hscroll,
+        hit_words,
+        popup_close,
+        popup_max_h,
+        on_select_cell,
+        false,
+    )
+}
+
+/// 渐进式预览用：滚动范围按真实 `total_rows` 展开，首屏未加载的行显示
+/// 「…（未加载行）」占位；后台补全整表后由宿主重建 Workbook，同一滚动位置
+/// 会直接替换为真实数据。CSV/TSV 的 `total_rows` 含被拆成表头的首行，
+/// 仍按 `rows.len()` 计算，避免多出一行占位。
+#[allow(clippy::too_many_arguments)]
+pub fn render_sheet_progressive(
+    book: &xdoc_model::xlsx::Workbook,
+    theme: &DocTheme,
+    selected: Option<(usize, usize)>,
+    scroll: &gpui_kit::UniformListScrollHandle,
+    hscroll: &gpui_kit::ScrollHandle,
+    hit_words: &[String],
+    popup_close: Option<std::rc::Rc<dyn Fn(&mut gpui_kit::App)>>,
+    popup_max_h: f32,
+    on_select_cell: Option<std::rc::Rc<dyn Fn(usize, usize, &mut gpui_kit::Window, &mut gpui_kit::App)>>,
+) -> AnyElement {
+    render_sheet_inner(
+        book,
+        theme,
+        selected,
+        scroll,
+        hscroll,
+        hit_words,
+        popup_close,
+        popup_max_h,
+        on_select_cell,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sheet_inner(
+    book: &xdoc_model::xlsx::Workbook,
+    theme: &DocTheme,
+    selected: Option<(usize, usize)>,
+    scroll: &gpui_kit::UniformListScrollHandle,
+    hscroll: &gpui_kit::ScrollHandle,
+    hit_words: &[String],
+    popup_close: Option<std::rc::Rc<dyn Fn(&mut gpui_kit::App)>>,
+    popup_max_h: f32,
+    on_select_cell: Option<std::rc::Rc<dyn Fn(usize, usize, &mut gpui_kit::Window, &mut gpui_kit::App)>>,
+    extend_to_total: bool,
 ) -> AnyElement {
     let Some(sheet) = book.sheets.get(book.focus_sheet) else {
         return div().into_any_element();
@@ -403,7 +462,13 @@ pub fn render_sheet(
             .bg(theme.surface_raised),
     );
 
-    let row_count = sheet.rows.len();
+    // 渐进式预览按真实总行数展开滚动范围，未加载行由处理器显示
+    // 「…（未加载行）」占位；普通模式维持只按已加载行数滚动。
+    let row_count = if extend_to_total && sheet.header.is_none() {
+        sheet.total_rows.max(sheet.rows.len())
+    } else {
+        sheet.rows.len()
+    };
     // Sheet 内部 rows/hits 都是 Arc，clone 只加引用计数（每帧不复制大表）。
     let sheet_arc = std::sync::Arc::new(sheet.clone());
     let words: std::sync::Arc<Vec<String>> = std::sync::Arc::new(hit_words.to_vec());

@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- **大 xlsx 预览补齐整表**：`parse_fast` 仍只解析首屏 1200 行保证秒开，首屏落地后 `clipx-xlsx-full` 后台线程调用 `clipx_doc::xlsx_full_preview`（`parse_full`）并推送同 gen 的 `PreviewReady`；`xdoc-gpui` 新增 `render_sheet_progressive`，滚动条按 `total_rows` 展开、首屏未加载行显示「…（未加载行）」占位，整表就绪后同一滚动位置直接替换为真实数据（`02_学生作答数据.xlsx` 可滚到第 45987 行）；CSV/TSV 因 `total_rows` 含表头仍保持原行数。
+- **大 xlsx 首屏秒开 / 拖选实时刷新 / 文件大小徽标**：`parse_fast` 读满 1200 行即停并改用字节级尾扫统计总行数与尾部合并区（release 基准 1.24s → 0.175s）；`SelectableStyledText` 自持选区刷新订阅，拖选实时高亮；预览底栏新增 `大小 X` 徽标，多文件切换跟随当前文件。
+
 ## v0.10.47 — 2026-12-21
 
 预览体验三合一：文件条目内图片逐文件自动 OCR、多文件条目逐文件切换与富预览、全套文档预览文字可选中复制。
