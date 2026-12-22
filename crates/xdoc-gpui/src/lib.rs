@@ -39,7 +39,7 @@ pub use render::{
     render_docx, render_docx_block, render_md, render_md_block, render_pptx, render_sheet,
     render_sheet_progressive,
 };
-pub use pptx::render_pptx_deck;
+pub use pptx::{render_pptx_deck, render_pptx_slide};
 pub use selectable::SelectableStyledText;
 #[cfg(feature = "pdf")]
 pub use pdf::{pdf_page_image, render_pdf_image, render_pdf_page};

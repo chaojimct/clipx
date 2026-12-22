@@ -163,6 +163,18 @@ pub fn parse_deck_any(path: &std::path::Path) -> Result<pptx::Deck, String> {
     }
 }
 
+/// 幻灯片快速首屏：`.pptx` 只解析前 `max_slides` 页（`Deck::truncated` 标记待补全），
+/// 其余格式（传统 `.ppt` / ODP）仍完整解析。
+#[cfg(feature = "pptx")]
+pub fn parse_deck_any_fast(path: &std::path::Path, max_slides: usize) -> Result<pptx::Deck, String> {
+    let p = path.to_str().ok_or("路径不是有效 UTF-8")?;
+    let ext = ext_of(path);
+    match ext.as_str() {
+        "pptx" => pptx::parse_fast(p, max_slides),
+        _ => parse_deck_any(path),
+    }
+}
+
 fn ext_of(path: &std::path::Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())

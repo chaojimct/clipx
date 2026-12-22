@@ -79,9 +79,8 @@ use gpui_kit::*;
 
 use crate::logic::{self, AppEvt, PopupFrame, PopupMsg, PopupRow};
 use xdoc_gpui::{
-    render_docx_block, render_md_block, render_pptx_deck, render_sheet_progressive, DocTheme,
-    ImageProvider,
-    ImageState, SelectableStyledText,
+    render_docx_block, render_md_block, render_pptx_slide, render_sheet_progressive, DocTheme,
+    ImageProvider, ImageState, SelectableStyledText,
 };
 
 /// 一帧的配色。和 settings_win::palette 同源：基色对齐 WPF，选中/悬停按
@@ -4163,6 +4162,58 @@ fn doc_theme(pal: Pal) -> DocTheme {
     }
 }
 
+/// PPTX 快速预览期间的未解析页占位：保持与真实幻灯片相同的宽高比与页眉。
+fn pptx_placeholder_slide(
+    deck: &xdoc_model::pptx::Deck,
+    idx: usize,
+    total: usize,
+    theme: &DocTheme,
+    width: f32,
+) -> AnyElement {
+    let aspect = (deck.width_pt / deck.height_pt.max(1.0)).max(0.1);
+    let h = width / aspect;
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .pb(px(10.))
+        .child(
+            div()
+                .w_full()
+                .pb(px(4.))
+                .text_xs()
+                .text_color(theme.text_tertiary)
+                .child(format!("第 {} 页 / 共 {} 页", idx + 1, total)),
+        )
+        .child(
+            div()
+                .w(px(width))
+                .h(px(h))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.surface_raised)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.text_secondary)
+                        .child(format!("第 {} 页", idx + 1)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.text_tertiary)
+                        .child("正在后台加载…"),
+                ),
+        )
+        .into_any_element()
+}
+
 /// PDF 单页渲染缓存：同一文档同一页只做一次 RGBA 光栅与 GPUI 贴图转换。
 /// 矢量文本层（归一化坐标）在预览浮层里另存 `pdf_flat`，翻页时一并抽取。
 struct PdfRendered {
@@ -4226,6 +4277,9 @@ struct PreviewFloat {
     doc_list: gpui_kit::ListState,
     doc_avg_h: f32,
     doc_hint_restored: bool,
+    /// PPTX 虚拟列表：当前 Deck 指针与上次渲染宽；换 Deck（首屏→完整）或宽度变化时重建并保留顶部页。
+    doc_pptx_src: usize,
+    doc_pptx_w: f32,
     doc_sheet_scroll: UniformListScrollHandle,
     doc_sheet_hscroll: ScrollHandle,
     doc_sheet_idx: usize,
@@ -4326,6 +4380,8 @@ impl PreviewFloat {
             doc_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
             doc_avg_h: 40.0,
             doc_hint_restored: false,
+            doc_pptx_src: 0,
+            doc_pptx_w: 0.0,
             doc_sheet_scroll: UniformListScrollHandle::default(),
             doc_sheet_hscroll: ScrollHandle::new(),
             doc_sheet_idx: 0,
@@ -4499,6 +4555,8 @@ impl PreviewFloat {
             self.doc_list = gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.));
             self.doc_avg_h = 40.0;
             self.doc_hint_restored = false;
+            self.doc_pptx_src = 0;
+            self.doc_pptx_w = 0.0;
             self.doc_sheet_scroll = UniformListScrollHandle::default();
             self.doc_sheet_hscroll = ScrollHandle::new();
             self.doc_sheet_idx = 0;
@@ -5063,25 +5121,75 @@ impl PreviewFloat {
                 root.child(body).into_any_element()
             }
             clipx_doc::RichDoc::Pptx(d) => {
-                let deck_w = (self.layout_width() - 28.0).max(160.0);
+                // 幻灯片用虚拟列表按页渲染：只画视口附近的页，几十/上百页大 PPT 也不全量重建；
+                // 首屏只解析前几页时，其余页先显示占位卡片，后台完整 Deck 到达后原位替换并保持滚动位置。
+                let deck_w = (self.layout_width() - 30.0).max(160.0);
+                let real = xdoc_model::pptx::pptx_visible_slide_count(d.as_ref());
+                let total = xdoc_model::pptx::pptx_total_slide_count(d.as_ref());
+                let item_count = total.max(real).max(1);
+                let src = Arc::as_ptr(d) as usize;
+                let width_changed =
+                    self.doc_pptx_w > 0.0 && (self.doc_pptx_w - deck_w).abs() > 0.5;
+                if self.doc_pptx_src != src
+                    || self.doc_list.item_count() != item_count
+                    || width_changed
+                {
+                    let old_top = (self.doc_pptx_src != 0).then(|| self.doc_list.logical_scroll_top());
+                    let aspect = (d.width_pt / d.height_pt.max(1.0)).max(0.1);
+                    let slide_h = deck_w / aspect;
+                    self.doc_list
+                        .reset_with_uniform_height(item_count, px(slide_h + 34.0));
+                    if let Some(top) = old_top {
+                        self.doc_list.scroll_to(top);
+                    }
+                    self.doc_pptx_src = src;
+                    self.doc_pptx_w = deck_w;
+                }
+                let deck = d.clone();
                 let images = self.doc_images.clone();
+                let list_state = self.doc_list.clone();
+                let list_el = gpui_kit::list(list_state, move |ix, _, _| {
+                    if ix < real {
+                        render_pptx_slide(deck.as_ref(), ix, &[], &theme, deck_w, &images)
+                            .unwrap_or_else(|| div().into_any_element())
+                    } else {
+                        pptx_placeholder_slide(deck.as_ref(), ix, item_count, &theme, deck_w)
+                    }
+                })
+                .size_full()
+                .min_h(px(0.));
+                let scrollbar = Scrollbar::vertical(&self.doc_list)
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always)
+                    .styles(|s| {
+                        s.track(|st| st.bg(theme.border_soft))
+                            .thumb(|st| st.bg(theme.text_tertiary))
+                            .thumb_hover(|st| st.bg(theme.text_secondary))
+                            .thumb_active(|st| st.bg(theme.accent))
+                    });
                 div()
-                    .id("clipx-rich-doc-scroll")
+                    .relative()
                     .w_full()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&self.doc_scroll)
-                    .px(px(14.))
-                    .py(px(10.))
-                    .children(render_pptx_deck(
-                        d.as_ref(),
-                        &[],
-                        &theme,
-                        deck_w,
-                        &images,
-                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(2.))
+                            .left(px(14.))
+                            .bottom(px(2.))
+                            .right(px(16.))
+                            .child(list_el),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(2.))
+                            .bottom(px(4.))
+                            .w(px(10.))
+                            .child(scrollbar),
+                    )
                     .into_any_element()
             }
             clipx_doc::RichDoc::Xlsx(wb) => {
@@ -6246,6 +6354,9 @@ fn preview_code_body(text: String, pal: Pal, tx: mpsc::Sender<AppEvt>) -> AnyEle
 const FILE_STRIP_CHIP_W: f32 = 114.0;
 /// 窄预览（多图片条目按图片比例收窄）下改窄 chip，保证 2 个文件 + 省略号仍能同屏。
 const FILE_STRIP_CHIP_W_NARROW: f32 = 104.0;
+/// 可见 chip 较少时在剩余宽内适度加宽（上限防止单个文件 chip 过长），
+/// 让三文件这类常见场景能用满切换条宽度、显示更多文件名。
+const FILE_STRIP_CHIP_W_MAX: f32 = 168.0;
 const FILE_STRIP_GAP: f32 = 6.0;
 const FILE_STRIP_ARROW_W: f32 = 26.0;
 const FILE_STRIP_PAD_X: f32 = 12.0;
@@ -6257,6 +6368,26 @@ fn file_strip_chip_w(preview_w: f32) -> f32 {
     } else {
         FILE_STRIP_CHIP_W
     }
+}
+
+/// 当前可见窗口内实际使用的 chip 宽：在能放下的前提下用满剩余横向空间。
+fn file_strip_visible_chip_w(preview_w: f32, visible: usize, left: bool, right: bool) -> f32 {
+    let base = file_strip_chip_w(preview_w);
+    if visible == 0 {
+        return base;
+    }
+    let ind = usize::from(left) + usize::from(right);
+    let children = visible + ind;
+    let usable = (preview_w
+        - 2.0 * FILE_STRIP_PAD_X
+        - 2.0 * FILE_STRIP_ARROW_W
+        - 3.0 * FILE_STRIP_GAP
+        - 0.5)
+        .max(0.0);
+    let fixed = ind as f32 * FILE_STRIP_ELLIPSIS_W
+        + children.saturating_sub(1) as f32 * FILE_STRIP_GAP;
+    let fit = ((usable - fixed) / visible as f32).floor();
+    base.max(fit).min(FILE_STRIP_CHIP_W_MAX)
 }
 
 /// 多文件缩略条在给定预览宽度下显示的下标窗口 `[start, end)`。
@@ -6318,7 +6449,12 @@ fn preview_file_strip(
     }
     let idx = idx.min(n - 1);
     let (start, end) = preview_file_strip_range(n, idx, preview_w);
-    let chip_w = file_strip_chip_w(preview_w);
+    let chip_w = file_strip_visible_chip_w(
+        preview_w,
+        end - start,
+        start > 0,
+        end < n,
+    );
     div()
         .id("clipx-file-strip")
         .w_full()
@@ -6382,11 +6518,7 @@ fn preview_file_strip(
                         .and_then(|s| s.to_str())
                         .map(|s| s.to_uppercase())
                         .unwrap_or_default();
-                    let short_name: String = if name.chars().count() > 12 {
-                        format!("{}…", name.chars().take(11).collect::<String>())
-                    } else {
-                        name
-                    };
+                    let short_name = name;
                     let ext_badge: String = ext.chars().take(4).collect();
                     div()
                         .id(("clipx-file-chip", i as u64))
@@ -6457,13 +6589,18 @@ fn preview_file_strip(
                                     div()
                                         .w_full()
                                         .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(11.))
+                                        .line_height(px(14.))
                                         .text_color(ink(pal))
                                         .child(short_name),
                                 )
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(px(9.))
+                                        .line_height(px(11.))
                                         .text_color(ink_muted(pal))
                                         .child(format!("{}/{}", i + 1, n)),
                                 ),
@@ -8188,6 +8325,12 @@ mod raster_color_tests {
                 }
             }
         }
+    // 剩余横向空间用于加宽可见 chip，文件名能多显示几个字；但有上限。
+        use super::file_strip_visible_chip_w;
+        assert_eq!(file_strip_visible_chip_w(520.0, 3, false, false), 137.0);
+        assert_eq!(file_strip_visible_chip_w(520.0, 6, true, true), 114.0);
+        assert_eq!(file_strip_visible_chip_w(352.5, 2, false, false), 126.0);
+        assert_eq!(file_strip_visible_chip_w(900.0, 1, false, false), 168.0);
     }
 
     #[test]

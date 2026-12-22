@@ -970,6 +970,7 @@ pub fn parse_odp(path: &Path) -> Result<Deck, String> {
             plain.push('\n');
         }
     }
+    let total_slides = finished.len();
     Ok(Deck {
         slides: finished,
         plain,
@@ -977,6 +978,8 @@ pub fn parse_odp(path: &Path) -> Result<Deck, String> {
         para_slide,
         width_pt,
         height_pt,
+        total_slides,
+        truncated: false,
     })
 }
 

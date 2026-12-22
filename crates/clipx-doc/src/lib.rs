@@ -153,6 +153,57 @@ pub fn xlsx_full_preview(path: &str) -> Result<RichFilePreview, String> {
     sheet_preview(path, name, size, &meta, wb)
 }
 
+/// 大 pptx 后台整份补全：`preview_rich` 首屏先解析前几页，后台线程调用本函数解析完整 Deck。
+/// 非 pptx/odp/otp/ppt、文件不存在或超过预览上限返回 Err，由调用方保留首屏结果。
+pub fn pptx_full_preview(path: &str) -> Result<RichFilePreview, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("不是文件".into());
+    }
+    let size = meta.len();
+    let ext = extension(path);
+    if !matches!(ext.as_str(), "pptx" | "ppt" | "odp" | "otp") {
+        return Err(format!("不是演示文稿：{ext}"));
+    }
+    if size > DOC_MAX_BYTES {
+        return Err("pptx 超过预览上限".into());
+    }
+    let name = file_name(path);
+    let deck = xdoc_model::parse_deck_any(Path::new(path))?;
+    Ok(deck_preview(path, name, size, deck))
+}
+
+fn deck_preview(
+    path: &str,
+    name: String,
+    size: u64,
+    deck: xdoc_model::pptx::Deck,
+) -> RichFilePreview {
+    let chars = deck.plain.chars().filter(|c| !c.is_whitespace()).count();
+    let pages = xdoc_model::pptx::pptx_visible_slide_count(&deck);
+    let total = xdoc_model::pptx::pptx_total_slide_count(&deck);
+    let info = if deck.truncated {
+        format!(
+            "演示文稿 · {name} · 共 {total} 页（快速预览中…）· {}",
+            fmt_size(size)
+        )
+    } else {
+        format!(
+            "演示文稿 · {name} · {pages}页 · {} · {chars}字",
+            fmt_size(size)
+        )
+    };
+    RichFilePreview {
+        view: FileView {
+            text: text_head(&deck.plain),
+            info,
+            mono: false,
+        },
+        doc: Some(RichDoc::Pptx(Arc::new(deck))),
+        path: path.to_string(),
+    }
+}
+
 fn preview_single(path: &str) -> RichFilePreview {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -317,18 +368,16 @@ fn rich_parse(
             sheet_preview(path, name, size, meta, wb)
         }
         "pptx" | "ppt" | "odp" | "otp" => {
-            let deck = xdoc_model::parse_deck_any(p)?;
-            let chars = deck.plain.chars().filter(|c| !c.is_whitespace()).count();
-            let pages = deck.slides.len();
-            Ok(RichFilePreview {
-                view: FileView {
-                    text: text_head(&deck.plain),
-                    info: format!("演示文稿 · {name} · {pages}页 · {} · {chars}字", fmt_size(size)),
-                    mono: false,
-                },
-                doc: Some(RichDoc::Pptx(Arc::new(deck))),
-                path: path.to_string(),
-            })
+            // 大 pptx 首屏只解析前几页立即秒开，剩余页由后台 `pptx_full_preview` 补全。
+            let deck = if ext == "pptx" {
+                xdoc_model::parse_deck_any_fast(
+                    p,
+                    xdoc_model::pptx::FAST_PREVIEW_SLIDES,
+                )?
+            } else {
+                xdoc_model::parse_deck_any(p)?
+            };
+            Ok(deck_preview(path, name, size, deck))
         }
         "md" | "markdown" | "mdown" => {
             if size > MD_MAX_BYTES {

@@ -28,7 +28,7 @@ PDF 额外提供跨平台页面光栅（纯 Rust `hayro`），产出 RGBA 像素
 | `doc`（legacy） | ✅ | — | rwml 直读，不启动 Word |
 | `xlsx` / `xlsm` | ✅ | — | 单元格/公式文本/合并区/首屏快照 + 全量两阶段 |
 | `xls` | ✅ | — | calamine |
-| `pptx` | ✅ | — | master/layout 继承、绝对坐标形状/图片/表格/组合 |
+| `pptx` | ✅ | — | master/layout 继承、绝对坐标形状/图片/表格/组合；`parse_fast(path, max_slides)` 首屏只解析前几页（`Deck::truncated` / `Deck::total_slides`，`FAST_PREVIEW_SLIDES = 3`），`parse` 补全完整 Deck；`pptx_visible_slide_indices/count`、`pptx_total_slide_count` 供虚拟滚动/占位 |
 | `ppt`（legacy） | ✅ | — | CFB + 二进制解析 |
 | `md` / `markdown` | ✅ | — | 块模型 |
 | `csv` / `tsv` | ✅ | — | → 统一成 `Workbook` 表格模型 |
@@ -118,8 +118,9 @@ let lines = pdf.extract_text_lines(0)?;           // 归一化文本行/词框�
 
 ## 线程与隔离
 
-解析/光栅是**同步 CPU 活**（docx 约 90ms，大 xlsx 十几秒，PDF 单页光栅约 50–200ms）。
-调用方自行决定放哪个线程 / 是否放进子进程。FindX 把 RTF+PDF 放进独立 worker 进程，
+解析/光栅是**同步 CPU 活**（docx 约 90ms，大 xlsx 整表十几秒，大 pptx 完整解析约 1s 量级但 `parse_fast` 只解析前几页立即返回，PDF 单页光栅约 50–200ms）。
+调用方自行决定放哪个线程 / 是否放进子进程；渐进预览先用 `parse_fast` 出首屏，再在后台调用完整
+`parse_full` / `parse` 补全。FindX 把 RTF+PDF 放进独立 worker 进程，
 是为了解析卡死时不冻 UI——那层壳属于宿主，不属于本库；`hayro` 本身无原生状态，
 不会像旧 `pdfium` 那样存在进程级线程安全/多线程挂起问题。
 

@@ -5,7 +5,6 @@
 //! 没有版式的页（例如旧 `.ppt` 文本抽取）仍回退到按页分组的文字流。
 //! 文本走 [`SelectableStyledText`]，支持窗口级拖选与复制。
 
-use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::component::{h_flex, v_flex};
@@ -13,7 +12,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use xdoc_model::docx::{Align, StyledParagraph, StyledRun, TableBlock};
-use xdoc_model::pptx::{Deck, Fill, Frame, Geometry, Line, Slide, SlideObject, TextAnchor};
+use xdoc_model::pptx::{
+    Deck, Fill, Frame, Geometry, Line, Slide, SlideObject, TextAnchor, pptx_total_slide_count,
+    pptx_visible_slide_indices,
+};
 
 use crate::{DocTheme, ImageProvider, ImageState, SelectableStyledText};
 
@@ -59,6 +61,15 @@ fn next_order(ord: &mut u64) -> u64 {
     *ord
 }
 
+fn slide_plain_context(deck: &Deck, slide_idx: usize) -> (usize, usize) {
+    let para_idx: usize = deck.slides[..slide_idx]
+        .iter()
+        .map(|s| s.paragraphs.len())
+        .sum();
+    let text_cursor = deck.para_starts.get(para_idx).copied().unwrap_or(0);
+    (para_idx, text_cursor)
+}
+
 /// 渲染整个演示文稿，按预览可用宽度 `width` 缩放每一页（px）。
 pub fn render_pptx_deck(
     deck: &Deck,
@@ -68,40 +79,14 @@ pub fn render_pptx_deck(
     images: &dyn ImageProvider,
 ) -> Vec<AnyElement> {
     let width = width.max(160.0);
-    let total = deck
-        .slides
-        .iter()
-        .filter(|s| s.notes_of.is_none())
-        .count()
-        .max(1);
-    let attached_notes: HashSet<usize> = deck
-        .slides
-        .iter()
-        .filter(|s| s.notes_of.is_none() && !s.notes.trim().is_empty())
-        .map(|s| s.number)
-        .collect();
-
-    let mut out: Vec<AnyElement> = Vec::with_capacity(deck.slides.len() + 2);
-    let mut para_idx = 0usize;
-    let mut text_cursor = 0usize;
+    let total = pptx_total_slide_count(deck);
+    let visible = pptx_visible_slide_indices(deck);
+    let mut out: Vec<AnyElement> = Vec::with_capacity(visible.len());
     let mut ord = 0u64;
 
-    for slide in &deck.slides {
-        if let Some(n) = slide.notes_of {
-            if attached_notes.contains(&n) {
-                para_idx += slide.paragraphs.len();
-                continue;
-            }
-            out.push(render_text_slide(
-                deck,
-                slide,
-                hits,
-                theme,
-                &mut para_idx,
-                &mut ord,
-            ));
-            continue;
-        }
+    for slide_idx in visible {
+        let slide = &deck.slides[slide_idx];
+        let (mut para_idx, mut text_cursor) = slide_plain_context(deck, slide_idx);
         if slide.layout.is_some() {
             out.push(render_layout_slide(
                 deck,
@@ -114,7 +99,6 @@ pub fn render_pptx_deck(
                 &mut ord,
                 images,
             ));
-            para_idx += slide.paragraphs.len();
         } else {
             out.push(render_text_slide(
                 deck,
@@ -127,6 +111,49 @@ pub fn render_pptx_deck(
         }
     }
     out
+}
+
+/// 渲染单张可见幻灯片（虚拟滚动用：只画当前视口附近的页，不一次铺全篇）。
+///
+/// `visible_idx` 是 [`xdoc_model::pptx::pptx_visible_slide_indices`] 中的下标。
+/// 文本元素 id / 阅读序按页稳定偏移，滚动回收后重新渲染仍保持跨页选区顺序。
+pub fn render_pptx_slide(
+    deck: &Deck,
+    visible_idx: usize,
+    hits: &[Range<usize>],
+    theme: &DocTheme,
+    width: f32,
+    images: &dyn ImageProvider,
+) -> Option<AnyElement> {
+    let width = width.max(160.0);
+    let visible = pptx_visible_slide_indices(deck);
+    let &slide_idx = visible.get(visible_idx)?;
+    let slide = &deck.slides[slide_idx];
+    let total = pptx_total_slide_count(deck);
+    let (mut para_idx, mut text_cursor) = slide_plain_context(deck, slide_idx);
+    let mut ord = ((visible_idx as u64) + 1) << 32;
+    Some(if slide.layout.is_some() {
+        render_layout_slide(
+            deck,
+            slide,
+            hits,
+            theme,
+            width,
+            total,
+            &mut text_cursor,
+            &mut ord,
+            images,
+        )
+    } else {
+        render_text_slide(
+            deck,
+            slide,
+            hits,
+            theme,
+            &mut para_idx,
+            &mut ord,
+        )
+    })
 }
 
 fn render_text_slide(

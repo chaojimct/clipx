@@ -19,7 +19,7 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 - 无焦点置顶窗：呼出时不夺走前台应用焦点，键盘输入走低级键盘钩子 + 独立键映射表。
 - 外观可配置：亮/暗/跟随系统、材质（Acrylic / Glass）、列表 / 平铺布局、三档密度、自定义主题色、透明度。
 - 预览面板：文本、图片（真实色彩）、OCR 文本与图上文字框选复制、富文档原生渲染（Word / Excel / PowerPoint / Markdown / ODF / MSG / CSV / TSV / PDF 页面预览，另有 RTF 文本摘录）、链接元数据。
-- 多文件条目预览：Files 条目内多个文件逐个切换（缩略图条、`<`/`>`、`Left/Right`、`PgUp/PgDn`），每个文件独立加载图片/OCR/富文档/PDF/纯文本预览；支持图片与文档混合。
+- 多文件条目预览：Files 条目内多个文件逐个切换（缩略图条、`<`/`>`、`Left/Right`、`PgUp/PgDn`），每个文件独立加载图片/OCR/富文档/PDF/纯文本预览；支持图片与文档混合。底部切换条文件名单行省略、页码独立一行，可见项较少时按剩余宽度自动加宽，不折行不叠字。
 - 文档文字可选中复制：docx / Markdown / pptx / xlsx / PDF（文本层）/ 纯文本 / 代码均支持拖选高亮、双击选词；有选区时顶栏按钮变为「复制选区」，预览打开时 `Ctrl+C` 直接复制选区并入库。
 - 多选粘贴、双击粘贴、时间戳/来源展示、托盘菜单、主弹窗位置跟随光标或居中可选。
 
@@ -39,9 +39,9 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 - 默认启用 `ocr-rapid`（RapidOCR ONNX / PP-OCRv6 small，DirectML 加速）；模型按需下载到 `Data/ocr-models/`，失败或未启用时回退 Windows Media OCR；macOS 使用系统 Vision（accurate，zh-Hans/zh-Hant/en-US）。
 - 识别结果保留行框与词框，支持预览图上悬停高亮、单击选词、框选多行按阅读序复制，预览正文支持原生拖选复制。
 - **文件条目图片自动 OCR**：Files 条目里的图片文件自动进入 OCR 队列，按文件独立保存状态/文本/行框（schema v13 `file_ocr` 表），聚合后的 OCR 文本写入 `payloads.ocr_text` 并可被搜索命中；预览时与单图条目一样支持选词/框选复制。历史文件条目升级后自动回填待处理图片。
-- `clipx-doc` 在 worker 线程解析文件，预览不进 FTS 索引；富文档复用 FindX 抽出的两个独立库：
-  - **`xdoc-model`**：纯解析/版式模型，无 UI 依赖。docx/doc/odt/ott/msg → 文档块模型（标题、段落、表格、列表、图片）；xlsx/xlsm 走首屏快照，xls/ods/ots/csv/tsv → 工作簿模型；pptx/ppt/odp/otp → 幻灯片模型（pptx/odp 含绝对坐标版式、图片裁切/旋转/翻转与备注；备注解析过滤日期/页码等模板占位符）；md/markdown/mdown → Markdown 块模型；RTF 走文本摘录；PDF 走纯 Rust `hayro` 页面光栅（跨平台、不打包 pdfium，未嵌入的 CJK 字体自动回退系统字体），并提供 `extract_text_lines(page)` 归一化文本行/词框供预览选区；`pdf-extract` 仍用于信息栏文本摘录与降级。
-  - **`xdoc-gpui`**：GPUI 原生渲染（配色与图片解码由宿主注入）。docx/markdown 按块虚拟滚动、自带右侧细滚动条；xlsx 虚拟表格 + 多工作表标签 + 单元格选中 + 横向滚动；pptx 按页渲染绝对坐标幻灯片版式（背景/母版装饰/形状/图片裁切与 90° 旋转/翻转/表格/组合/文本），备注以独立块显示在卡片下方（过滤日期/页码等模板占位符），无版式的旧 `.ppt` 回退文字流；PDF 以纸张样式渲染单页（首页在 worker 线程预热，支持上一页/下一页与长页纵向滚动）；docx 内嵌图片与 PPT 图片按需解码、缓存并限制最大边 1600px。
+- `clipx-doc` 在 worker 线程解析文件，预览不进 FTS 索引；大 xlsx 与 pptx 均采用两阶段渐进：首屏快速解析立即出图，后台线程补全完整模型后原位替换（不重置滚动位置）；富文档复用 FindX 抽出的两个独立库：
+  - **`xdoc-model`**：纯解析/版式模型，无 UI 依赖。docx/doc/odt/ott/msg → 文档块模型（标题、段落、表格、列表、图片）；xlsx/xlsm 走 `parse_fast` 首屏快照 + `parse_full` 全量补全，xls/ods/ots/csv/tsv → 工作簿模型；pptx/ppt/odp/otp → 幻灯片模型（pptx/odp 含绝对坐标版式、图片裁切/旋转/翻转与备注；备注解析过滤日期/页码等模板占位符；pptx 提供 `parse_fast` 只解析前 3 页并标记 `Deck::truncated` / `Deck::total_slides`，完整 `parse` 在后台补全）；md/markdown/mdown → Markdown 块模型；RTF 走文本摘录；PDF 走纯 Rust `hayro` 页面光栅（跨平台、不打包 pdfium，未嵌入的 CJK 字体自动回退系统字体），并提供 `extract_text_lines(page)` 归一化文本行/词框供预览选区；`pdf-extract` 仍用于信息栏文本摘录与降级。
+  - **`xdoc-gpui`**：GPUI 原生渲染（配色与图片解码由宿主注入）。docx/markdown 按块虚拟滚动、自带右侧细滚动条；xlsx 虚拟表格 + 多工作表标签 + 单元格选中 + 横向滚动；pptx 按页虚拟滚动（`render_pptx_slide` 单页渲染，只画视口附近页，未解析页显示等宽高比占位，右侧细滚动条），每页按绝对坐标渲染背景/母版装饰/形状/图片裁切与 90° 旋转/翻转/表格/组合/文本，备注以独立块显示在卡片下方（过滤日期/页码等模板占位符），无版式的旧 `.ppt` 回退文字流；PDF 以纸张样式渲染单页（首页在 worker 线程预热，支持上一页/下一页与长页纵向滚动）；docx 内嵌图片与 PPT 图片按需解码、缓存并限制最大边 1600px。
   - **文本可选区**：`SelectableStyledText` 把 docx/Markdown/pptx/xlsx 的文本接入 `gpui_kit::base::TextSelection` 窗口选区（跨块按阅读序），预览内可拖选高亮、双击选词；xlsx 单元格在渲染前按估算宽度预截断加 `…`，保证选区高亮/复制与可见文本一致且不误触发列表自动滚动；PDF 文本层复刻同一套选词/框选高亮与「复制选区」。
   - 解析上限：结构化文档 64 MB、Markdown 16 MB；超限或解析失败自动降级元数据卡，预览永不 panic。纯文本/代码仍走 64 KB 头部摘录（UTF-8/BOM/UTF-16LE/GBK 回退）。
 

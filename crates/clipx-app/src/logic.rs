@@ -2436,21 +2436,34 @@ pub fn spawn(
             // 无界 channel 只装小请求（meta+设置快照），收到后吸干只留最新。
             let (preview_tx, preview_rx) = std::sync::mpsc::channel::<PreviewReq>();
             // 大 xlsx 后台整表补全：单线程、最新优先，不阻塞首屏预览与文件切换。
-            let (xlsx_full_tx, xlsx_full_rx) = std::sync::mpsc::channel::<XlsxFullReq>();
+            let (xlsx_full_tx, xlsx_full_rx) = std::sync::mpsc::channel::<FullPreviewReq>();
             {
                 let evt_tx = deps.evt_tx.clone();
                 let _ = std::thread::Builder::new()
                     .name("clipx-xlsx-full".into())
-                    .spawn(move || xlsx_full_worker(xlsx_full_rx, evt_tx));
+                    .spawn(move || {
+                        full_preview_worker(xlsx_full_rx, evt_tx, clipx_doc::xlsx_full_preview)
+                    });
+            }
+            // 大 pptx 后台补全完整 Deck：首屏只解析前几页，剩余页在后台补齐后原位替换。
+            let (pptx_full_tx, pptx_full_rx) = std::sync::mpsc::channel::<FullPreviewReq>();
+            {
+                let evt_tx = deps.evt_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("clipx-pptx-full".into())
+                    .spawn(move || {
+                        full_preview_worker(pptx_full_rx, evt_tx, clipx_doc::pptx_full_preview)
+                    });
             }
             {
                 let rx = preview_rx;
                 let store = deps.store.clone();
                 let evt_tx = deps.evt_tx.clone();
                 let xlsx_full_tx = xlsx_full_tx.clone();
+                let pptx_full_tx = pptx_full_tx.clone();
                 let _ = std::thread::Builder::new()
                     .name("clipx-preview".into())
-                    .spawn(move || preview_worker(rx, store, evt_tx, xlsx_full_tx));
+                    .spawn(move || preview_worker(rx, store, evt_tx, xlsx_full_tx, pptx_full_tx));
             }
             let mut state = State::new(&deps, preview_tx);
             let clipboard = ClipboardContext::new().ok();
@@ -5850,9 +5863,10 @@ impl PreviewLoader {
     }
 }
 
-/// 大表整表补全请求：字段与原始首屏请求保持一致，回包沿用同一个 gen/id/file_idx，
-/// 由 PreviewReady 处理臂做时效与当前文件校验，过期结果自然丢弃。
-struct XlsxFullReq {
+/// 大文档后台补全请求（xlsx 整表 / pptx 完整页）：字段与原始首屏请求保持一致，
+/// 回包沿用同一个 gen/id/file_idx，由 PreviewReady 处理臂做时效与当前文件校验，
+/// 过期结果自然丢弃。
+struct FullPreviewReq {
     gen: u64,
     id: i64,
     tier: u8,
@@ -5861,19 +5875,20 @@ struct XlsxFullReq {
     path: String,
 }
 
-/// 单线程 xlsx 整表补全：首屏 `parse_fast` 先落地，这里后台 `parse_full`；
+/// 单线程大文档补全：首屏先落地，这里后台解析完整模型；
 /// 队列里只保留最新一条（切走/切文件后旧结果被 gen/file_idx 校验拒收）。
-/// 解析期间来了更新的请求，当前结果直接丢弃，避免旧表覆盖新表。
-fn xlsx_full_worker(
-    rx: std::sync::mpsc::Receiver<XlsxFullReq>,
+/// 解析期间来了更新的请求，当前结果直接丢弃，避免旧模型覆盖新模型。
+fn full_preview_worker(
+    rx: std::sync::mpsc::Receiver<FullPreviewReq>,
     evt_tx: std::sync::mpsc::Sender<AppEvt>,
+    load: fn(&str) -> Result<clipx_doc::RichFilePreview, String>,
 ) {
     while let Ok(mut req) = rx.recv() {
         loop {
             while let Ok(newer) = rx.try_recv() {
                 req = newer;
             }
-            let Ok(rp) = clipx_doc::xlsx_full_preview(&req.path) else {
+            let Ok(rp) = load(&req.path) else {
                 break;
             };
             if let Ok(newer) = rx.try_recv() {
@@ -5918,7 +5933,8 @@ fn preview_worker(
     rx: std::sync::mpsc::Receiver<PreviewReq>,
     store: Store,
     evt_tx: std::sync::mpsc::Sender<AppEvt>,
-    xlsx_full_tx: std::sync::mpsc::Sender<XlsxFullReq>,
+    xlsx_full_tx: std::sync::mpsc::Sender<FullPreviewReq>,
+    pptx_full_tx: std::sync::mpsc::Sender<FullPreviewReq>,
 ) {
     loop {
         let mut req = match rx.recv() {
@@ -5931,7 +5947,9 @@ fn preview_worker(
             }
             let hires = req.decode_width > PREVIEW_DECODE_WIDTH;
             if req.meta.kind == EntryKind::Files {
-                let Some(paths) = preview_send_file(&req, &store, &evt_tx, &xlsx_full_tx) else {
+                let Some(paths) =
+                    preview_send_file(&req, &store, &evt_tx, &xlsx_full_tx, &pptx_full_tx)
+                else {
                     break;
                 };
                 let idx = req.file_idx.min(paths.len().saturating_sub(1));
@@ -7037,7 +7055,8 @@ fn preview_send_file(
     req: &PreviewReq,
     store: &Store,
     evt_tx: &std::sync::mpsc::Sender<AppEvt>,
-    xlsx_full_tx: &std::sync::mpsc::Sender<XlsxFullReq>,
+    xlsx_full_tx: &std::sync::mpsc::Sender<FullPreviewReq>,
+    pptx_full_tx: &std::sync::mpsc::Sender<FullPreviewReq>,
 ) -> Option<Vec<String>> {
     let p = load_files_preview_at(
         &req.meta,
@@ -7062,7 +7081,23 @@ fn preview_send_file(
                 if wb.sheets.iter().any(|s| s.header.is_none() && s.total_rows > s.rows.len())
         );
     if needs_full && !p.preview_doc_path.is_empty() {
-        let _ = xlsx_full_tx.send(XlsxFullReq {
+        let _ = xlsx_full_tx.send(FullPreviewReq {
+            gen: req.gen,
+            id: req.meta.id,
+            tier,
+            file_idx: p.file_idx,
+            file_paths: paths.clone(),
+            path: p.preview_doc_path.clone(),
+        });
+    }
+    // 大 pptx 首屏只解析前几页（`Deck::truncated`）：先让预览秒开，后台补全完整页；
+    // 回包沿用同 gen/file_idx，UI 侧原位替换并保留当前滚动页。
+    let needs_pptx_full = matches!(
+        p.preview_doc.as_ref(),
+        Some(clipx_doc::RichDoc::Pptx(deck)) if deck.truncated
+    );
+    if needs_pptx_full && !p.preview_doc_path.is_empty() {
+        let _ = pptx_full_tx.send(FullPreviewReq {
             gen: req.gen,
             id: req.meta.id,
             tier,

@@ -193,6 +193,10 @@ pub struct Deck {
     pub height_pt: f32,
     /// 全局段落下标 → `slides` 下标。
     pub para_slide: Vec<usize>,
+    /// 演示文稿总页数（快速预览时用于先占位完整页数/滚动条）。
+    pub total_slides: usize,
+    /// 是否为快速首屏预览：只解析了前若干页，后台线程继续补全完整版。
+    pub truncated: bool,
 }
 
 impl Default for Deck {
@@ -204,6 +208,8 @@ impl Default for Deck {
             width_pt: 960.0,
             height_pt: 540.0,
             para_slide: Vec::new(),
+            total_slides: 0,
+            truncated: false,
         }
     }
 }
@@ -221,6 +227,45 @@ impl Deck {
         };
         Some((self.para_slide.get(i).copied().unwrap_or(0), i))
     }
+}
+
+/// 预览中可见幻灯片的 `slides` 下标（跳过已经附着在正文页 `notes` 字段里的备注页）。
+pub fn pptx_visible_slide_indices(deck: &Deck) -> Vec<usize> {
+    let attached_notes: HashSet<usize> = deck
+        .slides
+        .iter()
+        .filter(|s| s.notes_of.is_none() && !s.notes.trim().is_empty())
+        .map(|s| s.number)
+        .collect();
+    deck.slides
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s.notes_of {
+            Some(n) if attached_notes.contains(&n) => None,
+            _ => Some(i),
+        })
+        .collect()
+}
+
+/// 当前已解析到、可渲染的幻灯片数（不含已附着备注页）。
+pub fn pptx_visible_slide_count(deck: &Deck) -> usize {
+    let attached_notes: HashSet<usize> = deck
+        .slides
+        .iter()
+        .filter(|s| s.notes_of.is_none() && !s.notes.trim().is_empty())
+        .map(|s| s.number)
+        .collect();
+    deck.slides
+        .iter()
+        .filter(|s| !matches!(s.notes_of, Some(n) if attached_notes.contains(&n)))
+        .count()
+}
+
+/// 演示文稿总页数（快速预览时包含尚未解析的占位页）。
+pub fn pptx_total_slide_count(deck: &Deck) -> usize {
+    deck.total_slides
+        .max(pptx_visible_slide_count(deck))
+        .max(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +366,7 @@ pub fn parse_ppt(path: &str) -> Result<Deck, String> {
     for (i, s) in deck.slides.iter_mut().enumerate() {
         s.number = i + 1;
     }
+    deck.total_slides = deck.slides.len();
     deck.plain = plain;
     Ok(deck)
 }
@@ -422,8 +468,21 @@ fn decode_ansi(bytes: &[u8]) -> String {
 // pptx 入口
 // ---------------------------------------------------------------------------
 
+/// 快速预览默认解析的幻灯片页数：先把前几页画出来，剩余页由后台补全。
+pub const FAST_PREVIEW_SLIDES: usize = 3;
+
 /// 解析 pptx。失败返回 Err（调用方降级文字摘录）。
 pub fn parse(path: &str) -> Result<Deck, String> {
+    parse_with_limit(path, None)
+}
+
+/// 解析 pptx 的前 `max_slides` 页（大文件首屏秒开）。结果 `Deck::truncated` 为 true 时，
+/// 调用方应排队后台 `parse` 补全完整版；`Deck::total_slides` 始终是整份演示文稿页数。
+pub fn parse_fast(path: &str, max_slides: usize) -> Result<Deck, String> {
+    parse_with_limit(path, Some(max_slides.max(1)))
+}
+
+fn parse_with_limit(path: &str, max_slides: Option<usize>) -> Result<Deck, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len > 64 * 1024 * 1024 {
@@ -440,11 +499,15 @@ pub fn parse(path: &str) -> Result<Deck, String> {
     if names.is_empty() {
         return Err("pptx 没有幻灯片".into());
     }
+    deck.total_slides = names.len();
+    let parse_count = max_slides.map_or(names.len(), |m| m.min(names.len()));
+    let truncated = parse_count < names.len();
+    deck.truncated = truncated;
 
     let mut cache = PkgCache::default();
     let mut plain = String::new();
 
-    for (i, name) in names.iter().enumerate() {
+    for (i, name) in names.iter().take(parse_count).enumerate() {
         let Some(xml) = read_xml(&mut zip, name, MAX_PART_XML) else {
             continue;
         };
@@ -531,52 +594,58 @@ pub fn parse(path: &str) -> Result<Deck, String> {
     }
 
     // 备注页（notesSlide）：索引侧已收，预览也作为「备注」块显示。
-    let mut notes: Vec<String> = zip
-        .file_names()
-        .filter_map(|n| n.ok())
-        .filter(|n| {
-            n.starts_with("ppt/notesSlides/notesSlide")
-                && n.ends_with(".xml")
-                && !n.contains("/_rels/")
-        })
-        .map(|s| s.into_owned())
-        .collect();
-    notes.sort_by_key(|s| {
-        s.trim_start_matches("ppt/notesSlides/notesSlide")
-            .trim_end_matches(".xml")
-            .parse::<u32>()
-            .unwrap_or(0)
-    });
-    for name in notes {
-        let num = name
-            .trim_start_matches("ppt/notesSlides/notesSlide")
-            .trim_end_matches(".xml")
-            .parse::<usize>()
-            .unwrap_or(0);
-        let Some(xml) = read_xml(&mut zip, &name, MAX_PART_XML) else {
-            continue;
-        };
-        let paragraphs = parse_notes_paragraphs(&xml);
-        let mut slide = Slide {
-            number: 0,
-            notes_of: Some(num),
-            ..Slide::default()
-        };
-        for t in paragraphs {
-            if t.trim().is_empty() {
+    // 快速首屏只取前几页时不扫描全部备注页，已解析页的 `slide.notes` 会直接挂在卡片下方。
+    if !truncated {
+        let mut notes: Vec<String> = zip
+            .file_names()
+            .filter_map(|n| n.ok())
+            .filter(|n| {
+                n.starts_with("ppt/notesSlides/notesSlide")
+                    && n.ends_with(".xml")
+                    && !n.contains("/_rels/")
+            })
+            .map(|s| s.into_owned())
+            .collect();
+        notes.sort_by_key(|s| {
+            s.trim_start_matches("ppt/notesSlides/notesSlide")
+                .trim_end_matches(".xml")
+                .parse::<u32>()
+                .unwrap_or(0)
+        });
+        for name in notes {
+            let num = name
+                .trim_start_matches("ppt/notesSlides/notesSlide")
+                .trim_end_matches(".xml")
+                .parse::<usize>()
+                .unwrap_or(0);
+            let Some(xml) = read_xml(&mut zip, &name, MAX_PART_XML) else {
                 continue;
+            };
+            let paragraphs = parse_notes_paragraphs(&xml);
+            let mut slide = Slide {
+                number: 0,
+                notes_of: Some(num),
+                ..Slide::default()
+            };
+            for t in paragraphs {
+                if t.trim().is_empty() {
+                    continue;
+                }
+                deck.para_starts.push(plain.len());
+                deck.para_slide.push(deck.slides.len());
+                plain.push_str(&t);
+                plain.push('\n');
+                slide.paragraphs.push(t);
             }
-            deck.para_starts.push(plain.len());
-            deck.para_slide.push(deck.slides.len());
-            plain.push_str(&t);
-            plain.push('\n');
-            slide.paragraphs.push(t);
-        }
-        if !slide.paragraphs.is_empty() {
-            deck.slides.push(slide);
+            if !slide.paragraphs.is_empty() {
+                deck.slides.push(slide);
+            }
         }
     }
 
+    deck.total_slides = deck
+        .total_slides
+        .max(deck.slides.iter().filter(|s| s.notes_of.is_none()).count());
     deck.plain = plain;
     Ok(deck)
 }
@@ -2904,6 +2973,71 @@ mod tests {
         let deck = parse_owned(parts).expect("partial layout survives");
         assert_eq!(deck.slides.len(), 1);
         assert_eq!(deck.slides[0].paragraphs, vec!["ok".to_string()]);
+    }
+
+    #[test]
+    fn parse_fast_limits_slides_and_reports_truncation() {
+        let first = title_slide_xml("第一页");
+        let mut parts = standard_pkg(&first, "");
+        let pres = r#"<?xml version="1.0"?><p:presentation xmlns:p="p" xmlns:a="a" xmlns:r="r">
+          <p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/>
+          <p:sldId id="258" r:id="rId3"/><p:sldId id="259" r:id="rId4"/></p:sldIdLst>
+          <p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#;
+        let pres_rels = rels_xml(&[
+            ("rId1", SLIDE_REL, "slides/slide1.xml"),
+            ("rId2", SLIDE_REL, "slides/slide2.xml"),
+            ("rId3", SLIDE_REL, "slides/slide3.xml"),
+            ("rId4", SLIDE_REL, "slides/slide4.xml"),
+        ]);
+        for (name, data) in parts.iter_mut() {
+            if name == "ppt/presentation.xml" {
+                *data = pres.as_bytes().to_vec();
+            }
+            if name == "ppt/_rels/presentation.xml.rels" {
+                *data = pres_rels.as_bytes().to_vec();
+            }
+        }
+        for (i, label) in [(2, "第二页"), (3, "第三页"), (4, "第四页")] {
+            parts.push((
+                format!("ppt/slides/slide{i}.xml"),
+                slide_xml(&format!(
+                    r#"<p:sp><p:txBody><a:p><a:r><a:t>{label}</a:t></a:r></a:p></p:txBody></p:sp>"#
+                ))
+                .into_bytes(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = parts
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice()))
+            .collect();
+        let f = pkg(&refs);
+        let path = f.path().to_str().unwrap().to_string();
+
+        let fast = parse_fast(&path, 2).expect("fast parse");
+        assert!(fast.truncated);
+        assert_eq!(fast.slides.len(), 2);
+        assert_eq!(fast.total_slides, 4);
+        assert_eq!(pptx_visible_slide_indices(&fast), vec![0, 1]);
+        assert_eq!(pptx_visible_slide_count(&fast), 2);
+        assert_eq!(pptx_total_slide_count(&fast), 4);
+
+        let full = parse(&path).expect("full parse");
+        assert!(!full.truncated);
+        assert_eq!(full.slides.len(), 4);
+        assert_eq!(full.total_slides, 4);
+        assert_eq!(pptx_visible_slide_indices(&full), vec![0, 1, 2, 3]);
+        assert_eq!(pptx_total_slide_count(&full), 4);
+
+        // 首屏常量 3 页：4 页文档仍截断，解析前 3 页。
+        let three = parse_fast(&path, FAST_PREVIEW_SLIDES).expect("three-slide fast parse");
+        assert!(three.truncated);
+        assert_eq!(three.slides.len(), 3);
+        assert_eq!(pptx_total_slide_count(&three), 4);
+
+        // max_slides 不小于总页数时与完整解析等价，不应标记截断。
+        let all_fast = parse_fast(&path, 10).expect("all fast parse");
+        assert!(!all_fast.truncated);
+        assert_eq!(all_fast.slides.len(), 4);
     }
 
     #[test]
