@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- **资源管理器预览窗格改用与空格预览/剪贴板预览同一个 GPUI 引擎渲染**：
+  - 之前预览处理器虽然共用 `clipx-doc::load_file_preview` 解析，但展示层仍是 `clipx-preview-handler` 自绘 GDI（`FlowDoc`），同一份 `.xlsx` 在空格预览有正常宽表/横向滚动，在 Explorer 右侧窗格却挤成竖排，且文档选字/滚动/PDF 翻页体验与主预览不一致。现在预览处理器优先通过 `pane_bridge`（`WM_COPYDATA`，魔数 `0x434C5058`，负载 `SHOW\t<child>\t<owner>\t<path>` / `HIDE\t<child>`）通知主进程隐藏桥窗口 `ClipxExplorerPaneBridge`（`explorer_pane.rs`，`WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE`，`ChangeWindowMessageFilterEx` 放行低完整性 prevhost 消息），主进程调用 `space_preview::open_pane` 复用同一加载链路与 `PreviewFloat`（`xdoc-gpui`），以不透明置顶浮窗精确覆盖 Explorer 预览窗格子窗口；`space_preview` 每 25ms 跟踪子窗口矩形/DPI/可见性与所属 Explorer 前台状态，切到其它应用或资源管理器最小化时自动隐藏、切回自动恢复。
+  - `PreviewFloat` 新增窗格模式（`pane_mode` / `pane_child` / `pane_owner`）：按 `PaneDock` 物理像素矩形与 `GetDpiForWindow` 缩放贴齐，强制不透明无亚克力、`HWND_TOPMOST` 不抢焦点，标题栏显示「资源管理器预览」并隐藏 `Esc 关闭`；大 xlsx/pptx 在窗格模式下同样走首屏秒开 + 后台补全原位替换。保留 `ACTIVE_PANE` 会话：空格预览或主弹窗临时接管浮窗后，关闭时通过 `resume_pane_if_any` 恢复右侧窗格预览；处理器的 `HIDE`/卸载只清理匹配子窗口，避免误伤新窗格。
+  - 处理器在桥不可用（主进程未运行、隐藏桥未就绪）时回退原 GDI 渲染兜底；新增 `pane_bridge` 负载单测，`clipx-preview-handler` 7 passed。`xdoc-gpui` 修复表格空行在已加载范围内仍显示「…（未加载行）」占位的问题，只对超出已加载行数且小于总行数的行显示占位。
+  - 真机验证：资源管理器右侧预览 `.xlsx`（宽表/空白行正常/标题栏大小）、`.md`（富渲染）、`.docx`、`.pdf`（页码与页面渲染）、`.pptx`、`.csv` 均与空格预览画面一致；切换前台应用时窗格浮窗自动隐藏，切回资源管理器自动恢复。
 - **预览加载层统一收敛到 `clipx-doc`（三端真正复用同一套）**：
   - 新增 `clipx_doc::load_file_preview(path, max_image_width)`：统一判图（`clipx_core::path_looks_like_image`，扩展名 + 文件头魔数）、图片解码（Windows WIC 从路径边解边缩，失败回退 `image` crate）与非图片 `preview_rich` 分派；`clipx_doc::SUPPORTED_EXTS` 成为插件注册、冲突检测、预览处理器与主面板的唯一格式矩阵，删除两份重复副本。
   - 主面板剪贴板预览（`load_files_preview_at`）、资源管理器空格预览（`load_space_file_preview`）、资源管理器预览窗格（`clipx_preview_handler`）全部改走 `load_file_preview`；WIC 模块从 `clipx-app/src/wic.rs` 迁到 `clipx-doc/src/wic.rs`。预览处理器不再自维护图片解码/大小上限/扩展名判断，只保留 `RichDoc → GDI FlowDoc` 渲染适配（`load_preview_content`），行为与主面板/空格预览一致。

@@ -398,6 +398,8 @@ pub struct Ui {
     flow: Option<FlowStore>,
     layout: Option<FlowLayout>,
     pdf: Option<PdfPages>,
+    /// 已把预览委托给主进程 GPUI 浮窗（同一渲染引擎），本子窗口只做定位锚点。
+    delegated: bool,
 }
 
 impl Ui {
@@ -424,6 +426,7 @@ impl Ui {
             flow: None,
             layout: None,
             pdf: None,
+            delegated: false,
         }
     }
 
@@ -490,6 +493,21 @@ impl Ui {
         self.flow = None;
         self.layout = None;
         self.pdf = None;
+        self.slot = None;
+        // 首选：委托主进程 GPUI 预览浮窗（和空格预览/剪贴板预览同一套渲染）。
+        // 桥不可用（主进程没开/旧版本）才回退本 DLL 的 GDI 渲染。
+        let child = self.hwnd.0 as isize;
+        if !self.hwnd.0.is_null() && crate::pane_bridge::show(child, &path) {
+            self.delegated = true;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            return;
+        }
+        if self.delegated {
+            crate::pane_bridge::hide(child);
+            self.delegated = false;
+        }
         let slot = Arc::new(Mutex::new(None));
         self.slot = Some(slot.clone());
         let hwnd_raw = self.hwnd.0 as usize;
@@ -531,12 +549,23 @@ impl Ui {
         self.flow = None;
         self.layout = None;
         self.pdf = None;
+        if self.delegated {
+            crate::pane_bridge::hide(self.hwnd.0 as isize);
+            self.delegated = false;
+        }
         unsafe {
             if !self.hwnd.0.is_null() {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
         self.hwnd = HWND::default();
+    }
+
+    pub fn hide_delegated_if_any(&mut self) {
+        if self.delegated {
+            crate::pane_bridge::hide(self.hwnd.0 as isize);
+            self.delegated = false;
+        }
     }
 
     pub fn focus(&self) {
@@ -1343,6 +1372,10 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_NCDESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ui;
+            if !ptr.is_null() {
+                (*ptr).hide_delegated_if_any();
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }

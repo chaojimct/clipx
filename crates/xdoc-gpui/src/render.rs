@@ -501,7 +501,6 @@ fn render_sheet_inner(
         let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
         for r in range {
             let row = sheet_arc.rows.get(r);
-            let row_empty = row.is_none_or(|x| x.is_empty());
             let mut row_el = h_flex()
                 .relative()
                 .w(px(GUTTER_W + CELL_W * cols as f32))
@@ -523,7 +522,10 @@ fn render_sheet_inner(
                     continue;
                 }
                 let span = merge_anchor.get(&(r, c)).copied().unwrap_or(1).max(1);
-                let text = if row_empty && c == 0 {
+                // 只有超出已加载行数（rows 里根本没有这一行）才是真正的未加载；
+                // 已加载范围内的空行/样式空行必须正常渲染为空白，不能误标占位。
+                let unloaded = r >= sheet_arc.rows.len() && r < sheet_arc.total_rows;
+                let text = if unloaded && c == 0 {
                     "…（未加载行）"
                 } else {
                     row.and_then(|x| x.get(c)).map(|s| s.as_str()).unwrap_or("")

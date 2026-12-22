@@ -241,6 +241,10 @@ enum HwndOp {
     Show {
         raw: isize,
     },
+    /// 资源管理器预览窗格浮窗：显示时不置顶、不激活，保持普通顶层 z-order。
+    ShowPane {
+        raw: isize,
+    },
     /// 呼出：先落到目标下方一截、显示，再逐帧上滑到位。整窗连亚克力一起动。
     #[allow(dead_code)]
     SlideIn {
@@ -261,6 +265,14 @@ enum HwndOp {
     },
     /// 空格预览浮窗：按物理像素矩形直接置顶落位（不依赖主弹窗，不抢焦点）。
     PlaceSpace {
+        raw: isize,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    /// 预览窗格浮窗落位：仅移动/缩放，不改 z-order、不置顶。
+    PlacePane {
         raw: isize,
         x: i32,
         y: i32,
@@ -427,11 +439,14 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
             HwndOp::Invalidate { .. } => "hwnd.invalidate",
             HwndOp::PlacePreview { .. } => "hwnd.place_preview",
             HwndOp::PlaceSpace { .. } => "hwnd.place_space",
+            HwndOp::PlacePane { .. } => "hwnd.place_pane",
+            HwndOp::ShowPane { .. } => "hwnd.show_pane",
         };
         // 显隐类操作留诊断（只在 CLIPX_DEBUG 下写盘）：句柄对不上/隐藏无效时,
         // 「点外部不关窗」只能从这里看出到底动了哪个 HWND。
         let raw_of = |op: &HwndOp| match op {
             HwndOp::Show { raw }
+            | HwndOp::ShowPane { raw }
             | HwndOp::SlideIn { raw }
             | HwndOp::Hide { raw } => Some(*raw),
             _ => None,
@@ -451,6 +466,7 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
                 crate::win_popup::resize_hwnd(raw, w, h);
             }
             HwndOp::Show { raw } => show_hwnd_raw(raw),
+            HwndOp::ShowPane { raw } => show_pane_hwnd_raw(raw),
             HwndOp::SlideIn { raw } => slide_in_hwnd(raw),
             HwndOp::Hide { raw } => hide_hwnd_raw(raw),
             HwndOp::Invalidate { raw } => invalidate_hwnd_raw(raw),
@@ -461,6 +477,7 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
                 h,
             } => place_preview_beside(main, preview, w, h),
             HwndOp::PlaceSpace { raw, x, y, w, h } => place_space_hwnd(raw, x, y, w, h),
+            HwndOp::PlacePane { raw, x, y, w, h } => place_pane_hwnd(raw, x, y, w, h),
         }
         if let Some(raw) = op_raw {
             crate::win_popup::append_debug_log(
@@ -1909,7 +1926,7 @@ impl Popup {
         let editing = self.frame.text_edit_open || self.frame.phrase_edit_open;
         if self.chrome_editing != Some(editing) {
             // 先打 DWM/扩展样式，但绝不在这里 Show——空白玻璃会早于内容露出来。
-            apply_popup_style(window, editing, self.frame.dark, false);
+            apply_popup_style(window, editing, self.frame.dark, false, false);
             self.chrome_editing = Some(editing);
         } else if reveal {
             // 扩展样式没变时也要重铺亚克力。隐藏/Show 会冲掉 SYSTEMBACKDROP，
@@ -2008,7 +2025,7 @@ impl Popup {
             window.focus(&handle, cx);
         }
         if !text_open && !phrase_open && (self.text_was_open || self.phrase_was_open) {
-            apply_popup_style(window, false, self.frame.dark, true);
+            apply_popup_style(window, false, self.frame.dark, true, false);
         }
         self.text_was_open = text_open;
         self.phrase_was_open = phrase_open;
@@ -4366,6 +4383,12 @@ struct PreviewFloat {
     space_rect: Option<(i32, i32, i32, i32)>,
     space_placed: Option<(i32, i32, i32, i32)>,
     space_shown: bool,
+    /// 资源管理器预览窗格模式：复用空格预览的 GPUI 渲染，但按 Explorer
+    /// 预览窗格子窗口的屏幕矩形贴齐，不按内容自适应尺寸。
+    pane_mode: bool,
+    pane_child: isize,
+    pane_owner: isize,
+    chrome_pane: Option<bool>,
 }
 
 impl PreviewFloat {
@@ -4498,6 +4521,10 @@ impl PreviewFloat {
             space_rect: None,
             space_placed: None,
             space_shown: false,
+            pane_mode: false,
+            pane_child: 0,
+            pane_owner: 0,
+            chrome_pane: None,
         }
     }
 
@@ -5432,14 +5459,84 @@ impl PreviewFloat {
                     }
                     self.space_active = false;
                     self.space_mode = false;
+                    self.pane_mode = false;
+                    self.pane_child = 0;
+                    self.pane_owner = 0;
                     self.space_shown = false;
                     self.space_rect = None;
                     self.space_placed = None;
                     self.active = false;
                     self.visible = false;
                     self.chrome_dark = None;
+                    self.chrome_pane = None;
                     cx.notify();
                 }
+            }
+            SpacePreviewMsg::PanePlace {
+                gen,
+                visible,
+                rect,
+                scale,
+            } => {
+                // 只处理当前窗格帧自己的定位更新；旧处理器/旧文件的消息忽略。
+                if !self.pane_mode || gen != self.space_gen {
+                    return;
+                }
+                if !visible {
+                    if self.space_shown {
+                        if let Some(raw) = hwnd_raw(window) {
+                            ops.push(HwndOp::Hide { raw });
+                        }
+                        self.space_shown = false;
+                        self.space_placed = None;
+                        self.visible = false;
+                        cx.notify();
+                    }
+                    return;
+                }
+                let (_, _, pw, ph) = rect;
+                if pw < 40 || ph < 40 {
+                    return;
+                }
+                let sc = scale.max(0.5);
+                let lw = pw as f32 / sc;
+                let lh = ph as f32 / sc;
+                let changed = self.space_rect != Some(rect)
+                    || (self.space_w - lw).abs() > 0.5
+                    || (self.space_h - lh).abs() > 0.5
+                    || !self.space_shown;
+                if changed {
+                    self.space_rect = Some(rect);
+                    self.space_w = lw;
+                    self.space_h = lh;
+                    self.main_h = lh;
+                    self.space_placed = None;
+                    self.present_space(window, ops);
+                    cx.notify();
+                }
+            }
+            SpacePreviewMsg::PaneHide { child } => {
+                if !self.pane_mode || self.pane_child != child {
+                    return;
+                }
+                if self.space_shown {
+                    if let Some(raw) = hwnd_raw(window) {
+                        ops.push(HwndOp::Hide { raw });
+                    }
+                }
+                self.space_active = false;
+                self.space_mode = false;
+                self.pane_mode = false;
+                self.pane_child = 0;
+                self.pane_owner = 0;
+                self.space_shown = false;
+                self.space_rect = None;
+                self.space_placed = None;
+                self.active = false;
+                self.visible = false;
+                self.chrome_dark = None;
+                self.chrome_pane = None;
+                cx.notify();
             }
             SpacePreviewMsg::Frame(f) => {
                 if self.space_active && f.gen < self.space_gen {
@@ -5448,10 +5545,22 @@ impl PreviewFloat {
                 let gen_changed =
                     !self.space_active || self.space_gen != f.gen || self.space_frame != f.frame;
                 let old_path = self.file_paths.first().cloned().unwrap_or_default();
+                let dock = f.pane;
                 let content_changed =
                     self.doc_path != f.doc_path || self.text != f.text || old_path != f.path;
                 self.space_mode = true;
                 self.space_active = true;
+                self.pane_mode = dock.is_some();
+                match dock {
+                    Some(d) => {
+                        self.pane_child = d.child;
+                        self.pane_owner = d.owner;
+                    }
+                    None => {
+                        self.pane_child = 0;
+                        self.pane_owner = 0;
+                    }
+                }
                 self.space_gen = f.gen;
                 self.space_frame = f.frame;
                 self.active = true;
@@ -5470,8 +5579,9 @@ impl PreviewFloat {
                 self.sel = [0.0; 4];
                 self.sel_on = false;
                 self.dark = f.dark;
-                self.glass = f.glass;
-                self.opacity = f.opacity;
+                // 窗口预览窗格必须完全遮挡背后的 Explorer 子窗口：不透明、不用亚克力。
+                self.glass = if dock.is_some() { false } else { f.glass };
+                self.opacity = if dock.is_some() { 1.0 } else { f.opacity };
                 self.ui_accent = f.accent;
                 self.batch_mode = f.batch_mode;
                 self.kind_label = space_kind_label(&f.path, f.doc.as_ref(), iw > 0 && ih > 0);
@@ -5480,7 +5590,11 @@ impl PreviewFloat {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| f.path.clone());
                 self.meta_source = name;
-                self.meta_time = "空格快速预览 · Esc 关闭".to_string();
+                self.meta_time = if dock.is_some() {
+                    "资源管理器预览".to_string()
+                } else {
+                    "空格快速预览 · Esc 关闭".to_string()
+                };
                 self.meta_detail = f.info.clone();
                 self.actions = Vec::new();
                 self.file_paths = vec![f.path.clone()];
@@ -5490,28 +5604,52 @@ impl PreviewFloat {
                 self.doc = f.doc;
                 self.doc_path = f.doc_path;
                 self.size_text = preview_size_text(&self.file_paths, 0, &self.doc_path);
-                // 空格预览：窗口按内容自适应（图片看比例、文本看行数、文档看类型），
-                // 加载完成后再按最终内容收一次尺寸。
-                let (want_w, want_h) = space_ideal_size(
-                    &f.path,
-                    &self.text,
-                    self.mono,
-                    iw,
-                    ih,
-                    self.doc.as_ref(),
-                    f.loading,
-                );
-                let geom = space_layout_for_content(f.frame, want_w, want_h);
-                let (x, y, pw, ph, lw, lh) = geom;
-                let geom_changed = self.space_rect != Some((x, y, pw, ph))
-                    || (self.space_w - lw).abs() > 0.5
-                    || (self.space_h - lh).abs() > 0.5;
-                if gen_changed || geom_changed {
-                    self.space_rect = Some((x, y, pw, ph));
-                    self.space_w = lw;
-                    self.space_h = lh;
-                    self.main_h = lh;
-                    self.space_placed = None;
+                // 窗格模式：直接贴齐 Explorer 预览窗格子窗口的屏幕矩形（物理像素 → 逻辑像素），
+                // 不做内容自适应；空格预览仍按内容计算理想尺寸。
+                let mut pane_show = false;
+                if let Some(d) = dock {
+                    let (x, y, pw, ph) = d.rect;
+                    let sc = d.scale.max(0.5);
+                    if pw >= 40 && ph >= 40 {
+                        let lw = pw as f32 / sc;
+                        let lh = ph as f32 / sc;
+                        let geom_changed = self.space_rect != Some((x, y, pw, ph))
+                            || (self.space_w - lw).abs() > 0.5
+                            || (self.space_h - lh).abs() > 0.5;
+                        if gen_changed || geom_changed {
+                            self.space_rect = Some((x, y, pw, ph));
+                            self.space_w = lw;
+                            self.space_h = lh;
+                            self.main_h = lh;
+                            self.space_placed = None;
+                        }
+                        pane_show = d.visible;
+                    } else {
+                        self.space_rect = None;
+                        self.space_placed = None;
+                    }
+                } else {
+                    let (want_w, want_h) = space_ideal_size(
+                        &f.path,
+                        &self.text,
+                        self.mono,
+                        iw,
+                        ih,
+                        self.doc.as_ref(),
+                        f.loading,
+                    );
+                    let geom = space_layout_for_content(f.frame, want_w, want_h);
+                    let (x, y, pw, ph, lw, lh) = geom;
+                    let geom_changed = self.space_rect != Some((x, y, pw, ph))
+                        || (self.space_w - lw).abs() > 0.5
+                        || (self.space_h - lh).abs() > 0.5;
+                    if gen_changed || geom_changed {
+                        self.space_rect = Some((x, y, pw, ph));
+                        self.space_w = lw;
+                        self.space_h = lh;
+                        self.main_h = lh;
+                        self.space_placed = None;
+                    }
                 }
                 if gen_changed {
                     self.cancel_width_anim();
@@ -5560,16 +5698,32 @@ impl PreviewFloat {
                     self.doc_sheet_book_src = 0;
                     self.doc_images = DocImageCache::default();
                 }
-                self.present_space(window, ops);
+                if dock.is_some() {
+                    if pane_show {
+                        self.present_space(window, ops);
+                    } else {
+                        self.visible = false;
+                        if self.space_shown {
+                            if let Some(raw) = hwnd_raw(window) {
+                                ops.push(HwndOp::Hide { raw });
+                            }
+                            self.space_shown = false;
+                        }
+                        self.space_placed = None;
+                    }
+                } else {
+                    self.present_space(window, ops);
+                }
                 cx.notify();
             }
         }
     }
 
     fn present_space(&mut self, window: &mut Window, ops: &mut Vec<HwndOp>) {
-        if self.chrome_dark != Some(self.dark) {
-            apply_popup_style(window, false, self.dark, false);
+        if self.chrome_dark != Some(self.dark) || self.chrome_pane != Some(self.pane_mode) {
+            apply_popup_style(window, false, self.dark, false, self.pane_mode);
             self.chrome_dark = Some(self.dark);
+            self.chrome_pane = Some(self.pane_mode);
         }
         let Some(raw) = hwnd_raw(window) else {
             return;
@@ -5579,19 +5733,33 @@ impl PreviewFloat {
             return;
         };
         if self.space_placed != Some((x, y, pw, ph)) {
-            ops.push(HwndOp::PlaceSpace {
-                raw,
-                x,
-                y,
-                w: pw,
-                h: ph,
+            ops.push(if self.pane_mode {
+                HwndOp::PlacePane {
+                    raw,
+                    x,
+                    y,
+                    w: pw,
+                    h: ph,
+                }
+            } else {
+                HwndOp::PlaceSpace {
+                    raw,
+                    x,
+                    y,
+                    w: pw,
+                    h: ph,
+                }
             });
             self.space_placed = Some((x, y, pw, ph));
         }
         self.pending_show = false;
         self.visible = true;
         if !self.space_shown {
-            ops.push(HwndOp::Show { raw });
+            ops.push(if self.pane_mode {
+                HwndOp::ShowPane { raw }
+            } else {
+                HwndOp::Show { raw }
+            });
             self.space_shown = true;
         }
     }
@@ -5614,12 +5782,14 @@ impl PreviewFloat {
                 crate::mouse_hook::PREVIEW_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
                 self.visible = false;
                 self.chrome_dark = None;
+                self.chrome_pane = None;
             }
             return;
         }
-        if self.chrome_dark != Some(self.dark) {
-            apply_popup_style(window, false, self.dark, false);
+        if self.chrome_dark != Some(self.dark) || self.chrome_pane != Some(false) {
+            apply_popup_style(window, false, self.dark, false, false);
             self.chrome_dark = Some(self.dark);
+            self.chrome_pane = Some(false);
         }
         // 首次出现必须一次到位：宽度依赖主窗位置和图片比例，
         // 任一还没就绪就先别亮窗，否则会「先窄后宽」闪一下。
@@ -5772,9 +5942,15 @@ impl Render for PreviewFloat {
             return div().size_full();
         }
         let pal = self.pal();
+        let pane = self.pane_mode;
         // 预览卡面要比主列表略实一点，避免正文/路径透底看不清。
-        let alpha = (self.opacity.clamp(0.45, 1.0) * 0xB8 as f64) as u8;
-        let alpha = backdrop_alpha(alpha, self.pal());
+        // 资源管理器预览窗格模式直接不透明，避免与底层 Explorer 子窗口叠影。
+        let alpha = if pane {
+            255u8
+        } else {
+            let a = (self.opacity.clamp(0.45, 1.0) * 0xB8 as f64) as u8;
+            backdrop_alpha(a, self.pal())
+        };
         let loading = self.loading;
         let space = self.space_mode;
         let text = clip_preview(&self.text);
@@ -5802,7 +5978,12 @@ impl Render for PreviewFloat {
         let (max_w, max_h) = if space {
             (
                 (preview_w - 20.0).max(160.0),
-                (self.main_h - 46.0).clamp(90.0, 760.0),
+                if pane {
+                    // 窗格预览吃满整个右侧窗格高度，不再按 760px 截断。
+                    (self.main_h - 46.0).max(90.0)
+                } else {
+                    (self.main_h - 46.0).clamp(90.0, 760.0)
+                },
             )
         } else {
             (
@@ -5970,14 +6151,16 @@ impl Render for PreviewFloat {
                                                 .text_color(ink_muted(pal))
                                                 .child(right),
                                         )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .text_size(px(10.))
-                                                .text_color(ink_muted(pal))
-                                                .child("Esc 关闭"),
-                                        )
+                                        .when(!pane, |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(10.))
+                                                    .text_color(ink_muted(pal))
+                                                    .child("Esc 关闭"),
+                                            )
+                                        })
                                     })
                                     .when(!space, |this| {
                                         this.child(
@@ -9025,7 +9208,7 @@ fn invalidate_hwnd_raw(raw: isize) {
 
 
 fn allow_activate(window: &Window, dark: bool) {
-    apply_popup_style(window, true, dark, true);
+    apply_popup_style(window, true, dark, true, false);
     #[cfg(windows)]
     {
         let Some(raw) = hwnd_raw(window) else {
@@ -9039,7 +9222,7 @@ fn allow_activate(window: &Window, dark: bool) {
     }
 }
 
-fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool) {
+fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool, pane: bool) {
     #[cfg(windows)]
     {
         let Some(raw) = hwnd_raw(window) else {
@@ -9074,6 +9257,9 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool) {
             let mut add = (WS_EX_TOOLWINDOW.0
                 | WS_EX_TOPMOST.0
                 | WS_EX_NOREDIRECTIONBITMAP.0) as isize;
+            // 窗格浮窗必须压住（同为普通窗口的）资源管理器，点击 Explorer 标题栏/列表
+            // 不能把窗格重新盖回去；只在所属 Explorer 位于前台且窗格可见时显示，
+            // 切到别的应用由 space_preview 的前台 watcher 在 25ms 内隐藏。
             // 诊断探针需要可激活：部分机子上 NOACTIVATE 会让 TransientWindow
             // 亚克力退化成实心奶灰。日常路径仍保持不抢前台。
             let probe = std::env::var_os("CLIPX_ACRYLIC_PROBE").is_some();
@@ -9091,7 +9277,7 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool) {
             }
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current | add) & !remove);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-            if show && !editing {
+            if show && !editing && !pane {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             let dark_attr: u32 = if dark { 1 } else { 0 };
@@ -9121,18 +9307,25 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool) {
             install_click_subclass(raw);
             // 亚克力着色跟主题走；apply_acrylic_hwnd 在别的线程/路径也会调。
             ACRYLIC_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
-            // 亚克力放在扩展样式之后重铺。见 refresh_acrylic。
-            refresh_acrylic(window);
+            if pane {
+                // 预览窗格必须完全不透明（实心底 + 不发亚克力），否则会透出背后的
+                // Explorer 子窗口内容，看起来像两层叠影。
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+                let _ = clear_accent(hwnd);
+            } else {
+                // 亚克力放在扩展样式之后重铺。见 refresh_acrylic。
+                refresh_acrylic(window);
+            }
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (editing, dark, show);
+        let _ = (editing, dark, show, pane);
         refresh_acrylic(window);
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        let _ = (window, editing, dark, show);
+        let _ = (window, editing, dark, show, pane);
     }
 }
 
@@ -9577,6 +9770,70 @@ fn set_accent(hwnd: windows::Win32::Foundation::HWND, state: u32, gradient: u32)
 #[cfg(windows)]
 fn clear_accent(hwnd: windows::Win32::Foundation::HWND) -> bool {
     set_accent(hwnd, 0, 0)
+}
+
+/// 资源管理器预览窗格落位：置顶但不抢激活（与空格预览同策略），
+/// 仅由前台 watcher 保证只在所属 Explorer 在前台时可见。
+fn place_pane_hwnd(raw: isize, x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE};
+        let _ = SetWindowPos(
+            HWND(raw as *mut std::ffi::c_void),
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            SWP_NOACTIVATE,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (raw, x, y, w, h);
+}
+
+fn show_pane_hwnd_raw(raw: isize) {
+    #[cfg(windows)]
+    {
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+            };
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            install_click_subclass(raw);
+            cloak_window(raw, true);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            invalidate_hwnd_raw(raw);
+            let _ = flush_composition();
+            invalidate_hwnd_raw(raw);
+            let _ = flush_composition();
+            cloak_window(raw, false);
+            let _ = clear_accent(hwnd);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_win::show(raw);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = raw;
+    }
 }
 
 fn show_hwnd_raw(raw: isize) {

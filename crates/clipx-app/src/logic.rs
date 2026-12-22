@@ -3627,6 +3627,7 @@ fn handle(
             // ===== 资源管理器空格快速预览（独立浮窗，不依赖主弹窗）=====
             if matches!(&k, KeyEvt::SpacePreviewClose) {
                 crate::space_preview::disable();
+                crate::space_preview::resume_pane_if_any();
                 return;
             }
             if let KeyEvt::SpacePreviewOpen { frame } = &k {
@@ -3664,7 +3665,7 @@ fn handle(
             }
             // 面板可见时按 Vault 热键 = 关窗（隐藏时由全局热键走 VaultShow）。
             if matches!(k, KeyEvt::VaultHotkey) {
-                crate::space_preview::disable();
+                crate::space_preview::disable_space_only();
                 if state.visible {
                     hide_popup(state);
                     state.vault_autotype = false;
@@ -3673,7 +3674,7 @@ fn handle(
             }
             if matches!(k, KeyEvt::FileJumpHotkey) {
                 // 空格预览与文件搜索浮层互斥：别让两层叠着，也别把预览状态留到搜索面板里。
-                crate::space_preview::disable();
+                crate::space_preview::disable_space_only();
                 handle(
                     AppEvt::PluginEvt {
                         plugin: crate::plugin::FILEJUMP_ID,
@@ -8089,6 +8090,8 @@ fn hide_popup(state: &mut State) {
     crate::mouse_hook::reinstall();
     // 面板收起：队列非空且补全会话不在时，HUD 回到插入点槽位。
     queue_hud_sync(state);
+    // 主弹窗占用预览浮层结束：若资源管理器右侧窗格预览此前被临时收起，这里恢复。
+    crate::space_preview::resume_pane_if_any();
 }
 
 #[track_caller]
@@ -13433,6 +13436,7 @@ fn apply_live_settings(
     let want_shell_preview = state.settings.explorer_preview_handler_enabled;
     let want_space_preview = state.settings.explorer_space_preview_enabled;
     let s = &state.settings;
+    crate::space_preview::set_default_style(crate::space_preview::style_from_settings(s));
     // vault 可执行路径变了 → 重建会话（旧会话丢弃）并清查询缓存。
     // 按解析后路径比（默认 "bw" 且内建包就绪时跟随内建绝对路径，不用改配置）。
     let want_exe = resolve_vault_exe(s, &deps.settings_path);
@@ -13542,7 +13546,11 @@ fn apply_live_settings(
     }
     crate::keyboard_hook::set_space_preview_enabled(want_space_preview);
     if !want_space_preview {
-        crate::space_preview::disable();
+        // 只关空格预览，不影响已开启的资源管理器预览窗格。
+        crate::space_preview::disable_space_only();
+    }
+    if !want_shell_preview {
+        crate::space_preview::clear_pane();
     }
     // 开关/主题/队列相关的设置变化即时反映到 HUD（关掉就消失，换材质就换肤）。
     queue_hud_sync(state);

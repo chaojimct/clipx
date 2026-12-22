@@ -12,6 +12,7 @@ mod hello;
 mod inline;
 mod keyboard_hook;
 mod preview_plugins;
+mod explorer_pane;
 mod space_preview;
 mod keymap;
 mod legacy_wpf;
@@ -678,6 +679,7 @@ fn main() -> Result<()> {
     keyboard_hook::set_inline_in_terminal(settings.inline_in_terminal);
     // 系统预览插件：启动同步一次预览处理器注册状态与空格预览钩子开关。
     keyboard_hook::set_space_preview_enabled(settings.explorer_space_preview_enabled);
+    space_preview::set_default_style(space_preview::style_from_settings(&settings));
     if let Err(err) = preview_plugins::sync_handler_on_startup(settings.explorer_preview_handler_enabled) {
         eprintln!("clipx: 同步预览处理器注册失败：{err}");
     }
@@ -707,6 +709,8 @@ fn main() -> Result<()> {
     }
 
     gpui_popup::start(evt_tx.clone()).context("GPUI 弹窗启动失败")?;
+    // 预览窗格桥接：必须在 GPUI 通道安装之后启动，处理器一上来就能命中。
+    explorer_pane::start_bridge();
     // --gpui-toast-demo：提示条视觉自检（等 GPUI 窗建好后弹一条，带进度）。
     // --fj-demo：FileJump 浮层视觉自检（不成会话、不注入宿主）。
     if std::env::args().any(|a| a == "--fj-demo") {

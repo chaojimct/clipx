@@ -1,15 +1,17 @@
 //! Clipx Windows Shell 预览处理器（IPreviewHandler，进程内 COM DLL）。
 //!
-//! 资源管理器在预览窗格里加载本 DLL，按扩展名把文件交给 `clipx-doc` 解析，
-//! 再用 GDI 画到 Explorer 提供的子窗口里（解析与绘制的细节见 `content.rs`
-//! 与 `render.rs`）。注册只写 HKCU（当前用户），关闭插件时恢复原状；
-//! 详见 `register` / `unregister`。
+//! 资源管理器在预览窗格里加载本 DLL。界面默认委托主进程的 GPUI
+//! `PreviewFloat`（经 `pane_bridge` 把文件与窗格子窗口句柄发给 Clipx 的隐藏桥
+//! `ClipxExplorerPaneBridge`），与空格预览、剪贴板预览共用同一渲染引擎和画面；
+//! 仅当主进程未运行或桥不可用时回退内置 GDI 渲染兜底（详见 `render.rs`）。
+//! 注册只写 HKCU（当前用户），关闭插件时恢复原状；详见 `register` / `unregister`。
 //!
 //! 产物 `clipx_preview_handler.dll` 与 `clipx.exe` 同目录分发。
 
 #![allow(non_snake_case)]
 
 mod content;
+mod pane_bridge;
 mod render;
 
 #[cfg(windows)]
