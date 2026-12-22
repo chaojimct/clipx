@@ -3,9 +3,11 @@
 //! - 钩子捕获资源管理器文件列表里的裸 Space / Esc → `KeyEvt::SpacePreviewOpen/Close`；
 //! - 逻辑层读取当前资源管理器选中文件首个路径，调用这里 `open()`；
 //! - 资源管理器 `IPreviewHandler` 预览窗格通过 `explorer_pane` 的隐藏窗口发来
-//!   文件路径，调用这里 `open_pane()`，同样把内容送到 GPUI 的 `PreviewFloat`；
+//!   文件路径，调用这里 `open_pane()`，送到独立的窗格 `PreviewFloat` 窗口；
+//! - 空格预览与窗格预览各有独立的 GPUI 窗口、消息通道与代际，互不取消，
+//!   因此空格预览居中打开时右侧窗格预览仍可继续显示，两者可同时存在；
 //! - 后台加载线程把文件解析成统一预览帧（图片 / 富文档 / PDF / 纯文本），
-//!   通过 `SpacePreviewMsg` 发给 GPUI；空格预览自己算自适应落位，预览窗格按
+//!   按 `LoadKind` 路由到对应消息通道；空格预览自己算自适应落位，预览窗格按
 //!   Explorer 子窗口实时矩形贴齐。
 //! - 空格预览监听前台离开目标资源管理器/编辑框，窗格模式监听目标窗格是否
 //!   仍然可见、所属 Explorer 是否在前台，不同步时自动隐藏浮窗。
@@ -88,9 +90,13 @@ enum LoadKind {
 }
 
 static GPUI_TX: Mutex<Option<mpsc::Sender<SpacePreviewMsg>>> = Mutex::new(None);
-static CURRENT_GEN: AtomicU64 = AtomicU64::new(0);
+/// 资源管理器预览窗格专用 GPUI 窗口通道：与空格预览/主弹窗的 PreviewFloat 分开，
+/// 两边可以同时显示（空格预览居中浮在 Explorer 上，右侧窗格继续贴齐显示）。
+static PANE_TX: Mutex<Option<mpsc::Sender<SpacePreviewMsg>>> = Mutex::new(None);
+static SPACE_GEN: AtomicU64 = AtomicU64::new(0);
+static PANE_GEN: AtomicU64 = AtomicU64::new(0);
 static PANE_CHILD: AtomicIsize = AtomicIsize::new(0);
-/// 当前是否由空格快速预览占用浮窗（与资源管理器预览窗格互斥，但窗格会话会保留）。
+/// 当前是否由空格快速预览占用空格浮窗（Ctrl/Alt/Shift 或其它浮层仍按原逻辑收起它）。
 static SPACE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOADER_TX: OnceLock<Mutex<mpsc::Sender<LoadReq>>> = OnceLock::new();
 static DEFAULT_STYLE: Mutex<Option<SpaceStyle>> = Mutex::new(None);
@@ -115,6 +121,10 @@ struct LoadReq {
 
 pub fn install_gpui_sender(tx: mpsc::Sender<SpacePreviewMsg>) {
     *GPUI_TX.lock().unwrap() = Some(tx);
+}
+
+pub fn install_pane_gpui_sender(tx: mpsc::Sender<SpacePreviewMsg>) {
+    *PANE_TX.lock().unwrap() = Some(tx);
 }
 
 /// 主程序加载配置/应用设置时同步一份样式快照，供跨进程桥接的窗格预览复用。
@@ -146,6 +156,22 @@ pub fn current_style() -> SpaceStyle {
 fn send(msg: SpacePreviewMsg) {
     if let Some(tx) = GPUI_TX.lock().unwrap().as_ref() {
         let _ = tx.send(msg);
+    }
+}
+
+fn send_pane(msg: SpacePreviewMsg) {
+    if let Some(tx) = PANE_TX.lock().unwrap().as_ref() {
+        let _ = tx.send(msg);
+    }
+}
+
+/// 加载请求归属校验：空格预览与资源管理器窗格各自独立代际，互不取消对方。
+fn gen_current(kind: LoadKind, gen: u64) -> bool {
+    match kind {
+        LoadKind::Space { .. } => gen == SPACE_GEN.load(Ordering::SeqCst),
+        LoadKind::Pane { child, .. } => {
+            gen == PANE_GEN.load(Ordering::SeqCst) && PANE_CHILD.load(Ordering::SeqCst) == child
+        }
     }
 }
 
@@ -202,11 +228,11 @@ fn ensure_loader() -> &'static Mutex<mpsc::Sender<LoadReq>> {
                     while let Ok(newer) = rx.try_recv() {
                         req = newer;
                     }
-                    if req.gen != CURRENT_GEN.load(Ordering::SeqCst) {
+                    if !gen_current(req.kind, req.gen) {
                         continue;
                     }
                     let p = crate::logic::load_space_file_preview(&req.path, 900);
-                    if req.gen != CURRENT_GEN.load(Ordering::SeqCst) {
+                    if !gen_current(req.kind, req.gen) {
                         continue;
                     }
                     let frame = match req.kind {
@@ -233,7 +259,7 @@ fn ensure_loader() -> &'static Mutex<mpsc::Sender<LoadReq>> {
                     let doc_path = p.doc_path;
                     let image = p.image;
                     let doc = p.doc;
-                    send(sync_frame(
+                    let msg = sync_frame(
                         req.gen,
                         req.path.clone(),
                         frame,
@@ -246,7 +272,11 @@ fn ensure_loader() -> &'static Mutex<mpsc::Sender<LoadReq>> {
                         image,
                         doc,
                         doc_path.clone(),
-                    ));
+                    );
+                    match req.kind {
+                        LoadKind::Space { .. } => send(msg),
+                        LoadKind::Pane { .. } => send_pane(msg),
+                    }
                     if needs_full && !doc_path.is_empty() {
                         let gen = req.gen;
                         let path = req.path.clone();
@@ -269,19 +299,16 @@ fn ensure_loader() -> &'static Mutex<mpsc::Sender<LoadReq>> {
                                 let Ok(rp) = full else {
                                     return;
                                 };
-                                if gen != CURRENT_GEN.load(Ordering::SeqCst) {
+                                if !gen_current(kind, gen) {
                                     return;
                                 }
                                 let (frame, pane) = match kind {
                                     LoadKind::Space { frame } => (frame, None),
                                     LoadKind::Pane { child, owner } => {
-                                        if PANE_CHILD.load(Ordering::SeqCst) != child {
-                                            return;
-                                        }
                                         (0, Some(pane_dock(child, owner)))
                                     }
                                 };
-                                send(sync_frame(
+                                let msg = sync_frame(
                                     gen,
                                     path,
                                     frame,
@@ -294,7 +321,11 @@ fn ensure_loader() -> &'static Mutex<mpsc::Sender<LoadReq>> {
                                     ImageData::default(),
                                     rp.doc,
                                     rp.path,
-                                ));
+                                );
+                                match kind {
+                                    LoadKind::Space { .. } => send(msg),
+                                    LoadKind::Pane { .. } => send_pane(msg),
+                                }
                             });
                     }
                 }
@@ -308,11 +339,10 @@ pub fn open(path: String, frame: isize, style: SpaceStyle) {
     if path.trim().is_empty() {
         return;
     }
-    // 空格预览接管后，旧窗格会话作废（后续旧处理器的 HIDE 不会误伤）。
-    // 注意 ACTIVE_PANE 保留：空格预览关闭后恢复到资源管理器右侧窗格。
-    PANE_CHILD.store(0, Ordering::SeqCst);
+    // 空格预览走独立窗口与独立代际，不影响资源管理器右侧窗格预览：
+    // 空格浮窗居中显示时，右侧窗格继续贴齐显示，两者可同时存在。
     SPACE_ACTIVE.store(true, Ordering::SeqCst);
-    let gen = CURRENT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let gen = SPACE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     crate::keyboard_hook::set_space_preview_open(true);
     // 立即出一帧加载占位，浮窗先出现，避免大文档等待感。
     send(sync_frame(
@@ -340,7 +370,8 @@ pub fn open(path: String, frame: isize, style: SpaceStyle) {
     spawn_watcher(gen, frame);
 }
 
-/// 打开资源管理器预览窗格内容：与空格预览共用同一加载链路和 GPUI `PreviewFloat`。
+/// 打开资源管理器预览窗格内容：独立 GPUI 窗口，与空格预览共用加载链路与
+/// `PreviewFloat` 渲染引擎，但两者窗口/代际分开，空格预览打开时窗格不消失。
 pub fn open_pane(path: String, child: isize, owner: isize, style: SpaceStyle) {
     if path.trim().is_empty() || child == 0 || owner == 0 {
         return;
@@ -352,11 +383,10 @@ pub fn open_pane(path: String, child: isize, owner: isize, style: SpaceStyle) {
             path: path.clone(),
         });
     }
-    SPACE_ACTIVE.store(false, Ordering::SeqCst);
     PANE_CHILD.store(child, Ordering::SeqCst);
-    let gen = CURRENT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let gen = PANE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let dock = pane_dock(child, owner);
-    send(sync_frame(
+    send_pane(sync_frame(
         gen,
         path.clone(),
         0,
@@ -381,11 +411,10 @@ pub fn open_pane(path: String, child: isize, owner: isize, style: SpaceStyle) {
     spawn_pane_watcher(gen, child, owner);
 }
 
-/// 关闭当前空格预览/预览窗格浮层（幂等）；保留窗格会话以便后续恢复。
+/// 关闭空格预览浮层（幂等）；右侧资源管理器预览窗格由独立窗口独立驱动，不受影响。
 pub fn disable() {
     SPACE_ACTIVE.store(false, Ordering::SeqCst);
-    PANE_CHILD.store(0, Ordering::SeqCst);
-    CURRENT_GEN.fetch_add(1, Ordering::SeqCst);
+    SPACE_GEN.fetch_add(1, Ordering::SeqCst);
     crate::keyboard_hook::set_space_preview_open(false);
     send(SpacePreviewMsg::Hide);
 }
@@ -393,11 +422,9 @@ pub fn disable() {
 /// 只关闭空格快速预览，不打扰正在显示的资源管理器预览窗格。
 pub fn disable_space_only() {
     if SPACE_ACTIVE.swap(false, Ordering::SeqCst) {
-        PANE_CHILD.store(0, Ordering::SeqCst);
-        CURRENT_GEN.fetch_add(1, Ordering::SeqCst);
+        SPACE_GEN.fetch_add(1, Ordering::SeqCst);
         crate::keyboard_hook::set_space_preview_open(false);
         send(SpacePreviewMsg::Hide);
-        resume_pane_if_any();
     }
 }
 
@@ -427,8 +454,8 @@ pub fn clear_pane() {
     }
     let child = PANE_CHILD.swap(0, Ordering::SeqCst);
     if child != 0 {
-        CURRENT_GEN.fetch_add(1, Ordering::SeqCst);
-        send(SpacePreviewMsg::PaneHide { child });
+        PANE_GEN.fetch_add(1, Ordering::SeqCst);
+        send_pane(SpacePreviewMsg::PaneHide { child });
     }
 }
 
@@ -464,8 +491,8 @@ pub fn hide_pane(child: isize) {
         .compare_exchange(child, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
-        CURRENT_GEN.fetch_add(1, Ordering::SeqCst);
-        send(SpacePreviewMsg::PaneHide { child });
+        PANE_GEN.fetch_add(1, Ordering::SeqCst);
+        send_pane(SpacePreviewMsg::PaneHide { child });
     }
 }
 
@@ -550,14 +577,13 @@ fn pane_dock(child: isize, owner: isize) -> PaneDock {
 }
 
 fn close_if_current(gen: u64) {
-    if CURRENT_GEN
+    if SPACE_GEN
         .compare_exchange(gen, gen + 1, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
         SPACE_ACTIVE.store(false, Ordering::SeqCst);
         crate::keyboard_hook::set_space_preview_open(false);
         send(SpacePreviewMsg::Hide);
-        resume_pane_if_any();
     }
 }
 
@@ -566,7 +592,7 @@ fn spawn_watcher(gen: u64, frame: isize) {
         .name("clipx-space-watch".into())
         .spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(90));
-            if CURRENT_GEN.load(Ordering::SeqCst) != gen {
+            if SPACE_GEN.load(Ordering::SeqCst) != gen {
                 break;
             }
             if !crate::keyboard_hook::is_space_preview_open() {
@@ -621,7 +647,7 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
         .spawn(move || {
             let mut last: Option<(bool, (i32, i32, i32, i32), f32)> = None;
             loop {
-                if CURRENT_GEN.load(Ordering::SeqCst) != gen
+                if PANE_GEN.load(Ordering::SeqCst) != gen
                     || PANE_CHILD.load(Ordering::SeqCst) != child
                 {
                     break;
@@ -639,7 +665,8 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
                             .compare_exchange(child, 0, Ordering::SeqCst, Ordering::SeqCst)
                             .is_ok()
                         {
-                            send(SpacePreviewMsg::PaneHide { child });
+                            PANE_GEN.fetch_add(1, Ordering::SeqCst);
+                            send_pane(SpacePreviewMsg::PaneHide { child });
                         }
                         break;
                     }
@@ -653,7 +680,7 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
                     };
                     if changed {
                         last = Some(cur);
-                        send(SpacePreviewMsg::PanePlace {
+                        send_pane(SpacePreviewMsg::PanePlace {
                             gen,
                             visible: dock.visible,
                             rect: dock.rect,
@@ -669,4 +696,117 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn dummy_hwnd() -> isize {
+        #[cfg(windows)]
+        {
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow().0 as isize }
+        }
+        #[cfg(not(windows))]
+        {
+            111
+        }
+    }
+
+    fn recv_until<F: Fn(&SpacePreviewMsg) -> bool>(
+        rx: &mpsc::Receiver<SpacePreviewMsg>,
+        pred: F,
+    ) -> Option<SpacePreviewMsg> {
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(msg) => {
+                    if pred(&msg) {
+                        return Some(msg);
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        None
+    }
+
+    /// 空格预览与资源管理器窗格预览必须走独立通道、独立代际：
+    /// 打开空格预览/关闭空格预览都不能清掉或取消右侧窗格。
+    #[test]
+    fn space_and_pane_preview_use_independent_channels() {
+        let (stx, srx) = mpsc::channel();
+        let (ptx, prx) = mpsc::channel();
+        install_gpui_sender(stx);
+        install_pane_gpui_sender(ptx);
+        SPACE_ACTIVE.store(false, Ordering::SeqCst);
+        PANE_CHILD.store(0, Ordering::SeqCst);
+        if let Ok(mut g) = ACTIVE_PANE.lock() {
+            *g = None;
+        }
+
+        let child = dummy_hwnd();
+        let owner = child;
+        open_pane("C:\\fake\\pane.xlsx".into(), child, owner, SpaceStyle::default());
+        let pane_frame = recv_until(&prx, |m| matches!(m, SpacePreviewMsg::Frame(_)));
+        let pane_gen = match pane_frame {
+            Some(SpacePreviewMsg::Frame(f)) => {
+                assert!(f.pane.is_some(), "窗格帧必须携带 PaneDock");
+                f.gen
+            }
+            _ => panic!("窗格通道未收到 Frame"),
+        };
+        assert!(srx.try_recv().is_err(), "窗格帧不应进入空格通道");
+        assert_eq!(PANE_CHILD.load(Ordering::SeqCst), child);
+
+        // 打开空格预览：只走空格通道，不得改窗格代际或清掉窗格 child。
+        open("C:\\fake\\space.xlsx".into(), 333, SpaceStyle::default());
+        let space_frame = recv_until(&srx, |m| matches!(m, SpacePreviewMsg::Frame(_)));
+        match space_frame {
+            Some(SpacePreviewMsg::Frame(f)) => {
+                assert!(f.pane.is_none(), "空格帧不应带 PaneDock");
+                assert_eq!(f.frame, 333);
+            }
+            _ => panic!("空格通道未收到 Frame"),
+        }
+        assert_eq!(PANE_CHILD.load(Ordering::SeqCst), child);
+        assert_eq!(PANE_GEN.load(Ordering::SeqCst), pane_gen);
+        // 窗格 watcher 可能发 PanePlace，但绝不能收到 Frame/Hide/PaneHide。
+        while let Ok(msg) = prx.try_recv() {
+            assert!(
+                matches!(msg, SpacePreviewMsg::PanePlace { .. }),
+                "空格预览打开时窗格通道收到意外消息"
+            );
+        }
+
+        // 关闭空格预览：只发空格 Hide，窗格状态与通道不受影响。
+        disable();
+        let space_hide = recv_until(&srx, |m| matches!(m, SpacePreviewMsg::Hide));
+        assert!(space_hide.is_some(), "关闭空格预览应发送空格通道 Hide");
+        assert_eq!(PANE_CHILD.load(Ordering::SeqCst), child);
+        assert_eq!(PANE_GEN.load(Ordering::SeqCst), pane_gen);
+        while let Ok(msg) = prx.try_recv() {
+            assert!(
+                matches!(msg, SpacePreviewMsg::PanePlace { .. }),
+                "关闭空格预览不应隐藏窗格"
+            );
+        }
+
+        // 只有窗格自身被卸载/关闭时才隐藏窗格窗口。
+        hide_pane(child);
+        let pane_hide = recv_until(&prx, |m| matches!(m, SpacePreviewMsg::PaneHide { .. }));
+        assert!(matches!(pane_hide, Some(SpacePreviewMsg::PaneHide { child: c }) if c == child));
+        assert_eq!(PANE_CHILD.load(Ordering::SeqCst), 0);
+
+        // 清理全局状态，避免影响同进程其它测试。
+        SPACE_GEN.fetch_add(1, Ordering::SeqCst);
+        PANE_GEN.fetch_add(1, Ordering::SeqCst);
+        SPACE_ACTIVE.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = ACTIVE_PANE.lock() {
+            *g = None;
+        }
+        *GPUI_TX.lock().unwrap() = None;
+        *PANE_TX.lock().unwrap() = None;
+    }
 }

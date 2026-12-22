@@ -427,6 +427,36 @@ fn slow_span(label: &str, started: std::time::Instant) {
     }
 }
 
+/// 当前可见的空格预览窗口句柄（仅空格模式，不含窗格窗口）：窗格更新置顶时
+/// 用它把空格浮窗重新抬回最上层，避免空格预览被右侧窗格遮住。
+static SPACE_PREVIEW_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+fn raise_space_preview_above_pane() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        let raw = SPACE_PREVIEW_HWND.load(std::sync::atomic::Ordering::SeqCst);
+        if raw != 0 {
+            let h = HWND(raw as *mut std::ffi::c_void);
+            if IsWindowVisible(h).as_bool() {
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
 fn run_hwnd_ops(ops: Vec<HwndOp>) {
     for op in ops {
         let started = std::time::Instant::now();
@@ -502,6 +532,8 @@ struct PendingGpui {
     vrx: mpsc::Receiver<crate::vault_fill::FillMsg>,
     hrx: mpsc::Receiver<crate::queue_hud::QueueHudMsg>,
     sprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
+    /// 资源管理器预览窗格专用 PreviewFloat 通道（与空格预览分开，可同时显示）。
+    pprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
     srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
     drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
@@ -537,6 +569,9 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // 空格快速预览：独立通道（资源管理器 Quick Look 浮窗，复用 PreviewFloat）。
     let (sptx, sprx) = mpsc::channel();
     crate::space_preview::install_gpui_sender(sptx);
+    // 资源管理器预览窗格：独立通道 + 独立 PreviewFloat 窗口，与空格预览可同时存在。
+    let (pptx, pprx) = mpsc::channel();
+    crate::space_preview::install_pane_gpui_sender(pptx);
     // 统一设置窗：独立通道。
     let (stx, srx) = mpsc::channel();
     let _ = crate::plugin_win::install_sender(stx);
@@ -559,6 +594,7 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
             vrx,
             hrx,
             sprx,
+            pprx,
             srx,
             drx,
             evt_tx,
@@ -571,7 +607,7 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
             .name("clipx-gpui".into())
             .spawn(move || {
                 run_loop(
-                    rx, trx, frx, qrx, irx, krx, vrx, hrx, sprx, srx, drx, evt_tx,
+                    rx, trx, frx, qrx, irx, krx, vrx, hrx, sprx, pprx, srx, drx, evt_tx,
                 )
             })
             .context("GPUI 线程启动失败")?;
@@ -588,8 +624,8 @@ pub fn run_on_main() {
         .and_then(|mut g| g.take());
     if let Some(p) = pending {
         run_loop(
-            p.rx, p.trx, p.frx, p.qrx, p.irx, p.krx, p.vrx, p.hrx, p.sprx, p.srx, p.drx,
-            p.evt_tx,
+            p.rx, p.trx, p.frx, p.qrx, p.irx, p.krx, p.vrx, p.hrx, p.sprx, p.pprx, p.srx,
+            p.drx, p.evt_tx,
         );
     }
 }
@@ -604,6 +640,7 @@ fn run_loop(
     vrx: mpsc::Receiver<crate::vault_fill::FillMsg>,
     hrx: mpsc::Receiver<crate::queue_hud::QueueHudMsg>,
     sprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
+    pprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
     srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
     drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
@@ -658,6 +695,41 @@ fn run_loop(
                 Err(err) => {
                     eprintln!("clipx: GPUI 预览浮层打开失败: {err}");
                     return;
+                }
+            };
+            // 资源管理器预览窗格用独立 PreviewFloat 窗口：与空格预览窗口分离，
+            // 空格预览居中打开时右侧窗格仍可继续显示，两者可同时存在。
+            let pane_preview_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(420.), px(560.)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(size(px(280.), px(200.))),
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let pane_preview_tx = evt_tx.clone();
+            let pane_opened =
+                gpui_kit::open_window(pane_preview_options, cx, move |window, cx| {
+                    cx.new(|cx| PreviewFloat::new(window, cx, pane_preview_tx, pprx))
+                });
+            let _pane_preview = match pane_opened {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    eprintln!("clipx: 资源管理器预览窗格浮层打开失败: {err}");
+                    None
                 }
             };
             // ---- 应用内提示条：独立顶层窗，不抢焦点 ----
@@ -5453,6 +5525,7 @@ impl PreviewFloat {
         use crate::space_preview::SpacePreviewMsg;
         match msg {
             SpacePreviewMsg::Hide => {
+                SPACE_PREVIEW_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
                 if self.space_active || self.space_shown {
                     if let Some(raw) = hwnd_raw(window) {
                         ops.push(HwndOp::Hide { raw });
@@ -5755,11 +5828,12 @@ impl PreviewFloat {
         self.pending_show = false;
         self.visible = true;
         if !self.space_shown {
-            ops.push(if self.pane_mode {
-                HwndOp::ShowPane { raw }
+            if self.pane_mode {
+                ops.push(HwndOp::ShowPane { raw });
             } else {
-                HwndOp::Show { raw }
-            });
+                SPACE_PREVIEW_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+                ops.push(HwndOp::Show { raw });
+            }
             self.space_shown = true;
         }
     }
@@ -9389,18 +9463,8 @@ fn install_click_subclass(raw: isize) {
         WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WS_EX_NOACTIVATE,
     };
 
-    static HWNDS: [AtomicIsize; 4] = [
-        AtomicIsize::new(0),
-        AtomicIsize::new(0),
-        AtomicIsize::new(0),
-        AtomicIsize::new(0),
-    ];
-    static ORIGS: [AtomicIsize; 4] = [
-        AtomicIsize::new(0),
-        AtomicIsize::new(0),
-        AtomicIsize::new(0),
-        AtomicIsize::new(0),
-    ];
+    static HWNDS: [AtomicIsize; 16] = [const { AtomicIsize::new(0) }; 16];
+    static ORIGS: [AtomicIsize; 16] = [const { AtomicIsize::new(0) }; 16];
 
     if raw == 0 {
         return;
@@ -9832,6 +9896,7 @@ fn place_pane_hwnd(raw: isize, x: i32, y: i32, w: i32, h: i32) {
             h.max(1),
             SWP_NOACTIVATE,
         );
+        raise_space_preview_above_pane();
     }
     #[cfg(not(windows))]
     let _ = (raw, x, y, w, h);
@@ -9869,6 +9934,7 @@ fn show_pane_hwnd_raw(raw: isize) {
             let _ = flush_composition();
             cloak_window(raw, false);
             let _ = clear_accent(hwnd);
+            raise_space_preview_above_pane();
         }
     }
     #[cfg(target_os = "macos")]
