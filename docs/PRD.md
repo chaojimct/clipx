@@ -87,7 +87,7 @@ clipx 是常驻系统托盘的剪贴板管理器与输入增强工具：持续�
 | 文件图片自动 OCR | P1 | Files 条目内图片文件逐文件入队 OCR（schema v13 `file_ocr` 表，单文件独立状态/文本/行框），聚合文本写入 `payloads.ocr_text` 参与搜索；历史文件条目自动回填；文件图片预览同样支持选词/框选复制 |
 | 多文件条目预览 | P1 | Files 条目多个文件逐个切换预览：底部缩略图条、`‹`/`›`、`Left/Right`、`PgUp/PgDn`，支持图片与文档/PDF 混合类型；切换重置滚动/选区/页码，按需加载图片/OCR/富文档 |
 | 文档文字可选中复制 | P1 | `SelectableStyledText` 把 docx/Markdown/pptx/xlsx 正文接入窗口文本选区：拖选高亮、双击选词；xlsx 单元格渲染前按估算宽度预截断保证选区与可见文本一致且不误触发列表滚动，格浮层 occlude 不穿透；PDF 文本层支持选词/框选高亮；有选区时顶栏按钮变「复制选区」，预览打开时全局 Ctrl+C 复制选区并记录到剪贴板历史 |
-| 富文档原生预览 | P1 | 复用 `xdoc-model` + `xdoc-gpui` 在 `PreviewFloat` 原生渲染（默认宽 520）：docx/doc/odt/ott/msg（标题/段落/列表/表格/图片）；xlsx/xlsm/xls/ods/ots/csv/tsv（虚拟网格、多工作表标签、选中单元格、横向滚动）；pptx/ppt/odp/otp（按页标题/正文/备注）；md/markdown/mdown（块级富文本，按块虚拟滚动）；PDF（纯 Rust `hayro` 跨平台页面光栅，白底纸张预览、多页翻页、长页纵向滚动、未嵌入 CJK 字体系统回退、文本层选区）；仅预览不索引 |
+| 富文档原生预览 | P1 | 复用 `xdoc-model` + `xdoc-gpui` 在 `PreviewFloat` 原生渲染（默认宽 520）：docx/doc/odt/ott/msg（标题/段落/列表/表格/图片）；xlsx/xlsm/xls/ods/ots/csv/tsv（虚拟网格、多工作表标签、选中单元格、横向滚动）；pptx/ppt/odp/otp（按页绝对坐标幻灯片版式：背景/母版装饰/形状/图片裁切旋转翻转/表格/组合/可选中文本，备注显示在卡片下方并过滤日期/页码占位符，旧 `.ppt` 回退文字流）；md/markdown/mdown（块级富文本，按块虚拟滚动）；PDF（纯 Rust `hayro` 跨平台页面光栅，白底纸张预览、多页翻页、长页纵向滚动、未嵌入 CJK 字体系统回退、文本层选区）；仅预览不索引 |
 | 文本与元数据回退 | P2 | 纯文本/代码 64 KB 头部摘录（UTF-8/BOM/UTF-16LE/GBK 回退）；RTF 文本摘录；PDF 文本摘录用于信息栏/无文本层提示，页面渲染失败或加密/损坏/超过 64 MB 时回退文本摘录或元数据卡；文件夹清单；二进制/超限/解析失败降级元数据卡；结构化文档 64 MB、Markdown 16 MB 上限，永不 panic |
 
 ### 3.6 粘贴回写

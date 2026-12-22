@@ -506,8 +506,7 @@ pub fn parse(path: &str) -> Result<Deck, String> {
             .map(|r| r.target.clone())
         {
             if let Some(nxml) = read_xml(&mut zip, &npath, MAX_PART_XML) {
-                let ps = parse_slide_paragraphs(&nxml);
-                slide.notes = ps.join("\n");
+                slide.notes = parse_notes_paragraphs(&nxml).join("\n");
             }
         }
 
@@ -557,7 +556,7 @@ pub fn parse(path: &str) -> Result<Deck, String> {
         let Some(xml) = read_xml(&mut zip, &name, MAX_PART_XML) else {
             continue;
         };
-        let paragraphs = parse_slide_paragraphs(&xml);
+        let paragraphs = parse_notes_paragraphs(&xml);
         let mut slide = Slide {
             number: 0,
             notes_of: Some(num),
@@ -640,6 +639,56 @@ fn parse_slide_paragraphs(xml: &str) -> Vec<String> {
             _ => {}
         }
     }
+    out
+}
+
+/// 从 notesSlide XML 提取备注正文段落。
+///
+/// 跳过页眉/日期/页脚/页码/幻灯片缩略图等占位符（`p:ph type="hdr|dt|ftr|sldNum|sldImg"`），
+/// 避免把「1.7.2013」「‹#›」这类模板字段混进备注和预览。
+fn parse_notes_paragraphs(xml: &str) -> Vec<String> {
+    let Some(root) = parse_xml_dom(xml) else {
+        return parse_slide_paragraphs(xml);
+    };
+    fn has_meta_placeholder(n: &Node) -> bool {
+        if n.name == "ph" {
+            matches!(
+                n.attr("type").unwrap_or(""),
+                "hdr" | "dt" | "ftr" | "sldNum" | "sldImg"
+            )
+        } else {
+            n.children.iter().any(has_meta_placeholder)
+        }
+    }
+    fn collect_text(n: &Node, out: &mut String) {
+        for c in &n.children {
+            if c.name == "t" {
+                out.push_str(&c.text);
+            }
+            collect_text(c, out);
+        }
+    }
+    fn visit(n: &Node, out: &mut Vec<String>, skip: bool) {
+        for c in &n.children {
+            if c.name == "sp" {
+                let skip_sp = skip || has_meta_placeholder(c);
+                visit(c, out, skip_sp);
+            } else if c.name == "p" {
+                if !skip {
+                    let mut s = String::new();
+                    collect_text(c, &mut s);
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+            } else {
+                visit(c, out, skip);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(&root, &mut out, false);
     out
 }
 
@@ -2886,5 +2935,37 @@ mod tests {
         let off = deck.plain.find("命中词").expect("hit text");
         assert_eq!(deck.locate(off), Some((0, 0)));
         assert_eq!(deck.slides[0].paragraphs, vec!["正文命中词".to_string()]);
+    }
+
+    #[test]
+    fn notes_skip_date_footer_and_slide_number_placeholders() {
+        let pres = r#"<?xml version="1.0"?><p:presentation xmlns:p="p" xmlns:a="a" xmlns:r="r">
+          <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+          <p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#;
+        let pres_rels = rels_xml(&[("rId1", SLIDE_REL, "slides/slide1.xml")]);
+        let slide = slide_xml(
+            r#"<p:sp><p:txBody><a:p><a:r><a:t>正文</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        );
+        let slide_rels = rels_xml(&[("rId1", NOTES_REL, "../notesSlides/notesSlide1.xml")]);
+        let notes = r#"<p:notes xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree>
+          <p:sp><p:nvSpPr><p:cNvPr id="2" name="Date"/><p:cNvSpPr/><p:nvPr><p:ph type="dt"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>1.7.2013</a:t></a:r></a:p></p:txBody></p:sp>
+          <p:sp><p:nvSpPr><p:cNvPr id="3" name="Num"/><p:cNvSpPr/><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>‹#›</a:t></a:r></a:p></p:txBody></p:sp>
+          <p:sp><p:nvSpPr><p:cNvPr id="4" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>真正的备注</a:t></a:r></a:p></p:txBody></p:sp>
+        </p:spTree></p:cSld></p:notes>"#;
+        let deck = parse_pkg(&[
+            ("ppt/presentation.xml", pres.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide.as_bytes()),
+            ("ppt/slides/_rels/slide1.xml.rels", slide_rels.as_bytes()),
+            ("ppt/notesSlides/notesSlide1.xml", notes.as_bytes()),
+        ])
+        .expect("parse");
+        assert_eq!(deck.slides[0].notes, "真正的备注");
+        assert_eq!(deck.slides[1].paragraphs, vec!["真正的备注".to_string()]);
+        assert!(!deck.plain.contains("1.7.2013"));
+        assert!(!deck.plain.contains("‹#›"));
     }
 }

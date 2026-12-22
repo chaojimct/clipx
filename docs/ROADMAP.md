@@ -10,7 +10,7 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 - **GPUI 主面板**：无焦点置顶、键盘钩子路由、预览（文本/图片/OCR/富文档原生渲染/链接）、主题/材质/布局/密度/主题色/透明度。
 - **批量队列**：FIFO/LIFO、`Alt+/` 切换、队列 HUD 独立锚点固定落位、行内卡片贴 HUD 右侧、候选窗避让、队列空 `F0/L0` 常显、列表入队顺序与出队一致性回归。
 - **行内补全与定位栈**：Windows TSF 信标 x64/x86 注入 + `GetTextExt`、UIA/光标/几何回退、多屏混合 DPI 归一化、只读选区锚点、150ms 平滑跟随动画（可配置）；macOS AX 定位（`AXBoundsForRange`/安全框/控件框）与共用浮层/动画。
-- **OCR 与文档预览**：Windows RapidOCR 默认精度引擎 + Media OCR 回退、行/词框交互复制；macOS Vision（行/词框）；富文档原生预览（`xdoc-model` + `xdoc-gpui`：docx/doc/odt/ott/msg、xlsx/xlsm/xls/ods/ots/csv/tsv、pptx/ppt/odp/otp、md/markdown/mdown、PDF 页面光栅；docx/md 虚拟滚动、xlsx 多表标签/选中格、pptx 按页、PDF 多页翻页 + 长页滚动；RTF 文本摘录）。
+- **OCR 与文档预览**：Windows RapidOCR 默认精度引擎 + Media OCR 回退、行/词框交互复制；macOS Vision（行/词框）；富文档原生预览（`xdoc-model` + `xdoc-gpui`：docx/doc/odt/ott/msg、xlsx/xlsm/xls/ods/ots/csv/tsv、pptx/ppt/odp/otp、md/markdown/mdown、PDF 页面光栅；docx/md 虚拟滚动、xlsx 多表标签/选中格、pptx 绝对坐标版式与独立备注块、PDF 多页翻页 + 长页滚动；RTF 文本摘录）。
 - **Windows 增强**：文件对话框跳转（ShellNavigate）、Everything/FindX 快速查找、Bitwarden/Vaultwarden 只读填充（含 Windows Hello/内置 `bw` 下载）。
 - **macOS 核心支持**：AppKit/GPUI 无焦点浮层与菜单栏、CGEventTap 键盘/鼠标（Cmd 重路由 Ctrl、修饰键放行）、AX 光标与文件跳转（`Cmd+Shift+G`）、Cmd+V/AX 直填、Vision OCR、Spotlight（`mdfind`）、Touch ID/钥匙串快速解锁、登录项自启、ad-hoc 签名 dmg。
 - **系统集成**：托盘/菜单栏、热键、自启（Windows 计划任务 / macOS 登录项）、通知、更新检查/自动更新、便携数据目录。
@@ -32,6 +32,7 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 | 富文档原生预览（2026-12-21，v0.10.45） | 迁入 FindX 抽库 `xdoc-model`/`xdoc-gpui`/`findx2-pinyin`；`PreviewFloat` 原生渲染 docx/xlsx/pptx/md，docx/md 虚拟滚动、xlsx 多表/选中格、docx 内嵌图片缓存；RTF/PDF 文本摘录保留；修复 Markdown 嵌套列表块顺序与编号 |
 | 跨平台 PDF 页面预览（2026-12-21，v0.10.46） | `xdoc-model` 的 `pdf` feature 从 pdfium 切换为纯 Rust `hayro =0.10.0`（MSRV 1.92），删除所有 pdfium 依赖；新增 `pdf::PdfDocument`/`PdfPage` 光栅与 CJK 系统字体回退、`examples/pdf_render`；`xdoc-gpui` 新增 `pdf_page_image`/`render_pdf_image`/`render_pdf_page`；`clipx-doc` 新增 `RichDoc::Pdf` 首页预热 + 文本摘录降级；`PreviewFloat` 原生 PDF 页面 + 上一页/下一页 + 错误重试；FindX 等其他调用方可直接复用 |
 | 预览体验三合一（2026-12-21，v0.10.47） | 文件条目内图片逐文件自动 OCR（schema v13 `file_ocr`，聚合参与搜索）；多文件条目缩略条/左右键逐文件切换与富预览；`SelectableStyledText` 让 docx/Markdown/pptx/xlsx/PDF 文本层可拖选/双击选词/复制选区，xlsx 预截断 + 格浮层 occlude，PDF 文本层 `PdfTextLine`/`extract_text_lines`，顶栏「复制选区」+ 全局 Ctrl+C 入库；同步 `xdoc-model`/`xdoc-gpui` 到 FindX |
+| PPT 幻灯片版式预览（Unreleased） | `xdoc-gpui` 新增 `render_pptx_deck`：按预览宽等比缩放幻灯片，渲染背景/母版装饰/绝对定位形状/图片（裁切/旋转/翻转，`ImageProvider::image_box`）/表格/组合/可选中文本，备注过滤模板占位符后置于卡片下方独立块；无 layout 的传统 `.ppt` 保留文字流回退；`xdoc-model` 备注解析跳过日期/页码/页眉页脚占位符 |
 
 ## 3. 后续计划
 

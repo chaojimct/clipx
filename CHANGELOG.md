@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **PPT 幻灯片版式预览（`.pptx` / ODP）**：`xdoc-gpui` 新增 `render_pptx_deck(deck, hits, theme, width, images)`，按预览宽度等比缩放幻灯片卡片，消费 `Slide.layout/objects` 绝对坐标模型：渲染 layout/master 背景装饰、矩形/圆角/椭圆/直线形状、图片（裁切/90°旋转/翻转，`ImageProvider::image_box` 默认回退 `image`）、表格（colspan/列宽权重/文字可选）、组合（子坐标递归缩放）、占位符与文本（锚点/inset/autofit/run 样式/段落对齐/段前距/行距，`SelectableStyledText` 可拖选复制）；每页上方标「第 N 页 / 共 M 页」，备注改为卡片下方独立浅底块（不再覆盖幻灯片），字号按幻灯片 pt × 同一缩放比例计算（修正多乘 4/3 导致标题换行叠字的问题）；无 layout 的传统 `.ppt` 保留文字流回退。`xdoc-model` 解析 notesSlide 时跳过 `hdr/dt/ftr/sldNum/sldImg` 等模板占位符，过滤「1.7.2013」「‹#›」类脏数据；新增 `notes_skip_date_footer_and_slide_number_placeholders` 回归测试。`PreviewFloat` 的 `DocImageCache` 接入 crop/rot/flip 解码缓存，EMF/WMF 暂显示占位提示。验证：`xdoc-model` 76 passed、`xdoc-gpui` 8 passed、`clipx-app` 327 passed / 6 ignored；隔离 debug 实例用真实 11 页 PPTX 截图确认封面/标题页/备注与图片渲染正常。
 - **xlsx 单元格浮层正文可拖选**：单击单元格高亮的完整内容浮层正文由 `StyledText` 改为 `SelectableStyledText`（独立元素 id 与高段位 `document_order`，避免与底层网格同坐标单元格冲突，保留搜索命中黄色高亮）；在浮层内拖选/双击会实时高亮并同步顶栏「复制选区」；`PreviewFloat` 每帧缓存窗口选区文本并同步 `keyboard_hook` 预览选区缓存，`copy_doc_text` 在鼠标按下清空窗口选区后回退到上一帧快照，修复浮层带 `.occlude()` 时「复制选区」按钮与 `Ctrl+C` 均失效的问题（普通单元格与浮层正文均可正确复制选中文字）。
 
 - **大 xlsx 预览补齐整表**：`parse_fast` 仍只解析首屏 1200 行保证秒开，首屏落地后 `clipx-xlsx-full` 后台线程调用 `clipx_doc::xlsx_full_preview`（`parse_full`）并推送同 gen 的 `PreviewReady`；`xdoc-gpui` 新增 `render_sheet_progressive`，滚动条按 `total_rows` 展开、首屏未加载行显示「…（未加载行）」占位，整表就绪后同一滚动位置直接替换为真实数据（`02_学生作答数据.xlsx` 可滚到第 45987 行）；CSV/TSV 因 `total_rows` 含表头仍保持原行数。

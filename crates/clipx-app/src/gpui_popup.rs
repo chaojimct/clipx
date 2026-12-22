@@ -79,7 +79,8 @@ use gpui_kit::*;
 
 use crate::logic::{self, AppEvt, PopupFrame, PopupMsg, PopupRow};
 use xdoc_gpui::{
-    render_docx_block, render_md_block, render_pptx, render_sheet_progressive, DocTheme, ImageProvider,
+    render_docx_block, render_md_block, render_pptx_deck, render_sheet_progressive, DocTheme,
+    ImageProvider,
     ImageState, SelectableStyledText,
 };
 
@@ -4035,34 +4036,114 @@ struct DocImageCache {
     cache: Rc<RefCell<HashMap<u64, Option<Arc<RenderImage>>>>>,
 }
 
-impl ImageProvider for DocImageCache {
-    fn image(&self, key: u64, bytes: &[u8]) -> ImageState {
+impl DocImageCache {
+    fn decode_cached(&self, cache_key: u64, bytes: &[u8], xform: Option<([f32; 4], f32, bool, bool)>) -> ImageState {
         if bytes.is_empty() {
             return ImageState::Failed;
         }
-        if let Some(hit) = self.cache.borrow().get(&key) {
+        if let Some(hit) = self.cache.borrow().get(&cache_key) {
             return match hit {
                 Some(img) => ImageState::Ready(img.clone()),
                 None => ImageState::Failed,
             };
         }
-        let decoded = image::load_from_memory(bytes).ok().and_then(|img| {
-            let (w, h) = (img.width(), img.height());
-            let img = if w > 1600 || h > 1600 {
-                img.thumbnail(1600, 1600)
-            } else {
-                img
-            };
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            let data = logic::ImageData::from_rgba(w, h, rgba.into_raw());
-            raster(&data)
-        });
-        self.cache.borrow_mut().insert(key, decoded.clone());
+        let decoded = decode_doc_image(bytes, xform);
+        self.cache.borrow_mut().insert(cache_key, decoded.clone());
         match decoded {
             Some(img) => ImageState::Ready(img),
             None => ImageState::Failed,
         }
+    }
+}
+
+fn decode_doc_image(
+    bytes: &[u8],
+    xform: Option<([f32; 4], f32, bool, bool)>,
+) -> Option<Arc<RenderImage>> {
+    let decoded = image::load_from_memory(bytes).ok().and_then(|mut img| {
+        if let Some((crop, rot_deg, flip_h, flip_v)) = xform {
+            use image::GenericImageView as _;
+            let (w, h) = img.dimensions();
+            let [l, t, r, b] = crop;
+            let crop_amount =
+                l.clamp(0.0, 1.0) + t.clamp(0.0, 1.0) + r.clamp(0.0, 1.0) + b.clamp(0.0, 1.0);
+            if crop_amount > 1e-4 && w > 1 && h > 1 {
+                let x0 = ((l.clamp(0.0, 1.0) * w as f32).round() as u32)
+                    .min(w.saturating_sub(1));
+                let y0 = ((t.clamp(0.0, 1.0) * h as f32).round() as u32)
+                    .min(h.saturating_sub(1));
+                let x1 = w
+                    .saturating_sub((r.clamp(0.0, 1.0) * w as f32).round() as u32)
+                    .max(x0 + 1);
+                let y1 = h
+                    .saturating_sub((b.clamp(0.0, 1.0) * h as f32).round() as u32)
+                    .max(y0 + 1);
+                img = img.crop_imm(x0, y0, x1 - x0, y1 - y0);
+            }
+            if flip_h {
+                img = img.fliph();
+            }
+            if flip_v {
+                img = img.flipv();
+            }
+            // PP 旋转常为 90° 整数倍；细角度按最近 90° 近似（与 FindX 预览一致）。
+            let rot = ((rot_deg % 360.0) + 360.0) % 360.0;
+            match ((rot / 90.0).round() as i32).rem_euclid(4) {
+                1 => img = img.rotate90(),
+                2 => img = img.rotate180(),
+                3 => img = img.rotate270(),
+                _ => {}
+            }
+        }
+        let (w, h) = (img.width(), img.height());
+        let img = if w > 1600 || h > 1600 {
+            img.thumbnail(1600, 1600)
+        } else {
+            img
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let data = logic::ImageData::from_rgba(w, h, rgba.into_raw());
+        raster(&data)
+    });
+    decoded
+}
+
+impl ImageProvider for DocImageCache {
+    fn image(&self, key: u64, bytes: &[u8]) -> ImageState {
+        self.decode_cached(key, bytes, None)
+    }
+
+    fn image_box(
+        &self,
+        key: u64,
+        bytes: &[u8],
+        crop: [f32; 4],
+        rot_deg: f32,
+        flip_h: bool,
+        flip_v: bool,
+    ) -> ImageState {
+        use std::hash::{Hash as _, Hasher as _};
+        let identity = crop.iter().all(|v| v.abs() < 1e-4)
+            && ((rot_deg % 360.0 + 360.0) % 360.0).min(360.0 - ((rot_deg % 360.0 + 360.0) % 360.0)) < 0.5
+            && !flip_h
+            && !flip_v;
+        if identity {
+            return self.image(key, bytes);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        for v in crop {
+            ((v.clamp(0.0, 1.0) * 1000.0).round() as i32).hash(&mut h);
+        }
+        ((((rot_deg % 360.0) + 360.0) % 360.0 * 10.0).round() as i32).hash(&mut h);
+        flip_h.hash(&mut h);
+        flip_v.hash(&mut h);
+        self.decode_cached(
+            h.finish(),
+            bytes,
+            Some((crop, rot_deg, flip_h, flip_v)),
+        )
     }
 }
 
@@ -4981,18 +5062,28 @@ impl PreviewFloat {
                 };
                 root.child(body).into_any_element()
             }
-            clipx_doc::RichDoc::Pptx(d) => div()
-                .id("clipx-rich-doc-scroll")
-                .w_full()
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&self.doc_scroll)
-                .px(px(14.))
-                .py(px(12.))
-                .children(render_pptx(d.as_ref(), &[], &theme))
-                .into_any_element(),
+            clipx_doc::RichDoc::Pptx(d) => {
+                let deck_w = (self.layout_width() - 28.0).max(160.0);
+                let images = self.doc_images.clone();
+                div()
+                    .id("clipx-rich-doc-scroll")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.doc_scroll)
+                    .px(px(14.))
+                    .py(px(10.))
+                    .children(render_pptx_deck(
+                        d.as_ref(),
+                        &[],
+                        &theme,
+                        deck_w,
+                        &images,
+                    ))
+                    .into_any_element()
+            }
             clipx_doc::RichDoc::Xlsx(wb) => {
                 if wb.sheets.is_empty() {
                     return div()

@@ -30,6 +30,7 @@
 
 mod render;
 mod selectable;
+mod pptx;
 #[cfg(feature = "pdf")]
 mod pdf;
 
@@ -38,6 +39,7 @@ pub use render::{
     render_docx, render_docx_block, render_md, render_md_block, render_pptx, render_sheet,
     render_sheet_progressive,
 };
+pub use pptx::render_pptx_deck;
 pub use selectable::SelectableStyledText;
 #[cfg(feature = "pdf")]
 pub use pdf::{pdf_page_image, render_pdf_image, render_pdf_page};
@@ -131,6 +133,23 @@ pub enum ImageState {
 pub trait ImageProvider {
     /// 按内容指纹 `key` 取图片；同一 `key` 会被同一帧内多次查询，实现方应缓存。
     fn image(&self, key: u64, bytes: &[u8]) -> ImageState;
+
+    /// 带 PPT 图片裁切/旋转/翻转的取图接口。
+    ///
+    /// `crop` 为 `[左, 上, 右, 下]` 归一化裁切量，`rot_deg` 为顺时针角度；
+    /// 默认实现忽略这些变换，直接回退到 [`ImageProvider::image`]（宿主可按需覆写）。
+    fn image_box(
+        &self,
+        key: u64,
+        bytes: &[u8],
+        crop: [f32; 4],
+        rot_deg: f32,
+        flip_h: bool,
+        flip_v: bool,
+    ) -> ImageState {
+        let _ = (crop, rot_deg, flip_h, flip_v);
+        self.image(key, bytes)
+    }
 }
 
 /// 什么都不解码的 provider：所有图片都显示为占位。
