@@ -5951,6 +5951,10 @@ impl Render for PreviewFloat {
             let a = (self.opacity.clamp(0.45, 1.0) * 0xB8 as f64) as u8;
             backdrop_alpha(a, self.pal())
         };
+        // 资源管理器预览窗格是原生窗格的替身：直角、无边框、无高光、实心底色贴满，
+        // 避免看起来像浮在 Explorer 上的第三方卡片。
+        let panel_radius = if pane { 0.0 } else { pal.radius_panel() };
+        let panel_bg = if pane { pal.preview_bg } else { pal.card };
         let loading = self.loading;
         let space = self.space_mode;
         let text = clip_preview(&self.text);
@@ -6100,14 +6104,16 @@ impl Render for PreviewFloat {
             .child(
                 div()
                     .size_full()
-                    .rounded(px(pal.radius_panel()))
-                    .bg(rgba_hex(pal.card, alpha))
-                    .border_1()
-                    // 和主卡片同一条规则：浅色底用深色发丝线，别让圆角在深壁纸上发光。
-                    .border_color(if pal.dark {
-                        rgba_hex(0xFFFFFF, 0x1C)
-                    } else {
-                        rgba_hex(0x0F172A, 0x22)
+                    .rounded(px(panel_radius))
+                    .bg(rgba_hex(panel_bg, alpha))
+                    .when(!pane, |this| {
+                        this.border_1()
+                            // 和主卡片同一条规则：浅色底用深色发丝线，别让圆角在深壁纸上发光。
+                            .border_color(if pal.dark {
+                                rgba_hex(0xFFFFFF, 0x1C)
+                            } else {
+                                rgba_hex(0x0F172A, 0x22)
+                            })
                     })
                     .child(
                         div()
@@ -6115,9 +6121,9 @@ impl Render for PreviewFloat {
                             .flex()
                             .flex_col()
                             .relative()
-                            .rounded(px(pal.radius_panel()))
+                            .rounded(px(panel_radius))
                             .overflow_hidden()
-                            .child(card_sheen(pal))
+                            .when(!pane, |this| this.child(card_sheen(pal)))
                             .child(
                                 div()
                                     .h(px(if space { 34. } else { 36. }))
@@ -6225,12 +6231,37 @@ impl Render for PreviewFloat {
                                 div()
                                     .flex_1()
                                     .min_h(px(0.))
-                                    .m(px(if space { 8. } else { 12. }))
-                                    .mt(px(if space { 0. } else { 2. }))
-                                    .rounded(px(if space { 10. } else { 12. }))
-                                    .bg(rgba_hex(pal.preview_bg, if pal.dark { 0xAA } else { 0xEE }))
-                                    .border_1()
-                                    .border_color(rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x70 }))
+                                    .m(px(if pane {
+                                        0.
+                                    } else if space {
+                                        8.
+                                    } else {
+                                        12.
+                                    }))
+                                    .mt(px(if pane || space { 0. } else { 2. }))
+                                    .rounded(px(if pane {
+                                        0.
+                                    } else if space {
+                                        10.
+                                    } else {
+                                        12.
+                                    }))
+                                    .bg(rgba_hex(
+                                        pal.preview_bg,
+                                        if pane {
+                                            0xFF
+                                        } else if pal.dark {
+                                            0xAA
+                                        } else {
+                                            0xEE
+                                        },
+                                    ))
+                                    .when(!pane, |this| {
+                                        this.border_1().border_color(rgba_hex(
+                                            pal.border,
+                                            if pal.dark { 0x40 } else { 0x70 },
+                                        ))
+                                    })
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
@@ -9287,23 +9318,36 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool, pan
                 &dark_attr as *const _ as *const _,
                 std::mem::size_of_val(&dark_attr) as u32,
             );
-            // 交给系统圆角。自定义 SetWindowRgn 是硬裁，缩放下会出锯齿；
-            // DWM 的圆角带抗锯齿，和亚克力一起才顺。卡片半径对齐系统约 8px。
-            let round: u32 = 2;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWINDOWATTRIBUTE(33),
-                &round as *const _ as *const _,
-                std::mem::size_of_val(&round) as u32,
-            );
+            // 窗格模式贴合 Windows 原生窗格：直角、关闭非客户区渲染（去掉系统阴影/边框），
+            // 退出窗格后恢复系统圆角和默认非客户区策略，不影响空格预览/主弹窗造型。
+            if pane {
+                apply_pane_dwm_attrs(raw);
+            } else {
+                // 交给系统圆角。自定义 SetWindowRgn 是硬裁，缩放下会出锯齿；
+                // DWM 的圆角带抗锯齿，和亚克力一起才顺。卡片半径对齐系统约 8px。
+                let round: u32 = 2;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(33),
+                    &round as *const _ as *const _,
+                    std::mem::size_of_val(&round) as u32,
+                );
+                let ncr: u32 = 0;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(2),
+                    &ncr as *const _ as *const _,
+                    std::mem::size_of_val(&ncr) as u32,
+                );
+                let border: u32 = 0xFFFF_FFFE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(34),
+                    &border as *const _ as *const _,
+                    std::mem::size_of_val(&border) as u32,
+                );
+            }
             clear_round_region(hwnd);
-            let border: u32 = 0xFFFF_FFFE;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWINDOWATTRIBUTE(34),
-                &border as *const _ as *const _,
-                std::mem::size_of_val(&border) as u32,
-            );
             install_click_subclass(raw);
             // 亚克力着色跟主题走；apply_acrylic_hwnd 在别的线程/路径也会调。
             ACRYLIC_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
@@ -9818,6 +9862,7 @@ fn show_pane_hwnd_raw(raw: isize) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            apply_pane_dwm_attrs(raw);
             invalidate_hwnd_raw(raw);
             let _ = flush_composition();
             invalidate_hwnd_raw(raw);
@@ -9914,6 +9959,46 @@ fn cloak_window(raw: isize, on: bool) {
 
 #[cfg(not(windows))]
 fn cloak_window(_raw: isize, _on: bool) {}
+
+/// 资源管理器预览窗格模式：直角、无系统阴影/边框，视觉上当作 Explorer 原生窗格的一部分。
+#[cfg(windows)]
+fn apply_pane_dwm_attrs(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    unsafe {
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33；DWMWCP_DONOTROUND = 1
+        let corner: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(33),
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        // DWMWA_NCRENDERING_POLICY = 2；DWMNCRP_DISABLED = 1：关掉系统阴影与非客户区边框。
+        let ncr: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(2),
+            &ncr as *const _ as *const _,
+            std::mem::size_of_val(&ncr) as u32,
+        );
+        // DWMWA_BORDER_COLOR = 34；DWMWA_COLOR_NONE = 0xFFFFFFFE
+        let border: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(34),
+            &border as *const _ as *const _,
+            std::mem::size_of_val(&border) as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_pane_dwm_attrs(_raw: isize) {}
 
 /// 清掉旧版自定义 region。硬裁会盖住 DWM 抗锯齿圆角，毛边就是这么来的。
 #[cfg(windows)]
