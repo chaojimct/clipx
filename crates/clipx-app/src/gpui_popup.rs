@@ -4119,6 +4119,8 @@ struct PreviewFloat {
     meta_source: String,
     meta_time: String,
     meta_detail: String,
+    /// 当前预览文件的大小（独立于 `meta_detail`，避免被长文件名/列信息截断）。
+    size_text: String,
     actions: Vec<PreviewAction>,
     file_paths: Vec<String>,
     file_idx: usize,
@@ -4220,6 +4222,7 @@ impl PreviewFloat {
             meta_source: String::new(),
             meta_time: String::new(),
             meta_detail: String::new(),
+            size_text: String::new(),
             actions: Vec::new(),
             file_paths: Vec::new(),
             file_idx: 0,
@@ -4384,6 +4387,7 @@ impl PreviewFloat {
         let doc_changed = self.doc_path != snap.doc_path;
         self.doc = snap.doc;
         self.doc_path = snap.doc_path;
+        self.size_text = preview_size_text(&self.file_paths, self.file_idx, &self.doc_path);
         if content_changed || (!was && self.active) || !self.active {
             gpui_kit::base::TextSelection::clear(window, cx);
             crate::keyboard_hook::clear_preview_text_selection();
@@ -5347,6 +5351,7 @@ impl Render for PreviewFloat {
         let meta_source = self.meta_source.clone();
         let meta_time = self.meta_time.clone();
         let meta_detail = self.meta_detail.clone();
+        let size_text = self.size_text.clone();
         // 结构化文档富预览：docx / markdown / pptx / xlsx 由 xdoc-gpui 原生绘制。
         let rich_body = self
             .doc
@@ -5663,7 +5668,43 @@ impl Render for PreviewFloat {
                                                             .child(preview_meta_line(meta_detail, pal)),
                                                     ),
                                             )
-                                            .child(preview_meta_line(meta_time, pal)),
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .child(preview_meta_line(meta_time, pal)),
+                                                    )
+                                                    .when(!loading && !size_text.is_empty(), |this| {
+                                                        this.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(6.))
+                                                                .py(px(1.))
+                                                                .rounded(px(4.))
+                                                                .border_1()
+                                                                .border_color(rgba_hex(
+                                                                    pal.border,
+                                                                    if pal.dark { 0x55 } else { 0x77 },
+                                                                ))
+                                                                .bg(rgba_hex(
+                                                                    pal.surface,
+                                                                    if pal.dark { 0x66 } else { 0xCC },
+                                                                ))
+                                                                .whitespace_nowrap()
+                                                                .text_size(px(10.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(ink_secondary(pal))
+                                                                .child(format!("大小 {size_text}")),
+                                                        )
+                                                    }),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -5782,6 +5823,39 @@ fn preview_action_btn(
         .child(act.label)
         .on_mouse_down(MouseButton::Left, on_click)
         .into_any_element()
+}
+
+/// 当前预览文件的大小文案：优先取文件列表里正在预览的那一项，其次取富文档源路径。
+/// 只对真实存在的普通文件返回，剪贴板纯文本/链接等没有源文件的预览为空。
+fn preview_size_text(file_paths: &[String], file_idx: usize, doc_path: &str) -> String {
+    let path = file_paths
+        .get(file_idx)
+        .or_else(|| file_paths.first())
+        .map(String::as_str)
+        .filter(|p| !p.is_empty())
+        .or_else(|| (!doc_path.is_empty()).then_some(doc_path));
+    let Some(path) = path else {
+        return String::new();
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
+    format_file_size(meta.len())
+}
+
+fn format_file_size(n: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if n < KB {
+        format!("{n} B")
+    } else if n < MB {
+        format!("{:.1} KB", n as f64 / KB as f64)
+    } else {
+        format!("{:.1} MB", n as f64 / MB as f64)
+    }
 }
 
 fn preview_meta_line(value: String, pal: Pal) -> impl IntoElement {
@@ -7937,7 +8011,7 @@ pub(crate) fn rgba_to_bgra(rgba: &mut [u8]) {
 
 #[cfg(test)]
 mod raster_color_tests {
-    use super::rgba_to_bgra;
+    use super::{format_file_size, preview_size_text, rgba_to_bgra};
 
     #[test]
     fn swaps_red_blue_keeps_green_and_alpha() {
@@ -7988,6 +8062,33 @@ mod raster_color_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn preview_file_size_uses_current_file_and_stays_independent() {
+        assert_eq!(format_file_size(0), "0 B");
+        assert_eq!(format_file_size(1023), "1023 B");
+        assert_eq!(format_file_size(1024), "1.0 KB");
+        assert_eq!(format_file_size(6_227_067), "5.9 MB");
+        // 无源文件路径（剪贴板文本/链接）不显示大小。
+        assert_eq!(preview_size_text(&[], 0, ""), "");
+        assert_eq!(
+            preview_size_text(&["Z:\\definitely-missing\\a.xlsx".into()], 0, ""),
+            ""
+        );
+        let dir = std::env::temp_dir();
+        let p1 = dir.join(format!("clipx-size-a-{}.bin", std::process::id()));
+        let p2 = dir.join(format!("clipx-size-b-{}.bin", std::process::id()));
+        std::fs::write(&p1, vec![0u8; 1536]).unwrap();
+        std::fs::write(&p2, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        let paths = vec![
+            p1.to_string_lossy().into_owned(),
+            p2.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(preview_size_text(&paths, 0, ""), "1.5 KB");
+        assert_eq!(preview_size_text(&paths, 1, ""), "2.0 MB");
+        let _ = std::fs::remove_file(p1);
+        let _ = std::fs::remove_file(p2);
     }
 }
 

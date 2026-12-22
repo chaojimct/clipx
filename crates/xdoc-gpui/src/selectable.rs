@@ -136,15 +136,29 @@ impl Element for SelectableStyledText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        // 选区拖拽只更新 handle 内部快照，不会自行安排新帧；必须持有
+        // `refresh_window_on_change` 订阅，拖选时窗口才会实时重绘选区高亮
+        // （否则要等到滚动等其它重绘才显示选区）。与 gpui-base 的
+        // `SelectableText` 自带本地选区路径保持同一做法。
+        struct OwnedSelection {
+            handle: TextSelectionHandle,
+            _refresh: Subscription,
+        }
         let handle = window.with_element_state(
             global_id.expect("SelectableStyledText must have a stable element id"),
-            |retained: Option<TextSelectionHandle>, _| {
-                let handle =
-                    retained.unwrap_or_else(|| TextSelectionHandle::new(self.text.clone(), cx));
-                handle.set_fallback_copy_text(self.text.to_string(), cx);
-                (handle.clone(), handle)
+            |retained: Option<OwnedSelection>, window| {
+                let retained = retained.unwrap_or_else(|| {
+                    let handle = TextSelectionHandle::new(self.text.clone(), cx);
+                    let refresh = handle.refresh_window_on_change(window, cx);
+                    OwnedSelection {
+                        handle,
+                        _refresh: refresh,
+                    }
+                });
+                (retained.handle.clone(), retained)
             },
         );
+        handle.set_fallback_copy_text(self.text.to_string(), cx);
         let (layout_id, ()) =
             self.styled_text
                 .request_layout(global_id, inspector_id, window, cx);

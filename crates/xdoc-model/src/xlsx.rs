@@ -58,8 +58,9 @@ pub struct Workbook {
     pub focus_sheet: usize,
 }
 
-/// 首屏快照：只读每页前 1200 行，毫秒级返回（用于立刻出内容）。
-/// 注意这只是**加载阶段**：紧接着 `parse_full` 会把整张表补全，不做截断。
+/// 首屏快照：每页只解析前 1200 行；剩余 XML 不再逐格解析，只做字节级扫描
+/// 统计总行数与尾部合并单元格，大表也能百毫秒级返回（预览秒开）。
+/// 需要整表数据时调用 `parse_full`（索引/搜索等场景）。
 pub fn parse_fast(path: &str) -> Result<Workbook, String> {
     parse_inner(path, Some(1200))
 }
@@ -746,6 +747,105 @@ pub fn parse_xls(path: &str) -> Result<Workbook, String> {
     Ok(out)
 }
 
+/// 首屏阶段提前停止逐行 XML 解析后，对剩余 sheet XML 做轻量字节扫描：
+/// 只统计后续 `<row>` 数量（补全 `total_rows`）并抓取尾部 `<mergeCell ref="...">`。
+/// 不构造任何单元格字符串，避免为统计行数把 74MB 大表全部解析一遍。
+fn scan_sheet_tail<R: Read>(
+    mut src: R,
+    extra_rows: &mut usize,
+    merges: &mut Vec<(usize, usize, usize, usize)>,
+) {
+    const CHUNK: usize = 64 * 1024;
+    let mut buf = vec![0u8; CHUNK * 2];
+    let mut carry = 0usize;
+    loop {
+        let n = src.read(&mut buf[carry..]).unwrap_or(0);
+        let eof = n == 0;
+        let total = carry + n;
+        let mut i = 0usize;
+        let mut pending_from: Option<usize> = None;
+        while let Some(off) = buf[i..total].iter().position(|&b| b == b'<') {
+            let start = i + off;
+            let Some(rel_end) = buf[start..total].iter().position(|&b| b == b'>') else {
+                if !eof {
+                    pending_from = Some(start);
+                }
+                break;
+            };
+            let tag = &buf[start..=start + rel_end];
+            scan_sheet_tag(tag, extra_rows, merges);
+            i = start + rel_end + 1;
+        }
+        if eof {
+            break;
+        }
+        match pending_from {
+            Some(start) if total - start < buf.len() => {
+                if start > 0 {
+                    buf.copy_within(start..total, 0);
+                }
+                carry = total - start;
+            }
+            Some(_) => {
+                // 单个标签超过缓冲上限（异常 XML）：不保留，避免无限增长。
+                carry = 0;
+            }
+            None => carry = 0,
+        }
+    }
+}
+
+/// 判断轻量扫描到的完整标签：`<row ...>` 计一行，`<mergeCell ref="..."/>` 收合并区。
+fn scan_sheet_tag(
+    tag: &[u8],
+    extra_rows: &mut usize,
+    merges: &mut Vec<(usize, usize, usize, usize)>,
+) {
+    if tag.len() < 3 || tag[0] != b'<' || tag[1] == b'/' || tag[1] == b'!' || tag[1] == b'?' {
+        return;
+    }
+    let mut name_end = 1usize;
+    while name_end < tag.len()
+        && !matches!(
+            tag[name_end],
+            b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'
+        )
+    {
+        name_end += 1;
+    }
+    let qname = &tag[1..name_end];
+    let local = match qname.iter().rposition(|&b| b == b':') {
+        Some(colon) => &qname[colon + 1..],
+        None => qname,
+    };
+    if local == b"row" {
+        *extra_rows += 1;
+        return;
+    }
+    if local != b"mergeCell" {
+        return;
+    }
+    // 找 `ref="..."` / `ref='...'`。
+    let mut j = name_end;
+    while j + 4 <= tag.len() {
+        if &tag[j..j + 4] == b"ref=" {
+            let quote = tag[j + 4];
+            if quote == b'"' || quote == b'\'' {
+                let vstart = j + 5;
+                if let Some(q) = tag[vstart..].iter().position(|&b| b == quote) {
+                    if let Ok(s) = std::str::from_utf8(&tag[vstart..vstart + q]) {
+                        if let Some(m) = parse_merge_ref(s) {
+                            merges.push(m);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        j += 1;
+    }
+}
+
 /// 通用流式行解析（正式路径与单测共用，避免两套逻辑不一致）。
 ///
 /// 行保留：前 `max_rows` 行；全量阶段传 `usize::MAX`，整表（所有列）都保留。
@@ -767,6 +867,7 @@ fn parse_rows<R: std::io::BufRead>(
     let mut in_is_t = false;
     let mut cell_text = String::new();
     let mut buf = Vec::new();
+    let mut tail_scan = false;
 
     loop {
         buf.clear();
@@ -855,6 +956,12 @@ fn parse_rows<R: std::io::BufRead>(
                             rows[r] = row;
                         }
                     }
+                    // 首屏行已读满：后面的行不再逐格解析，交给字节级扫描只统计
+                    // 总行数并补抓尾部合并区（大表从秒级降到百毫秒级）。
+                    if max_rows != usize::MAX && total_rows >= max_rows {
+                        tail_scan = true;
+                        break;
+                    }
                 }
                 "v" => in_v = false,
                 "t" => in_is_t = false,
@@ -876,6 +983,12 @@ fn parse_rows<R: std::io::BufRead>(
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
+    }
+    if tail_scan {
+        let rest = reader.into_inner();
+        let mut extra_rows = 0usize;
+        scan_sheet_tail(rest, &mut extra_rows, merges);
+        total_rows += extra_rows;
     }
     (rows, total_rows)
 }
@@ -1097,6 +1210,60 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(rows[0][0], "合并头");
         assert_eq!(merges, vec![(0, 0, 0, 2), (1, 1, 2, 3)]);
+    }
+
+    /// 首屏只保留前 max_rows 行，但总行数与尾部合并单元格仍必须准确。
+    #[test]
+    fn fast_row_limit_counts_rest_and_keeps_tail_merges() {
+        let mut xml = String::from(r#"<worksheet><sheetData>"#);
+        for r in 1..=6 {
+            xml.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#
+            ));
+        }
+        xml.push_str(
+            r#"</sheetData><mergeCells count="2"><mergeCell ref="A1:B2"/><mergeCell ref="D5:E6"/></mergeCells></worksheet>"#,
+        );
+        let mut merges = Vec::new();
+        let (rows, total) = parse_rows(
+            std::io::Cursor::new(xml.as_bytes()),
+            &[],
+            &CellStyles::default(),
+            2,
+            &mut merges,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], "1");
+        assert_eq!(rows[1][0], "2");
+        assert_eq!(total, 6, "提前停止后仍应统计剩余行数");
+        assert_eq!(
+            merges,
+            vec![(0, 0, 1, 1), (4, 3, 5, 4)],
+            "尾部 mergeCells 必须保留"
+        );
+    }
+
+    /// 字节扫描跨缓冲边界：标签被切成多块也要正确识别行数与合并区。
+    #[test]
+    fn tail_scan_handles_chunk_boundaries() {
+        struct TinyChunks<'a>(&'a [u8]);
+        impl std::io::Read for TinyChunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                let n = self.0.len().min(buf.len()).min(3);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let xml = br#"<rowBreaks><brk id="1"/></rowBreaks><row r="7"/><row r="8"></row><mergeCells count="2"><mergeCell ref="A1:B2"/><mergeCell ref="C3:D4"/></mergeCells>"#;
+        let mut extra = 0usize;
+        let mut merges = Vec::new();
+        scan_sheet_tail(TinyChunks(xml), &mut extra, &mut merges);
+        assert_eq!(extra, 2, "只统计 row 标签，不把 rowBreaks 算进去");
+        assert_eq!(merges, vec![(0, 0, 1, 1), (2, 2, 3, 3)]);
     }
 
     #[test]
