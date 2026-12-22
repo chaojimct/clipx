@@ -62,8 +62,6 @@ mod mac_win;
 mod mac_ax;
 #[cfg(target_os = "macos")]
 mod mac_filejump;
-#[cfg(windows)]
-mod wic;
 mod wpf_import;
 
 static QUIT_TX: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();

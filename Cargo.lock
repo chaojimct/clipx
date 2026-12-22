@@ -1044,7 +1044,9 @@ version = "0.10.47"
 dependencies = [
  "clipx-core",
  "encoding_rs",
+ "image",
  "pdf-extract",
+ "windows 0.59.0",
  "xdoc-model",
  "zip 8.6.0",
 ]

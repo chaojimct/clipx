@@ -1,8 +1,10 @@
 //! 文档型文件预览：类型判定 + 结构化解析（xdoc-model）+ 文本摘录 + 元数据卡。
 //!
 //! 纯库，无 UI 依赖。文件内容现读现放，读后即释，不缓存、不索引。
+//! - 统一单文件入口 [`load_file_preview`]：图片（WIC/`image` 边解边缩）或富文档/文本；
+//!   主面板剪贴板预览、资源管理器空格预览、`IPreviewHandler` 预览窗格三端共用。
 //! - 结构化文档：docx/doc/odt/ott/msg → `DocxDoc`；xlsx/xlsm/xls/ods/ots/csv/tsv → `Workbook`；
-//!   pptx/ppt/odp/otp → `Deck`；md/markdown → `MdDoc`。模型交给 clipx-app 用 `xdoc-gpui` 富文本渲染。
+//!   pptx/ppt/odp/otp → `Deck`；md/markdown → `MdDoc`。模型交给展示层（`xdoc-gpui` / GDI）。
 //! - RTF：`xdoc-model` 文本摘录。
 //! - PDF：`xdoc-model::pdf`（hayro 纯 Rust 后端，跨平台）加载页树并光栅渲染页面；
 //!   文本摘录仍由 `pdf-extract` 提供，用于信息栏字数与纯文本降级；渲染失败自动回退文本/元数据卡。
@@ -12,6 +14,28 @@
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+
+pub mod image_decode;
+#[cfg(windows)]
+mod wic;
+
+pub use image_decode::{
+    decode_bytes_limited, decode_path_limited, load_file_preview, DecodedImage, LoadedFilePreview,
+};
+
+/// 预览支持的扩展名（注册表插件、冲突检测、空格预览/预览窗格共用唯一矩阵）。
+pub const SUPPORTED_EXTS: &[&str] = &[
+    // 图片
+    "png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "ico",
+    // 文档
+    "pdf", "docx", "doc", "odt", "ott", "msg", "xlsx", "xlsm", "xls", "ods", "ots", "csv", "tsv",
+    "pptx", "ppt", "odp", "otp", "md", "markdown", "mdown", "rtf",
+    // 文本 / 代码
+    "txt", "log", "json", "jsonc", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "rs",
+    "py", "js", "ts", "tsx", "jsx", "java", "c", "h", "hpp", "cpp", "cc", "cs", "go", "rb",
+    "php", "swift", "kt", "kts", "sql", "sh", "ps1", "psm1", "bat", "cmd", "css", "scss", "less",
+    "vue", "html", "htm", "svg", "srt", "vtt",
+];
 
 /// 单文件头部读取上限：摘录只看头部，超限标"已截断"。
 const HEAD_MAX_BYTES: u64 = 64 * 1024;

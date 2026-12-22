@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::content::{
-    load_from_path, render_pdf_page, FlowBlock, FlowBlockImage, FlowDoc,
+    load_preview_content, render_pdf_page, FlowBlock, FlowBlockImage, FlowDoc,
     PdfPreviewState, PreviewContent, RgbaImage,
 };
 
@@ -494,7 +494,7 @@ impl Ui {
         self.slot = Some(slot.clone());
         let hwnd_raw = self.hwnd.0 as usize;
         std::thread::spawn(move || {
-            let result = load_from_path(&path);
+            let result = load_preview_content(&path);
             if let Ok(mut g) = slot.lock() {
                 *g = Some(LoadResult::Content { gen, result });
             }

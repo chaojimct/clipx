@@ -6992,31 +6992,31 @@ pub(crate) struct SpaceFilePreview {
 
 /// 资源管理器空格预览：从任意文件路径同步加载首屏（后台线程调用）。
 pub(crate) fn load_space_file_preview(path: &str, decode_width: u32) -> SpaceFilePreview {
-    if clipx_core::path_looks_like_image(path) {
-        let image = decode_image_limited_path(path, decode_width);
-        let info = if image.w > 0 && image.h > 0 {
-            format!("图片 · {}×{}", image.w, image.h)
-        } else {
-            "图片 · 无法解码".to_string()
-        };
-        return SpaceFilePreview {
-            image,
-            text: String::new(),
-            info,
-            mono: false,
-            doc: None,
-            doc_path: String::new(),
-        };
-    }
-    let paths = vec![path.to_string()];
-    let rp = clipx_doc::preview_rich(&paths);
-    SpaceFilePreview {
-        image: ImageData::default(),
-        text: truncate_preview_text(&rp.view.text),
-        info: rp.view.info,
-        mono: rp.view.mono,
-        doc: rp.doc,
-        doc_path: rp.path,
+    match clipx_doc::load_file_preview(path, decode_width) {
+        clipx_doc::LoadedFilePreview::Image(img) => {
+            let image = img.map(decoded_image_to_data).unwrap_or_default();
+            let info = if image.w > 0 && image.h > 0 {
+                format!("图片 · {}×{}", image.w, image.h)
+            } else {
+                "图片 · 无法解码".to_string()
+            };
+            SpaceFilePreview {
+                image,
+                text: String::new(),
+                info,
+                mono: false,
+                doc: None,
+                doc_path: String::new(),
+            }
+        }
+        clipx_doc::LoadedFilePreview::Rich(rp) => SpaceFilePreview {
+            image: ImageData::default(),
+            text: truncate_preview_text(&rp.view.text),
+            info: rp.view.info,
+            mono: rp.view.mono,
+            doc: rp.doc,
+            doc_path: rp.path,
+        },
     }
 }
 
@@ -7074,51 +7074,54 @@ fn load_files_preview_at(
     }
     let idx = idx.min(n - 1);
     let path = paths[idx].clone();
-    if clipx_core::path_looks_like_image(&path) {
-        let image = decode_image_limited_path(&path, decode_width);
-        let ocr = store.get_file_ocr(meta.id, &path);
-        let (ocr_lines, ocr_text, ocr_suffix) = ocr_preview_parts(ocr);
-        let seg = if n > 1 {
-            format!(" · {}/{}", idx + 1, n)
-        } else {
-            String::new()
-        };
-        let dims = if image.w > 0 {
-            format!("{}×{}", image.w, image.h)
-        } else {
-            "无法解码".into()
-        };
-        return PreviewData {
-            has_image: image.w > 0,
-            image,
-            text: ocr_text,
-            info: format!("文件 · {n} 项{seg} · {dims}{ocr_suffix}"),
-            mono: false,
-            file_paths: paths,
-            file_idx: idx,
-            ocr_lines,
-            preview_doc: None,
-            preview_doc_path: String::new(),
-        };
-    }
-    // 非图片：逐文件走 clipx-doc 富预览（结构化文档模型/文本摘录/目录清单/元数据卡）。
-    let rp = clipx_doc::preview_rich(std::slice::from_ref(&path));
-    let info = if n > 1 {
-        format!("文件 · {n} 项 · {}/{} · {}", idx + 1, n, rp.view.info)
-    } else {
-        rp.view.info
-    };
-    PreviewData {
-        has_image: false,
-        image: ImageData::default(),
-        text: truncate_preview_text(&rp.view.text),
-        info,
-        mono: rp.view.mono,
-        file_paths: paths,
-        file_idx: idx,
-        ocr_lines: Vec::new(),
-        preview_doc: rp.doc,
-        preview_doc_path: rp.path,
+    match clipx_doc::load_file_preview(&path, decode_width) {
+        clipx_doc::LoadedFilePreview::Image(img) => {
+            let image = img.map(decoded_image_to_data).unwrap_or_default();
+            let ocr = store.get_file_ocr(meta.id, &path);
+            let (ocr_lines, ocr_text, ocr_suffix) = ocr_preview_parts(ocr);
+            let seg = if n > 1 {
+                format!(" · {}/{}", idx + 1, n)
+            } else {
+                String::new()
+            };
+            let dims = if image.w > 0 {
+                format!("{}×{}", image.w, image.h)
+            } else {
+                "无法解码".into()
+            };
+            PreviewData {
+                has_image: image.w > 0,
+                image,
+                text: ocr_text,
+                info: format!("文件 · {n} 项{seg} · {dims}{ocr_suffix}"),
+                mono: false,
+                file_paths: paths,
+                file_idx: idx,
+                ocr_lines,
+                preview_doc: None,
+                preview_doc_path: String::new(),
+            }
+        }
+        // 非图片：统一走 clipx-doc 单文件加载器（结构化文档模型/文本摘录/目录清单/元数据卡）。
+        clipx_doc::LoadedFilePreview::Rich(rp) => {
+            let info = if n > 1 {
+                format!("文件 · {n} 项 · {}/{} · {}", idx + 1, n, rp.view.info)
+            } else {
+                rp.view.info
+            };
+            PreviewData {
+                has_image: false,
+                image: ImageData::default(),
+                text: truncate_preview_text(&rp.view.text),
+                info,
+                mono: rp.view.mono,
+                file_paths: paths,
+                file_idx: idx,
+                ocr_lines: Vec::new(),
+                preview_doc: rp.doc,
+                preview_doc_path: rp.path,
+            }
+        }
     }
 }
 
@@ -7324,49 +7327,25 @@ fn remember_file_preview(state: &mut State, path: String, img: ImageData) {
     state.file_preview_cache.insert(path, img);
 }
 
-/// 字节 → RGBA。Windows 走 WIC 边解边缩；失败再回 `image` crate。
-fn decode_image_limited(bytes: &[u8], max_dim: u32) -> ImageData {
-    #[cfg(windows)]
-    if let Some(d) = crate::wic::decode_limited(bytes, max_dim) {
-        if d.w > 0 && d.h > 0 {
-            return ImageData {
-                rgba: d.rgba.into(),
-                w: d.w,
-                h: d.h,
-            };
-        }
-    }
-    let Ok(img) = image::load_from_memory(bytes) else {
-        return ImageData::default();
-    };
-    let img = if img.width() > max_dim {
-        img.thumbnail(max_dim, u32::MAX)
-    } else {
-        img
-    };
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
+fn decoded_image_to_data(d: clipx_doc::DecodedImage) -> ImageData {
     ImageData {
-        rgba: rgba.into_raw().into(),
-        w,
-        h,
+        rgba: d.rgba.into(),
+        w: d.w,
+        h: d.h,
     }
 }
 
+/// 字节 → RGBA（Windows 走 WIC 边解边缩，失败回 `image` crate；统一在 clipx-doc）。
+fn decode_image_limited(bytes: &[u8], max_dim: u32) -> ImageData {
+    clipx_doc::decode_bytes_limited(bytes, max_dim)
+        .map(decoded_image_to_data)
+        .unwrap_or_default()
+}
+
+/// 文件路径 → RGBA（WIC 从路径边解边缩，避免整文件读入内存；统一在 clipx-doc）。
 fn decode_image_limited_path(path: &str, max_dim: u32) -> ImageData {
-    #[cfg(windows)]
-    if let Some(d) = crate::wic::decode_limited_path(path, max_dim) {
-        if d.w > 0 && d.h > 0 {
-            return ImageData {
-                rgba: d.rgba.into(),
-                w: d.w,
-                h: d.h,
-            };
-        }
-    }
-    std::fs::read(path)
-        .ok()
-        .map(|b| decode_image_limited(&b, max_dim))
+    clipx_doc::decode_path_limited(path, max_dim)
+        .map(decoded_image_to_data)
         .unwrap_or_default()
 }
 

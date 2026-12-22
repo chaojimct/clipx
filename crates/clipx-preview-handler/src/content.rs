@@ -1,20 +1,19 @@
 //! 预览内容加载与跨格式统一模型（纯数据，Send，不碰 GDI/窗口）。
 //!
-//! `load_from_path` 在后台线程运行，产出 [`PreviewContent`]；
+//! `load_preview_content` 在后台线程运行，产出 [`PreviewContent`]；
+//! 单文件分派直接复用 `clipx_doc::load_file_preview`（与主面板剪贴板预览、空格预览同一入口），
+//! 本模块只负责把共享 `RichDoc` 模型适配成 GDI 流式排版用的 `FlowDoc`；
 //! UI 线程拿到后转成 GDI 位图并按当前客户区尺寸做流式排版。
 
-use std::path::Path;
 use std::sync::Arc;
 
-use clipx_doc::RichDoc;
+use clipx_doc::{LoadedFilePreview, RichDoc};
 use xdoc_model::docx::{DocxBlock, DocxDoc};
 use xdoc_model::markdown::{MdBlock, MdDoc};
 use xdoc_model::pdf::{PdfDocument, PdfPage};
 use xdoc_model::pptx::{Deck, SlideObject};
 use xdoc_model::xlsx::Workbook;
 
-/// 单文件解析上限（与主面板预览同口径：64 MiB）。
-const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 /// 嵌入图片解码后长边上限：避免整本图册把预览窗吃爆。
 const MAX_EMBED_EDGE: u32 = 1600;
 /// 表格预览上限（行 × 列）。
@@ -129,21 +128,6 @@ fn clip_chars(s: &str, max: usize) -> String {
     }
 }
 
-fn ext_of(path: &str) -> String {
-    Path::new(path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-fn is_image_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "jfif"
-    )
-}
-
 fn flow_from_plain(info: &str, text: &str, mono: bool) -> PreviewContent {
     let mut blocks = Vec::new();
     // 元信息卡/纯文本：把 info 作为小号段落（若与正文重复则省略），正文按块入模型。
@@ -208,19 +192,6 @@ fn decode_embedded(bytes: &[u8]) -> Option<RgbaImage> {
     }
     let img = image::load_from_memory(bytes).ok()?;
     Some(RgbaImage::from_rgb(img.to_rgba8()).shrink_to_fit(MAX_EMBED_EDGE))
-}
-
-fn decode_image_path(path: &str) -> Result<RgbaImage, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取文件：{e}"))?;
-    if meta.len() > MAX_DOC_BYTES {
-        return Err("图片超过 64 MiB 预览上限".into());
-    }
-    let reader = image::ImageReader::open(path)
-        .map_err(|e| format!("无法打开图片：{e}"))?
-        .with_guessed_format()
-        .map_err(|e| format!("无法识别图片格式：{e}"))?;
-    let img = reader.decode().map_err(|e| format!("图片解码失败：{e}"))?;
-    Ok(RgbaImage::from_rgb(img.to_rgba8()).shrink_to_fit(2400))
 }
 
 fn flow_from_docx(doc: &DocxDoc) -> FlowDoc {
@@ -570,27 +541,19 @@ fn content_from_rich(doc: RichDoc) -> PreviewContent {
     }
 }
 
-pub fn load_from_path(path: &str) -> Result<PreviewContent, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取文件：{e}"))?;
-    if meta.is_dir() {
-        let rp = clipx_doc::preview_rich(&[path.to_string()]);
-        return Ok(flow_from_plain(&rp.view.info, &rp.view.text, rp.view.mono));
+pub fn load_preview_content(path: &str) -> Result<PreviewContent, String> {
+    // 统一走共享 `clipx_doc::load_file_preview`：图片用同一套 WIC/`image` 边解边缩，
+    // 非图片走同一套 `preview_rich`（格式判定/64MB 上限/目录清单/富文档解析全部一致）。
+    match clipx_doc::load_file_preview(path, 1600) {
+        LoadedFilePreview::Image(Some(img)) => Ok(PreviewContent::Image(RgbaImage::new(
+            img.w, img.h, img.rgba,
+        ))),
+        LoadedFilePreview::Image(None) => Err("图片解码失败".into()),
+        LoadedFilePreview::Rich(rp) => Ok(match rp.doc {
+            Some(doc) => content_from_rich(doc),
+            None => flow_from_plain(&rp.view.info, &rp.view.text, rp.view.mono),
+        }),
     }
-    if meta.len() > MAX_DOC_BYTES {
-        return Err(format!(
-            "文件过大（{:.1} MB），超过预览上限 64 MB",
-            meta.len() as f64 / 1024.0 / 1024.0
-        ));
-    }
-    let ext = ext_of(path);
-    if is_image_ext(&ext) {
-        return decode_image_path(path).map(PreviewContent::Image);
-    }
-    let rp = clipx_doc::preview_rich(&[path.to_string()]);
-    if let Some(doc) = rp.doc {
-        return Ok(content_from_rich(doc));
-    }
-    Ok(flow_from_plain(&rp.view.info, &rp.view.text, rp.view.mono))
 }
 
 pub fn render_pdf_page(doc: &PdfDocument, idx: u32, max_edge: u32) -> Result<RgbaImage, String> {
@@ -598,17 +561,8 @@ pub fn render_pdf_page(doc: &PdfDocument, idx: u32, max_edge: u32) -> Result<Rgb
     Ok(page_to_rgba(&page))
 }
 
-/// 支持的扩展名（给注册/冲突检测与文档共用口径）。
-pub const SUPPORTED_EXTS: &[&str] = &[
-    // 图片
-    "png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "ico", // 文档
-    "pdf", "docx", "doc", "odt", "ott", "msg", "xlsx", "xlsm", "xls", "ods", "ots", "csv", "tsv",
-    "pptx", "ppt", "odp", "otp", "md", "markdown", "mdown", "rtf", // 文本/代码
-    "txt", "log", "json", "jsonc", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "rs",
-    "py", "js", "ts", "tsx", "jsx", "java", "c", "h", "hpp", "cpp", "cc", "cs", "go", "rb", "php",
-    "swift", "kt", "kts", "sql", "sh", "ps1", "psm1", "bat", "cmd", "css", "scss", "less", "vue",
-    "html", "htm", "svg", "srt", "vtt",
-];
+/// 支持的扩展名（来自共享 `clipx-doc::SUPPORTED_EXTS`，与插件注册/冲突检测唯一口径）。
+pub use clipx_doc::SUPPORTED_EXTS;
 
 #[cfg(test)]
 mod tests {
@@ -635,6 +589,32 @@ mod tests {
         for e in ["png", "pdf", "docx", "xlsx", "pptx", "md", "txt"] {
             assert!(set.contains(e), "missing {e}");
         }
+    }
+
+    #[test]
+    fn image_loads_through_shared_loader() {
+        let img = image::RgbImage::from_pixel(160, 80, image::Rgb([12, 34, 56]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let dir = std::env::temp_dir().join("clipx-handler-shared-image-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tiny.png");
+        std::fs::write(&path, &png).unwrap();
+        match load_preview_content(&path.to_string_lossy()).expect("image preview") {
+            PreviewContent::Image(im) => {
+                assert!(im.w > 0 && im.h > 0);
+                assert_eq!(im.rgba.len(), (im.w * im.h * 4) as usize);
+                assert_eq!(&im.rgba[0..4], &[12, 34, 56, 255]);
+            }
+            _ => panic!("expected image"),
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

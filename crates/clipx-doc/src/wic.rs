@@ -16,18 +16,14 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
-pub struct DecodedRgba {
-    pub rgba: Vec<u8>,
-    pub w: u32,
-    pub h: u32,
-}
+use crate::image_decode::DecodedImage;
 
 thread_local! {
     static FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
 }
 
-/// 解码并限制长边 ≤ `max_dim`（只缩不放），输出非预乘 RGBA。
-pub fn decode_limited(bytes: &[u8], max_dim: u32) -> Option<DecodedRgba> {
+/// 解码并限制宽度 ≤ `max_dim`（只缩不放），输出非预乘 RGBA。
+pub fn decode_limited(bytes: &[u8], max_dim: u32) -> Option<DecodedImage> {
     if bytes.is_empty() || max_dim == 0 {
         return None;
     }
@@ -42,7 +38,7 @@ pub fn decode_limited(bytes: &[u8], max_dim: u32) -> Option<DecodedRgba> {
 }
 
 /// 从文件路径边解边缩（不把整文件读进内存）。多图文件预览用。
-pub fn decode_limited_path(path: &str, max_dim: u32) -> Option<DecodedRgba> {
+pub fn decode_limited_path(path: &str, max_dim: u32) -> Option<DecodedImage> {
     if path.is_empty() || max_dim == 0 || !Path::new(path).is_file() {
         return None;
     }
@@ -80,7 +76,7 @@ unsafe fn pixels_from_decoder(
     factory: &IWICImagingFactory,
     decoder: &IWICBitmapDecoder,
     max_dim: u32,
-) -> Option<DecodedRgba> {
+) -> Option<DecodedImage> {
     let frame = decoder.GetFrame(0).ok()?;
     let mut src_w = 0u32;
     let mut src_h = 0u32;
@@ -119,7 +115,7 @@ unsafe fn pixels_from_decoder(
         .CopyPixels(std::ptr::null(), stride, &mut buf)
         .ok()?;
 
-    Some(DecodedRgba {
+    Some(DecodedImage {
         rgba: buf,
         w: dst_w,
         h: dst_h,

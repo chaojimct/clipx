@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- **预览加载层统一收敛到 `clipx-doc`（三端真正复用同一套）**：
+  - 新增 `clipx_doc::load_file_preview(path, max_image_width)`：统一判图（`clipx_core::path_looks_like_image`，扩展名 + 文件头魔数）、图片解码（Windows WIC 从路径边解边缩，失败回退 `image` crate）与非图片 `preview_rich` 分派；`clipx_doc::SUPPORTED_EXTS` 成为插件注册、冲突检测、预览处理器与主面板的唯一格式矩阵，删除两份重复副本。
+  - 主面板剪贴板预览（`load_files_preview_at`）、资源管理器空格预览（`load_space_file_preview`）、资源管理器预览窗格（`clipx_preview_handler`）全部改走 `load_file_preview`；WIC 模块从 `clipx-app/src/wic.rs` 迁到 `clipx-doc/src/wic.rs`。预览处理器不再自维护图片解码/大小上限/扩展名判断，只保留 `RichDoc → GDI FlowDoc` 渲染适配（`load_preview_content`），行为与主面板/空格预览一致。
+  - 测试：`cargo test -p clipx-doc` 23 passed（含 WIC、图片限制与共享分派）；`cargo test -p clipx-preview-handler` 6 passed（新增图片经共享加载器的回归）；`cargo test -p clipx-app --bin clipx` 328 passed / 6 ignored（原 3 个 WIC 测试随模块迁入 `clipx-doc`）。
 - **资源管理器预览窗格：修复 Office/WPS 类型无预览与 docx 解析失败**：
   - **ProgID 级预览器覆盖**：Explorer 对 `.docx/.xlsx/.xls/.csv/.pptx/.ppt/.rtf` 等 WPS/Office 关联类型会优先使用默认 ProgID（或 UserChoice）下 `ShellEx\{8895…}` 的预览处理器，仅注册扩展名映射会被绕过，表现为右侧空白或「没有预览。」。`register()` 现在解析每个支持扩展名的默认 ProgID 与 UserChoice，发现 ProgID 已有第三方预览处理器时写入 HKCU ProgID 覆盖，并把原 HKCU 值/是否存在备份到 `CLIPX\ClipxBackup`；`unregister()` 与 clipx-app 的纯 Rust 兜底同步恢复/删除，删除临时新建的空键。冲突摘要也支持在扩展名映射缺失时回落到 ProgID 探测。
   - **移除 `IInitializeWithStream`，改为仅 `IInitializeWithFile`**：`prevhost.exe` 低完整性进程无法写入临时目录，原流初始化路径把 Office Zip 写临时文件再解析会失败并显示「不支持的二进制格式」。处理器只暴露 `IInitializeWithFile` 后由 `prevhost` 传入真实文件路径，docx/xlsx/pptx 与主面板走同一套 `clipx-doc` 路径解析，也不再需要流缓冲与临时文件清理代码。

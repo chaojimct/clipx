@@ -6,27 +6,16 @@
 //! 2. 资源管理器空格快速预览：供钩子与设置页查询冲突软件（PowerToys Peek /
 //!    QuickLook / Seer），只提醒、不自动关闭对方。
 //!
-//! 两插件共用同一份支持格式矩阵 `SUPPORTED_EXTS`（必须与 DLL 侧
-//! `crates/clipx-preview-handler/src/content.rs` 保持一致，单测锁唯一与核心扩展）。
+//! 两插件与主面板/空格预览共用 `clipx-doc` 的 `SUPPORTED_EXTS` 唯一格式矩阵
+//! （预览窗格 DLL 也直接引用同一常量，不再各自维护副本）。
 
 /// 与 DLL 保持同步的预览处理器 CLSID。
 pub const CLSID_HANDLER_STR: &str = "{C11F9A63-5D2E-4F8B-A7C1-9E6B3D5A7F21}";
 /// `.ext\\shellex` 下预览处理器入口键。
 pub const SHELL_HANDLER_KEY: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 
-/// Clipx 预览处理器支持的格式（与 DLL `SUPPORTED_EXTS` 保持一致）。
-pub const SUPPORTED_EXTS: &[&str] = &[
-    // 图片
-    "png", "jpg", "jpeg", "jfif", "gif", "bmp", "webp", "ico",
-    // 文档
-    "pdf", "docx", "doc", "odt", "ott", "msg", "xlsx", "xlsm", "xls", "ods", "ots", "csv", "tsv",
-    "pptx", "ppt", "odp", "otp", "md", "markdown", "mdown", "rtf",
-    // 文本 / 代码
-    "txt", "log", "json", "jsonc", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "rs",
-    "py", "js", "ts", "tsx", "jsx", "java", "c", "h", "hpp", "cpp", "cc", "cs", "go", "rb",
-    "php", "swift", "kt", "kts", "sql", "sh", "ps1", "psm1", "bat", "cmd", "css", "scss", "less",
-    "vue", "html", "htm", "svg", "srt", "vtt",
-];
+/// Clipx 预览支持的格式（来自共享 `clipx-doc::SUPPORTED_EXTS`）。
+pub use clipx_doc::SUPPORTED_EXTS;
 
 /// 空格预览冲突检测结果（PowerToys Peek / QuickLook / Seer）。
 #[derive(Debug, Clone)]
