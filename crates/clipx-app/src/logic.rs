@@ -1979,6 +1979,9 @@ struct State {
     visible: bool,
     preview_open: bool,
     preview: Option<PreviewData>,
+    /// 当前预览内容所属条目（meta.id）：只有同一文件条目重载才保留多文件下标，
+    /// 鼠标切到另一条 Files 时绝不能沿用上一条目的 file_paths（否则会一直重载旧文件）。
+    preview_item_id: Option<i64>,
     /// 预览正文 TextInput 聚焦中：键盘走 Slint 原生（选区/复制），钩子只留 Esc/Enter。
     preview_text_focused: bool,
     /// 图上 OCR 选区（归一化有序矩形）：松开不清，右键/复制条/Ctrl+C 才拷；
@@ -2232,6 +2235,7 @@ impl State {
             visible: false,
             preview_open: false,
             preview: None,
+            preview_item_id: None,
             preview_text_focused: false,
             preview_sel: None,
             preview_sel_text: None,
@@ -3320,6 +3324,7 @@ fn handle(
                 state.preview_cache.insert(id, preview.clone());
             }
             state.preview = Some(preview);
+            state.preview_item_id = Some(id);
             state.preview_loading = false;
             maybe_request_link_meta(state, deps);
             // 只换图，不再 set selected-index（避免和大图上传挤在同一帧）。
@@ -5164,6 +5169,7 @@ fn handle_key(
             if state.preview_open {
                 state.preview_open = false;
                 state.preview = None;
+                state.preview_item_id = None;
                 push_ui(state);
             } else if state.pending_delete.is_some() {
                 state.pending_delete = None;
@@ -5642,6 +5648,7 @@ fn toggle_preview(state: &mut State, deps: &LogicDeps) {
     if state.preview_open {
         state.preview_open = false;
         state.preview = None;
+        state.preview_item_id = None;
         state.preview_loading = false;
         state.preview_text_focused = false;
         state.preview_sel = None;
@@ -5654,6 +5661,7 @@ fn toggle_preview(state: &mut State, deps: &LogicDeps) {
             return;
         };
         state.preview = Some(preview_placeholder(&item.meta, &state.thumb_cache));
+        state.preview_item_id = Some(item.meta.id);
         state.preview_open = true;
         reload_preview_if_open(state, deps);
     }
@@ -5668,11 +5676,16 @@ fn reload_preview_if_open(state: &mut State, deps: &LogicDeps) {
     }
     let Some(item) = state.items.get(state.selected).cloned() else {
         state.preview = None;
+        state.preview_item_id = None;
         state.preview_loading = false;
         return;
     };
-    // 文件条目重载（如 OCR 完成）保留当前文件下标，不跳回第一个。
-    let keep_file = if item.meta.kind == EntryKind::Files {
+    // 同一文件条目的重载（如 OCR 完成）保留当前文件下标，不跳回第一个。
+    // 必须校验预览内容确实属于当前条目：鼠标从 A 切到 B（同为 Files）时
+    // state.preview 里还是 A 的 file_paths，沿用会把 A 的文件路径套到 B 上，
+    // 导致预览一直重载上一个文件、点别的条目切不过去。
+    let same_item = state.preview_item_id == Some(item.meta.id);
+    let keep_file = if item.meta.kind == EntryKind::Files && same_item {
         state
             .preview
             .as_ref()
@@ -5698,6 +5711,7 @@ fn begin_preview_nav(state: &mut State, item: &ListItem) {
     state.link_meta_url.clear();
     state.link_meta_loading = false;
     state.preview = Some(preview_placeholder(&item.meta, &state.thumb_cache));
+    state.preview_item_id = Some(item.meta.id);
 }
 
 fn dispatch_preview_load(state: &mut State, deps: &LogicDeps, item: &ListItem) {
@@ -5721,15 +5735,10 @@ fn dispatch_preview_load_at(
                 }
             }
             // 文件条目在 OCR 完成等重载场景保持当前文件下标，不跳回第 1 个。
+            // 只认调用方显式校验过（同一条目）的 keep_file；不再隐式读取 state.preview，
+            // 避免把上一条目的 file_paths 泄漏给新条目。
             let (file_idx, file_paths) = if meta.kind == EntryKind::Files {
-                keep_file.unwrap_or_else(|| {
-                    state
-                        .preview
-                        .as_ref()
-                        .filter(|p| !p.file_paths.is_empty())
-                        .map(|p| (p.file_idx, p.file_paths.clone()))
-                        .unwrap_or((0, Vec::new()))
-                })
+                keep_file.unwrap_or((0, Vec::new()))
             } else {
                 (0, Vec::new())
             };
@@ -5751,6 +5760,7 @@ fn dispatch_preview_load_at(
                 &state.settings,
                 PREVIEW_DECODE_WIDTH,
             ));
+            state.preview_item_id = Some(meta.id);
         }
     }
 }
@@ -7267,6 +7277,7 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
     state.phrase_edit = None;
     state.preview_open = false;
     state.preview = None;
+    state.preview_item_id = None;
     state.menu_open = false;
     state.menu_index = -1;
     state.cycle_active = false;
@@ -7850,6 +7861,7 @@ fn hide_popup(state: &mut State) {
     state.query_dirty_at = None;
     state.preview_open = false;
     state.preview = None;
+    state.preview_item_id = None;
     state.preview_hires_requested = false;
     state.preview_loading = false;
     state.preview_text_focused = false;
@@ -18379,6 +18391,90 @@ mod tests {
             selection_anchor_from(None, t0, 100, false, Some((100, 640, 420, t0))),
             None
         );
+    }
+
+    /// 回归：文件筛选下鼠标切到另一条 Files 条目时，不能把上一条目的 file_paths
+    /// 套到新条目上（否则 worker 一直重载旧文件，预览像卡在上一条反复刷新）。
+    #[test]
+    fn files_preview_switch_resets_paths_but_same_item_reload_keeps_file() {
+        let (dir, deps, mut state, (_evt_rx, _hotkey_rx, prx)) =
+            paging_fixture("preview-switch", 2000, 0);
+        let a_path = r"C:\old\item_a.pdf".to_string();
+        let b_paths = vec![
+            r"C:\new\b1.docx".to_string(),
+            r"C:\new\b2.png".to_string(),
+        ];
+        let a = match deps
+            .store
+            .insert(NewEntry::from_files(vec![a_path.clone()]))
+            .unwrap()
+        {
+            InsertOutcome::Inserted(id) | InsertOutcome::Bumped(id) => id,
+        };
+        let b = match deps
+            .store
+            .insert(NewEntry::from_files(b_paths.clone()))
+            .unwrap()
+        {
+            InsertOutcome::Inserted(id) | InsertOutcome::Bumped(id) => id,
+        };
+        state.filter = Some(EntryKind::Files);
+        refresh(&mut state, &deps, true);
+        state.visible = true;
+        assert_eq!(state.items.len(), 2);
+        let pos_a = state.items.iter().position(|it| it.meta.id == a).unwrap();
+        let pos_b = state.items.iter().position(|it| it.meta.id == b).unwrap();
+
+        // 打开 A：首次请求不带旧路径，由 worker 解析 A 自己的文件。
+        select_single(&mut state, pos_a);
+        state.preview_open = true;
+        state.preview = Some(preview_placeholder(
+            &state.items[pos_a].meta,
+            &state.thumb_cache,
+        ));
+        state.preview_item_id = Some(a);
+        reload_preview_if_open(&mut state, &deps);
+        let req_a = prx.try_recv().expect("打开 A 应发起预览请求");
+        assert_eq!(req_a.meta.id, a);
+        assert!(req_a.file_paths.is_empty());
+
+        // 模拟 A 的 PreviewReady 已落地：当前预览是 A，且带 A 的路径。
+        state.preview = Some(PreviewData {
+            info: "PDF · item_a.pdf".into(),
+            file_paths: vec![a_path.clone()],
+            file_idx: 0,
+            ..preview_placeholder(&state.items[pos_a].meta, &state.thumb_cache)
+        });
+        state.preview_item_id = Some(a);
+        while prx.try_recv().is_ok() {}
+
+        // 鼠标点选另一条 Files B（handle_row_click 的核心链路：select_single + reload）。
+        select_single(&mut state, pos_b);
+        reload_preview_if_open(&mut state, &deps);
+        let req_b = prx.try_recv().expect("切到 B 应发起新的预览请求");
+        assert_eq!(req_b.meta.id, b, "请求必须是新选中的 B");
+        assert_eq!(req_b.file_idx, 0);
+        assert!(
+            req_b.file_paths.is_empty(),
+            "切到另一条目绝不能沿用 A 的 file_paths，否则会一直重载旧文件"
+        );
+        assert_eq!(state.preview_item_id, Some(b));
+
+        // 同一条目重载（OCR 完成等）：仍保留当前文件下标和路径。
+        state.preview = Some(PreviewData {
+            info: "文件 · 2 项 · 2/2".into(),
+            file_paths: b_paths.clone(),
+            file_idx: 1,
+            ..preview_placeholder(&state.items[pos_b].meta, &state.thumb_cache)
+        });
+        state.preview_item_id = Some(b);
+        reload_preview_if_open(&mut state, &deps);
+        let req_b2 = prx.try_recv().expect("同条目重载应发起请求");
+        assert_eq!(req_b2.meta.id, b);
+        assert_eq!(req_b2.file_idx, 1);
+        assert_eq!(req_b2.file_paths, b_paths, "同一条目保留当前文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 把三种模式的托盘图标落盘，供人眼核对配色/字母（GUI 快照需要真实窗口站，

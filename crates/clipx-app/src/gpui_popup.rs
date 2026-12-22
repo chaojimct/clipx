@@ -6145,8 +6145,10 @@ fn preview_file_strip(
                 .bg(rgba_hex(pal.surface, if pal.dark { 0x66 } else { 0xCC }))
                 .hover(|style| style.bg(paint(pal.hover)))
                 .child(mark(IconName::ChevronLeft, ink_secondary(pal), 14.))
-                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = tx.send(AppEvt::PreviewStepImage(-1));
+                    // 吃掉按下：否则会冒泡到预览根节点的文本选区逻辑，把正文误选蓝。
+                    cx.stop_propagation();
                 })
         })
         .child(
@@ -6266,8 +6268,10 @@ fn preview_file_strip(
                                         .child(format!("{}/{}", i + 1, n)),
                                 ),
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let _ = tx.send(AppEvt::PreviewSelectImage(i));
+                            // 同上：切文件按钮不能触发窗口级 TextSelection。
+                            cx.stop_propagation();
                         })
                 }))
                 .when(end < n, |this| {
@@ -6296,8 +6300,9 @@ fn preview_file_strip(
                 .bg(rgba_hex(pal.surface, if pal.dark { 0x66 } else { 0xCC }))
                 .hover(|style| style.bg(paint(pal.hover)))
                 .child(mark(IconName::ChevronRight, ink_secondary(pal), 14.))
-                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = tx.send(AppEvt::PreviewStepImage(1));
+                    cx.stop_propagation();
                 })
         })
         .into_any_element()
