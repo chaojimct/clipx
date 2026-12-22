@@ -35,7 +35,7 @@ xdoc-gpui = { path = "../xdoc-gpui" }
 xdoc-gpui = { git = "https://github.com/chaojimct/findx", rev = "<commit>" }
 
 # 3) crates.io（需要 xdoc-model 与 xdoc-gpui 同时发布）
-xdoc-gpui = "0.1"
+xdoc-gpui = "0.2"
 ```
 
 > 版本约束与升级流程见下方 **兼容矩阵与升级流程**。
@@ -47,8 +47,8 @@ xdoc-gpui = "0.1"
 ```toml
 [dependencies]
 # 按 tag 固定（推荐）：可复现，不受 main 后续改动影响
-xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.1.0", package = "xdoc-model" }
-xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.1.0", package = "xdoc-gpui" }
+xdoc-model = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.2.0", package = "xdoc-model" }
+xdoc-gpui  = { git = "https://github.com/chaojimct/findx", tag = "xdoc-v0.2.0", package = "xdoc-gpui" }
 ```
 
 ```toml
@@ -66,7 +66,8 @@ Cargo 会在该仓库的 workspace 里按名字找到这两个成员；`xdoc-gpu
 
 | xdoc-gpui | gpui-kit | xdoc-model | 使用方 |
 |---|---|---|---|
-| `0.1.0` | **`=0.9.1`** | `0.1.0` | FindX 2.7.3（App 与库版本**独立**）；GitHub tag `xdoc-v0.1.0` |
+| `0.2.0` | **`=0.9.1`** | `0.2.0` | FindX 2.8.7（App 与库版本**独立**）；新增 PPTX 版式渲染/渐进预览、xlsx 渐进预览与单元格浮层选区、hayro PDF 与文档选区；crates.io + GitHub tag `xdoc-v0.2.0` |
+| `0.1.0` | **`=0.9.1`** | `0.1.0` | 早期版本；GitHub tag `xdoc-v0.1.0` |
 
 ### 版本策略：库版本独立于 App 版本
 
@@ -74,8 +75,8 @@ Cargo 会在该仓库的 workspace 里按名字找到这两个成员；`xdoc-gpu
 
 | | 版本 | 说明 |
 |---|---|---|
-| FindX App | `2.7.3` | 安装包/服务版本，bump 频率高 |
-| `xdoc-*` / `findx2-pinyin` | `0.1.0` | 库的公共 API 版本；`0.x` 期间 minor 变更可能有破坏性 |
+| FindX App | `2.8.7` | 安装包/服务版本，bump 频率高 |
+| `xdoc-*` / `findx2-pinyin` | `0.2.0` | 库的公共 API 版本；`0.x` 期间 minor 变更可能有破坏性 |
 
 为什么要分开：App 每次发版都会 bump 版本，但库的公共 API 没变；
 混在一起会让下游每次无意义地升级依赖，也让"库是否兼容"无从判断。
@@ -232,5 +233,5 @@ powershell -File scripts/publish-xdoc.ps1           # 真发（按序 + 自动�
 [`docs/XDOC-RELEASE-RUNBOOK.md`](../../docs/XDOC-RELEASE-RUNBOOK.md)。**
 那是对 AI 与维护者都适用的唯一权威流程，本 README 只保留摘要。
 
-要点：库版本独立于 App（当前库 `0.1.0`、App `2.7.3`）；bump 时三个 manifest
+要点：库版本独立于 App（当前库 `0.2.0`、App `2.8.7`）；bump 时三个 manifest
 的 `version` 与内部依赖 `version` 必须同步；发完打 tag `xdoc-v<libversion>`。

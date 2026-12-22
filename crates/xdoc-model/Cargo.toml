@@ -1,6 +1,6 @@
 [package]
 name = "xdoc-model"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.92"
 description = "文档格式解析与版式模型：docx/doc/xlsx/xls/pptx/ppt/markdown/csv/rtf/pdf 文本与页面光栅 + 命中定位。零 UI 依赖，可独立复用"
@@ -35,7 +35,7 @@ rdocx = { version = "0.17", optional = true }
 rdocx-oxml = { version = "0.17", optional = true }
 rwml = { version = "0.1.5", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
-findx2-pinyin = { version = "0.1.0", path = "../findx2-pinyin", optional = true }
+findx2-pinyin = { version = "0.2.0", path = "../findx2-pinyin", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

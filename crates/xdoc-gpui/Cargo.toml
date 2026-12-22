@@ -1,6 +1,6 @@
 [package]
 name = "xdoc-gpui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.92"
 description = "GPUI 文档视图组件：docx / markdown / pptx / xlsx / pdf 的通用渲染，配色与图片解码由宿主注入（零业务依赖）"
@@ -17,6 +17,6 @@ pdf = ["xdoc-model/pdf", "dep:image"]
 [dependencies]
 # 必须与宿主一致：gpui-kit 的 Hsla / IntoElement / ScrollHandle 类型要能互通。
 gpui-kit = "=0.9.1"
-xdoc-model = { path = "../xdoc-model", version = "0.1.0", default-features = false, features = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin"] }
+xdoc-model = { path = "../xdoc-model", version = "0.2.0", default-features = false, features = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin"] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
