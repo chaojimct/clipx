@@ -124,7 +124,7 @@ assert_eq!(xdoc_gpui::GPUI_KIT_VERSION, "0.9.1");   // 启动时可自检/打日
 | `render_docx(doc, hits, focus, theme, images) -> Vec<AnyElement>` | 整篇 docx（长文建议按块） |
 | `render_docx_block(doc, index, hits, theme, images) -> AnyElement` | 单块（配合虚拟滚动） |
 | `render_pptx(deck, hits, theme) -> Vec<AnyElement>` | 幻灯片：每页标题条 + 段落流 |
-| `render_sheet(book, theme, selected, vscroll, hscroll, hit_words, popup_close, popup_max_h, on_select_cell) -> AnyElement` | 表格：虚拟滚动 + 选中格 + 命中格子 + 列头菜单；`on_select_cell: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>` 在单击非拖选时回调（可配合 `TextSelection::has_selection(window, cx)` 避免拖选/已有选区时弹格浮层）；格浮层已 `.occlude()` 不穿透；单元格渲染前按估算宽度预截断（`fit_sheet_cell_text`）以对齐文本选区索引与可见文本；滚动范围只覆盖 `sheet.rows` 已加载行 |
+| `render_sheet(book, theme, selected, vscroll, hscroll, hit_words, popup_close, popup_max_h, on_select_cell) -> AnyElement` | 表格：虚拟滚动 + 选中格 + 命中格子 + 列头菜单；`on_select_cell: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut App)>>` 在单击非拖选时回调（可配合 `TextSelection::has_selection(window, cx)` 避免拖选/已有选区时弹格浮层）；格浮层已 `.occlude()` 不穿透，正文使用 `SelectableStyledText` 独立文档序，可拖选复制并保留命中高亮；单元格渲染前按估算宽度预截断（`fit_sheet_cell_text`）以对齐文本选区索引与可见文本；滚动范围只覆盖 `sheet.rows` 已加载行 |
 | `render_sheet_progressive(...)` | 参数同 `render_sheet`；渐进式预览用，滚动范围按 `sheet.total_rows` 展开，首屏未加载行显示「…（未加载行）」占位，后台整表补全并替换 Workbook 后同一滚动位置直接显示真实数据（CSV/TSV 带 `header` 时仍按 `rows.len()` 计算） |
 | `render_md(doc, hits, theme) -> Vec<AnyElement>` | 整篇 markdown |
 | `render_md_block(doc, ix, hits, theme) -> AnyElement` | 单个 markdown 块 |

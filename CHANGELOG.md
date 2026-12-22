@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **xlsx 单元格浮层正文可拖选**：单击单元格高亮的完整内容浮层正文由 `StyledText` 改为 `SelectableStyledText`（独立元素 id 与高段位 `document_order`，避免与底层网格同坐标单元格冲突，保留搜索命中黄色高亮）；在浮层内拖选/双击会实时高亮并同步顶栏「复制选区」；`PreviewFloat` 每帧缓存窗口选区文本并同步 `keyboard_hook` 预览选区缓存，`copy_doc_text` 在鼠标按下清空窗口选区后回退到上一帧快照，修复浮层带 `.occlude()` 时「复制选区」按钮与 `Ctrl+C` 均失效的问题（普通单元格与浮层正文均可正确复制选中文字）。
+
 - **大 xlsx 预览补齐整表**：`parse_fast` 仍只解析首屏 1200 行保证秒开，首屏落地后 `clipx-xlsx-full` 后台线程调用 `clipx_doc::xlsx_full_preview`（`parse_full`）并推送同 gen 的 `PreviewReady`；`xdoc-gpui` 新增 `render_sheet_progressive`，滚动条按 `total_rows` 展开、首屏未加载行显示「…（未加载行）」占位，整表就绪后同一滚动位置直接替换为真实数据（`02_学生作答数据.xlsx` 可滚到第 45987 行）；CSV/TSV 因 `total_rows` 含表头仍保持原行数。
 - **大 xlsx 首屏秒开 / 拖选实时刷新 / 文件大小徽标**：`parse_fast` 读满 1200 行即停并改用字节级尾扫统计总行数与尾部合并区（release 基准 1.24s → 0.175s）；`SelectableStyledText` 自持选区刷新订阅，拖选实时高亮；预览底栏新增 `大小 X` 徽标，多文件切换跟随当前文件。
 

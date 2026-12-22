@@ -4121,6 +4121,9 @@ struct PreviewFloat {
     meta_detail: String,
     /// 当前预览文件的大小（独立于 `meta_detail`，避免被长文件名/列信息截断）。
     size_text: String,
+    /// 上一帧窗口文字选区快照：点击「复制选区」时 capture 阶段会先清空
+    /// GPUI 选区，按钮处理时已读不到 selected_text，用它兜底复制。
+    window_sel_text: String,
     actions: Vec<PreviewAction>,
     file_paths: Vec<String>,
     file_idx: usize,
@@ -4223,6 +4226,7 @@ impl PreviewFloat {
             meta_time: String::new(),
             meta_detail: String::new(),
             size_text: String::new(),
+            window_sel_text: String::new(),
             actions: Vec::new(),
             file_paths: Vec::new(),
             file_idx: 0,
@@ -4301,6 +4305,13 @@ impl PreviewFloat {
         let mut text = self.pdf_selected_text().unwrap_or_default();
         if text.trim().is_empty() {
             text = gpui_kit::base::TextSelection::selected_text(window, cx);
+        }
+        if text.trim().is_empty() {
+            // 文本选区的 capture 阶段会在鼠标按下时先清空选区，再轮到按钮的
+            // on_mouse_down 复制；这里回退到上一帧缓存的窗口选区（单元格高亮
+            // 浮层带 .occlude()，不会冒泡到根部 mouse_up），避免「复制选区」
+            // 误退化成复制整份文档。
+            text = self.window_sel_text.clone();
         }
         if text.trim().is_empty() {
             // PDF 的 `text` 可能只是“未提取到文本”的占位说明，别把它当正文复制。
@@ -5364,8 +5375,32 @@ impl Render for PreviewFloat {
         let doc_copyable = has_rich_doc;
         let pdf_has_sel = pdf_active && self.pdf_sel.is_some() && !self.pdf_flat.is_empty();
         // 非 PDF 文档 / 纯文本 / 代码走 GPUI 窗口选区，选中后按钮文案同步切成「复制选区」。
-        let window_has_sel =
-            !pdf_active && gpui_kit::base::TextSelection::has_selection(window, cx);
+        // 每帧顺手刷新选区文本快照：选区变化会触发重绘，而点击复制按钮时
+        // capture 阶段会先清空选区，按钮回调里只能依赖上一帧快照。
+        let window_has_sel = if !pdf_active {
+            let has = gpui_kit::base::TextSelection::has_selection(window, cx);
+            if has {
+                let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
+                if sel.trim().is_empty() {
+                    if !self.window_sel_text.is_empty() {
+                        self.window_sel_text.clear();
+                        crate::keyboard_hook::clear_preview_text_selection();
+                    }
+                } else if self.window_sel_text != sel {
+                    self.window_sel_text = sel.clone();
+                    // 同步给全局键盘钩子：格浮层带 .occlude()，鼠标释放不会冒泡
+                    // 到根部 on_mouse_up，Ctrl+C 需靠这里缓存的选中文本接管。
+                    crate::keyboard_hook::set_preview_text_selection(Some(sel));
+                }
+            } else if !self.window_sel_text.is_empty() {
+                self.window_sel_text.clear();
+                crate::keyboard_hook::clear_preview_text_selection();
+            }
+            has
+        } else {
+            self.window_sel_text.clear();
+            false
+        };
         let text_selectable = !has_rich_doc
             && image.is_none()
             && !loading

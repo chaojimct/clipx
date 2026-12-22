@@ -635,17 +635,29 @@ fn render_sheet_inner(
                         let ranges = xdoc_model::docx::match_hits_multi(cell_text, &words);
                         let addr = format!("{}{}", xdoc_model::xlsx::col_label(sc), r + 1);
                         let cb = popup_close.clone();
-                        let body = StyledText::new(cell_text.to_string()).with_highlights(
-                            ranges.into_iter().map(|range| {
-                                (
-                                    range,
-                                    HighlightStyle {
-                                        color: Some(gpui_kit::rgb(0x111827).into()),
-                                        background_color: Some(gpui_kit::rgb(0xFFE58A).into()),
-                                        ..Default::default()
-                                    },
-                                )
-                            }),
+                        // 浮层正文同样接入窗口选区：可以按住拖选、双击选词并走
+                        // 现有「复制选区 / Ctrl+C」链路。文档序放在独立高段位，
+                        // 避免与底层网格同坐标单元格的选区参与者冲突。
+                        let popup_order = (1u64 << 62)
+                            .saturating_add((r as u64).saturating_mul(1_000_000))
+                            .saturating_add(sc as u64 + 1);
+                        let body = SelectableStyledText::new(
+                            SharedString::from(format!("xdoc-xlsx-popup-t-{r}-{sc}")),
+                            cell_text.to_string(),
+                            ranges
+                                .into_iter()
+                                .map(|range| {
+                                    (
+                                        range,
+                                        HighlightStyle {
+                                            color: Some(gpui_kit::rgb(0x111827).into()),
+                                            background_color: Some(gpui_kit::rgb(0xFFE58A).into()),
+                                            ..Default::default()
+                                        },
+                                    )
+                                })
+                                .collect(),
+                            popup_order,
                         );
                         let panel = div()
                             .w(px(CELL_W))
