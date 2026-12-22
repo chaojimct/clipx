@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- **修复：Win 系统快捷键失效与 Alt 呼出穿透失焦**：
+  - **Win+E/Win+I 等系统组合恢复**：替换 Win+V 走钩子接管时真实 `Win↓` 被吞，遇到非 V 键原先走 `ReplayDownThenPass`（立即放行物理键、独立线程稍后补发 `Win↓`）；物理 E/I 常先于补发的 `Win↓` 到达系统，被当成孤立按键，导致全部 Win 组合失效。现改为 `WinTake::SwallowAsChord`：吞掉该非 V 物理键，由串行 `clipx-win-inject` 线程一次 `SendInput` 合成完整有序 `Win↓ + 按键↓ + 按键↑ + Win↑`；Shift/Ctrl/Alt 仍原样放行（`Win+Shift+S` / `Win+Ctrl+D` 成立），`WIN_CONSUMED_KEYS` 成对吞掉物理 keyup（含 Win 先松、按键后松及自动重复去重）；单按 Win 仍补 `Win↓+Win↑`，Win+V 呼出/连点轮选语义不变。
+  - **Alt 呼出不再穿透**：隐藏态钩子实际匹配并吞掉呼出组合（吞键后 `RegisterHotKey` 的 `WM_HOTKEY` 不会再到达），而 `Alt↓` 作为普通前缀早已放行给宿主；旧逻辑 `chord_cleanup_should_fire` 却因 `CLIP_HOTKEY_REGISTERED` 为真跳过 `Alt↑` 断链，宿主收到孤立 `Alt↓/Alt↑` 触发菜单并丢焦点。现移除该跳过条件，并在 `rung_hidden_hotkey` 匹配主呼出热键时当场武装断链（不再赌逻辑线程先跑完 show），真实 `Alt↑` 一律吞掉并补发 `Ctrl↓ Ctrl↑ Alt↑`。
+  - **验证**：`cargo test -p clipx-app --bin clipx` → 327 passed / 6 ignored，新增 `win_plus_other_key_swallows_as_full_chord` 与注册标记回归断言；隔离 debug 实例复现真实配置（`register ok Clip Alt+\``、`register FAIL WinV` 走钩子）：模拟物理键 `Win+E` 新开资源管理器、`Win+I` 打开设置、`Win+V` 正常呼出，`Alt+\`` 日志出现 `chord cleanup vk=0xA4 seq=ctrlD/ctrlU/up`，Notepad3 目标窗口 `GetGUIThreadInfo` 的 flags/menu/focus 及前台 HWND 前后完全一致。
 - **大 PPTX 首屏秒开 + 虚拟滚动 + 多文件切换条样式修复**：
   - `xdoc-model::pptx` 新增 `FAST_PREVIEW_SLIDES = 3`、`parse_fast(path, max_slides)`（内部 `parse_with_limit`）与 `parse_deck_any_fast`；`Deck` 新增 `total_slides`（整份页数）与 `truncated`（是否仅快速首屏），快速模式只解析前几页并跳过全量 notesSlide 扫描（前几页备注仍经关系挂到卡片下）；新增 `pptx_visible_slide_indices` / `pptx_visible_slide_count` / `pptx_total_slide_count`。30 MB、93 页真实 PPTX 基准：debug 完整解析 893 ms → 首屏 68.8 ms（约 13×）。
   - `clipx-doc` 的 pptx 预览改走快速解析，信息栏显示「共 N 页（快速预览中…）」；新增 `pptx_full_preview` 后台补全完整 `Deck`。`clipx-app` 把 xlsx 后台补全队列泛化为 `FullPreviewReq` / `full_preview_worker`，新增独立 `clipx-pptx-full` 线程，完整 Deck 沿用同 gen/file_idx 回传，过期结果由现有 `PreviewReady` 校验丢弃。

@@ -84,7 +84,7 @@ clipx/
 | | `gpui_float.rs` / `follow_anim.rs` | 浮窗窗口管理（show/hide/prepare/set_pos）与平滑跟随插值动画（150ms 三次缓出、代际取消）；`gpui_float` 内含 mac 窗口适配 |
 | | `gpui_filejump.rs` / `gpui_quickfind.rs` | 文件对话框跳转列表、快速查找浮层 |
 | | `gpui_vault_dialog.rs` / `gpui_vaultfill.rs` / `gpui_vaultkey.rs` | 密码库登录/解锁弹窗、`bw ` 搜索列表与快捷选择 |
-| 输入（Win） | `keyboard_hook.rs` / `keymap.rs` / `gesture.rs` / `modifier.rs` | 低级键盘钩子与事件流；统一键映射/可见按键级别/手势仲裁 |
+| 输入（Win） | `keyboard_hook.rs` / `keymap.rs` / `gesture.rs` / `modifier.rs` | 低级键盘钩子与事件流；统一键映射/可见按键级别/手势仲裁；Win+V 接管期间非 V 组合由串行注入线程合成完整有序 Win 组合（不放行物理键与补发 Win↓ 竞速），Alt/Win 呼出修饰键断链不依赖 RegisterHotKey 注册状态并在钩子匹配呼出键时当场武装 |
 | | `mouse_hook.rs` | 全局鼠标钩子：点击落点、拖选（≥4px）/双击选词手势戳、最近点击时间戳 |
 | 输入/窗口（mac） | `keyboard_hook_mac.rs` / `mouse_hook_mac.rs` | 会话级主动 `CGEventTap`（普通键吞 down 必吞 up、修饰键放行只记账、Cmd 映射 Ctrl 重路由）；listen-only 鼠标 tap 判断外部点击关闭（按在屏窗口矩形） |
 | | `mac_win.rs` / `mac_ax.rs` / `mac_filejump.rs` | AppKit NSWindow 显隐/层级/落位、菜单栏状态项；AX 公共层（面板识别、Finder 目录、光标框、密码框）；文件对话框 `Cmd+Shift+G` 跳转后端 |

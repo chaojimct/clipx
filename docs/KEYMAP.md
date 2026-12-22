@@ -141,6 +141,11 @@ macOS 复用同一张 `keymap.rs` 路由表与同一套 `KeyEvt` 语义，差异
 - **Cmd 当 Ctrl 用**：`Cmd` 组合先按系统语义原样路由，未命中时映射为 `Ctrl` 再路由（`Cmd+C/V/A/Z` 等在面板内按 Ctrl 家族生效）；`Control/Cmd` 未命中绑定放行给系统。
 - 鼠标 `mouse_hook_mac.rs` 为 listen-only tap，用 `CGWindowListCopyWindowInfo` 枚举本进程在屏窗口判断点击内外，语义同「面板外点击隐藏」。
 
+### 5.3 Windows 接管段的两个硬约束
+
+- **Win+V 替换（`intercept_win_v`）**：真实 `Win↓` 被接管后，非 V 的 Win 组合不得 `ReplayDownThenPass`（放行物理键 + 异步补 `Win↓` 有竞态，物理键先到时 `Win+E/Win+I` 全部失效）；必须吞键并经串行 `clipx-win-inject` 队列一次 `SendInput` 合成 `Win↓ + 键↓ + 键↑ + Win↑`。Shift/Ctrl/Alt 放行让系统自行成组，物理 keyup 按 `WIN_CONSUMED_KEYS` 成对吞掉；单按 Win 仍补 tap，Win+V 路径不变。
+- **Alt/Win 呼出断链（`chord_cleanup_should_fire`）**：隐藏态钩子吞掉呼出组合时宿主已经收到修饰键↓，因此无论 `RegisterHotKey` 是否注册成功（`CLIP_HOTKEY_REGISTERED`）都必须吞掉呼出修饰键↑并补 `Ctrl↓ Ctrl↑ + 修饰键↑`；武装在 `rung_hidden_hotkey` 匹配时立即完成，不依赖 show 线程。
+
 ## 6. 别再做这些
 
 - ✗ 在 `translate` 里再插 `if`（回退到「顺序靠人记」的老路）；

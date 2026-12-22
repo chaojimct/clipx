@@ -280,6 +280,14 @@ static WIN_TAKEN: AtomicBool = AtomicBool::new(false);
 static WIN_USED: AtomicBool = AtomicBool::new(false);
 /// 接管开始时刻（ms）。钩子漏掉 Win↑ 时用它兜底，避免 Win 键永久失联。
 static WIN_TAKEN_AT: AtomicU64 = AtomicU64::new(0);
+/// 接管期间真实 Win↓ 的键位信息：合成 Win+其它键完整组合时还原同一颗 Win 键。
+static WIN_TAKEN_VK: AtomicU32 = AtomicU32::new(0);
+static WIN_TAKEN_SCAN: AtomicU32 = AtomicU32::new(0);
+static WIN_TAKEN_EXT: AtomicBool = AtomicBool::new(false);
+/// 接管期间 keydown 被我们吞掉、已用合成完整组合替代的物理键。
+/// 对应 keyup 必须继续吞掉，直到物理键真正抬起（含 Win 先松开、键后松开的顺序），
+/// 否则系统会收到孤立的 keyup，或者残留到下一次接管误吞别人的抬起。
+static WIN_CONSUMED_KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 /// 弹窗钉住或点外不关时，Explorer 前台按键放行。
 #[allow(dead_code)]
 static EXPLORER_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
@@ -414,12 +422,12 @@ static CTRL_CLICK_OK: AtomicBool = AtomicBool::new(true);
 /// 会让物理态一直是 down，按物理态判会把正常断链的补发也跳过，导致功能键永远卡住
 /// （2026-12-14 现场：Win/Alt 被“模拟按住”，之后每个键都变成组合键）。
 static MOD_DOWN_SEQ: AtomicU64 = AtomicU64::new(0);
-/// 主呼出热键（Clip）是否已由 RegisterHotKey 注册成功。
+/// 主呼出热键（Clip）是否已由 RegisterHotKey 注册成功（诊断/状态用）。
 ///
-/// 注册成功时**钩子绝不能再匹配/吞它**：
-/// - 吞掉会阻止 WM_HOTKEY 到达（RegisterHotKey 的键被 LL 钩子吞掉就不再触发）；
-/// - 吞掉还会带来「补合成抬起」的一整套注入 → Ctrl/Alt/Win 卡住、开始菜单乱弹。
-/// RegisterHotKey 的组合本身不会被宿主当 Alt 单击，所以断链也是多余的。
+/// 注意实际路由：隐藏态 `rung_hidden_hotkey` 仍会先匹配并吞掉呼出组合
+///（LL 钩子吞键后 WM_HOTKEY 不会再到达），所以无论注册成功与否，呼出修饰键
+/// 的断链都必须照常执行——不能用这个标志跳过 `chord_cleanup`，否则宿主会收到
+/// 孤立的 Alt↓/Alt↑，触发菜单并丢掉前台焦点（2026-12-22 现场）。
 static CLIP_HOTKEY_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_clip_hotkey_registered(v: bool) {
@@ -970,20 +978,35 @@ pub enum WinTake {
     Swallow,
     /// 吞掉并补一对 Win↓/Win↑ 交还系统：用户单按 Win，开始菜单照常弹。
     SwallowInjectTap,
-    /// 先补一发 Win↓，再把当前这个键放行：Win+其它键（Win+E/Tab/L）照常可用。
-    ReplayDownThenPass,
+    /// 吞掉当前键并合成一份**完整有序**的 Win 组合（Win↓ + 修饰键已在系统 +
+    /// 当前键↓/↑ + Win↑），替代「先放行物理键、异步补 Win↓」的竞态写法。
+    SwallowAsChord,
     /// 吞掉，并且这是我们要处理的 Win+V（调用方继续判轮选/呼出）。
     SwallowAsHotkey,
 }
 
+/// 接管期间要原样放行的非 Win 修饰键（Shift/Ctrl/Alt）。
+///
+/// 它们不能触发组合重放：系统必须自己看见这些键按着，`Win+Shift+S`、
+/// `Win+Ctrl+D` 这类组合才能成立。Win 键本身不在此列。
+fn win_takeover_passthrough_modifier(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5)
+}
+
+fn is_win_vk(vk: u32) -> bool {
+    vk == 0x5B || vk == 0x5C
+}
+
 /// 接管状态机的唯一判定（纯函数，单测覆盖）。
 ///
-/// 输入：当前键、事件方向、是否已在接管、接管期间是否已用过 V、接管是否已过期。
+/// 输入：当前键、事件方向、是否已在接管、接管期间是否已消费过（V 或其它组合）、
+/// 接管是否已过期。修饰键和「被吞 keydown 对应的 keyup」由调用方先行分流。
 /// 不变量：
 /// - 只有真实 Win↓ 能开启接管；
-/// - 接管期间 `pass_through`（非 V 的其它键）一定先把 Win↓ 补回去，Win 组合不失灵；
-/// - 用过 V 之后 Win↑ / V↑ 一律吞掉且不注入 —— 这是「松 Win 不弹开始菜单」的根；
-/// - 单按 Win（没用过 V）补一对 Win↓+Win↑，菜单行为不变。
+/// - 接管期间的非 V 键一律吞掉并由调用方合成完整有序的 Win 组合，
+///   绝不放行物理键去和异步补发的 Win↓ 抢时序（Win+E/Win+I 失灵的根因）；
+/// - 已消费过任意 Win 动作后，Win↑ 一律吞掉且不注入 —— 松 Win 不弹开始菜单；
+/// - 单按 Win（什么都没消费）补一对 Win↓+Win↑，菜单行为不变。
 pub fn win_take_action(
     vk: u32,
     down: bool,
@@ -992,7 +1015,7 @@ pub fn win_take_action(
     used: bool,
     stale: bool,
 ) -> WinTake {
-    let is_win = vk == 0x5B || vk == 0x5C;
+    let is_win = is_win_vk(vk);
     let is_v = vk == 0x56;
     // 接管过期（钩子漏了 Win↑）：当作没在接管，并把这次 Win↓ 重新接管一遍，
     // 这样「Win 卡死」最多卡一次、下一次按键就自愈。
@@ -1004,14 +1027,14 @@ pub fn win_take_action(
             WinTake::Pass
         };
     }
-    if is_win && up {
-        return if used {
-            WinTake::Swallow
-        } else {
-            WinTake::SwallowInjectTap
-        };
-    }
     if is_win {
+        if up {
+            return if used {
+                WinTake::Swallow
+            } else {
+                WinTake::SwallowInjectTap
+            };
+        }
         // 按住不放的自动重复：已经接管着，继续吞，不重复注入。
         return WinTake::Swallow;
     }
@@ -1025,7 +1048,12 @@ pub fn win_take_action(
             WinTake::Swallow
         };
     }
-    WinTake::ReplayDownThenPass
+    // 非 V 非 Win：按下吞掉并合成完整组合；抬起由调用方按 consumed 位吞掉。
+    if up {
+        WinTake::Swallow
+    } else {
+        WinTake::SwallowAsChord
+    }
 }
 
 /// 呼出热键的修饰键当前是否按着（自记账位；呼出瞬间快照用）。
@@ -1288,7 +1316,8 @@ mod platform {
     use super::{
         inline_tab_evt, is_visible, qf_set_session, send, KeyEvt, ALT_HELD, QF_ACTIVE, QF_ENABLED,
         QF_FRAME, INLINE_ACCEPTABLE, INLINE_GHOST, FJ_PICKER, FJ_TYPE_PASSTHROUGH, REPLACE_WIN_V,
-        WIN_HELD, WIN_TAKEN, WIN_TAKEN_AT, WIN_USED, win_take_action, WinTake,
+        WIN_HELD, WIN_TAKEN, WIN_TAKEN_AT, WIN_USED, WIN_TAKEN_VK, WIN_TAKEN_SCAN, WIN_TAKEN_EXT,
+        WIN_CONSUMED_KEYS, win_take_action, WinTake, is_win_vk, win_takeover_passthrough_modifier,
     };
 
     use std::sync::atomic::Ordering;
@@ -1663,6 +1692,14 @@ mod platform {
             &evt,
             super::BATCH_WATCH.load(Ordering::SeqCst),
         );
+        if allowed && matches!(evt, KeyEvt::Toggle | KeyEvt::CycleNext) {
+            // 只给主呼出热键（Alt/Win 修饰，见 `arm_summon_chord_cleanup`）武装断链，
+            // 其它全局热键（快查/密码库）修饰键不同，不能误伤普通 Alt 菜单。
+            // 在钩子里当场武装，不赌逻辑线程先跑完 show：Alt+` 快按时 Alt↑ 可能
+            // 先于 show 的 `arm_show_modifiers` 到达，那一发就会漏给宿主触发菜单并
+            // 抢走焦点（2026-12-22）。
+            super::arm_summon_chord_cleanup();
+        }
         allowed.then_some(Act::Emit(evt))
     }
 
@@ -2159,33 +2196,47 @@ mod platform {
     /// 不存在「按下期间没有别的键」这个判定，也就弹不出菜单，更不会留下卡住的 Win。
     ///
     /// 代价与补偿：接管期间非 V 的键要能用（Win+E / Win+Tab / Win+L），
-    /// 所以遇到别的键就先补一发 Win↓ 再把该键放行；单按 Win 补一对 Win↓+Win↑
-    /// 交还系统（开始菜单照常）。判定全在 [`win_take_action`] 里，有单测。
+    /// 但**不能**采用「放行物理键 + 独立线程异步补 Win↓」：物理键会先于补发的
+    /// Win↓ 到达系统，系统看到的是孤立 E/I，全部 Win 组合因此失效（2026-12-22 现场）。
+    /// 现在改为吞掉该键并合成完整有序组合：`Win↓ + 当前键↓/↑ + Win↑`（Shift/Ctrl/Alt
+    /// 已由系统自行接收），单按 Win 仍补一对 Win↓+Win↑ 交还系统（开始菜单照常）。
+    /// 判定全在 [`win_take_action`] 里，有单测。
     unsafe fn intercept_win_v(kb: &KBDLLHOOKSTRUCT, down: bool, up: bool) -> bool {
-        if !REPLACE_WIN_V.load(Ordering::SeqCst) {
-            return false;
-        }
         if kb.flags & LLKHF_INJECTED != KBDLLHOOKSTRUCT_FLAGS(0) {
             // 我们自己补的 Win↓/Win↑、别的工具注入的键都不参与接管。
             return false;
         }
         let vk = kb.vkCode;
-        let taken = WIN_TAKEN.load(Ordering::SeqCst);
+        let idx = (vk & 0xFF) as usize;
+        // 被吞过 keydown 的物理键，它的 keyup 必须成对吞掉；即使 Win 先松开、
+        // 接管已经结束，也要把这一发迟到的抬起吞掉（合成组合里已经有按键抬起）。
+        if up && !is_win_vk(vk) && WIN_CONSUMED_KEYS[idx].swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        if !REPLACE_WIN_V.load(Ordering::SeqCst) {
+            return false;
+        }
+        let had_taken = WIN_TAKEN.load(Ordering::SeqCst);
         let used = WIN_USED.load(Ordering::SeqCst);
-        let stale = taken && now_ms().saturating_sub(WIN_TAKEN_AT.load(Ordering::SeqCst)) > 8_000;
+        let stale = had_taken && now_ms().saturating_sub(WIN_TAKEN_AT.load(Ordering::SeqCst)) > 8_000;
         if stale {
             // 钩子漏掉了真实 Win↑（线程卡过、钩子被重装）。接管超时后必须**当作
-            // 没在接管**，否则用户下一次普通按键会走 `ReplayDownThenPass` 补一发
-            // 幽灵 Win↓ —— 之后所有键都变 Win 组合，比漏一次按键糟得多。
+            // 没在接管**，否则用户下一次普通按键会凭空合成幽灵 Win 组合。
             WIN_TAKEN.store(false, Ordering::SeqCst);
             WIN_USED.store(false, Ordering::SeqCst);
             WIN_HELD.store(false, Ordering::SeqCst);
+            clear_win_consumed();
             crate::win_popup::append_debug_log(
                 "winv_debug.log",
                 &format!("take-stale vk=0x{vk:X} -> 放弃接管（漏了 Win↑）"),
             );
         }
-        let action = win_take_action(vk, down, up, taken, used, stale);
+        let taken = had_taken && !stale;
+        // Shift/Ctrl/Alt 放行给系统：Win+Shift+S / Win+Ctrl+D 需要系统自己看见它们。
+        if taken && win_takeover_passthrough_modifier(vk) {
+            return false;
+        }
+        let action = win_take_action(vk, down, up, taken, used, false);
         if action == WinTake::Pass {
             return false;
         }
@@ -2193,26 +2244,27 @@ mod platform {
         crate::win_popup::append_debug_log(
             "winv_debug.log",
             &format!(
-                "take vk=0x{vk:X} down={down} up={up} taken={} used={} -> {action:?}",
-                taken && !stale,
-                used,
+                "take vk=0x{vk:X} down={down} up={up} taken={taken} used={used} -> {action:?}",
             ),
         );
         match action {
             WinTake::Pass => false,
             WinTake::Swallow => {
-                if down && (vk == 0x5B || vk == 0x5C) {
-                    // 开启接管：记账时间戳，V 还没来，用过的标记先清空。
-                    // 已经在接管里（自动重复/过期重来）不动 `WIN_USED`——
-                    // 否则「按住 Win 连点 V」中间夹一次重复会把轮选记成首次 V。
+                if is_win_vk(vk) && down {
+                    // 开启接管：记账时间戳，本轮还没消费任何动作，清掉上一轮残留的
+                    // consumed 位（上一轮若漏了 keyup，不能影响这一轮键抬起判定）。
                     if !taken {
                         WIN_USED.store(false, Ordering::SeqCst);
+                        clear_win_consumed();
                     }
+                    WIN_TAKEN_VK.store(vk, Ordering::SeqCst);
+                    WIN_TAKEN_SCAN.store(kb.scanCode, Ordering::SeqCst);
+                    WIN_TAKEN_EXT.store(ext, Ordering::SeqCst);
                     WIN_TAKEN.store(true, Ordering::SeqCst);
                     WIN_TAKEN_AT.store(now_ms(), Ordering::SeqCst);
-                } else if up && (vk == 0x5B || vk == 0x5C) {
-                    // 用过 V：吞掉 Win↑ 且**什么都不注入**——系统没有那次按下，
-                    // 不需要收尾，也不会弹开始菜单（本次修复的核心）。
+                } else if is_win_vk(vk) && up {
+                    // 已消费过（V 或其它 Win 组合）：吞掉 Win↑ 且**什么都不注入**——
+                    // 系统看到的是已经收尾的完整组合，不会弹出开始菜单。
                     WIN_TAKEN.store(false, Ordering::SeqCst);
                     WIN_USED.store(false, Ordering::SeqCst);
                     clear_chord_cleanup();
@@ -2234,22 +2286,40 @@ mod platform {
             }
             WinTake::SwallowInjectTap => {
                 // 单按 Win：把这对 Win↓/Win↑ 补回去，开始菜单/系统行为保持原样。
+                let win_vk = WIN_TAKEN_VK.load(Ordering::SeqCst);
+                let win_vk = if is_win_vk(win_vk) { win_vk } else { vk };
                 WIN_TAKEN.store(false, Ordering::SeqCst);
                 WIN_USED.store(false, Ordering::SeqCst);
                 clear_chord_cleanup();
-                inject_win_tap(vk, ext);
+                enqueue_win_injection(WinInjectJob::Tap {
+                    vk: win_vk,
+                    scan: WIN_TAKEN_SCAN.load(Ordering::SeqCst),
+                    ext: WIN_TAKEN_EXT.load(Ordering::SeqCst),
+                });
                 true
             }
-            WinTake::ReplayDownThenPass => {
-                // Win+别的键：先补 Win↓ 让系统恢复「Win 按着」，再把当前键放行。
-                // 之后 Win↑ 会由系统正常收到，接管到此结束。
-                WIN_TAKEN.store(false, Ordering::SeqCst);
-                WIN_USED.store(false, Ordering::SeqCst);
-                inject_win_down(vk, ext);
-                false
+            WinTake::SwallowAsChord => {
+                // 非 V 的 Win 组合：吞掉物理按键，由串行注入线程按顺序合成一份完整
+                // `Win↓ + 按键↓ + 按键↑ + Win↑`。物理按键不再放行，彻底消除「按键先到、
+                // Win↓ 后到」的竞态；用户按着 Win 连按多个组合也能逐个成立。
+                let repeated = WIN_CONSUMED_KEYS[idx].swap(true, Ordering::SeqCst);
+                WIN_USED.store(true, Ordering::SeqCst);
+                if !repeated {
+                    let win_vk = WIN_TAKEN_VK.load(Ordering::SeqCst);
+                    enqueue_win_injection(WinInjectJob::Chord {
+                        win_vk: if is_win_vk(win_vk) { win_vk } else { 0x5B },
+                        win_scan: WIN_TAKEN_SCAN.load(Ordering::SeqCst),
+                        win_ext: WIN_TAKEN_EXT.load(Ordering::SeqCst),
+                        key_vk: vk,
+                        key_scan: kb.scanCode,
+                        key_ext: ext,
+                    });
+                }
+                true
             }
             WinTake::SwallowAsHotkey => {
                 // 这轮第一个 V：真正的 Win+V 动作。重复 V 且面板可见 = 轮选。
+                WIN_CONSUMED_KEYS[idx].store(true, Ordering::SeqCst);
                 WIN_USED.store(true, Ordering::SeqCst);
                 let repeat = used;
                 let win = true; // 走的是接管路径 ⇒ Win 名义上按着（物理态被吞，不可读）
@@ -2275,51 +2345,101 @@ mod platform {
         }
     }
 
-    /// 补一对 Win↓+Win↑ 交还系统（单按 Win = 弹开始菜单）。
-    /// 独立线程做：钩子回调里 SendInput/sleep 会卡整个系统键盘（`18924c5` 的教训）。
-    fn inject_win_tap(vk: u32, ext: bool) {
-        let _ = std::thread::Builder::new()
-            .name("clipx-win-tap".into())
-            .spawn(move || {
-                let win = VIRTUAL_KEY(vk as u16);
-                let ext_flag = if ext {
-                    KEYEVENTF_EXTENDEDKEY
-                } else {
-                    windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
-                };
-                let inputs = [win_key(win, ext_flag), win_key(win, KEYEVENTF_KEYUP | ext_flag)];
-                unsafe {
-                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                }
-            });
+    fn clear_win_consumed() {
+        for k in super::WIN_CONSUMED_KEYS.iter() {
+            k.store(false, Ordering::SeqCst);
+        }
     }
 
-    /// 补一发 Win↓（Win+别的键的组合需要系统先认为 Win 按着）。
-    fn inject_win_down(vk: u32, ext: bool) {
-        let _ = std::thread::Builder::new()
-            .name("clipx-win-down".into())
-            .spawn(move || {
-                WIN_HELD.store(true, Ordering::SeqCst);
-                let ext_flag = if ext {
-                    KEYEVENTF_EXTENDEDKEY
-                } else {
-                    windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
-                };
-                unsafe {
-                    let _ = SendInput(
-                        &[win_key(VIRTUAL_KEY(vk as u16), ext_flag)],
-                        std::mem::size_of::<INPUT>() as i32,
-                    );
+    /// 串行 Win 注入任务：Tap = 单按 Win；Chord = Win+一个非 V 键的完整点按。
+    /// 单线程 + 无界 channel 保证用户快速连按多个 Win 组合时注入顺序不乱。
+    #[derive(Clone, Copy)]
+    enum WinInjectJob {
+        Tap {
+            vk: u32,
+            scan: u32,
+            ext: bool,
+        },
+        Chord {
+            win_vk: u32,
+            win_scan: u32,
+            win_ext: bool,
+            key_vk: u32,
+            key_scan: u32,
+            key_ext: bool,
+        },
+    }
+
+    static WIN_INJ_TX: std::sync::OnceLock<std::sync::mpsc::Sender<WinInjectJob>> =
+        std::sync::OnceLock::new();
+
+    fn enqueue_win_injection(job: WinInjectJob) {
+        let tx = WIN_INJ_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<WinInjectJob>();
+            let _ = std::thread::Builder::new()
+                .name("clipx-win-inject".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        send_win_injection(job);
+                    }
+                });
+            tx
+        });
+        let _ = tx.send(job);
+    }
+
+    /// 独立线程做 SendInput：钩子回调里 SendInput/sleep 会卡整个系统键盘（`18924c5` 的教训）。
+    fn send_win_injection(job: WinInjectJob) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS;
+        let ext_flag = |e: bool| -> KEYBD_EVENT_FLAGS {
+            if e {
+                KEYEVENTF_EXTENDEDKEY
+            } else {
+                KEYBD_EVENT_FLAGS(0)
+            }
+        };
+        unsafe {
+            match job {
+                WinInjectJob::Tap { vk, scan, ext } => {
+                    let x = ext_flag(ext);
+                    let inputs = [
+                        win_key(vk, scan, x),
+                        win_key(vk, scan, KEYEVENTF_KEYUP | x),
+                    ];
+                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
                 }
-            });
+                WinInjectJob::Chord {
+                    win_vk,
+                    win_scan,
+                    win_ext,
+                    key_vk,
+                    key_scan,
+                    key_ext,
+                } => {
+                    let wx = ext_flag(win_ext);
+                    let kx = ext_flag(key_ext);
+                    // 一次 SendInput 投递整个顺序，系统输入队列严格按此顺序处理，
+                    // 不存在物理键抢在 Win↓ 前面的窗口。
+                    let inputs = [
+                        win_key(win_vk, win_scan, wx),
+                        win_key(key_vk, key_scan, kx),
+                        win_key(key_vk, key_scan, KEYEVENTF_KEYUP | kx),
+                        win_key(win_vk, win_scan, KEYEVENTF_KEYUP | wx),
+                    ];
+                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                }
+            }
+        }
     }
 
     fn win_key(
-        vk: VIRTUAL_KEY,
+        vk: u32,
+        scan: u32,
         flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS,
     ) -> INPUT {
         let ki = KEYBDINPUT {
-            wVk: vk,
+            wVk: VIRTUAL_KEY(vk as u16),
+            wScan: scan as u16,
             dwFlags: flags,
             ..Default::default()
         };
@@ -2440,9 +2560,12 @@ mod platform {
     /// 这一次真实修饰键↑ 要不要走「断链」：呼出前的修饰键从没武装过单击语义。
     /// `ALT_ARMED` 只可能在面板可见期间被 `handle_alt_down` 置位（用户重新按下
     /// Alt 想开菜单），那种抬起必须交给 `handle_alt_up`，不能被断链抢走。
+    ///
+    /// 不能因为 `CLIP_HOTKEY_REGISTERED` 为真就跳过：隐藏态钩子仍是实际匹配并吞掉
+    /// 呼出组合的那条路径（吞键后系统不会再发 WM_HOTKEY），而修饰键↓早已放行给宿主。
+    /// 跳过断链会让宿主收到一次孤立 Alt↓/Alt↑ → 触发菜单、焦点丢失（2026-12-22 现场）。
 pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool {
-    // 热键已注册时不做断链：那条路径不再吞任何键，宿主也不会把 Alt 当单击。
-    pending && !alt_armed && !super::CLIP_HOTKEY_REGISTERED.load(Ordering::SeqCst)
+    pending && !alt_armed
 }
 
     /// 吞掉真实修饰键↑ 之后的收尾：合成 Ctrl↓/Ctrl↑ + 修饰键↑。
@@ -3860,6 +3983,11 @@ fn translate(vk: u32, scan: u32) -> Option<KeyEvt> {
             assert!(chord_cleanup_should_fire(true, false));
             assert!(!chord_cleanup_should_fire(true, true));
             assert!(!chord_cleanup_should_fire(false, false));
+            // 回归（2026-12-22）：RegisterHotKey 注册成功也不能跳过断链。
+            // 隐藏态钩子仍会吞掉呼出组合，宿主只收到孤立的 Alt↓/Alt↑ → 失焦。
+            super::super::set_clip_hotkey_registered(true);
+            assert!(chord_cleanup_should_fire(true, false));
+            super::super::set_clip_hotkey_registered(false);
         }
     }
 }
@@ -4195,16 +4323,28 @@ mod tests {
     }
 
     #[test]
-    fn win_plus_other_key_replays_win_down() {
-        // Win+E / Win+Tab / Win+L：先补 Win↓ 再把键放行，组合不失灵。
+    fn win_plus_other_key_swallows_as_full_chord() {
+        // Win+E / Win+Tab / Win+L：物理键必须吞掉并交给串行注入线程合成完整组合，
+        // 不能再放行物理键与异步 Win↓ 抢时序（Win+E/Win+I 全部失效的根因）。
         assert_eq!(
             win_take_action(0x45, true, false, true, false, false),
-            WinTake::ReplayDownThenPass
+            WinTake::SwallowAsChord
         );
         assert_eq!(
             win_take_action(0x09, true, false, true, true, false),
-            WinTake::ReplayDownThenPass
+            WinTake::SwallowAsChord
         );
+        // 已被吞过 down 的键，抬起成对吞掉；即使窗口状态已 used 也不放行。
+        assert_eq!(
+            win_take_action(0x45, false, true, true, true, false),
+            WinTake::Swallow
+        );
+        // Shift/Ctrl/Alt 不参与组合重放，必须原样放行让系统自己组 Win+Shift+S 等。
+        for vk in [0x10u32, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            assert!(win_takeover_passthrough_modifier(vk), "vk=0x{vk:X}");
+        }
+        assert!(!win_takeover_passthrough_modifier(0x45));
+        assert!(!win_takeover_passthrough_modifier(WIN_L));
     }
 
     #[test]
