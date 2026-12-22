@@ -117,9 +117,9 @@ mod imp {
     };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
-        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW,
+        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -337,6 +337,55 @@ mod imp {
                     delete_default(&k);
                 }
             }
+            // ProgID 级覆盖同样恢复（与 DLL 侧 unregister 保持同一套备份格式）。
+            let saved_progids: Vec<String> = backup
+                .as_ref()
+                .and_then(|b| query_sz(b, Some("progids")))
+                .unwrap_or_default()
+                .lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            for progid in &saved_progids {
+                let sub =
+                    format!("Software\\Classes\\{progid}\\ShellEx\\{SHELL_HANDLER_KEY}");
+                let Some(k) = open_key(HKEY_CURRENT_USER, &sub, true) else {
+                    continue;
+                };
+                let cur = query_sz(&k, None).unwrap_or_default();
+                if !cur.trim().eq_ignore_ascii_case(CLSID_HANDLER_STR) {
+                    continue;
+                }
+                let had = backup
+                    .as_ref()
+                    .and_then(|b| {
+                        query_sz(b, Some(&format!("progid:{progid}#had")))
+                    })
+                    .unwrap_or_default();
+                let mut deleted = false;
+                if had == "1" {
+                    if let Some(old) = backup
+                        .as_ref()
+                        .and_then(|b| query_sz(b, Some(&format!("progid:{progid}"))))
+                    {
+                        set_sz(&k, None, &old);
+                    } else {
+                        delete_default(&k);
+                        deleted = true;
+                    }
+                } else {
+                    delete_default(&k);
+                    deleted = true;
+                }
+                drop(k);
+                if deleted {
+                    let wsub = wide(&sub);
+                    let _ = RegDeleteKeyW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(wsub.as_ptr()),
+                    );
+                }
+            }
             if let Some(k) = open_key(HKEY_CURRENT_USER, preview_handlers_sub(), true) {
                 delete_value(&k, CLSID_HANDLER_STR);
             }
@@ -353,6 +402,38 @@ mod imp {
                 let t = v.trim().to_string();
                 if !t.is_empty() {
                     return Some((t, root == HKEY_CURRENT_USER));
+                }
+            }
+        }
+        // 扩展名本身没有映射时，Explorer 会走默认 ProgID（或 UserChoice）下的预览器，
+        // 例如 WPS/Office 接管 .docx/.xlsx/.csv/.pptx。
+        let ext_sub = format!("Software\\Classes\\.{ext}");
+        let mut progids: Vec<String> = Vec::new();
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Some(v) = read_reg_sz(root, &ext_sub, None) {
+                let t = v.trim().to_string();
+                if !t.is_empty() && !progids.iter().any(|p| p.eq_ignore_ascii_case(&t)) {
+                    progids.push(t);
+                }
+            }
+        }
+        let uc_sub = format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.{ext}\\UserChoice"
+        );
+        if let Some(v) = read_reg_sz(HKEY_CURRENT_USER, &uc_sub, Some("ProgId")) {
+            let t = v.trim().to_string();
+            if !t.is_empty() && !progids.iter().any(|p| p.eq_ignore_ascii_case(&t)) {
+                progids.push(t);
+            }
+        }
+        for progid in progids {
+            let ps = format!("Software\\Classes\\{progid}\\ShellEx\\{SHELL_HANDLER_KEY}");
+            for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+                if let Some(v) = read_reg_sz(root, &ps, None) {
+                    let t = v.trim().to_string();
+                    if !t.is_empty() {
+                        return Some((t, root == HKEY_CURRENT_USER));
+                    }
                 }
             }
         }

@@ -1,6 +1,6 @@
 //! 预览内容加载与跨格式统一模型（纯数据，Send，不碰 GDI/窗口）。
 //!
-//! `load_from_path` / `load_from_bytes` 在后台线程运行，产出 [`PreviewContent`]；
+//! `load_from_path` 在后台线程运行，产出 [`PreviewContent`]；
 //! UI 线程拿到后转成 GDI 位图并按当前客户区尺寸做流式排版。
 
 use std::path::Path;
@@ -331,7 +331,22 @@ fn convert_table(col_weights: &[f32], rows: Vec<Vec<String>>) -> Option<FlowBloc
     let weights = if col_weights.len() == ncols && col_weights.iter().all(|w| *w > 0.0) {
         col_weights.to_vec()
     } else {
-        vec![1.0; ncols]
+        // 无显式列宽时按内容长度估权重（CJK 记 2 个宽度），避免 29 列等宽挤压成竖排。
+        (0..ncols)
+            .map(|ci| {
+                let max_w = out
+                    .iter()
+                    .take(8)
+                    .map(|r| {
+                        r.get(ci)
+                            .map(|s| s.chars().fold(0usize, |n, c| n + if c as u32 > 0x2E80 { 2 } else { 1 }))
+                            .unwrap_or(0)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                (max_w as f32).clamp(4.0, 40.0)
+            })
+            .collect()
     };
     Some(FlowBlock::Table {
         col_weights: weights,
@@ -578,74 +593,6 @@ pub fn load_from_path(path: &str) -> Result<PreviewContent, String> {
     Ok(flow_from_plain(&rp.view.info, &rp.view.text, rp.view.mono))
 }
 
-/// IInitializeWithStream 的兜底：流里没有路径，按魔数识别图片/PDF/Office Zip 或文本。
-pub fn load_from_bytes(bytes: Vec<u8>) -> Result<PreviewContent, String> {
-    if bytes.is_empty() {
-        return Err("空文件".into());
-    }
-    if bytes.len() as u64 > MAX_DOC_BYTES {
-        return Err("流内容超过 64 MiB 预览上限".into());
-    }
-    if bytes.starts_with(b"%PDF") {
-        let doc = PdfDocument::from_bytes(bytes)?;
-        let count = doc.page_count().max(1);
-        let first = doc.render_page(0, 1800)?;
-        return Ok(PreviewContent::Pdf(PdfPreviewState {
-            doc: Arc::new(doc),
-            page_count: count,
-            first_page: page_to_rgba(&first),
-        }));
-    }
-    if let Ok(img) = image::load_from_memory(&bytes) {
-        return Ok(PreviewContent::Image(
-            RgbaImage::from_rgb(img.to_rgba8()).shrink_to_fit(2400),
-        ));
-    }
-    // Zip 包（docx/xlsx/pptx）：写临时文件后走统一解析器。
-    if bytes.starts_with(b"PK\x03\x04") {
-        if let Some(ext) = sniff_zip_ext(&bytes) {
-            let tmp = std::env::temp_dir().join(format!(
-                "clipx-preview-{}-{}.{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0),
-                ext
-            ));
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let res = load_from_path(&tmp.to_string_lossy());
-                let _ = std::fs::remove_file(&tmp);
-                if res.is_ok() {
-                    return res;
-                }
-            }
-        }
-    }
-    // 纯文本兜底（UTF-8 有损；大文本只保留头部）。
-    let head = &bytes[..bytes.len().min(64 * 1024)];
-    if head.iter().take(8192).all(|&b| b != 0) {
-        let text = String::from_utf8_lossy(head).to_string();
-        return Ok(flow_from_plain("", &text, false));
-    }
-    Err("不支持的二进制格式".into())
-}
-
-fn sniff_zip_ext(bytes: &[u8]) -> Option<&'static str> {
-    let cur = std::io::Cursor::new(bytes);
-    let mut zip = zip::ZipArchive::new(cur).ok()?;
-    if zip.by_name("word/document.xml").is_ok() {
-        return Some("docx");
-    }
-    if zip.by_name("xl/workbook.xml").is_ok() {
-        return Some("xlsx");
-    }
-    if zip.by_name("ppt/presentation.xml").is_ok() {
-        return Some("pptx");
-    }
-    None
-}
-
 pub fn render_pdf_page(doc: &PdfDocument, idx: u32, max_edge: u32) -> Result<RgbaImage, String> {
     let page = doc.render_page(idx, max_edge)?;
     Ok(page_to_rgba(&page))
@@ -687,6 +634,23 @@ mod tests {
         }
         for e in ["png", "pdf", "docx", "xlsx", "pptx", "md", "txt"] {
             assert!(set.contains(e), "missing {e}");
+        }
+    }
+
+    #[test]
+    fn wide_table_weights_follow_content() {
+        let rows = vec![
+            vec!["标题标题标题".into(), "1234567890".into(), "".into()],
+            vec!["x".into(), "y".into(), "z".into()],
+        ];
+        match convert_table(&[], rows).expect("table") {
+            FlowBlock::Table { col_weights, .. } => {
+                assert_eq!(col_weights.len(), 3);
+                assert!(col_weights[0] > col_weights[1], "{col_weights:?}");
+                assert!(col_weights[1] > col_weights[2], "{col_weights:?}");
+                assert!(col_weights[2] >= 4.0, "{col_weights:?}");
+            }
+            _ => panic!("expected table"),
         }
     }
 }

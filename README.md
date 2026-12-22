@@ -52,7 +52,7 @@ Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + 
 
 ### 系统集成
 - **资源管理器预览插件（设置 → 插件）**：
-  - **预览窗格（`IPreviewHandler`）**：启用后把 Clipx 注册为资源管理器预览窗格处理器（HKCU，按扩展名覆盖并备份原处理器），覆盖图片、PDF、Office/Markdown/文本代码等格式；关闭时恢复原有预览器。处理器以独立 COM DLL（`clipx_preview_handler.dll`）实现，CLSID 绑定系统预览处理器代理宿主（`AppID={6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`，由 `prevhost.exe` 加载），不直接加载进 `explorer.exe`，避免同步解析阻塞资源管理器 UI 线程。
+  - **预览窗格（`IPreviewHandler`）**：启用后把 Clipx 注册为资源管理器预览窗格处理器（HKCU，按扩展名与 WPS/Office 等类型的 ProgID 覆盖并备份原处理器），覆盖图片、PDF、Office/Markdown/文本代码等格式；关闭时恢复原有预览器。处理器以独立 COM DLL（`clipx_preview_handler.dll`）实现，CLSID 绑定系统预览处理器代理宿主（`AppID={6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`，由 `prevhost.exe` 加载），不直接加载进 `explorer.exe`；仅实现 `IInitializeWithFile`（不使用 `IInitializeWithStream`，低完整性 prevhost 无法写临时目录，走文件路径可稳定解析 docx/xlsx/pptx 等 Zip 文档）。
   - **空格预览（Quick Look 式）**：在资源管理器文件列表选中文件按空格弹出预览浮窗，再按空格或 Esc 关闭；点击别处、切换窗口或焦点进入编辑框时自动收起。浮窗围绕资源管理器窗口居中、按内容自适应尺寸（图片按比例、文本按行数、文档按类型），精简为单行标题栏（文件名 + 类型/大小 + Esc 关闭）与正文。启用时可检测占用空格预览的冲突软件（如 PowerToys Peek、QuickLook、Seer）并给出提醒（只提醒，不自动关闭对方）。
   - 两者共用同一套支持格式矩阵、`clipx-doc`/`xdoc-model` 解析与 PDF 光栅，以及外观主题；仅渲染承载层不同（Explorer 内 GDI 子窗 / GPUI 独立浮窗）。
 - 托盘/菜单栏常驻与菜单、全局热键、开机自启（Windows 计划任务 / macOS 登录项）、Win+V 替换（Windows 可选）、通知、GitHub Release 更新检查与可选自动更新。

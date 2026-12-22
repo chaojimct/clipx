@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- **资源管理器预览窗格：修复 Office/WPS 类型无预览与 docx 解析失败**：
+  - **ProgID 级预览器覆盖**：Explorer 对 `.docx/.xlsx/.xls/.csv/.pptx/.ppt/.rtf` 等 WPS/Office 关联类型会优先使用默认 ProgID（或 UserChoice）下 `ShellEx\{8895…}` 的预览处理器，仅注册扩展名映射会被绕过，表现为右侧空白或「没有预览。」。`register()` 现在解析每个支持扩展名的默认 ProgID 与 UserChoice，发现 ProgID 已有第三方预览处理器时写入 HKCU ProgID 覆盖，并把原 HKCU 值/是否存在备份到 `CLIPX\ClipxBackup`；`unregister()` 与 clipx-app 的纯 Rust 兜底同步恢复/删除，删除临时新建的空键。冲突摘要也支持在扩展名映射缺失时回落到 ProgID 探测。
+  - **移除 `IInitializeWithStream`，改为仅 `IInitializeWithFile`**：`prevhost.exe` 低完整性进程无法写入临时目录，原流初始化路径把 Office Zip 写临时文件再解析会失败并显示「不支持的二进制格式」。处理器只暴露 `IInitializeWithFile` 后由 `prevhost` 传入真实文件路径，docx/xlsx/pptx 与主面板走同一套 `clipx-doc` 路径解析，也不再需要流缓冲与临时文件清理代码。
+  - **预览窗格表格可读性**：表格预览按 56px 最小可读列宽限制显示列数，并按单元格内容长度（CJK 记双宽）分配剩余列宽，修复窄预览窗下几十列被等分挤压成竖排文字的问题。
+  - **验证**：`cargo test -p clipx-preview-handler` 5 passed；`cargo test -p clipx-app --bin clipx` 331 passed / 6 ignored；真机 Explorer 新窗口逐格式验证 `.md/.docx/.xlsx/.csv/.pptx/.pdf/.png` 均正常渲染，反注册后 WPS ProgID 与各扩展名原处理器映射逐项恢复、临时覆盖键被清理。
 - **资源管理器预览双插件：真机问题修复与空格预览体验打磨**：
   - **预览窗格改用代理宿主**：预览处理器 CLSID 注册补充 `AppID={6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`（Windows 预览处理器代理宿主 `prevhost.exe`）与 `DisplayName`。此前缺少 AppID 会导致 `clipx_preview_handler.dll` 直接加载进 `explorer.exe`：预览窗格不显示，选中文档时同步解析/渲染还会卡住资源管理器 UI 线程（表现为热键、文件搜索间歇全部失灵）。真机验证选中 Markdown 后 `prevhost.exe` 已加载 `clipx_preview_handler.dll`，资源管理器右侧预览窗格正常绘制。
   - **空格预览窗口自适应尺寸并精简 UI**：移除固定 62%×78% 尺寸，改为按内容计算理想窗口大小——图片按长宽比（最长边约 720 逻辑像素）、文本按最长行与行数、docx/md 按正文估算、PDF/PPTX/XLSX 按类型给舒适尺寸；加载完成后再按最终内容收一次尺寸，围绕资源管理器居中并钳制在工作区与目标窗口内。空格模式标题栏压缩为 34px 单行（文件名 + 类型/大小 + `Esc 关闭`），不画底栏与复制/拖宽控件。

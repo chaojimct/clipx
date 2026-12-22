@@ -27,7 +27,6 @@ mod win {
         S_OK, WIN32_ERROR,
     };
     use windows::Win32::Graphics::Gdi::LOGFONTW;
-    use windows::Win32::System::Com::IStream;
     use windows::Win32::System::LibraryLoader::{
         GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -35,11 +34,11 @@ mod win {
     use windows::Win32::System::Ole::{IObjectWithSite, IObjectWithSite_Impl, IOleWindow, IOleWindow_Impl};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
-        REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+        RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::{
-        IInitializeWithFile, IInitializeWithFile_Impl, IInitializeWithStream, IInitializeWithStream_Impl,
+        IInitializeWithFile, IInitializeWithFile_Impl,
     };
     use windows::Win32::UI::Shell::{
         IPreviewHandler, IPreviewHandler_Impl, IPreviewHandlerVisuals, IPreviewHandlerVisuals_Impl,
@@ -47,7 +46,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, MSG, SetParent, WM_KEYDOWN, WM_SYSKEYDOWN};
 
     use crate::content::SUPPORTED_EXTS;
-    use crate::render::{create_ui, LoadSource, Ui};
+    use crate::render::{create_ui, Ui};
 
     /// Clipx 预览处理器的固定 CLSID（与 clipx-app `preview_plugins.rs` 共用）。
     pub const CLSID_HANDLER: GUID = GUID::from_u128(0xc11f_9a63_5d2e_4f8b_a7c1_9e6b_3d5a_7f21);
@@ -60,15 +59,17 @@ mod win {
     const PREVIEW_HOST_APPID: &str = "{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}";
     const CLSID_KEY_PATH: &str = "Software\\Classes\\CLSID\\{C11F9A63-5D2E-4F8B-A7C1-9E6B3D5A7F21}";
     const PREVIEW_HANDLERS_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers";
-    const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
     // ------------------------------------------------------------ COM 对象
 
+    /// 只实现 `IInitializeWithFile`、不实现 `IInitializeWithStream`：
+    /// Explorer 在低完整性 prevhost 中运行预览处理器，无法写入临时目录；
+    /// 走流初始化只能把 Office Zip 落盘再解析，真实 docx/xlsx/pptx 会失败。
+    /// 只给文件路径时 `prevhost` 直接调用 `IInitializeWithFile`，解析与主面板一致。
     #[derive(Default)]
     #[implement(
         IPreviewHandler,
         IInitializeWithFile,
-        IInitializeWithStream,
         IObjectWithSite,
         IOleWindow,
         IPreviewHandlerVisuals
@@ -76,7 +77,6 @@ mod win {
     struct Handler {
         ui: RefCell<Option<Box<Ui>>>,
         path: RefCell<Option<String>>,
-        bytes: RefCell<Option<Vec<u8>>>,
         site: RefCell<Option<IUnknown>>,
     }
 
@@ -139,16 +139,12 @@ mod win {
         }
 
         fn DoPreview(&self) -> Result<()> {
-            let source = if let Some(p) = self.path.borrow().clone() {
-                Some(LoadSource::Path(p))
-            } else {
-                self.bytes.borrow().clone().map(LoadSource::Bytes)
-            };
+            let source = self.path.borrow().clone();
             let mut guard = self.ui.borrow_mut();
             if let Some(ui) = guard.as_mut() {
                 if !ui.hwnd.0.is_null() && unsafe { IsWindow(Some(ui.hwnd)).as_bool() } {
                     match source {
-                        Some(src) => ui.start_load(src),
+                        Some(path) => ui.start_load_path(path),
                         None => ui.fail("未指定要预览的文件"),
                     }
                     return Ok(());
@@ -164,7 +160,6 @@ mod win {
                 drop(ui);
             }
             self.path.borrow_mut().take();
-            self.bytes.borrow_mut().take();
             self.site.borrow_mut().take();
             Ok(())
         }
@@ -210,37 +205,6 @@ mod win {
                 return Err(E_INVALIDARG.into());
             }
             *self.path.borrow_mut() = Some(path);
-            self.bytes.borrow_mut().take();
-            *self.site.borrow_mut() = None;
-            Ok(())
-        }
-    }
-
-    impl IInitializeWithStream_Impl for Handler_Impl {
-        fn Initialize(&self, pstream: Ref<'_, IStream>, _grfmode: u32) -> Result<()> {
-            let stream = pstream.ok()?;
-            let mut data: Vec<u8> = Vec::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let mut read: u32 = 0;
-                let hr = unsafe {
-                    stream.Read(
-                        buf.as_mut_ptr() as *mut c_void,
-                        buf.len() as u32,
-                        Some(&mut read),
-                    )
-                };
-                hr.ok()?;
-                if read == 0 {
-                    break;
-                }
-                if data.len() + read as usize > MAX_STREAM_BYTES {
-                    return Err(E_FAIL.into());
-                }
-                data.extend_from_slice(&buf[..read as usize]);
-            }
-            *self.bytes.borrow_mut() = Some(data);
-            self.path.borrow_mut().take();
             *self.site.borrow_mut() = None;
             Ok(())
         }
@@ -478,10 +442,95 @@ mod win {
         wide_z(&format!("{ext}{suffix}"))
     }
 
+    fn progid_backup_name(progid: &str, suffix: &str) -> Vec<u16> {
+        wide_z(&format!("progid:{progid}{suffix}"))
+    }
+
+    fn read_hive_sz(hive: HKEY, sub: &str, name: &str) -> Option<String> {
+        let key = reg_open(hive, sub, false).ok().flatten()?;
+        let val = if name.is_empty() {
+            reg_get_sz(&key, w!("")).ok().flatten()
+        } else {
+            let name_w = wide_z(name);
+            reg_get_sz(&key, PCWSTR(name_w.as_ptr())).ok().flatten()
+        }?;
+        let trimmed = val.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    fn push_progid(out: &mut Vec<String>, progid: String) {
+        let p = progid.trim().to_string();
+        if p.is_empty() {
+            return;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+            out.push(p);
+        }
+    }
+
+    /// 某个扩展名可能解析到的 ProgID：Classes\.ext 默认值（HKCU 优先、HKLM 兜底）
+    /// 以及资源管理器 UserChoice\ProgId。Explorer 对 Office/WPS 等类型会优先使用
+    /// ProgID 下 `ShellEx\{8895…}` 的预览处理器，仅改扩展名映射会被它们抢走。
+    fn progids_for_ext(ext: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let ext_sub = format!("Software\\Classes\\.{ext}");
+        for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Some(p) = read_hive_sz(hive, &ext_sub, "") {
+                push_progid(&mut out, p);
+            }
+        }
+        let uc_sub = format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.{ext}\\UserChoice"
+        );
+        if let Some(p) = read_hive_sz(HKEY_CURRENT_USER, &uc_sub, "ProgId") {
+            push_progid(&mut out, p);
+        }
+        out
+    }
+
+    fn restore_progid_override(backup: Option<&RegKey>, progid: &str) {
+        let sub = format!("Software\\Classes\\{progid}\\ShellEx\\{SHELL_HANDLER_KEY}");
+        let mut deleted_our_value = false;
+        if let Ok(Some(key)) = reg_open(HKEY_CURRENT_USER, &sub, true) {
+            let current = reg_get_sz(&key, w!("")).ok().flatten();
+            if current
+                .as_deref()
+                .map(|s| s.trim().eq_ignore_ascii_case(CLSID_HANDLER_STR))
+                .unwrap_or(false)
+            {
+                let had_name = progid_backup_name(progid, "#had");
+                let had = backup.and_then(|b| {
+                    reg_get_sz(b, PCWSTR(had_name.as_ptr())).ok().flatten()
+                });
+                if had.as_deref() == Some("1") {
+                    let name = progid_backup_name(progid, "");
+                    let prev = backup
+                        .and_then(|b| reg_get_sz(b, PCWSTR(name.as_ptr())).ok().flatten())
+                        .unwrap_or_default();
+                    let _ = reg_set_sz(&key, w!(""), &prev);
+                } else {
+                    reg_delete_value(&key, w!(""));
+                    deleted_our_value = true;
+                }
+            }
+        }
+        drop(reg_open(HKEY_CURRENT_USER, &sub, false));
+        // 仅删除删空后只剩空壳的键；恢复过原值或还有其他值的键保留。
+        if deleted_our_value {
+            let sub_w = wide_z(&sub);
+            unsafe {
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()));
+            }
+        }
+    }
+
     /// 注册预览处理器到当前用户（HKCU）：
     /// - `CLSID\{…}` / `InprocServer32` 指向 DLL；
     /// - `PreviewHandlers` 列出处理器；
     /// - 为每个支持扩展名写 `HKCU\Software\Classes\.ext\shellex\{8895…}` 映射；
+    /// - 对带有既有预览处理器的 ProgID（WPS/Office 等）同时写
+    ///   `HKCU\Software\Classes\<ProgID>\ShellEx\{8895…}` 覆盖，否则 Explorer 会
+    ///   优先走 ProgID 的处理器而绕开扩展名映射；
     /// - 原 HKCU 映射备份到 `CLSID\{…}\ClipxBackup`，关闭时恢复。
     pub fn register() -> std::result::Result<(), String> {
         let dll = module_path()?;
@@ -511,6 +560,52 @@ mod win {
             }
             reg_set_sz(&key, w!(""), CLSID_HANDLER_STR)?;
         }
+
+        // ProgID 级覆盖：只压过“确实已有第三方预览处理器”的 ProgID，避免无意义写注册表。
+        // 记得记录被覆盖列表，关闭插件时按备份恢复或删除（露出 HKLM 原处理器）。
+        let mut all_progids: Vec<String> = Vec::new();
+        for ext in SUPPORTED_EXTS {
+            for progid in progids_for_ext(ext) {
+                push_progid(&mut all_progids, progid);
+            }
+        }
+        let mut overridden: Vec<String> = reg_get_sz(&backup, w!("progids"))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for progid in &all_progids {
+            let sub = format!("Software\\Classes\\{progid}\\ShellEx\\{SHELL_HANDLER_KEY}");
+            let hkcu_val = read_hive_sz(HKEY_CURRENT_USER, &sub, "");
+            let hklm_val = read_hive_sz(HKEY_LOCAL_MACHINE, &sub, "");
+            let effective = hkcu_val.clone().or(hklm_val).unwrap_or_default();
+            if effective.is_empty() {
+                continue; // 该 ProgID 本来没有预览器，扩展名映射已经生效。
+            }
+            let already_ours = effective.eq_ignore_ascii_case(CLSID_HANDLER_STR);
+            if !already_ours {
+                let key = reg_create(HKEY_CURRENT_USER, &sub)?;
+                let name = progid_backup_name(progid, "");
+                let had_name = progid_backup_name(progid, "#had");
+                let had = hkcu_val.is_some();
+                reg_set_sz(
+                    &backup,
+                    PCWSTR(name.as_ptr()),
+                    hkcu_val.as_deref().unwrap_or(""),
+                )?;
+                reg_set_sz(
+                    &backup,
+                    PCWSTR(had_name.as_ptr()),
+                    if had { "1" } else { "0" },
+                )?;
+                reg_set_sz(&key, w!(""), CLSID_HANDLER_STR)?;
+            }
+            push_progid(&mut overridden, progid.clone());
+        }
+        reg_set_sz(&backup, w!("progids"), &overridden.join("\n"))?;
 
         let ph = reg_create(HKEY_CURRENT_USER, PREVIEW_HANDLERS_PATH)?;
         let guid_name = wide_z(CLSID_HANDLER_STR);
@@ -555,6 +650,18 @@ mod win {
                     let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()));
                 }
             }
+        }
+
+        let saved_progids: Vec<String> = backup
+            .as_ref()
+            .and_then(|b| reg_get_sz(b, w!("progids")).ok().flatten())
+            .unwrap_or_default()
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for progid in &saved_progids {
+            restore_progid_override(backup.as_ref(), progid);
         }
 
         if let Ok(Some(ph)) = reg_open(HKEY_CURRENT_USER, PREVIEW_HANDLERS_PATH, true) {

@@ -36,26 +36,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::content::{
-    load_from_bytes, load_from_path, render_pdf_page, FlowBlock, FlowBlockImage, FlowDoc,
+    load_from_path, render_pdf_page, FlowBlock, FlowBlockImage, FlowDoc,
     PdfPreviewState, PreviewContent, RgbaImage,
 };
 
 const WM_APP_LOAD_DONE: u32 = WM_APP + 1;
 const CLASS_NAME: PCWSTR = w!("ClipxPreviewHandlerWindow");
-
-pub enum LoadSource {
-    Path(String),
-    Bytes(Vec<u8>),
-}
-
-impl Clone for LoadSource {
-    fn clone(&self) -> Self {
-        match self {
-            LoadSource::Path(p) => LoadSource::Path(p.clone()),
-            LoadSource::Bytes(b) => LoadSource::Bytes(b.clone()),
-        }
-    }
-}
 
 enum LoadResult {
     Content {
@@ -493,7 +479,7 @@ impl Ui {
         }
     }
 
-    pub fn start_load(&mut self, source: LoadSource) {
+    pub fn start_load_path(&mut self, path: String) {
         self.gen = self.gen.wrapping_add(1);
         let gen = self.gen;
         self.state = ContentState::Loading;
@@ -508,10 +494,7 @@ impl Ui {
         self.slot = Some(slot.clone());
         let hwnd_raw = self.hwnd.0 as usize;
         std::thread::spawn(move || {
-            let result = match source {
-                LoadSource::Path(p) => load_from_path(&p),
-                LoadSource::Bytes(b) => load_from_bytes(b),
-            };
+            let result = load_from_path(&path);
             if let Ok(mut g) = slot.lock() {
                 *g = Some(LoadResult::Content { gen, result });
             }
@@ -1213,7 +1196,11 @@ fn build_flow_layout(
                     if ncols == 0 {
                         continue;
                     }
-                    let ncols = ncols.min(cur_max_cols(rows));
+                    // 预览窗很窄：按最小可读列宽（56px）限制显示列数，避免几十列被平分后变成竖排。
+                    let cell_pad = scale(6.0, dpi);
+                    let min_col = scale(56.0, dpi).min(content_w.max(40));
+                    let fit_cols = ((content_w as f32 / min_col as f32).floor() as usize).max(1);
+                    let ncols = ncols.min(cur_max_cols(rows)).min(fit_cols);
                     let sum_w: f32 = col_weights.iter().filter(|w| **w > 0.0).sum::<f32>();
                     let weights: Vec<f32> = (0..ncols)
                         .map(|i| {
@@ -1229,17 +1216,17 @@ fn build_flow_layout(
                     } else {
                         weights.iter().sum::<f32>().max(1.0)
                     };
-                    let cell_pad = scale(6.0, dpi);
-                    let min_col = scale(28.0, dpi);
+                    let remaining = (content_w - min_col * ncols as i32).max(0);
                     let mut cols: Vec<(i32, i32)> = Vec::with_capacity(ncols);
                     let mut cx = pad_x;
                     let mut used = 0i32;
                     for (ci, w) in weights.iter().enumerate() {
-                        let cw = if ci + 1 == ncols {
-                            (content_w - used).max(min_col)
+                        let extra = if ci + 1 == ncols {
+                            (content_w - used - min_col).max(0)
                         } else {
-                            (((*w / total_weight) * content_w as f32).round() as i32).max(min_col)
+                            ((*w / total_weight) * remaining as f32).round() as i32
                         };
+                        let cw = min_col + extra;
                         cols.push((cx, cw));
                         cx += cw;
                         used += cw;
