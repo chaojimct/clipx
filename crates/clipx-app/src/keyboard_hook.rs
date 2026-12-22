@@ -261,8 +261,12 @@ static INLINE_ENABLED: AtomicBool = AtomicBool::new(false);
 static SPACE_PREVIEW_ENABLED: AtomicBool = AtomicBool::new(false);
 /// 预览当前是否打开（钩子/逻辑/watcher 共享）。
 static SPACE_PREVIEW_OPEN: AtomicBool = AtomicBool::new(false);
+/// 本次空格预览所属的资源管理器顶层窗口：关预览/拦截按键时把误入本进程的前台还回去。
+static SPACE_TARGET_FRAME: AtomicIsize = AtomicIsize::new(0);
 /// Space 是否处于按下状态（用于忽略按住不放的自动重复，避免反复开关）。
 static SPACE_VK_DOWN: AtomicBool = AtomicBool::new(false);
+/// 上一次观察到 Space 按下/重复的毫秒时间：漏了 keyup 时用时间判定重复位已陈旧。
+static SPACE_VK_DOWN_MS: AtomicU64 = AtomicU64::new(0);
 /// 已被空格预览吞掉按下的键位集合（vk & 63）：抬起时配对吞掉，防漏给 Explorer。
 static SPACE_SWALLOW_KEYS: AtomicU64 = AtomicU64::new(0);
 
@@ -275,6 +279,9 @@ pub fn set_space_preview_enabled(v: bool) {
 
 pub fn set_space_preview_open(v: bool) {
     SPACE_PREVIEW_OPEN.store(v, Ordering::SeqCst);
+    if !v {
+        SPACE_TARGET_FRAME.store(0, Ordering::SeqCst);
+    }
 }
 
 pub fn is_space_preview_open() -> bool {
@@ -283,6 +290,10 @@ pub fn is_space_preview_open() -> bool {
 
 fn space_swallow_mark(vk: u32) {
     SPACE_SWALLOW_KEYS.fetch_or(1u64 << (vk & 63), Ordering::SeqCst);
+}
+
+fn space_swallow_clear(vk: u32) {
+    SPACE_SWALLOW_KEYS.fetch_and(!(1u64 << (vk & 63)), Ordering::SeqCst);
 }
 
 fn space_swallow_take(vk: u32) -> bool {
@@ -1402,6 +1413,10 @@ mod platform {
     static HOOK_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     /// 最近一次钩子回调的时刻。呼出热键刚打进来过，说明钩子还在链上，不要为了「保险」再换一条。
     static LAST_HIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// 刚关闭的空格预览所属资源管理器窗口与时刻：给紧随其后的第一个字符启动快查兜底，
+    /// 避免 SetForegroundWindow 尚未生效时前台还是本进程而被 qf_handle 拒绝。
+    static SPACE_LAST_FRAME: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static SPACE_LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     pub fn hook_hits() -> u64 {
         HOOK_HITS.load(Ordering::Relaxed)
@@ -1770,30 +1785,67 @@ mod platform {
     ///
     /// 必须在 `rung_hidden_channels` 之前：否则 Space 会先被行内补全/文本活动观察者吃掉。
     /// 打开后其它按键先关预览再继续走正常路由（不吞该键，避免用户按方向键/打字没反应）。
+    /// 若当前前台落到了本进程窗口（焦点被浮窗抢走/系统误激活），立刻还给资源管理器。
+    /// 必须发生在后续 qf_handle / 快查启动之前，否则「文件搜索」会因为前台是自己而拒绝启动。
+    fn restore_space_target_fg() {
+        let frame = super::SPACE_TARGET_FRAME.swap(0, Ordering::SeqCst);
+        if frame == 0 {
+            return;
+        }
+        SPACE_LAST_FRAME.store(frame, Ordering::SeqCst);
+        SPACE_LAST_FRAME_MS.store(now_ms(), Ordering::SeqCst);
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
+            };
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == std::process::id() {
+                let target = HWND(frame as *mut std::ffi::c_void);
+                if IsWindow(Some(target)).as_bool() {
+                    let _ = SetForegroundWindow(target);
+                }
+            }
+        }
+    }
+
     fn rung_hidden_space_preview(s: &Snap, kb: &KBDLLHOOKSTRUCT) -> Option<Act> {
         if !s.space_enabled && !s.space_open {
             return None;
         }
         let vk = kb.vkCode;
-        // 按住 Space 不放的自动重复：只吞掉，不反复开关预览。
-        if vk == 0x20 && s.space_repeat {
-            return Some(Act::Swallow);
-        }
         if s.space_open {
             if !s.down {
                 return None;
             }
+            // 按住 Space 不放的自动重复：只在预览确实开着时吞掉，避免反复开关。
+            // 不能放在 space_open 分支外：否则别的应用里长按空格也会被吞，
+            // 且 SPACE_VK_DOWN 若因钩子瞬时重装漏掉 keyup 而卡住，Space 会永久失效。
+            if vk == 0x20 && s.space_repeat {
+                return Some(Act::Swallow);
+            }
             if vk == 0x20 || vk == 0x1B {
                 super::space_swallow_mark(vk);
                 super::SPACE_PREVIEW_OPEN.store(false, Ordering::SeqCst);
+                restore_space_target_fg();
                 return Some(Act::Emit(KeyEvt::SpacePreviewClose));
             }
             // 其它键：先关预览，再把按键放回正常隐藏态路由（快查/行内/前台）。
             super::SPACE_PREVIEW_OPEN.store(false, Ordering::SeqCst);
+            // 先还前台再投递 Close：逻辑线程可能立刻清掉 TARGET_FRAME。
+            restore_space_target_fg();
             send(KeyEvt::SpacePreviewClose);
             return None;
         }
         if !s.space_enabled || !s.plain_down || vk != 0x20 {
+            return None;
+        }
+        // 上一次按下状态可能因钩子重装漏了 keyup：不看重复位，Space 必须还能打开。
+        if s.space_repeat {
             return None;
         }
         if ctrl_or_alt_or_win_down() || shift_down() {
@@ -1822,6 +1874,7 @@ mod platform {
                 return None;
             }
             super::SPACE_PREVIEW_OPEN.store(true, Ordering::SeqCst);
+            super::SPACE_TARGET_FRAME.store(frame, Ordering::SeqCst);
             super::space_swallow_mark(0x20);
             Some(Act::Emit(KeyEvt::SpacePreviewOpen { frame }))
         }
@@ -2136,9 +2189,20 @@ mod platform {
         // Space 自动重复追踪：必须在 repeat 判定前更新；松开时清位。
         if kb.vkCode == 0x20 {
             if down {
-                snap.space_repeat = super::SPACE_VK_DOWN.swap(true, Ordering::SeqCst);
+                let now = now_ms();
+                let prev = super::SPACE_VK_DOWN.swap(true, Ordering::SeqCst);
+                let last = super::SPACE_VK_DOWN_MS.swap(now, Ordering::SeqCst);
+                // 钩子瞬时重装可能漏掉 keyup，陈旧超过 1.2s 的按下位不再算重复。
+                let stale = prev && now.saturating_sub(last) > 1_200;
+                snap.space_repeat = prev && !stale;
+                if stale {
+                    // 同时清掉漏掉的 keyup 留下的「抬起也吞」配对位，
+                    // 否则下一次 Space 抬起会被误吞，宿主只收到 keydown。
+                    super::space_swallow_clear(0x20);
+                }
             } else if up {
                 super::SPACE_VK_DOWN.store(false, Ordering::SeqCst);
+                super::SPACE_VK_DOWN_MS.store(0, Ordering::SeqCst);
             }
         }
         // 空格预览吞掉的按下（Space/Esc）对应抬起也吞掉，避免漏给 Explorer/宿主。
@@ -2325,6 +2389,15 @@ mod platform {
                 rung_hidden_space_preview(&r, &kb(0x20)),
                 Some(Act::Swallow)
             ));
+        }
+
+        #[test]
+        fn held_space_repeat_without_preview_is_not_swallowed() {
+            // 旧实现只要插件开着就吞所有重复 Space，别的应用/输入框里长按空格失效。
+            let mut s = snap(0x20);
+            s.space_enabled = true;
+            s.space_repeat = true;
+            assert!(rung_hidden_space_preview(&s, &kb(0x20)).is_none());
         }
 
         #[test]
@@ -3298,9 +3371,21 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
         windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut fg_pid));
         if fg_pid == std::process::id() {
             // 自己的窗口前台：会话中仅 Esc 结束（对齐 WPF）
-            if QF_ACTIVE.load(Ordering::SeqCst) && kb.vkCode == VK_ESCAPE.0 as u32 {
-                send(KeyEvt::QfEnd);
-                return true;
+            if QF_ACTIVE.load(Ordering::SeqCst) {
+                if kb.vkCode == VK_ESCAPE.0 as u32 {
+                    send(KeyEvt::QfEnd);
+                    return true;
+                }
+                return false;
+            }
+            // 刚从空格预览收回的按键：前台切换可能还没落地，用预览所属 Explorer 窗口直接起快查。
+            let frame = SPACE_LAST_FRAME.load(Ordering::SeqCst);
+            let ts = SPACE_LAST_FRAME_MS.load(Ordering::SeqCst);
+            if frame != 0 && now_ms().saturating_sub(ts) < 800 {
+                let target = HWND(frame as *mut std::ffi::c_void);
+                if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(target)).as_bool() {
+                    return qf_try_start(target, kb);
+                }
             }
             return false;
         }

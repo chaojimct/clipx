@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- **资源管理器预览双插件：真机问题修复与空格预览体验打磨**：
+  - **预览窗格改用代理宿主**：预览处理器 CLSID 注册补充 `AppID={6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`（Windows 预览处理器代理宿主 `prevhost.exe`）与 `DisplayName`。此前缺少 AppID 会导致 `clipx_preview_handler.dll` 直接加载进 `explorer.exe`：预览窗格不显示，选中文档时同步解析/渲染还会卡住资源管理器 UI 线程（表现为热键、文件搜索间歇全部失灵）。真机验证选中 Markdown 后 `prevhost.exe` 已加载 `clipx_preview_handler.dll`，资源管理器右侧预览窗格正常绘制。
+  - **空格预览窗口自适应尺寸并精简 UI**：移除固定 62%×78% 尺寸，改为按内容计算理想窗口大小——图片按长宽比（最长边约 720 逻辑像素）、文本按最长行与行数、docx/md 按正文估算、PDF/PPTX/XLSX 按类型给舒适尺寸；加载完成后再按最终内容收一次尺寸，围绕资源管理器居中并钳制在工作区与目标窗口内。空格模式标题栏压缩为 34px 单行（文件名 + 类型/大小 + `Esc 关闭`），不画底栏与复制/拖宽控件。
+  - **空格预览后按键与文件搜索失灵修复**：`rung_hidden_space_preview` 不再在预览未打开时吞掉 Space 自动重复（此前只要插件开启，任何应用长按空格都会失效）；`SPACE_VK_DOWN_MS` 对超过 1.2s 未更新的陈旧按下位自动失效，避免钩子瞬时重装漏 keyup 后 Space 卡死。关闭预览或按其它键时，若前台误落在本进程窗口，先把前台还给原资源管理器窗口再发关闭事件，并用最近关闭的目标窗口为紧随其后的首颗字符兜底启动快速查找；`VaultHotkey` / `FileJumpHotkey` 处理前先收起空格预览，避免两层叠加或状态残留。新增 `held_space_repeat_without_preview_is_not_swallowed` 回归测试。
+  - **验证**：`cargo test -p clipx-preview-handler` 4 passed；`cargo test -p clipx-app --bin clipx` 331 passed / 6 ignored。
 - **资源管理器预览双插件（设置 → 插件）**：
   - **预览窗格（`IPreviewHandler`）**：新增 `clipx-preview-handler` crate（`clipx_preview_handler.dll`），实现 `IPreviewHandler` / `IInitializeWithFile` / `IInitializeWithStream` / `IObjectWithSite` / `IOleWindow` / `IPreviewHandlerVisuals` 与 `IClassFactory`，GDI 双缓冲子窗支持图片、PDF 按页懒渲染、富文档（docx/xlsx/pptx/md/文本）滚动与后台加载。设置里开启时写入 HKCU CLSID/`PreviewHandlers` 并按扩展名备份原处理器后接管，关闭时按备份恢复；检测并展示当前仍占用各扩展名的预览器（如 Microsoft PDF、Office、PowerToys、WPS）。
   - **空格预览**：资源管理器文件列表裸 Space 弹出居中 GPUI 浮窗（复用 `PreviewFloat` 渲染与 `clipx-doc` 解析），Space/Esc 或失焦/切换窗口/进入编辑框自动关闭；Space 自动重复吞掉，关闭后按键继续正常路由。设置中可启停，并检测 PowerToys Peek、QuickLook、Seer 等冲突软件提醒（只提醒不自动禁用对方）；打包脚本与 release workflow 纳入 `clipx_preview_handler.dll`。

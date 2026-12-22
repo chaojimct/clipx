@@ -3664,6 +3664,7 @@ fn handle(
             }
             // 面板可见时按 Vault 热键 = 关窗（隐藏时由全局热键走 VaultShow）。
             if matches!(k, KeyEvt::VaultHotkey) {
+                crate::space_preview::disable();
                 if state.visible {
                     hide_popup(state);
                     state.vault_autotype = false;
@@ -3671,6 +3672,8 @@ fn handle(
                 return;
             }
             if matches!(k, KeyEvt::FileJumpHotkey) {
+                // 空格预览与文件搜索浮层互斥：别让两层叠着，也别把预览状态留到搜索面板里。
+                crate::space_preview::disable();
                 handle(
                     AppEvt::PluginEvt {
                         plugin: crate::plugin::FILEJUMP_ID,

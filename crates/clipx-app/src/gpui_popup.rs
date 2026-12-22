@@ -5454,18 +5454,6 @@ impl PreviewFloat {
                 self.space_active = true;
                 self.space_gen = f.gen;
                 self.space_frame = f.frame;
-                if gen_changed {
-                    let (x, y, pw, ph, lw, lh) = space_layout_for_frame(f.frame);
-                    self.space_rect = Some((x, y, pw, ph));
-                    self.space_w = lw;
-                    self.space_h = lh;
-                    self.main_h = lh;
-                    self.space_placed = None;
-                    self.cancel_width_anim();
-                    self.width_cap = None;
-                    self.resize_drag = None;
-                    self.user_w = None;
-                }
                 self.active = true;
                 self.loading = f.loading;
                 self.info = f.info.clone();
@@ -5502,6 +5490,35 @@ impl PreviewFloat {
                 self.doc = f.doc;
                 self.doc_path = f.doc_path;
                 self.size_text = preview_size_text(&self.file_paths, 0, &self.doc_path);
+                // 空格预览：窗口按内容自适应（图片看比例、文本看行数、文档看类型），
+                // 加载完成后再按最终内容收一次尺寸。
+                let (want_w, want_h) = space_ideal_size(
+                    &f.path,
+                    &self.text,
+                    self.mono,
+                    iw,
+                    ih,
+                    self.doc.as_ref(),
+                    f.loading,
+                );
+                let geom = space_layout_for_content(f.frame, want_w, want_h);
+                let (x, y, pw, ph, lw, lh) = geom;
+                let geom_changed = self.space_rect != Some((x, y, pw, ph))
+                    || (self.space_w - lw).abs() > 0.5
+                    || (self.space_h - lh).abs() > 0.5;
+                if gen_changed || geom_changed {
+                    self.space_rect = Some((x, y, pw, ph));
+                    self.space_w = lw;
+                    self.space_h = lh;
+                    self.main_h = lh;
+                    self.space_placed = None;
+                }
+                if gen_changed {
+                    self.cancel_width_anim();
+                    self.width_cap = None;
+                    self.resize_drag = None;
+                    self.user_w = None;
+                }
                 self.link_active = false;
                 self.link_loading = false;
                 self.link_title.clear();
@@ -5759,6 +5776,7 @@ impl Render for PreviewFloat {
         let alpha = (self.opacity.clamp(0.45, 1.0) * 0xB8 as f64) as u8;
         let alpha = backdrop_alpha(alpha, self.pal());
         let loading = self.loading;
+        let space = self.space_mode;
         let text = clip_preview(&self.text);
         let mono = self.mono;
         let image = self.image.clone();
@@ -5780,9 +5798,18 @@ impl Render for PreviewFloat {
         let show_gallery = file_paths.len() > 1;
         // 宽度补间期间按插值宽布局，文本/图片视口才会随窗口平滑 reflow。
         let preview_w = self.layout_width();
-        let max_w = (preview_w - 36.0).max(160.0);
-        // 预留表头/元信息/底栏/缩略图条。
-        let max_h = (self.main_h - if show_gallery { 190.0 } else { 120.0 }).clamp(100.0, 620.0);
+        // 空格快速预览只有一条精简标题栏 + 正文，不预留底部元信息栏。
+        let (max_w, max_h) = if space {
+            (
+                (preview_w - 20.0).max(160.0),
+                (self.main_h - 46.0).clamp(90.0, 760.0),
+            )
+        } else {
+            (
+                (preview_w - 36.0).max(160.0),
+                (self.main_h - if show_gallery { 190.0 } else { 120.0 }).clamp(100.0, 620.0),
+            )
+        };
         // 视口吃满可用舞台：宽图上下空白留给滚轮放大，而不是把容器缩成图片高。
         // 图片本身仍由 contain_geom 在视口内居中 letterbox。
         //
@@ -5790,7 +5817,7 @@ impl Render for PreviewFloat {
         // 不减它的话图层会比视口大一圈：图片右/下被裁，overlay 越往边越偏，
         // 而且偏多少随图片长宽比变化（表现为「有时准有时不准」）。
         let box_w = (max_w - 16.0).max(120.0);
-        let box_h = (max_h - 16.0).max(120.0);
+        let box_h = (max_h - 16.0).max(90.0);
         let tx = self.evt_tx.clone();
         let entity = cx.entity();
         let img_zoom = self.img_zoom.clamp(1.0, 6.0);
@@ -5912,33 +5939,70 @@ impl Render for PreviewFloat {
                             .child(card_sheen(pal))
                             .child(
                                 div()
-                                    .h(px(36.))
-                                    .px(px(14.))
+                                    .h(px(if space { 34. } else { 36. }))
+                                    .px(px(if space { 12. } else { 14. }))
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ink_muted(pal))
-                                            .child("预览"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded(px(5.))
-                                            .border_1()
-                                            .border_color(rgba_hex(pal.accent_ink, 0x55))
-                                            .bg(rgba_hex(pal.mode, 0x28))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(paint(pal.accent_ink))
-                                            .child(kind_label),
-                                    )
-                                    .child(div().flex_1())
-                                    .when(sel_on || doc_copyable || text_selectable, |this| {
+                                    .when(space, |this| {
+                                        // 空格预览精简标题：文件名 + 类型/大小 + Esc 提示，一行搞定。
+                                        let right = if size_text.is_empty() {
+                                            kind_label.clone()
+                                        } else {
+                                            format!("{kind_label} · 大小 {size_text}")
+                                        };
+                                        this.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ink(pal))
+                                                .text_ellipsis()
+                                                .child(meta_source.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .text_size(px(10.5))
+                                                .text_color(ink_muted(pal))
+                                                .child(right),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .text_size(px(10.))
+                                                .text_color(ink_muted(pal))
+                                                .child("Esc 关闭"),
+                                        )
+                                    })
+                                    .when(!space, |this| {
+                                        this.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ink_muted(pal))
+                                                .child("预览"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(2.))
+                                                .rounded(px(5.))
+                                                .border_1()
+                                                .border_color(rgba_hex(pal.accent_ink, 0x55))
+                                                .bg(rgba_hex(pal.mode, 0x28))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(paint(pal.accent_ink))
+                                                .child(kind_label),
+                                        )
+                                        .child(div().flex_1())
+                                    })
+                                    .when(!space && (sel_on || doc_copyable || text_selectable), |this| {
                                         let tx = tx.clone();
                                         let entity = entity.clone();
                                         let ocr_copy = sel_on;
@@ -5978,9 +6042,9 @@ impl Render for PreviewFloat {
                                 div()
                                     .flex_1()
                                     .min_h(px(0.))
-                                    .m(px(12.))
-                                    .mt(px(2.))
-                                    .rounded(px(12.))
+                                    .m(px(if space { 8. } else { 12. }))
+                                    .mt(px(if space { 0. } else { 2. }))
+                                    .rounded(px(if space { 10. } else { 12. }))
                                     .bg(rgba_hex(pal.preview_bg, if pal.dark { 0xAA } else { 0xEE }))
                                     .border_1()
                                     .border_color(rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x70 }))
@@ -6114,8 +6178,9 @@ impl Render for PreviewFloat {
                                     tx.clone(),
                                 ))
                             })
-                            // 左侧三行纯内容（无标题）+ 右侧操作。
-                            .child(
+                            // 左侧三行纯内容（无标题）+ 右侧操作；空格预览是精简模式，不画底栏。
+                            .when(!space, |this| {
+                                this.child(
                                 div()
                                     .mx(px(14.))
                                     .mb(px(10.))
@@ -6197,7 +6262,8 @@ impl Render for PreviewFloat {
                                                 preview_action_btn(i as u64, act, pal, tx.clone())
                                             })),
                                     ),
-                            )
+                                )
+                            })
                     ),
             )
             // 左缘拖宽热区。
@@ -6995,10 +7061,111 @@ fn place_preview_beside(main: isize, preview: isize, logical_w: f32, logical_h: 
     }
 }
 
-/// 空格预览浮窗落位：居中于资源管理器窗口（或所在显示器工作区），
-/// 返回物理 (x, y, w, h) 与逻辑宽高。
+/// 空格预览：按内容估算理想窗口逻辑尺寸（宽、高）。
+/// 图片按长宽比（最长边约 720 逻辑像素）；文本按行数/最长行；富文档按类型给舒适尺寸。
+fn space_ideal_size(
+    path: &str,
+    text: &str,
+    mono: bool,
+    iw: u32,
+    ih: u32,
+    doc: Option<&clipx_doc::RichDoc>,
+    loading: bool,
+) -> (f32, f32) {
+    const HEADER_H: f32 = 34.0;
+    // 卡片外边距 8*2 + 内容内边距 8*2 左右与上下合计。
+    const CHROME_W: f32 = 48.0;
+    const CHROME_H: f32 = 62.0;
+    if loading {
+        let ext = std::path::Path::new(path)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_img = matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "jfif" | "gif" | "bmp" | "webp" | "ico" | "svg"
+        );
+        return if is_img { (440.0, 320.0) } else { (460.0, 210.0) };
+    }
+    if iw > 0 && ih > 0 {
+        let scale = (720.0 / iw.max(ih) as f32).min(1.0);
+        let mut cw = iw as f32 * scale;
+        let mut ch = ih as f32 * scale;
+        if cw < 280.0 && cw > 0.0 {
+            let f = 280.0 / cw;
+            cw = 280.0;
+            ch *= f;
+        }
+        if ch < 130.0 && ch > 0.0 {
+            let f = 130.0 / ch;
+            ch = 130.0;
+            cw *= f;
+        }
+        if cw > 760.0 {
+            ch *= 760.0 / cw;
+            cw = 760.0;
+        }
+        if ch > 620.0 {
+            cw *= 620.0 / ch;
+            ch = 620.0;
+        }
+        return (cw + CHROME_W, HEADER_H + ch + 28.0);
+    }
+    match doc {
+        Some(clipx_doc::RichDoc::Pdf(_)) => (620.0, 640.0),
+        Some(clipx_doc::RichDoc::Pptx(_)) => (760.0, 500.0),
+        Some(clipx_doc::RichDoc::Xlsx(_)) => (800.0, 540.0),
+        Some(clipx_doc::RichDoc::Docx(_)) => {
+            let (cw, ch) = space_text_content_size(text, false, 560.0, 300.0, 640.0);
+            (cw + CHROME_W, HEADER_H + ch + 28.0)
+        }
+        Some(clipx_doc::RichDoc::Markdown(_)) => {
+            let (cw, ch) = space_text_content_size(text, false, 560.0, 260.0, 620.0);
+            (cw + CHROME_W, HEADER_H + ch + 28.0)
+        }
+        None => {
+            let (cw, ch) = space_text_content_size(text, mono, 340.0, 96.0, 560.0);
+            (cw + CHROME_W, HEADER_H + ch + 28.0)
+        }
+    }
+}
+
+/// 文本内容区估算：最长行决定宽度，换行后的总行数决定高度。
+fn space_text_content_size(
+    text: &str,
+    mono: bool,
+    min_w: f32,
+    min_h: f32,
+    max_h: f32,
+) -> (f32, f32) {
+    let char_w = if mono { 7.9 } else { 7.4 };
+    let line_h = if mono { 20.0 } else { 21.0 };
+    let mut longest = 0usize;
+    let mut count = 0usize;
+    for line in text.lines().take(600) {
+        longest = longest.max(line.chars().count());
+        count += 1;
+    }
+    let raw_w = longest as f32 * char_w + 56.0;
+    let cw = raw_w.clamp(min_w, 720.0);
+    let per_line = (((cw - 56.0) / char_w).floor() as usize).max(16);
+    let mut wrapped = 0usize;
+    for line in text.lines().take(600) {
+        let n = line.chars().count();
+        wrapped += if n == 0 { 1 } else { (n + per_line - 1) / per_line };
+    }
+    wrapped = wrapped.max(count).max(1);
+    let ch = (wrapped.min(90) as f32 * line_h + 30.0).clamp(min_h, max_h);
+    (cw, ch)
+}
+
+/// 空格预览浮窗落位：围绕资源管理器窗口居中，尺寸由内容决定并收进工作区/目标窗口内。
 #[cfg(windows)]
-fn space_layout_for_frame(frame: isize) -> (i32, i32, i32, i32, f32, f32) {
+fn space_layout_for_content(
+    frame: isize,
+    want_lw: f32,
+    want_lh: f32,
+) -> (i32, i32, i32, i32, f32, f32) {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let mut rc = RECT::default();
@@ -7026,14 +7193,12 @@ fn space_layout_for_frame(frame: isize) -> (i32, i32, i32, i32, f32, f32) {
     let frame_lh = (rc.bottom - rc.top) as f32 / sy as f32;
     let avail_lw = (work.2 - work.0) as f32 / sx as f32;
     let avail_lh = (work.3 - work.1) as f32 / sy as f32;
-    let lw = (frame_lw * 0.62)
-        .clamp(480.0, 880.0)
-        .min((avail_lw - 40.0).max(320.0));
-    let lh = (frame_lh * 0.78)
-        .clamp(340.0, 800.0)
-        .min((avail_lh - 40.0).max(240.0));
-    let pw = (lw as f64 * sx).round().max(320.0) as i32;
-    let ph = (lh as f64 * sy).round().max(240.0) as i32;
+    let cap_lw = (frame_lw - 28.0).min(avail_lw - 28.0).max(280.0);
+    let cap_lh = (frame_lh - 28.0).min(avail_lh - 28.0).max(170.0);
+    let lw = want_lw.clamp(280.0, cap_lw);
+    let lh = want_lh.clamp(170.0, cap_lh);
+    let pw = (lw as f64 * sx).round().max(300.0) as i32;
+    let ph = (lh as f64 * sy).round().max(180.0) as i32;
     let mut x = cx - pw / 2;
     let mut y = cy - ph / 2;
     x = x.clamp(work.0, (work.2 - pw).max(work.0));
@@ -7042,8 +7207,14 @@ fn space_layout_for_frame(frame: isize) -> (i32, i32, i32, i32, f32, f32) {
 }
 
 #[cfg(not(windows))]
-fn space_layout_for_frame(_frame: isize) -> (i32, i32, i32, i32, f32, f32) {
-    (100, 100, 640, 480, 640.0, 480.0)
+fn space_layout_for_content(
+    _frame: isize,
+    want_lw: f32,
+    want_lh: f32,
+) -> (i32, i32, i32, i32, f32, f32) {
+    let lw = want_lw.clamp(280.0, 760.0);
+    let lh = want_lh.clamp(170.0, 640.0);
+    (100, 100, lw as i32, lh as i32, lw, lh)
 }
 
 fn place_space_hwnd(raw: isize, x: i32, y: i32, w: i32, h: i32) {

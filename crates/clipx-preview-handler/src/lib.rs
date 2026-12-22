@@ -54,6 +54,10 @@ mod win {
     pub const CLSID_HANDLER_STR: &str = "{C11F9A63-5D2E-4F8B-A7C1-9E6B3D5A7F21}";
     const SHELL_HANDLER_KEY: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
     const DISPLAY_NAME: &str = "Clipx 预览处理器";
+    /// 系统「预览处理器代理宿主」AppID：Explorer 通过 prevhost.exe 加载本处理器。
+    /// 不写这一项时 COM 会把 DLL 直接装进 explorer.exe UI 线程——预览窗格不显示，
+    /// 选中大文件时还会因同步读流/绘制卡死资源管理器（热键与搜索都像失灵）。
+    const PREVIEW_HOST_APPID: &str = "{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}";
     const CLSID_KEY_PATH: &str = "Software\\Classes\\CLSID\\{C11F9A63-5D2E-4F8B-A7C1-9E6B3D5A7F21}";
     const PREVIEW_HANDLERS_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers";
     const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -483,6 +487,8 @@ mod win {
         let dll = module_path()?;
         let _clsid = reg_create(HKEY_CURRENT_USER, CLSID_KEY_PATH)?;
         reg_set_sz(&_clsid, w!(""), DISPLAY_NAME)?;
+        reg_set_sz(&_clsid, w!("DisplayName"), DISPLAY_NAME)?;
+        reg_set_sz(&_clsid, w!("AppID"), PREVIEW_HOST_APPID)?;
         let inproc = reg_create(
             HKEY_CURRENT_USER,
             &format!("{CLSID_KEY_PATH}\\InprocServer32"),
