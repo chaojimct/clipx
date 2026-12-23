@@ -1819,6 +1819,13 @@ mod platform {
         }
         let vk = kb.vkCode;
         if s.space_open {
+            // 修饰键与系统截图组合不能把预览关掉：
+            // - Shift/Ctrl/Alt/Win 只是组合前缀（Shift+滚轮横向滚动、Ctrl+C 复制选区、
+            //   Win+Shift+S 截图），放行给系统但不关闭预览，避免按键穿透后框消失；
+            // - 截图触发键（PrtSc / Win+Shift+S）同样放行且保持预览可见。
+            if is_modifier_vk(vk) || super::is_system_screenshot_key(vk) {
+                return Some(Act::Pass);
+            }
             if !s.down {
                 return None;
             }

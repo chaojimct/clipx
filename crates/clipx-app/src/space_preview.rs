@@ -385,7 +385,9 @@ pub fn open_pane(path: String, child: isize, owner: isize, style: SpaceStyle) {
     }
     PANE_CHILD.store(child, Ordering::SeqCst);
     let gen = PANE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let dock = pane_dock(child, owner);
+    // 初始帧不要求前台匹配/子窗口可见：Explorer 已经明确发来 SHOW 与有效矩形，
+    // 先把同引擎窗格亮出来，避免前台过渡或隐藏式预览宿主造成「一片空白」。
+    let dock = pane_dock_impl(child, owner, false);
     send_pane(sync_frame(
         gen,
         path.clone(),
@@ -462,13 +464,14 @@ pub fn clear_pane() {
 #[cfg(windows)]
 fn pane_still_valid(child: isize, owner: isize) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
     unsafe {
         let h = HWND(child as *mut std::ffi::c_void);
         let o = HWND(owner as *mut std::ffi::c_void);
-        IsWindow(Some(h)).as_bool()
-            && IsWindow(Some(o)).as_bool()
-            && IsWindowVisible(h).as_bool()
+        // 不能要求 IsWindowVisible(child)：现代 Explorer 会先通过隐藏的
+        // "Shell Preview Extension Host" 托管预览处理器，父链不可见会让子窗口
+        // 的 IsWindowVisible 长期为 false；处理器发来的 SHOW 且句柄仍存活即可恢复。
+        IsWindow(Some(h)).as_bool() && IsWindow(Some(o)).as_bool()
     }
 }
 
@@ -523,12 +526,32 @@ fn foreground_matches(_owner: isize) -> bool {
     false
 }
 
+/// 前台是否属于任意资源管理器窗口。处理器给的 owner 在某些 Shell 预览宿主
+/// 版本上可能不是最终顶层窗；只要用户正在看的是资源管理器，窗格就应保持可见，
+/// 切到其他程序后再由 watcher 隐藏。
 #[cfg(windows)]
-fn pane_dock(child: isize, owner: isize) -> PaneDock {
+fn foreground_is_explorer() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        crate::explorer_shell::find_cabinet_frame(fg.0 as isize).is_some()
+    }
+}
+
+#[cfg(not(windows))]
+fn foreground_is_explorer() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn pane_dock_impl(child: isize, owner: isize, require_foreground: bool) -> PaneDock {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+        GetWindowRect, IsIconic, IsWindow,
     };
     let mut rect = (0, 0, 0, 0);
     let mut scale = 1.0f32;
@@ -548,11 +571,14 @@ fn pane_dock(child: isize, owner: isize) -> PaneDock {
                 if dpi > 0 {
                     scale = dpi as f32 / 96.0;
                 }
-                visible = IsWindowVisible(h).as_bool()
-                    && !IsIconic(o).as_bool()
-                    && foreground_matches(owner)
-                    && w >= 40
-                    && hh >= 40;
+                // 不把 IsWindowVisible(child) 当硬条件：Explorer 的托管宿主常
+                // 是隐藏窗，子窗口 IsWindowVisible 会随父链恒为 false；也不要求
+                // owner 本身可见/前台匹配，前台状态交给 watcher 宽限后判断。
+                let attached = !IsIconic(o).as_bool() && w >= 40 && hh >= 40;
+                let fg_ok = !require_foreground
+                    || foreground_matches(owner)
+                    || foreground_is_explorer();
+                visible = attached && fg_ok;
             }
         }
     }
@@ -565,8 +591,13 @@ fn pane_dock(child: isize, owner: isize) -> PaneDock {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(windows)]
 fn pane_dock(child: isize, owner: isize) -> PaneDock {
+    pane_dock_impl(child, owner, true)
+}
+
+#[cfg(not(windows))]
+fn pane_dock_impl(child: isize, owner: isize, _require_foreground: bool) -> PaneDock {
     PaneDock {
         child,
         owner,
@@ -574,6 +605,11 @@ fn pane_dock(child: isize, owner: isize) -> PaneDock {
         scale: 1.0,
         visible: true,
     }
+}
+
+#[cfg(not(windows))]
+fn pane_dock(child: isize, owner: isize) -> PaneDock {
+    pane_dock_impl(child, owner, true)
 }
 
 fn close_if_current(gen: u64) {
@@ -645,6 +681,7 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
     let _ = std::thread::Builder::new()
         .name("clipx-pane-watch".into())
         .spawn(move || {
+            let started = std::time::Instant::now();
             let mut last: Option<(bool, (i32, i32, i32, i32), f32)> = None;
             loop {
                 if PANE_GEN.load(Ordering::SeqCst) != gen
@@ -670,7 +707,10 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
                         }
                         break;
                     }
-                    let dock = pane_dock(child, owner);
+                    // SHOW 后的短暂宽限期内不因前台/宿主可见性抖动把窗格藏掉，
+                    // 之后由前台状态收敛（Explorer 回到前台会自动恢复）。
+                    let require_fg = started.elapsed() >= std::time::Duration::from_millis(700);
+                    let dock = pane_dock_impl(child, owner, require_fg);
                     let cur = (dock.visible, dock.rect, dock.scale);
                     let changed = match last {
                         None => true,

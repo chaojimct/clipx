@@ -17,6 +17,10 @@ static SLIDE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static ACRYLIC_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 液态玻璃材质：略抬透明、加大圆角观感（Accent tint 更薄）。
 static ACRYLIC_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 资源管理器预览窗格的材质状态：与主弹窗/空格预览分开记账，避免两个窗口
+/// 同时存在时互相覆盖对方的 tint；窗格同样跟随全局 Acrylic/Glass 设置。
+static PANE_ACRYLIC_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PANE_ACRYLIC_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 呼出时整窗从目标位置下方滑入的距离（逻辑像素，再按锚点屏 DPI 换算），
 /// 对齐 Win11 剪贴板那种「从下滑出」的观感。
@@ -4461,6 +4465,7 @@ struct PreviewFloat {
     pane_child: isize,
     pane_owner: isize,
     chrome_pane: Option<bool>,
+    chrome_glass: Option<bool>,
 }
 
 impl PreviewFloat {
@@ -4597,6 +4602,7 @@ impl PreviewFloat {
             pane_child: 0,
             pane_owner: 0,
             chrome_pane: None,
+            chrome_glass: None,
         }
     }
 
@@ -5542,6 +5548,7 @@ impl PreviewFloat {
                     self.visible = false;
                     self.chrome_dark = None;
                     self.chrome_pane = None;
+                    self.chrome_glass = None;
                     cx.notify();
                 }
             }
@@ -5609,6 +5616,7 @@ impl PreviewFloat {
                 self.visible = false;
                 self.chrome_dark = None;
                 self.chrome_pane = None;
+                self.chrome_glass = None;
                 cx.notify();
             }
             SpacePreviewMsg::Frame(f) => {
@@ -5652,8 +5660,9 @@ impl PreviewFloat {
                 self.sel = [0.0; 4];
                 self.sel_on = false;
                 self.dark = f.dark;
-                // 窗口预览窗格必须完全遮挡背后的 Explorer 子窗口：不透明、不用亚克力。
-                self.glass = if dock.is_some() { false } else { f.glass };
+                // 预览窗格与空格预览同源使用全局材质（Acrylic / Glass）；窗格面板
+                // 的半透明底色在 render 里控制，窗口本身仍为直角无阴影的原生轮廓。
+                self.glass = f.glass;
                 self.opacity = if dock.is_some() { 1.0 } else { f.opacity };
                 self.ui_accent = f.accent;
                 self.batch_mode = f.batch_mode;
@@ -5793,10 +5802,18 @@ impl PreviewFloat {
     }
 
     fn present_space(&mut self, window: &mut Window, ops: &mut Vec<HwndOp>) {
-        if self.chrome_dark != Some(self.dark) || self.chrome_pane != Some(self.pane_mode) {
+        if self.chrome_dark != Some(self.dark)
+            || self.chrome_pane != Some(self.pane_mode)
+            || self.chrome_glass != Some(self.glass)
+        {
+            PANE_ACRYLIC_DARK.store(self.dark, std::sync::atomic::Ordering::Relaxed);
+            PANE_ACRYLIC_GLASS.store(self.glass, std::sync::atomic::Ordering::Relaxed);
+            ACRYLIC_DARK.store(self.dark, std::sync::atomic::Ordering::Relaxed);
+            ACRYLIC_GLASS.store(self.glass, std::sync::atomic::Ordering::Relaxed);
             apply_popup_style(window, false, self.dark, false, self.pane_mode);
             self.chrome_dark = Some(self.dark);
             self.chrome_pane = Some(self.pane_mode);
+            self.chrome_glass = Some(self.glass);
         }
         let Some(raw) = hwnd_raw(window) else {
             return;
@@ -5857,13 +5874,19 @@ impl PreviewFloat {
                 self.visible = false;
                 self.chrome_dark = None;
                 self.chrome_pane = None;
+                self.chrome_glass = None;
             }
             return;
         }
-        if self.chrome_dark != Some(self.dark) || self.chrome_pane != Some(false) {
+        if self.chrome_dark != Some(self.dark)
+            || self.chrome_pane != Some(false)
+            || self.chrome_glass != Some(self.glass)
+        {
+            ACRYLIC_GLASS.store(self.glass, std::sync::atomic::Ordering::Relaxed);
             apply_popup_style(window, false, self.dark, false, false);
             self.chrome_dark = Some(self.dark);
             self.chrome_pane = Some(false);
+            self.chrome_glass = Some(self.glass);
         }
         // 首次出现必须一次到位：宽度依赖主窗位置和图片比例，
         // 任一还没就绪就先别亮窗，否则会「先窄后宽」闪一下。
@@ -6020,13 +6043,20 @@ impl Render for PreviewFloat {
         // 预览卡面要比主列表略实一点，避免正文/路径透底看不清。
         // 资源管理器预览窗格模式直接不透明，避免与底层 Explorer 子窗口叠影。
         let alpha = if pane {
-            255u8
+            // 窗格材质：面板底色留出约二到三成透感，让 Acrylic 模糊与主题 tint
+            // 透出来；仍保持较高不透明度，保证正文/表格可读。
+            match (pal.dark, pal.glass) {
+                (true, true) => 0xA8,
+                (true, false) => 0xB0,
+                (false, true) => 0xA0,
+                (false, false) => 0xAA,
+            }
         } else {
             let a = (self.opacity.clamp(0.45, 1.0) * 0xB8 as f64) as u8;
             backdrop_alpha(a, self.pal())
         };
-        // 资源管理器预览窗格是原生窗格的替身：直角、无边框、无高光、实心底色贴满，
-        // 避免看起来像浮在 Explorer 上的第三方卡片。
+        // 资源管理器预览窗格是原生窗格的替身：直角、无边框、无高光、贴满窗格；
+        // 底色半透明叠在窗口材质（Acrylic/Glass）上，看起来更轻盈高级。
         let panel_radius = if pane { 0.0 } else { pal.radius_panel() };
         let panel_bg = if pane { pal.preview_bg } else { pal.card };
         let loading = self.loading;
@@ -6323,7 +6353,8 @@ impl Render for PreviewFloat {
                                     .bg(rgba_hex(
                                         pal.preview_bg,
                                         if pane {
-                                            0xFF
+                                            // 第二层只轻铺底色，避免把窗口材质完全盖死。
+                                            if pal.dark { 0x3C } else { 0x30 }
                                         } else if pal.dark {
                                             0xAA
                                         } else {
@@ -9426,10 +9457,10 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool, pan
             // 亚克力着色跟主题走；apply_acrylic_hwnd 在别的线程/路径也会调。
             ACRYLIC_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
             if pane {
-                // 预览窗格必须完全不透明（实心底 + 不发亚克力），否则会透出背后的
-                // Explorer 子窗口内容，看起来像两层叠影。
-                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                let _ = clear_accent(hwnd);
+                // 预览窗格接入全局窗口材质：透明清屏 + legacy 亚克力（tint 跟主题与
+                // Acrylic/Glass 设置），再压回直角/无边框/关系统阴影，保持原生轮廓。
+                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                apply_pane_acrylic_hwnd(raw);
             } else {
                 // 亚克力放在扩展样式之后重铺。见 refresh_acrylic。
                 refresh_acrylic(window);
@@ -9917,15 +9948,7 @@ fn show_pane_hwnd_raw(raw: isize) {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
             install_click_subclass(raw);
             cloak_window(raw, true);
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             apply_pane_dwm_attrs(raw);
             invalidate_hwnd_raw(raw);
@@ -9933,7 +9956,9 @@ fn show_pane_hwnd_raw(raw: isize) {
             invalidate_hwnd_raw(raw);
             let _ = flush_composition();
             cloak_window(raw, false);
-            let _ = clear_accent(hwnd);
+            // 隐藏/Show 会冲掉合成属性，亮窗后再铺一次窗格材质（直角无阴影同步压回）。
+            apply_pane_acrylic_hwnd(raw);
+            invalidate_hwnd_raw(raw);
             raise_space_preview_above_pane();
         }
     }
@@ -10025,6 +10050,52 @@ fn cloak_window(raw: isize, on: bool) {
 
 #[cfg(not(windows))]
 fn cloak_window(_raw: isize, _on: bool) {}
+
+/// 资源管理器预览窗格的窗口材质：ExtendFrame + Accent=4（legacy 亚克力），
+/// 跟随全局主题与 Acrylic/Glass 设置；最后再压回直角/无边框/关系统阴影，
+/// 避免系统圆角与阴影破坏「原生窗格」轮廓。
+#[cfg(windows)]
+fn apply_pane_acrylic_hwnd(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
+        };
+        use windows::Win32::UI::Controls::MARGINS;
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let dark = PANE_ACRYLIC_DARK.load(std::sync::atomic::Ordering::Relaxed);
+        let glass = PANE_ACRYLIC_GLASS.load(std::sync::atomic::Ordering::Relaxed);
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // SYSTEMBACKDROP=3 在本机只刷实心奶灰；显式关掉，交给 Accent=4。
+        let backdrop: u32 = 1; // DWMSBT_NONE
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            &backdrop as *const _ as *const _,
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+        let tint: u32 = match (dark, glass) {
+            (true, true) => 0x992A_2E36,
+            (true, false) => 0xA02A_2E36,
+            (false, true) => 0x60F4_F6F9,
+            (false, false) => 0x70F4_F6F9,
+        };
+        let _ = set_accent(hwnd, 4, tint);
+        apply_pane_dwm_attrs(raw);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_pane_acrylic_hwnd(_raw: isize) {}
 
 /// 资源管理器预览窗格模式：直角、无系统阴影/边框，视觉上当作 Explorer 原生窗格的一部分。
 #[cfg(windows)]

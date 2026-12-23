@@ -37,7 +37,7 @@ mod win {
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
-        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+        KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::{
         IInitializeWithFile, IInitializeWithFile_Impl,
@@ -80,6 +80,10 @@ mod win {
         ui: RefCell<Option<Box<Ui>>>,
         path: RefCell<Option<String>>,
         site: RefCell<Option<IUnknown>>,
+        /// Shell 可能先给空的 SetWindow(0 尺寸)、随后再 SetRect；甚至先给一个
+        /// 尚未就绪的父窗口句柄。把父/矩形先记下来，等宿主就绪或 DoPreview
+        /// 时再建子窗口，避免直接 E_FAIL 导致预览窗格空白。
+        pending: RefCell<Option<(HWND, RECT)>>,
     }
 
     impl Handler {
@@ -90,6 +94,10 @@ mod win {
 
     impl Handler_Impl {
         fn with_ui(&self, f: impl FnOnce(&mut Ui)) {
+            let _ = self.with_ui_opt(f);
+        }
+
+        fn with_ui_opt(&self, f: impl FnOnce(&mut Ui)) -> bool {
             let mut guard = self.ui.borrow_mut();
             if let Some(ui) = guard.as_mut() {
                 if ui.hwnd.0.is_null() || unsafe { !IsWindow(Some(ui.hwnd)).as_bool() } {
@@ -97,8 +105,30 @@ mod win {
                     *guard = None;
                 } else {
                     f(ui);
-                    return;
+                    return true;
                 }
+            }
+            false
+        }
+
+        /// 依据已记录的父窗口/矩形尝试建出子窗口；父窗口尚未就绪时暂缓，
+        /// 由后续 SetWindow / SetRect / DoPreview 再触发。
+        fn try_create_pending(&self) -> std::result::Result<bool, String> {
+            let Some((parent, rc)) = *self.pending.borrow() else {
+                return Ok(false);
+            };
+            if !unsafe { IsWindow(Some(parent)).as_bool() } {
+                return Ok(false);
+            }
+            // 真实 Explorer 只调用 SetWindow(父窗口, 0 尺寸矩形) 后立刻 DoPreview，
+            // 不会在首次预览前 SetRect；这里必须允许 0 尺寸先建出子窗口（内部按
+            // 1×1 兜底），等后续 SetWindow/SetRect 带真实矩形时再调整大小。
+            match create_ui(parent, &rc) {
+                Ok(ui) => {
+                    *self.ui.borrow_mut() = Some(ui);
+                    Ok(true)
+                }
+                Err(e) => Err(e),
             }
         }
     }
@@ -109,24 +139,28 @@ mod win {
                 return Err(E_INVALIDARG.into());
             }
             let rc = unsafe { *prc };
-            let mut guard = self.ui.borrow_mut();
-            if let Some(ui) = guard.as_mut() {
-                if !ui.hwnd.0.is_null() && unsafe { IsWindow(Some(ui.hwnd)).as_bool() } {
-                    if ui.parent != hwnd {
-                        unsafe {
-                            let _ = SetParent(ui.hwnd, Some(hwnd));
+            {
+                let mut guard = self.ui.borrow_mut();
+                if let Some(ui) = guard.as_mut() {
+                    if !ui.hwnd.0.is_null() && unsafe { IsWindow(Some(ui.hwnd)).as_bool() } {
+                        if ui.parent != hwnd {
+                            unsafe {
+                                let _ = SetParent(ui.hwnd, Some(hwnd));
+                            }
                         }
+                        ui.set_rect(&rc);
+                        *self.pending.borrow_mut() = Some((hwnd, rc));
+                        return Ok(());
                     }
-                    ui.set_rect(&rc);
-                    return Ok(());
+                    *guard = None;
                 }
-                *guard = None;
             }
-            match create_ui(hwnd, &rc) {
-                Ok(ui) => {
-                    *guard = Some(ui);
-                    Ok(())
-                }
+            *self.pending.borrow_mut() = Some((hwnd, rc));
+            match self.try_create_pending() {
+                Ok(true) => Ok(()),
+                // Shell 常见顺序：先 SetWindow(空矩形) 再 SetRect(真实矩形)。
+                // 此时不等于失败，先返回成功等 SetRect/DoPreview 补建。
+                Ok(false) => Ok(()),
                 Err(_) => Err(E_FAIL.into()),
             }
         }
@@ -136,12 +170,24 @@ mod win {
                 return Err(E_INVALIDARG.into());
             }
             let rc = unsafe { *prc };
-            self.with_ui(|ui| ui.set_rect(&rc));
+            {
+                let mut p = self.pending.borrow_mut();
+                match p.as_mut() {
+                    Some((_, r)) => *r = rc,
+                    None => *p = Some((HWND::default(), rc)),
+                }
+            }
+            if !self.with_ui_opt(|ui| ui.set_rect(&rc)) {
+                let _ = self.try_create_pending();
+            }
             Ok(())
         }
 
         fn DoPreview(&self) -> Result<()> {
             let source = self.path.borrow().clone();
+            if self.ui.borrow().is_none() {
+                let _ = self.try_create_pending();
+            }
             let mut guard = self.ui.borrow_mut();
             if let Some(ui) = guard.as_mut() {
                 if !ui.hwnd.0.is_null() && unsafe { IsWindow(Some(ui.hwnd)).as_bool() } {
@@ -163,6 +209,7 @@ mod win {
             }
             self.path.borrow_mut().take();
             self.site.borrow_mut().take();
+            self.pending.borrow_mut().take();
             Ok(())
         }
 
@@ -370,6 +417,16 @@ mod win {
         }
     }
 
+    fn reg_set_dword(key: &RegKey, name: PCWSTR, value: u32) -> std::result::Result<(), String> {
+        let bytes = value.to_le_bytes();
+        let e = unsafe { RegSetValueExW(key.0, name, None, REG_DWORD, Some(&bytes)) };
+        if e == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(err_str("写入注册表 DWORD", e))
+        }
+    }
+
     fn reg_get_sz(key: &RegKey, name: PCWSTR) -> std::result::Result<Option<String>, String> {
         let mut ty = REG_VALUE_TYPE::default();
         let mut cb: u32 = 0;
@@ -565,6 +622,16 @@ mod win {
         reg_set_sz(&_clsid, w!(""), DISPLAY_NAME)?;
         reg_set_sz(&_clsid, w!("DisplayName"), DISPLAY_NAME)?;
         reg_set_sz(&_clsid, w!("AppID"), PREVIEW_HOST_APPID)?;
+        // 资源管理器在低完整性 prevhost 中加载预览处理器时，无法访问属于 Explorer
+        // （中完整性）的父窗口句柄：IsWindow 为 false，CreateWindowEx 报
+        // ERROR_INVALID_WINDOW_HANDLE，SetWindow 收到的还是 0 尺寸矩形，最终窗格
+        // 一片空白。按官方推荐显式退出低完整性隔离，让 prevhost 与 Explorer 同 IL。
+        // 关键：Explorer 只读取 HKLM 下的该值（HKCU 镜像不生效，实测仍以低 IL 启动），
+        // 因此主进程以管理员身份运行时同时写 HKLM；非管理员时仅写 HKCU 不阻塞注册。
+        let _ = reg_set_dword(&_clsid, w!("DisableLowILProcessIsolation"), 1);
+        if let Ok(hklm_clsid) = reg_create(HKEY_LOCAL_MACHINE, CLSID_KEY_PATH) {
+            let _ = reg_set_dword(&hklm_clsid, w!("DisableLowILProcessIsolation"), 1);
+        }
         let inproc = reg_create(
             HKEY_CURRENT_USER,
             &format!("{CLSID_KEY_PATH}\\InprocServer32"),
@@ -704,6 +771,13 @@ mod win {
         unsafe {
             // 清理 CLSID 子树（含 InprocServer32 / ClipxBackup），不存在也不算失败。
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(cls_w.as_ptr()));
+        }
+        // HKLM 只放行低完整性隔离策略值；仅删除本处理器写入的值，并在空键时顺手清理。
+        if let Ok(Some(hklm_clsid)) = reg_open(HKEY_LOCAL_MACHINE, CLSID_KEY_PATH, true) {
+            reg_delete_value(&hklm_clsid, w!("DisableLowILProcessIsolation"));
+        }
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_LOCAL_MACHINE, PCWSTR(cls_w.as_ptr()));
         }
         Ok(())
     }

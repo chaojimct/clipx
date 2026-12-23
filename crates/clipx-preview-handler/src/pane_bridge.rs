@@ -1,6 +1,6 @@
 //! 把资源管理器预览窗格委托给 Clipx 主进程的 GPUI 预览浮窗。
 //!
-//! 处理器（跑在低完整性 prevhost.exe）通过隐藏桥窗口 `ClipxExplorerPaneBridge`
+//! 处理器（跑在预览宿主 prevhost.exe）通过隐藏桥窗口 `ClipxExplorerPaneBridge`
 //! 发 `WM_COPYDATA` 给主进程：`SHOW\t<child_hwnd>\t<owner_hwnd>\t<path>` 与
 //! `HIDE\t<child_hwnd>`。桥不可用（主进程未启动/旧版本/策略拦截）时返回
 //! `false`，调用方回退到本 DLL 内置 GDI 渲染，保证预览窗格不会空白。
