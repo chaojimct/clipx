@@ -556,6 +556,46 @@ pub(crate) fn window_origin(_raw: isize) -> (i32, i32) {
     (0, 0)
 }
 
+/// 鼠标左键此刻是否按着（悬浮球拖动结束判定用；不依赖抬起事件能否投递到窗口）。
+#[cfg(windows)]
+pub(crate) fn left_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: 无副作用的全局键态查询；0x01 = VK_LBUTTON。
+    unsafe { (GetAsyncKeyState(0x01) as u16) & 0x8000 != 0 }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn left_button_down() -> bool {
+    crate::mac_win::left_button_down()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) fn left_button_down() -> bool {
+    false
+}
+
+/// 悬浮球默认落点（主屏工作区右侧、纵向 60%），坐标口径同 `show_float`。
+#[cfg(windows)]
+pub(crate) fn default_ball_pos(size: f32) -> (i32, i32) {
+    // (0,0) 落在主屏：取主屏工作区与缩放。
+    let ((l, t, r, b), (scale, _)) = crate::win_popup::monitor_work_and_dpi(0, 0);
+    let _ = l;
+    let s = (size as f64 * scale).round() as i32;
+    let x = r - s - (24.0 * scale).round() as i32;
+    let y = t + ((b - t) as f64 * 0.6).round() as i32 - s;
+    (x, y)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn default_ball_pos(size: f32) -> (i32, i32) {
+    crate::mac_win::default_ball_pos(size)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) fn default_ball_pos(_size: f32) -> (i32, i32) {
+    (0, 0)
+}
+
 /// 拖动排队：SetWindowPos 不能在 GPUI 鼠标事件里同步跑
 /// （跨屏 WM_MOVE 会重入 AsyncApp::update 崩）。独立 worker 只保留最新一条。
 #[cfg(windows)]

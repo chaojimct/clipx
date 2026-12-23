@@ -404,6 +404,26 @@ pub fn cursor_pos() -> (i32, i32) {
 }
 
 /// 窗口顶边左角（AppKit 坐标）。与 `cursor_pos` 同坐标系，拖动按差值平移即可。
+/// 鼠标左键此刻是否按着（全局状态，不依赖事件投递）。
+pub fn left_button_down() -> bool {
+    NSEvent::pressedMouseButtons() & 1 != 0
+}
+
+/// 悬浮球默认落点：主屏可见区右侧、纵向 60% 处；返回 AppKit 顶边左角。只能在主线程调。
+pub fn default_ball_pos(size: f32) -> (i32, i32) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return (0, 0);
+    };
+    let Some(screen) = NSScreen::mainScreen(mtm) else {
+        return (0, 0);
+    };
+    let v = screen.visibleFrame();
+    let s = size as f64;
+    let x = v.origin.x + v.size.width - s - 24.0;
+    let top = v.origin.y + v.size.height * 0.4 + s;
+    (x.round() as i32, top.round() as i32)
+}
+
 pub fn window_origin(raw: isize) -> (i32, i32) {
     let Some(win) = as_window(raw) else {
         return (0, 0);

@@ -269,6 +269,12 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
     let mut rows = vec![
             tg("开机自启动", "", "startup", s.run_at_startup),
             tg(
+                "显示悬浮球",
+                "桌面常驻小圆球，可拖到任意位置，点一下呼出剪贴板",
+                "floatball",
+                s.floating_ball_enabled,
+            ),
+            tg(
                 "强制自绘通知",
                 "忽略系统通知，始终用应用内提示条（右下角、跟随所在屏）",
                 "force_app",

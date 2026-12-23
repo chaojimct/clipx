@@ -112,6 +112,11 @@ pub enum AppEvt {
     Key(KeyEvt),
 
     Toggle,
+    /// 点击桌面悬浮球（携带球窗左上角，平台坐标口径见 `float_ball`）：同 Toggle，
+    /// 但呼出时面板落在球旁边，不按呼出位置设置落位（否则会盖住球，再点收不起来）。
+    FloatBallClick(i32, i32),
+    /// 悬浮球拖动结束的新落点（平台坐标口径见 `float_ball`），落盘记住。
+    FloatBallMoved(i32, i32),
     /// Vault 自动填充热键（默认 Ctrl+Alt+L）：开 vault 快选 + 武装序列填充。
     VaultShow,
     /// 钥匙按钮探针回投（M2）：UIA 焦点落在登录输入框即 show + 锚点，否则 hide。
@@ -2070,6 +2075,8 @@ struct State {
     /// 上次 Toggle 时刻：按住热键时 WM_HOTKEY 连发，200ms 内去抖，
     /// 否则开关乱闪、终态随机（"再按一次不隐藏"的主因之一）
     last_toggle_at: Option<std::time::Instant>,
+    /// 下一次 show_popup 的指定锚点（悬浮球呼出用，用一次即清）。
+    popup_anchor_once: Option<(i32, i32)>,
     /// 连打轮选中（issue #5）：至少轮过一次，修饰键松开即粘贴当前条并关窗。
     /// 会话态，随显隐切换清零（show/hide_popup 复位）。
     cycle_active: bool,
@@ -2291,6 +2298,7 @@ impl State {
             row_base: 0,
             row_end: 0,
             last_toggle_at: None,
+            popup_anchor_once: None,
             cycle_active: false,
             last_cycle_at: None,
             pending_delete: None,
@@ -2562,6 +2570,7 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "admin" => s.run_as_admin ^= true,
         "updates" => s.check_updates ^= true,
         "menubar" => s.show_menubar_icon ^= true,
+        "floatball" => s.floating_ball_enabled ^= true,
         // 强制自绘 = 关掉系统通知（同一个字段，两个入口说同一件事）。
         "force_app" => s.system_notify = !s.system_notify,
         "autoupdate" => s.auto_update ^= true,
@@ -3090,6 +3099,22 @@ fn handle(
                 // 后续重复热键走轮选；tray/鼠标呼出（没按着）保持正常 Toggle 语义。
                 keyboard_hook::note_cycle_shown(summon_held);
             }
+        }
+        AppEvt::FloatBallClick(bx, by) => {
+            if !state.visible {
+                state.popup_anchor_once =
+                    Some(win_popup::popup_anchor_beside_ball(bx, by, state.settings.popup_width as f32));
+            }
+            handle(AppEvt::Toggle, state, deps, clipboard);
+            state.popup_anchor_once = None;
+        }
+        AppEvt::FloatBallMoved(x, y) => {
+            state.settings.floating_ball_x = Some(x);
+            state.settings.floating_ball_y = Some(y);
+            if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
+                notify_error(state, deps, "悬浮球位置保存失败");
+            }
+            publish_float_ball(state);
         }
         AppEvt::VaultShow => {
             // 总开关关着：全局热键/钥匙按钮都不该走到这里（钩子侧已拒收，
@@ -7579,12 +7604,19 @@ fn show_popup(state: &mut State, deps: &LogicDeps) {
     let mut bundle = ui_bundle(state);
     bundle.show = true;
     bundle.reposition = true;
+    let anchor_once = state.popup_anchor_once.take();
     #[cfg(windows)]
-    let (ax, ay, anchor_branch) =
-        win_popup::resolve_popup_anchor(&state.settings.popup_position);
+    let (ax, ay, anchor_branch) = match anchor_once {
+        Some((x, y)) => (x, y, "float-ball".to_string()),
+        None => win_popup::resolve_popup_anchor(&state.settings.popup_position),
+    };
     #[cfg(target_os = "macos")]
-    let (ax, ay, anchor_branch) =
-        win_popup::resolve_popup_anchor(&state.settings.popup_position);
+    let (ax, ay, anchor_branch) = match anchor_once {
+        Some((x, y)) => (x, y, "float-ball".to_string()),
+        None => win_popup::resolve_popup_anchor(&state.settings.popup_position),
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let _ = anchor_once;
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let (ax, ay, anchor_branch) = (0, 0, "unsupported".to_string());
     bundle.anchor_x = ax;
@@ -13540,6 +13572,8 @@ fn apply_live_settings(
     // macOS 菜单栏图标显隐。
     #[cfg(target_os = "macos")]
     crate::mac_win::set_status_item_visible(s.show_menubar_icon);
+    // 桌面悬浮球（开关 / 主题色跟随）。
+    crate::float_ball::publish(crate::float_ball::frame_of(s, theme_dark(s)));
     // 钩子与策略。
     crate::keyboard_hook::set_qf_enabled(s.explorer_everything_quickfind_enabled);
     crate::keyboard_hook::set_inline_enabled(s.inline_enabled);
@@ -13641,6 +13675,14 @@ fn sync_edit_chrome(state: &State) {
 }
 
 /// 当前生效的是深色还是浅色（System 在这里就判定完，UI 不再各判一遍）。
+/// 按当前设置重发一帧悬浮球状态（内容未变时通道侧去重）。
+fn publish_float_ball(state: &State) {
+    crate::float_ball::publish(crate::float_ball::frame_of(
+        &state.settings,
+        theme_dark(&state.settings),
+    ));
+}
+
 pub(crate) fn theme_dark(s: &crate::settings::Settings) -> bool {
     match s.theme.as_str() {
         "Light" => false,
@@ -17564,6 +17606,7 @@ mod tests {
             ("admin", |s| s.run_as_admin),
             ("updates", |s| s.check_updates),
             ("menubar", |s| s.show_menubar_icon),
+            ("floatball", |s| s.floating_ball_enabled),
             ("force_app", |s| !s.system_notify),
             ("autoupdate", |s| s.auto_update),
             ("winv", |s| s.replace_win_v),

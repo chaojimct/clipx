@@ -13,6 +13,10 @@ pub static PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 /// FileJump Picker HWND（isize）：点击落在任一窗口内都视为内部，不关闭。
 pub static FJ_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// 桌面悬浮球 HWND：点它是「呼出/收起」本身，不能被当成外部点击先关一次面板，
+/// 也不能记成目标应用的点框落点。
+pub static BALL_HWND: AtomicIsize = AtomicIsize::new(0);
+
 type HideSender = std::sync::mpsc::Sender<()>;
 static SENDER: std::sync::Mutex<Option<HideSender>> = std::sync::Mutex::new(None);
 
@@ -311,13 +315,20 @@ mod platform {
                 let inside_popup = popup != 0 && cursor_hits_popup(popup);
                 let inside_preview = preview != 0 && cursor_hits_popup(preview);
                 let inside_fj = fj != 0 && cursor_inside(HWND(fj as *mut _));
+                let ball = BALL_HWND.load(Ordering::SeqCst);
+                let inside_ball = window_shown(ball) && cursor_inside(HWND(ball as *mut _));
                 LAST_POPUP.store(popup, Ordering::Relaxed);
                 LAST_PREVIEW.store(preview, Ordering::Relaxed);
                 LAST_FJ.store(fj, Ordering::Relaxed);
                 if fj != 0 {
                     crate::keyboard_hook::fj_note_click(inside_fj);
                 }
-                if !inside_popup && !inside_preview && !inside_fj && !crate::win_popup::is_resizing() {
+                if !inside_popup
+                    && !inside_preview
+                    && !inside_fj
+                    && !inside_ball
+                    && !crate::win_popup::is_resizing()
+                {
                     LAST_DECISION.store(2, Ordering::Relaxed);
                     OUTSIDE_SENDS.fetch_add(1, Ordering::Relaxed);
                     let mut pt = POINT::default();
@@ -347,6 +358,8 @@ mod platform {
             let inside_preview = preview != 0 && cursor_hits_popup(preview);
             let inside_fj = fj != 0 && cursor_inside(HWND(fj as *mut _));
             let inside_popup = inside_popup || inside_preview;
+            let ball = BALL_HWND.load(Ordering::SeqCst);
+            let inside_fj = inside_fj || (window_shown(ball) && cursor_inside(HWND(ball as *mut _)));
             if !inside_popup && !inside_fj {
                 unsafe {
                     let fg = GetForegroundWindow();

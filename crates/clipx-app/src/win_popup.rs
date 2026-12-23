@@ -4563,6 +4563,45 @@ pub fn last_click_in_foreground() -> Option<(isize, i32, i32, std::time::Instant
     Some((fg, x, y, at))
 }
 
+/// 悬浮球呼出时面板的锚点（面板左上角）：贴在球的空旷一侧、顶边与球对齐。
+/// `(bx, by)` 为球窗左上角（物理像素）；落位时 `popup_rect` 再钳进工作区。
+#[cfg(windows)]
+pub fn popup_anchor_beside_ball(bx: i32, by: i32, popup_w: f32) -> (i32, i32) {
+    let ((l, _, r, _), (scale, _)) = monitor_work_and_dpi(bx + 1, by + 1);
+    let px_of = |v: f32| (v as f64 * scale).round() as i32;
+    let x = crate::float_ball::popup_x_beside_ball(
+        bx,
+        px_of(crate::float_ball::BALL_SIZE),
+        px_of(popup_w),
+        (l + r) / 2,
+        px_of(crate::float_ball::POPUP_GAP),
+    );
+    (x, by)
+}
+
+/// macOS：`(bx, by)` 为球窗 AppKit 顶边左角；返回同口径锚点（`mac_win::place` 落位时钳屏）。
+/// 屏幕中线用 CG 显示器边界（横坐标两套口径一致），逻辑线程可调。
+#[cfg(target_os = "macos")]
+pub fn popup_anchor_beside_ball(bx: i32, by: i32, popup_w: f32) -> (i32, i32) {
+    let cg_y = crate::mac_ax::main_screen_height() - by as f64 + 1.0;
+    let mid = crate::mac_ax::display_bounds_at(bx as f64 + 1.0, cg_y)
+        .map(|(l, _, r, _)| ((l + r) / 2.0).round() as i32)
+        .unwrap_or(bx);
+    let x = crate::float_ball::popup_x_beside_ball(
+        bx,
+        crate::float_ball::BALL_SIZE.round() as i32,
+        popup_w.round() as i32,
+        mid,
+        crate::float_ball::POPUP_GAP.round() as i32,
+    );
+    (x, by)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn popup_anchor_beside_ball(bx: i32, by: i32, _popup_w: f32) -> (i32, i32) {
+    (bx, by)
+}
+
 /// macOS 没有微信/企业微信自绘输入框的几何估算：点击落点一律认。
 #[cfg(target_os = "macos")]
 pub fn session_click_in_estimated_input(_x: i32, _y: i32) -> bool {

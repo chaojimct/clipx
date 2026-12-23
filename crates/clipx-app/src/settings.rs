@@ -376,6 +376,14 @@ pub struct Settings {
     /// macOS 菜单栏图标显隐（默认显示）。关闭后只剩热键呼出；Windows 托盘不读此项。
     #[serde(default = "default_true")]
     pub show_menubar_icon: bool,
+    /// 桌面悬浮球（可拖动，点击呼出剪贴板面板；默认关）。
+    #[serde(default)]
+    pub floating_ball_enabled: bool,
+    /// 悬浮球上次拖动落点（Windows 物理像素左上角 / macOS AppKit 顶边左角）；None = 默认位置。
+    #[serde(default)]
+    pub floating_ball_x: Option<i32>,
+    #[serde(default)]
+    pub floating_ball_y: Option<i32>,
     /// 自动更新：发现新版本即自动下载安装并重启（托盘菜单开关；默认关）。
     #[serde(default, alias = "AutoUpdate")]
     pub auto_update: bool,
@@ -704,6 +712,9 @@ impl Settings {
             run_as_admin: true,
             check_updates: true,
             show_menubar_icon: true,
+            floating_ball_enabled: false,
+            floating_ball_x: None,
+            floating_ball_y: None,
             auto_update: false,
             system_notify: true,
             replace_win_v: false,

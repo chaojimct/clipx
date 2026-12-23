@@ -925,6 +925,39 @@ fn run_loop(
             }) {
                 eprintln!("clipx: GPUI 行内钥匙打开失败: {err}");
             }
+            // ---- 桌面悬浮球：常驻，按设置显隐 ----
+            // 通道在这里才装：逻辑层更早发布的初始态由 float_ball 补发，不会丢。
+            let (btx, brx) = mpsc::channel();
+            let ball_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(crate::float_ball::BALL_SIZE), px(crate::float_ball::BALL_SIZE)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let ball_rx = Arc::new(Mutex::new(brx));
+            let ball_evt = evt_tx.clone();
+            match gpui_kit::open_window(ball_options, cx, move |window, cx| {
+                cx.new(|cx| crate::gpui_floatball::FloatBall::new(window, cx, ball_rx, ball_evt))
+            }) {
+                Ok(_) => {
+                    let _ = crate::float_ball::install_sender(btx);
+                }
+                Err(err) => eprintln!("clipx: GPUI 悬浮球打开失败: {err}"),
+            }
             // ---- 账号填充下拉：常驻隐藏 ----
             let vf_options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size(px(340.), px(92.)), cx)),

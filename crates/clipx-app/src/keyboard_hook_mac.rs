@@ -857,8 +857,11 @@ fn visible_key(vk: u32, mods: u32, event: CGEventRef) -> bool {
             true
         }
         crate::keymap::Decision::EmitPass(evt) => {
+            let swallow = matches!(evt, KeyEvt::CtrlC) && super::preview_text_selection().is_some();
             send(evt);
-            false
+            // 预览文档正文有文字选区时吞掉这次 Cmd+C（对应 Windows `rung_keymap_emit`）：
+            // 预览窗不抢焦点，放行的话前台应用会把剪贴板又改回去；逻辑层负责复制预览选区。
+            swallow
         }
         crate::keymap::Decision::Fallback => {
             // 没有绑定的 Control / Cmd 组合归系统与前台（输入法切换、Cmd+Tab、截图……）。

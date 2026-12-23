@@ -52,6 +52,8 @@ mod gpui_quickfind;
 mod gpui_inline;
 mod gpui_queue_hud;
 mod gpui_vaultkey;
+mod gpui_floatball;
+mod float_ball;
 mod gpui_vaultfill;
 mod gpui_settings;
 mod gpui_vault_dialog;
@@ -515,6 +517,11 @@ fn main() -> Result<()> {
     // macOS 菜单栏图标初始显隐（状态项稍后在 GPUI 主线程安装时读取）。
     #[cfg(target_os = "macos")]
     crate::mac_win::set_status_item_visible(settings.show_menubar_icon);
+    // 悬浮球初始态：GPUI 窗建好装通道时补发。
+    crate::float_ball::publish(crate::float_ball::frame_of(
+        &settings,
+        crate::logic::theme_dark(&settings),
+    ));
 
     // OCR 队列：启动回填（迁移图片补做）由 worker 自驱批量拉取；
     // 新图片实时入队，完成/失败一个条目即通知刷新
