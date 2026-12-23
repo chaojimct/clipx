@@ -26,12 +26,6 @@ enum BallOp {
 }
 
 #[derive(Clone, Copy)]
-struct PulseAnim {
-    start: Instant,
-    in_: bool,
-}
-
-#[derive(Clone, Copy)]
 struct SwapAnim {
     start: Instant,
     from_bottom: bool,
@@ -172,12 +166,9 @@ fn bubble_ring(dark: bool) -> u32 {
         0xffffff
     }
 }
-fn ink_on_mode(dark: bool) -> u32 {
-    if dark {
-        0x0e131a
-    } else {
-        0xffffff
-    }
+fn ink_on_mode(_dark: bool) -> u32 {
+    // 徽标底色是实心模式主色（蓝 / 琥珀），白字对比最清楚，也与主面板队列角标一致。
+    0xffffff
 }
 fn mock_bg(dark: bool) -> u32 {
     if dark {
@@ -275,26 +266,12 @@ fn icon_el(name: &str, color: u32, alpha: f32, size_px: f32) -> AnyElement {
 // 环体与胶囊绘制
 // ---------------------------------------------------------------------------
 
-struct RingPaint {
-    track_rgb: u32,
-    track_a: f32,
-    track_w: f32,
-    track_op: f32,
-    arc_r: f32,
-    arc_a: f32,
-    extra_r: f32,
-    extra_a: f32,
-    head_deg: f32,
-    head_a: f32,
-    ripple: Option<(f32, f32)>,
-}
-
-/// 整颗队列环（渐变球体 + 多色环弧）的 SVG。
+/// 球体底（玻璃球体 + 模式色柔光 + 边框 + 顶部内高光）的 SVG；不含任何会逐帧变化的圆环，
+/// 整段动画期间只需光栅一次、由 GPUI 复用同一张位图。
 ///
 /// 注意：GPUI 的 `svg()` 是单色 alpha 蒙版（所有颜色都会被 text_color 统一染色），
-/// 没法表达设计里的双渐变底、轨道色 + 模式色弧线、白描边光点、涟漪等多色叠加；
-/// 这里改为用 resvg 真彩光栅成 PNG，再由 `img()` 上屏。
-fn ball_svg(d: f32, dark: bool, mode_rgb: u32, soft_a: f32, p: &RingPaint) -> String {
+/// 没法表达设计里的双渐变底、多色环弧，所以静态球底仍用 resvg 真彩光栅成 PNG。
+fn ball_svg(d: f32, dark: bool, mode_rgb: u32, soft_a: f32) -> String {
     let (wa, wb) = if dark {
         (0x20252e, 0x0d1016)
     } else {
@@ -305,13 +282,7 @@ fn ball_svg(d: f32, dark: bool, mode_rgb: u32, soft_a: f32, p: &RingPaint) -> St
     let border_w = 64.0 / d.max(1.0); // 1 CSS 像素在 64 单位 viewBox 里的宽度
     let hi_a = if dark { 0.12 } else { 0.92 };
     let mode = format!("#{mode_rgb:06x}");
-    let track = format!("#{:06x}", p.track_rgb);
-    let bubble = format!("#{:06x}", bubble_ring(dark));
-    let c1 = 2.0 * std::f32::consts::PI * 26.0;
-    let c2 = 2.0 * std::f32::consts::PI * 30.2;
-    let off1 = c1 * (1.0 - p.arc_r.clamp(0.0, 1.0));
-    let off2 = c2 * (1.0 - p.extra_r.clamp(0.0, 1.0));
-    let mut s = String::with_capacity(2200);
+    let mut s = String::with_capacity(1400);
     s.push_str(&format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" viewBox="-1.92 -1.92 67.84 67.84"><defs><linearGradient id="w" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="64"><stop offset="0" stop-color="#{wa:06x}" stop-opacity="{wa_a:.3}"/><stop offset="1" stop-color="#{wb:06x}" stop-opacity="{wb_a:.3}"/></linearGradient><radialGradient id="m" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="scale(83.2 70.4)"><stop offset="0" stop-color="#{mode}" stop-opacity="{soft_a:.3}"/><stop offset=".58" stop-color="#{mode}" stop-opacity="0"/></radialGradient><clipPath id="c"><circle cx="32" cy="32" r="32"/></clipPath></defs>"##,
         px = (67.84 / 64.0 * d.max(1.0) * BALL_SS).ceil() as u32,
@@ -330,39 +301,6 @@ fn ball_svg(d: f32, dark: bool, mode_rgb: u32, soft_a: f32, p: &RingPaint) -> St
         edge = edge_rgb,
         edge_a = edge_a,
     ));
-    if p.track_op > 0.002 {
-        s.push_str(&format!(
-            r##"<circle cx="32" cy="32" r="26" fill="none" stroke="{track}" stroke-opacity="{:.3}" stroke-width="{:.3}"/>"##,
-            p.track_a * p.track_op,
-            p.track_w
-        ));
-    }
-    if p.extra_a > 0.002 {
-        s.push_str(&format!(
-            r##"<circle cx="32" cy="32" r="30.2" fill="none" stroke="{mode}" stroke-opacity="{:.3}" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="{c2:.2}" stroke-dashoffset="{off2:.2}" transform="rotate(-90 32 32)"/>"##,
-            p.extra_a
-        ));
-    }
-    if p.arc_a > 0.002 {
-        s.push_str(&format!(
-            r##"<circle cx="32" cy="32" r="26" fill="none" stroke="{mode}" stroke-opacity="{:.3}" stroke-width="3.4" stroke-linecap="round" stroke-dasharray="{c1:.2}" stroke-dashoffset="{off1:.2}" transform="rotate(-90 32 32)"/>"##,
-            p.arc_a
-        ));
-    }
-    if p.head_a > 0.002 {
-        s.push_str(&format!(
-            r##"<g opacity="{:.3}" transform="rotate({:.2} 32 32)"><circle cx="32" cy="6" r="2.6" fill="{mode}" stroke="{bubble}" stroke-width="1.4"/></g>"##,
-            p.head_a, p.head_deg
-        ));
-    }
-    if let Some((scale, op)) = p.ripple {
-        if op > 0.002 {
-            let tx = 32.0 * (1.0 - scale);
-            s.push_str(&format!(
-                r##"<circle cx="32" cy="32" r="24" fill="none" stroke="{mode}" stroke-opacity="{op:.3}" stroke-width="1.3" transform="translate({tx:.2} {tx:.2}) scale({scale:.4})"/>"##
-            ));
-        }
-    }
     s.push_str("</svg>");
     s
 }
@@ -383,26 +321,191 @@ fn rasterize_ball_png(svg: &str) -> Option<Vec<u8>> {
     pixmap.encode_png().ok()
 }
 
-fn ball_png_key(d: f32, dark: bool, mode_rgb: u32, soft_a: f32, p: &RingPaint) -> String {
-    let q = |v: f32, step: f32| (v / step).round() as i32;
-    let (rs, ro) = p.ripple.unwrap_or((0.0, 0.0));
+/// 静态球底位图缓存键：只在尺寸 / 主题 / 模式色变化时重建，动画帧不重光栅。
+fn ball_png_key(d: f32, dark: bool, mode_rgb: u32, soft_a: f32) -> String {
     format!(
-        "d={d:.2}|dark={}|mode={mode_rgb:06x}|soft={}|track={:06x}|ta={}|tw={}|top={}|ar={}|aa={}|er={}|ea={}|hd={}|ha={}|rs={}|ro={}",
+        "d={d:.2}|dark={}|mode={mode_rgb:06x}|soft={}",
         dark as u8,
-        q(soft_a, 0.01),
-        p.track_rgb,
-        q(p.track_a, 0.005),
-        q(p.track_w, 0.05),
-        q(p.track_op, 0.02),
-        q(p.arc_r, 0.004),
-        q(p.arc_a, 0.01),
-        q(p.extra_r, 0.004),
-        q(p.extra_a, 0.01),
-        q(p.head_deg, 0.5),
-        q(p.head_a, 0.01),
-        q(rs, 0.008),
-        q(ro, 0.008),
+        (soft_a * 100.0).round() as i32
     )
+}
+
+/// 每帧圆环的矢量绘制参数：交给 GPUI 直接画路径，避免 60fps 反复光栅/解码 PNG。
+#[derive(Clone, Copy)]
+struct RingDraw {
+    track_rgb: u32,
+    track_a: f32,
+    track_w: f32,
+    arc_rgb: u32,
+    arc_r: f32,
+    arc_a: f32,
+    extra_r: f32,
+    extra_a: f32,
+    head_deg: f32,
+    head_a: f32,
+    bubble_rgb: u32,
+}
+
+/// 悬浮环几何采用 64 单位圆坐标系（与球底 viewBox 内容一致）：1 单位 = 球直径 / 64。
+fn circle_fill_path(cx: f32, cy: f32, r: f32) -> Option<Path<Pixels>> {
+    if r <= 0.01 {
+        return None;
+    }
+    let mut b = PathBuilder::fill();
+    b.move_to(point(px(cx + r), px(cy)));
+    b.arc_to(
+        point(px(r), px(r)),
+        px(0.0),
+        false,
+        true,
+        point(px(cx - r), px(cy)),
+    );
+    b.arc_to(
+        point(px(r), px(r)),
+        px(0.0),
+        false,
+        true,
+        point(px(cx + r), px(cy)),
+    );
+    b.close();
+    b.build().ok()
+}
+
+fn ring_stroke_path(cx: f32, cy: f32, r: f32, width: f32) -> Option<Path<Pixels>> {
+    if r <= 0.01 || width <= 0.01 {
+        return None;
+    }
+    let mut b = PathBuilder::stroke(px(width));
+    b.move_to(point(px(cx + r), px(cy)));
+    b.arc_to(
+        point(px(r), px(r)),
+        px(0.0),
+        false,
+        true,
+        point(px(cx - r), px(cy)),
+    );
+    b.arc_to(
+        point(px(r), px(r)),
+        px(0.0),
+        false,
+        true,
+        point(px(cx + r), px(cy)),
+    );
+    b.close();
+    b.build().ok()
+}
+
+/// 从正上方（12 点）顺时针走 `frac` 圈后的端点；`frac = 0` 为顶部。
+fn arc_point(cx: f32, cy: f32, r: f32, frac: f32) -> (f32, f32) {
+    let a = -std::f32::consts::FRAC_PI_2 + frac * std::f32::consts::TAU;
+    (cx + r * a.cos(), cy + r * a.sin())
+}
+
+fn arc_stroke_path(cx: f32, cy: f32, r: f32, width: f32, frac: f32) -> Option<Path<Pixels>> {
+    let frac = frac.clamp(0.0, 1.0);
+    if frac <= 0.001 || r <= 0.01 || width <= 0.01 {
+        return None;
+    }
+    if frac >= 0.999 {
+        return ring_stroke_path(cx, cy, r, width);
+    }
+    let (sx, sy) = arc_point(cx, cy, r, 0.0);
+    let (ex, ey) = arc_point(cx, cy, r, frac);
+    let mut b = PathBuilder::stroke(px(width));
+    b.move_to(point(px(sx), px(sy)));
+    b.arc_to(
+        point(px(r), px(r)),
+        px(0.0),
+        frac > 0.5,
+        true,
+        point(px(ex), px(ey)),
+    );
+    b.build().ok()
+}
+
+/// 画一段进度弧：默认 butt 端帽，再用同色圆点补齐两端圆帽（与 SVG `stroke-linecap=round` 一致）。
+fn draw_arc(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    width: f32,
+    frac: f32,
+    rgb: u32,
+    alpha: f32,
+) {
+    if alpha <= 0.002 || frac <= 0.001 {
+        return;
+    }
+    let color = col(rgb, alpha);
+    if frac >= 0.999 {
+        if let Some(p) = ring_stroke_path(cx, cy, r, width) {
+            window.paint_path(p, color);
+        }
+        return;
+    }
+    if let Some(p) = arc_stroke_path(cx, cy, r, width, frac) {
+        window.paint_path(p, color);
+    }
+    let cap_r = width * 0.5;
+    for f in [0.0, frac] {
+        let (px_, py_) = arc_point(cx, cy, r, f);
+        if let Some(p) = circle_fill_path(px_, py_, cap_r) {
+            window.paint_path(p, color);
+        }
+    }
+}
+
+fn paint_ring_layer(bounds: Bounds<Pixels>, ring: RingDraw, window: &mut Window) {
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let d = w.min(h);
+    if d <= 1.0 {
+        return;
+    }
+    let cx = bounds.origin.x.as_f32() + w * 0.5;
+    let cy = bounds.origin.y.as_f32() + h * 0.5;
+    let u = d / 64.0;
+    let r_inner = 26.0 * u;
+    if ring.track_a > 0.002 {
+        if let Some(p) = ring_stroke_path(cx, cy, r_inner, ring.track_w * u) {
+            window.paint_path(p, col(ring.track_rgb, ring.track_a));
+        }
+    }
+    // 外圈细轨（>20 项）：仅在队列模式淡入，半径严格在球内（30.2u < 球半径 32u）。
+    draw_arc(
+        window,
+        cx,
+        cy,
+        30.2 * u,
+        1.6 * u,
+        ring.extra_r,
+        ring.arc_rgb,
+        ring.extra_a,
+    );
+    // 主进度弧（20 项满量程）。
+    draw_arc(
+        window,
+        cx,
+        cy,
+        r_inner,
+        3.4 * u,
+        ring.arc_r,
+        ring.arc_rgb,
+        ring.arc_a,
+    );
+    // 光点：白描边圆点（FIFO 跟弧走、LIFO 固定顶部）。
+    if ring.head_a > 0.002 {
+        let theta = (ring.head_deg - 90.0).to_radians();
+        let hx = cx + r_inner * theta.cos();
+        let hy = cy + r_inner * theta.sin();
+        if let Some(p) = circle_fill_path(hx, hy, 3.3 * u) {
+            window.paint_path(p, col(ring.bubble_rgb, ring.head_a));
+        }
+        if let Some(p) = circle_fill_path(hx, hy, 2.6 * u) {
+            window.paint_path(p, col(ring.arc_rgb, ring.head_a));
+        }
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -830,7 +933,7 @@ pub struct FloatBall {
     raw: isize,
     evt_tx: mpsc::Sender<AppEvt>,
     thumb_image: Option<Arc<Image>>,
-    /// 整颗球体（底+环）真彩 PNG 的缓存键与位图；参数量化不变就复用，避免每帧光栅。
+    /// 静态球底真彩 PNG 的缓存键与位图；动画期间参数不变就复用，避免每帧光栅。
     ball_key: String,
     ball_image: Option<Arc<Image>>,
     born: Instant,
@@ -851,10 +954,28 @@ pub struct FloatBall {
     badge_w: Tween,
     /// 进入队列模式时徽标从底部右下角弹入的透明度/缩放进度。
     badge_in: Tween,
-    pulse: Option<PulseAnim>,
     swap: Option<SwapAnim>,
     nod: Option<Instant>,
     bump: Option<Instant>,
+}
+
+/// 队列环进度目标 `(arc_ratio, extra_ratio, head_angle, arc_op)`。
+///
+/// 普通模式里 `frame.count` 是历史总条数（可能上万），绝不能拿它算队列进度；
+/// 否则切进队列的瞬间进度会从 100% 往回缩，看起来像「先清空再重填」。
+fn queue_ring_targets(mode: BallMode, count: usize) -> (f32, f32, f32, f32) {
+    if mode == BallMode::Normal {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let r = (count as f32 / 20.0).clamp(0.0, 1.0);
+    let er = ((count.saturating_sub(20)) as f32 / 80.0).clamp(0.0, 1.0);
+    let angle = if mode == BallMode::Fifo {
+        r * 360.0
+    } else {
+        0.0
+    };
+    let arc_op = if count == 0 { 0.0 } else { 1.0 };
+    (r, er, angle, arc_op)
 }
 
 impl FloatBall {
@@ -900,8 +1021,9 @@ impl FloatBall {
         })
         .detach();
 
-        // 常驻 60fps 帧循环：① 透明区命中测试放行后 GPUI 收不到 mouse-leave，靠全局光标位置判定悬停/离开；
-        // ② 普通模式 4.4s 呼吸、数字滚动、进度弧/光点/涟漪等所有过渡都靠这个统一时基驱动，保证丝滑。
+        // 每 16ms 轮询全局光标：透明区命中测试放行后 GPUI 收不到 mouse-leave，只能靠光标位置判定悬停/离开。
+        // 动画帧由 `Render::render` 里的 `window.request_animation_frame()` 按显示器 vsync 连续驱动，
+        // 不再用固定 16ms 定时 notify 硬推帧，避免帧间隔抖动。
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -915,7 +1037,6 @@ impl FloatBall {
                         if let Some(hovered) = crate::gpui_float::cursor_over_ball(raw) {
                             ui.set_hover(hovered, cx);
                         }
-                        cx.notify();
                         true
                     })
                     .unwrap_or(false);
@@ -929,7 +1050,7 @@ impl FloatBall {
         let now = Instant::now();
         let dark = true;
         let mode = BallMode::Normal;
-        let c = mode.color(dark);
+        let c = mode.color(0x139493);
         Self {
             frame: FloatBallFrame {
                 dark,
@@ -961,7 +1082,6 @@ impl FloatBall {
             count_val: Tween::at(0.0),
             badge_w: Tween::at(badge_width_em_for_count(0, BallSize::Medium.em())),
             badge_in: Tween::at(0.0),
-            pulse: None,
             swap: None,
             nod: None,
             bump: None,
@@ -979,26 +1099,23 @@ impl FloatBall {
         } else {
             0.0
         });
-        let arc_target = if frame.count == 0 { 0.0 } else { 1.0 };
-        self.arc_op = Tween::at(arc_target);
-        let r = (frame.count as f32 / 20.0).clamp(0.0, 1.0);
-        let er = ((frame.count.saturating_sub(20)) as f32 / 80.0).clamp(0.0, 1.0);
+        let (r, er, angle, arc_op) = queue_ring_targets(frame.mode, frame.count);
         self.arc_ratio = Tween::at(r);
         self.extra_ratio = Tween::at(er);
-        self.extra_op = Tween::at(if frame.count > 20 { 0.56 } else { 0.0 });
-        self.head_angle = Tween::at(if frame.mode == BallMode::Fifo {
-            r * 360.0
+        self.head_angle = Tween::at(angle);
+        self.arc_op = Tween::at(arc_op);
+        self.extra_op = Tween::at(if frame.mode != BallMode::Normal && frame.count > 20 {
+            0.56
         } else {
             0.0
         });
-        let c = frame.mode.color(frame.dark);
+        let c = frame.mode.color(frame.accent);
         self.color_from = c;
         self.color_to = c;
         self.color_mix = Tween::at(1.0);
         self.count_val = Tween::at(frame.count as f32);
         self.badge_w = Tween::at(badge_width_em_for_count(frame.count, frame.size.em()));
         self.badge_in = Tween::at(if frame.mode == BallMode::Normal { 0.0 } else { 1.0 });
-        self.pulse = None;
         self.swap = None;
         self.nod = None;
         self.bump = None;
@@ -1008,7 +1125,7 @@ impl FloatBall {
         let normal_target = if frame.mode == BallMode::Normal { 1.0 } else { 0.0 };
         self.mode_mix = self.mode_mix.retarget(now, normal_target, 300.0);
 
-        let c = frame.mode.color(frame.dark);
+        let c = frame.mode.color(frame.accent);
         if c != self.color_to || prev.dark != frame.dark {
             let cur = self.current_color(now);
             self.color_from = cur;
@@ -1016,60 +1133,48 @@ impl FloatBall {
             self.color_mix = Tween::new(0.0, 1.0, now, 260.0);
         }
 
-        let arc_target = if frame.count == 0 { 0.0 } else { 1.0 };
-        self.arc_op = self.arc_op.retarget(now, arc_target, 280.0);
-        let r = (frame.count as f32 / 20.0).clamp(0.0, 1.0);
-        let er = ((frame.count.saturating_sub(20)) as f32 / 80.0).clamp(0.0, 1.0);
-        self.arc_ratio = self.arc_ratio.retarget(now, r, 560.0);
-        self.extra_ratio = self.extra_ratio.retarget(now, er, 560.0);
-        let extra_target = if frame.count > 20 { 0.56 } else { 0.0 };
-        self.extra_op = self.extra_op.retarget(now, extra_target, 280.0);
-        let angle = if frame.mode == BallMode::Fifo {
-            r * 360.0
-        } else {
-            0.0
-        };
-        self.head_angle = self.head_angle.retarget(now, angle, 560.0);
-
-        // 数字滚动 + 徽标宽度形变（每次计数变化都从当前显示值接续，连续入队也顺滑）。
-        // 普通态 → 队列态时徽标刚出现，从 0 滚到真实队列数，比从历史总数（如 9053）倒着跳下来自然。
         let count_changed = frame.count != prev.count;
         let mode_changed = frame.mode != prev.mode;
         let head_changed = prev.head.as_ref().map(|h| h.token.as_str())
             != frame.head.as_ref().map(|h| h.token.as_str());
-        if mode_changed && prev.mode == BallMode::Normal && frame.mode != BallMode::Normal {
+        let entering_queue =
+            mode_changed && prev.mode == BallMode::Normal && frame.mode != BallMode::Normal;
+
+        let (r, er, angle, arc_target) = queue_ring_targets(frame.mode, frame.count);
+        let extra_target = if frame.mode != BallMode::Normal && frame.count > 20 {
+            0.56
+        } else {
+            0.0
+        };
+        if entering_queue {
+            // 从普通态切进队列：进度从 0 开始顺滑填到真实长度，绝不沿用普通态的历史总数。
+            self.arc_ratio = Tween::new(0.0, r, now, 460.0);
+            self.extra_ratio = Tween::new(0.0, er, now, 460.0);
+            self.head_angle = Tween::new(0.0, angle, now, 460.0);
+        } else {
+            // 队列内增减：从当前显示值接续，连续 Alt+点击入队也不会跳回起点。
+            self.arc_ratio = self.arc_ratio.retarget(now, r, 460.0);
+            self.extra_ratio = self.extra_ratio.retarget(now, er, 460.0);
+            self.head_angle = self.head_angle.retarget(now, angle, 460.0);
+        }
+        self.arc_op = self.arc_op.retarget(now, arc_target, 280.0);
+        self.extra_op = self.extra_op.retarget(now, extra_target, 280.0);
+
+        // 数字滚动 + 徽标宽度形变（每次计数变化都从当前显示值接续，连续入队也顺滑）。
+        // 普通态 → 队列态时徽标刚出现，从 0 滚到真实队列数，比从历史总数（如 9053）倒着跳下来自然。
+        if entering_queue {
             self.count_val = Tween::new(0.0, frame.count as f32, now, 460.0);
+            self.badge_in = Tween::new(0.0, 1.0, now, 300.0);
         } else {
             self.count_val = self.count_val.retarget(now, frame.count as f32, 520.0);
+            if mode_changed && frame.mode == BallMode::Normal {
+                self.badge_in = Tween::at(0.0);
+            }
         }
         self.badge_w = self
             .badge_w
             .retarget(now, badge_width_em_for_count(frame.count, frame.size.em()), 360.0);
 
-        if mode_changed && prev.mode == BallMode::Normal && frame.mode != BallMode::Normal {
-            self.badge_in = Tween::new(0.0, 1.0, now, 300.0);
-        } else if mode_changed && frame.mode == BallMode::Normal {
-            self.badge_in = Tween::at(0.0);
-        }
-        if mode_changed {
-            // 模式切换：一整圈轻柔外扩涟漪 + 轻微点头，颜色与弧线渐变接管视觉。
-            self.pulse = Some(PulseAnim {
-                start: now,
-                in_: false,
-            });
-        }
-        if frame.pulse_seq != prev.pulse_seq {
-            self.pulse = Some(PulseAnim {
-                start: now,
-                in_: frame.pulse_in,
-            });
-        } else if count_changed && !mode_changed {
-            // 未带动作语义的计数变化（Alt+点击入队等）也补一圈涟漪：增加外扩、减少内收。
-            self.pulse = Some(PulseAnim {
-                start: now,
-                in_: frame.count < prev.count,
-            });
-        }
         if frame.swap_seq != prev.swap_seq {
             self.swap = Some(SwapAnim {
                 start: now,
@@ -1293,21 +1398,6 @@ impl FloatBall {
         let arc_op = self.arc_op.value(now);
         let extra_op = self.extra_op.value(now);
 
-        // 脉冲涟漪
-        let ripple = self.pulse.and_then(|p| {
-            let dur = if p.in_ { 480.0 } else { 580.0 };
-            let u = (anim_elapsed_ms(p.start, now) / dur).clamp(0.0, 1.0);
-            if anim_elapsed_ms(p.start, now) >= dur {
-                return None;
-            }
-            let e = ease_design(u);
-            if p.in_ {
-                Some((1.36 - 0.52 * e, 0.5 * (1.0 - e)))
-            } else {
-                Some((0.84 + 0.5 * e, 0.62 * (1.0 - e)))
-            }
-        });
-
         // 换头 / 点头
         let (swap_op, swap_dy_em, swap_scale) = match self.swap {
             Some(s) if anim_elapsed_ms(s.start, now) < 280.0 => {
@@ -1344,7 +1434,7 @@ impl FloatBall {
         };
         let content_scale = swap_scale * nod_scale;
 
-        // 外环
+        // 外环（逐帧矢量绘制；球底 PNG 只在尺寸/主题/模式变化时重新光栅一次）
         let breathe_phase = (anim_elapsed_ms(self.born, now) / 4400.0) % 1.0;
         let breathe = 0.75 - 0.25 * (2.0 * std::f32::consts::PI * breathe_phase).cos();
         let (rt_c, rt_a) = ring_track(dark);
@@ -1352,24 +1442,26 @@ impl FloatBall {
         let track_a = lerp(rt_a, mode_line_a(dark, f.mode), normal_mix);
         let track_w = 3.4 - 1.2 * normal_mix;
         let track_op = lerp(1.0, breathe, normal_mix);
-        let ring_paint = RingPaint {
+        let ring = RingDraw {
             track_rgb,
-            track_a,
+            track_a: track_a * track_op,
             track_w,
-            track_op,
+            arc_rgb: mode_rgb,
             arc_r,
             arc_a: arc_op * queue_mix,
             extra_r,
             extra_a: extra_op * queue_mix,
             head_deg,
             head_a: arc_op * queue_mix,
-            ripple,
+            bubble_rgb: bubble_ring(dark),
         };
         let ring_sz = d_v * 1.06;
         let soft_a = mode_soft_a(dark, f.mode);
-        let png_key = ball_png_key(d, dark, mode_rgb, soft_a, &ring_paint);
+        // 球底柔光用目标模式色（不随 color_mix 每帧重光栅）；圆环/进度弧由 canvas 实时插值。
+        let base_rgb = f.mode.color(f.accent);
+        let png_key = ball_png_key(d, dark, base_rgb, soft_a);
         if png_key != self.ball_key {
-            let svg = ball_svg(d, dark, mode_rgb, soft_a, &ring_paint);
+            let svg = ball_svg(d, dark, base_rgb, soft_a);
             if let Some(bytes) = rasterize_ball_png(&svg) {
                 self.ball_image = Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
                 self.ball_key = png_key;
@@ -1461,6 +1553,17 @@ impl FloatBall {
                             .object_fit(ObjectFit::Contain)
                     })),
             )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| paint_ring_layer(bounds, ring, window),
+                )
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(d_v))
+                .h(px(d_v)),
+            )
             .child(center_col);
 
         if f.mode != BallMode::Normal {
@@ -1487,7 +1590,11 @@ impl FloatBall {
 }
 
 impl Render for FloatBall {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.visible {
+            // 按显示器 vsync 连续出帧：呼吸、数字滚动、进度弧、悬停胶囊全部走 GPU 帧循环。
+            window.request_animation_frame();
+        }
         self.render_inner(cx)
     }
 }
@@ -1495,8 +1602,8 @@ impl Render for FloatBall {
 #[cfg(test)]
 mod ball_png_tests {
     use super::{
-        badge_text_for, badge_width_em_for_count, ball_svg, rasterize_ball_png, rollout_badge_text,
-        BallSize, FloatBallFrame, RingPaint,
+        arc_point, badge_text_for, badge_width_em_for_count, ball_svg, queue_ring_targets,
+        rasterize_ball_png, rollout_badge_text, BallMode, BallSize, FloatBallFrame,
     };
 
     #[test]
@@ -1520,15 +1627,43 @@ mod ball_png_tests {
         assert_eq!(rollout_badge_text(&f2, 50.0, true), "99+");
     }
 
-    fn preview_one(
-        name: &str,
-        dark: bool,
-        mode_rgb: u32,
-        soft_a: f32,
-        p: RingPaint,
-    ) {
+    #[test]
+    fn queue_progress_ignores_normal_total_and_starts_from_zero() {
+        // 普通态 count 是历史总条数，不能污染队列进度（否则切进队列会先满圈再往回缩）。
+        assert_eq!(queue_ring_targets(BallMode::Normal, 9054), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(queue_ring_targets(BallMode::Fifo, 0), (0.0, 0.0, 0.0, 0.0));
+        // 第一项入队：5% 弧长 + 光点 18°，opacity 从 0 淡入。
+        let (r, er, angle, op) = queue_ring_targets(BallMode::Fifo, 1);
+        assert!((r - 0.05).abs() < 1e-6);
+        assert_eq!(er, 0.0);
+        assert!((angle - 18.0).abs() < 1e-4);
+        assert_eq!(op, 1.0);
+        // 超过 20 项：内圈满量程，外圈按 (count-20)/80 增长；LIFO 光点固定顶部。
+        let (r, er, angle, op) = queue_ring_targets(BallMode::Fifo, 48);
+        assert_eq!(r, 1.0);
+        assert!((er - 0.35).abs() < 1e-6);
+        assert_eq!(angle, 360.0);
+        assert_eq!(op, 1.0);
+        let (_, _, angle, _) = queue_ring_targets(BallMode::Lifo, 5);
+        assert_eq!(angle, 0.0);
+    }
+
+    #[test]
+    fn arc_starts_at_top_and_sweeps_clockwise() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let (x, y) = arc_point(0.0, 0.0, 10.0, 0.0);
+        assert!(near(x, 0.0) && near(y, -10.0), "0% 应在正上方");
+        let (x, y) = arc_point(0.0, 0.0, 10.0, 0.25);
+        assert!(near(x, 10.0) && near(y, 0.0), "25% 应在正右方（顺时针）");
+        let (x, y) = arc_point(0.0, 0.0, 10.0, 0.5);
+        assert!(near(x, 0.0) && near(y, 10.0), "50% 应在正下方");
+        let (x, y) = arc_point(0.0, 0.0, 10.0, 0.75);
+        assert!(near(x, -10.0) && near(y, 0.0), "75% 应在正左方");
+    }
+
+    fn preview_one(name: &str, dark: bool, mode_rgb: u32, soft_a: f32) {
         let d = BallSize::Medium.diameter();
-        let svg = ball_svg(d, dark, mode_rgb, soft_a, &p);
+        let svg = ball_svg(d, dark, mode_rgb, soft_a);
         let png = rasterize_ball_png(&svg).expect("悬浮环 PNG 光栅应成功");
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "应为合法 PNG");
         assert!(png.len() > 1000, "PNG 不应为空壳");
@@ -1543,62 +1678,8 @@ mod ball_png_tests {
 
     #[test]
     fn ball_png_preview() {
-        preview_one(
-            "normal_light",
-            false,
-            0x56606c,
-            0.12,
-            RingPaint {
-                track_rgb: 0x56606c,
-                track_a: 0.30,
-                track_w: 2.2,
-                track_op: 1.0,
-                arc_r: 0.0,
-                arc_a: 0.0,
-                extra_r: 0.0,
-                extra_a: 0.0,
-                head_deg: 0.0,
-                head_a: 0.0,
-                ripple: None,
-            },
-        );
-        preview_one(
-            "fifo_light",
-            false,
-            0xa35c12,
-            0.13,
-            RingPaint {
-                track_rgb: 0x0f1928,
-                track_a: 0.10,
-                track_w: 3.4,
-                track_op: 1.0,
-                arc_r: 0.7,
-                arc_a: 1.0,
-                extra_r: 0.3,
-                extra_a: 0.56,
-                head_deg: 252.0,
-                head_a: 1.0,
-                ripple: None,
-            },
-        );
-        preview_one(
-            "lifo_light",
-            false,
-            0x1f63bc,
-            0.12,
-            RingPaint {
-                track_rgb: 0x0f1928,
-                track_a: 0.10,
-                track_w: 3.4,
-                track_op: 1.0,
-                arc_r: 0.7,
-                arc_a: 1.0,
-                extra_r: 0.0,
-                extra_a: 0.0,
-                head_deg: 0.0,
-                head_a: 1.0,
-                ripple: Some((1.2, 0.3)),
-            },
-        );
+        preview_one("normal_light", false, 0x139493, 0.12);
+        preview_one("fifo_light", false, 0x2563eb, 0.13);
+        preview_one("lifo_light", false, 0xca8a04, 0.12);
     }
 }

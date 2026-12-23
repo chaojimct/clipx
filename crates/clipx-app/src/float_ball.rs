@@ -56,15 +56,13 @@ impl BallMode {
         }
     }
 
-    /// 模式语义色（浅色主题）；深色主题色见 `mode_color(dark)`。
-    pub fn color(self, dark: bool) -> u32 {
-        match (self, dark) {
-            (Self::Normal, false) => 0x56606c,
-            (Self::Normal, true) => 0xa7b4c0,
-            (Self::Fifo, false) => 0xa35c12,
-            (Self::Fifo, true) => 0xf0b661,
-            (Self::Lifo, false) => 0x1f63bc,
-            (Self::Lifo, true) => 0x79b8ff,
+    /// 模式主色：与主面板底栏粘贴模式严格同源——普通取主题 accent、
+    /// FIFO 蓝 `#2563EB`、LIFO 琥珀 `#CA8A04`（见 `gpui_popup::Pal::new`）。
+    pub fn color(self, accent: u32) -> u32 {
+        match self {
+            Self::Normal => accent & 0x00FF_FFFF,
+            Self::Fifo => 0x2563eb,
+            Self::Lifo => 0xca8a04,
         }
     }
 }
@@ -609,6 +607,13 @@ mod tests {
         // 只记了一个坐标（手改配置）：视为未记录，走默认位置。
         s.floating_ball_y = None;
         assert_eq!(frame_of(&s, false).pos, None);
+    }
+
+    #[test]
+    fn mode_colors_match_paste_mode_palette() {
+        assert_eq!(BallMode::Normal.color(0x139493), 0x139493);
+        assert_eq!(BallMode::Fifo.color(0x139493), 0x2563eb);
+        assert_eq!(BallMode::Lifo.color(0x139493), 0xca8a04);
     }
 
     #[test]
