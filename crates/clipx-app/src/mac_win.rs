@@ -68,6 +68,9 @@ pub fn show(raw: isize) {
             | NSWindowCollectionBehavior::Stationary,
     );
     win.setHasShadow(true);
+    // 面板窗建窗时带了模糊底（`panel_background`）：每次显示都把它裁成卡片圆角；
+    // 没有模糊层的窗（HUD / 钥匙图标）这里是空操作。
+    round_blur_views(raw, 8.0);
     win.orderFrontRegardless();
 }
 
@@ -324,6 +327,16 @@ pub fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
     place(raw, w, h, x, y);
 }
 
+/// 只改位置（跟随动画逐帧用）：`x` / `top` 为 AppKit 顶边左角；不换尺寸、不改层级，
+/// 只按当前窗尺寸钳进所在屏可见区（与 `place` 终点一致，动画不会滑到屏外再跳回）。
+pub fn set_top_left(raw: isize, x: i32, top: i32) {
+    if let Some(win) = as_window(raw) {
+        let f = win.frame();
+        let (cx, ct) = clamp_top_left(x as f64, top as f64, f.size.width, f.size.height);
+        win.setFrameTopLeftPoint(NSPoint::new(cx, ct));
+    }
+}
+
 /// 含 `(x, y)`（AppKit 坐标）的屏幕可见区 `(左, 下, 宽, 高)`；点不在任何屏就回退主屏。
 /// 只能在主线程调（`NSScreen` 要 `MainThreadMarker`），非主线程返回 None。
 fn visible_frame_at(x: f64, y: f64) -> Option<(f64, f64, f64, f64)> {
@@ -519,6 +532,7 @@ pub fn show_document(raw: isize, logical_w: f32, logical_h: f32, anchor: Option<
     // 跟随当前桌面空间：用户在哪个 Space 呼出就在哪个 Space 出现。
     win.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
     win.setHasShadow(true);
+    round_blur_views(raw, 8.0);
     #[allow(deprecated)]
     let _ = NSRunningApplication::currentApplication()
         .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);

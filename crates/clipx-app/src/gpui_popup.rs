@@ -683,7 +683,7 @@ fn run_loop(
                 is_movable: false,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: panel_background(),
                 window_min_size: Some(size(px(280.), px(200.))),
                 // 浮层是 NOACTIVATE 显示的，永远算「非激活」；GPUI 默认给非激活窗
                 // 33.3ms 帧间隔（30fps），动画会明显发涩。这里放行到刷新率。
@@ -775,7 +775,7 @@ fn run_loop(
                 is_movable: false,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: panel_background(),
                 inactive_frame_interval: None,
                 ..Default::default()
             };
@@ -805,7 +805,7 @@ fn run_loop(
                 is_movable: false,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: panel_background(),
                 inactive_frame_interval: None,
                 ..Default::default()
             };
@@ -835,7 +835,7 @@ fn run_loop(
                 is_movable: false,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: panel_background(),
                 inactive_frame_interval: None,
                 ..Default::default()
             };
@@ -952,7 +952,7 @@ fn run_loop(
                 is_movable: true,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: panel_background(),
                 ..Default::default()
             };
             let settings_rx = Arc::new(Mutex::new(srx));
@@ -981,7 +981,7 @@ fn run_loop(
                 is_movable: true,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
+                window_background: panel_background(),
                 ..Default::default()
             };
             let dialog_rx = Arc::new(Mutex::new(drx));
@@ -9210,6 +9210,7 @@ pub(crate) fn card_bg(pal: Pal) -> Hsla {
     } else {
         0x62
     };
+    let a = backdrop_alpha(a, pal);
     if pal.dark {
         rgba_hex(0x1A1D22, a)
     } else {
@@ -9685,6 +9686,17 @@ fn refresh_acrylic(window: &Window) {
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = window;
+    }
+}
+
+/// 面板类浮窗（预览 / 跳转 / 快查 / 行内卡片 / 设置 / 登录弹窗）的窗口底：mac 与剪贴板面板
+/// 同一套系统模糊层（显示时 `mac_win::show` 裁成 8px 圆角），卡面着色走 `card_bg` /
+/// `backdrop_alpha`；Windows 仍是透明清屏 + DWM 亚克力。
+fn panel_background() -> WindowBackgroundAppearance {
+    if cfg!(target_os = "macos") {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Transparent
     }
 }
 

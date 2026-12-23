@@ -80,6 +80,21 @@ static DOWN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(
 #[cfg(windows)]
 static DBLCLICK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// macOS 鼠标监听抬起时记账：落点必写 `LAST_CLICK`；`selection` 为真（拖选 / 双击选词）
+/// 再写同一时刻同一落点的 `LAST_SELECTION_GESTURE`（逻辑层靠两者对齐判断选区仍有效）。
+#[cfg(target_os = "macos")]
+pub(crate) fn record_mouse_up(fg: isize, x: i32, y: i32, selection: bool) {
+    let now = std::time::Instant::now();
+    if let Ok(mut g) = LAST_CLICK.lock() {
+        *g = Some((fg, x, y, now));
+    }
+    if selection {
+        if let Ok(mut g) = LAST_SELECTION_GESTURE.lock() {
+            *g = Some((fg, x, y, now));
+        }
+    }
+}
+
 /// 取上次点框落点（调用方自行按“同窗口 + 新鲜度”过滤）。
 pub fn last_click_anchor() -> Option<(isize, i32, i32, std::time::Duration)> {
     let g = LAST_CLICK.lock().ok()?;

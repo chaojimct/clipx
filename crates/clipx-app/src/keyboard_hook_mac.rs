@@ -608,6 +608,18 @@ fn on_key_down(kc: u16, flags: u64, event: CGEventRef) -> bool {
         return false;
     };
     let hidden_plain = !super::is_visible() && super::recording_slot() < 0;
+    // 输入会话观察者：先于其它通道记一笔文本活动（不吞键，与 inline 开关无关）。
+    // 对应 Windows `text_activity_handle`；只在前台是别家应用、无 Cmd/Ctrl/Option 时算。
+    if hidden_plain
+        && FRONT_PID.load(Ordering::SeqCst) != 0
+        && mods & (MOD_WIN | MOD_CONTROL | MOD_ALT) == 0
+        && matches!(
+            vk,
+            0x08 | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF
+        )
+    {
+        send(KeyEvt::TextActivity);
+    }
     let swallow = if hidden_plain
         && super::VAULT_ENABLED.load(Ordering::SeqCst)
         && fill_handle(vk, mods & !(MOD_CAPS | MOD_SHIFT), event)

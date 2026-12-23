@@ -13,7 +13,7 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, Ordering};
 
 type CGEventRef = *mut c_void;
 type CFMachPortRef = *mut c_void;
@@ -58,6 +58,7 @@ extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *const c_void;
     fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
 }
@@ -93,7 +94,10 @@ const HEAD_INSERT: u32 = 0;
 const TAP_LISTEN_ONLY: u32 = 1;
 // CGEventType
 const LEFT_MOUSE_DOWN: u32 = 1;
+const LEFT_MOUSE_UP: u32 = 2;
 const RIGHT_MOUSE_DOWN: u32 = 3;
+// CGEventField：kCGMouseEventClickState（连击计数，双击选词时 ≥ 2）
+const MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 // CGWindowListOption：只要在屏窗口 + 排除桌面元素
@@ -104,6 +108,11 @@ const CF_NUMBER_SINT32: isize = 3;
 const CF_NUMBER_FLOAT64: isize = 6;
 
 static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// 左键按下记账（选区手势起点）：前台应用 pid（0 = 无效/自家）+ 落点（CG，pt 取整）。
+static DOWN_FG: AtomicIsize = AtomicIsize::new(0);
+static DOWN_X: AtomicI32 = AtomicI32::new(0);
+static DOWN_Y: AtomicI32 = AtomicI32::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// 点 `(x, y)`（CGEvent 全局坐标，原点在主屏左上）是否落在本进程任一在屏窗口内。
@@ -173,6 +182,37 @@ fn point_in_own_window(x: f64, y: f64) -> bool {
     }
 }
 
+/// 左键按下：记选区手势起点（前台应用 + 落点）；点在自家窗口上不记。
+/// 与 Windows `WM_LBUTTONDOWN` 记账同义，供「队列 HUD 跟选区」用。
+unsafe fn note_left_down(event: CGEventRef) {
+    let pt = CGEventGetLocation(event);
+    let fg = crate::mac_win::frontmost_pid();
+    if fg == 0 || point_in_own_window(pt.x, pt.y) {
+        DOWN_FG.store(0, Ordering::Relaxed);
+        return;
+    }
+    DOWN_FG.store(fg, Ordering::Relaxed);
+    DOWN_X.store(pt.x.round() as i32, Ordering::Relaxed);
+    DOWN_Y.store(pt.y.round() as i32, Ordering::Relaxed);
+}
+
+/// 左键抬起：落点记入 `LAST_CLICK`；拖选（位移 ≥ 阈值）或双击选词再记选区手势候选。
+/// 逻辑层还要等剪贴板文本变更（Cmd+C）才认，这里只是候选。
+unsafe fn note_left_up(event: CGEventRef) {
+    let pt = CGEventGetLocation(event);
+    let fg = crate::mac_win::frontmost_pid();
+    let down_fg = DOWN_FG.swap(0, Ordering::Relaxed);
+    if fg == 0 || point_in_own_window(pt.x, pt.y) {
+        return;
+    }
+    let (x, y) = (pt.x.round() as i32, pt.y.round() as i32);
+    let dbl = CGEventGetIntegerValueField(event, MOUSE_EVENT_CLICK_STATE) >= 2;
+    let dx = x - DOWN_X.load(Ordering::Relaxed);
+    let dy = y - DOWN_Y.load(Ordering::Relaxed);
+    let selection = down_fg == fg && (crate::mouse_hook::is_selection_drag(dx, dy) || dbl);
+    crate::mouse_hook::record_mouse_up(fg, x, y, selection);
+}
+
 unsafe extern "C" fn tap_callback(
     _proxy: *mut c_void,
     etype: u32,
@@ -185,6 +225,13 @@ unsafe extern "C" fn tap_callback(
         if !tap.is_null() {
             CGEventTapEnable(tap, true);
         }
+        return event;
+    }
+    if etype == LEFT_MOUSE_DOWN && !event.is_null() {
+        note_left_down(event);
+    }
+    if etype == LEFT_MOUSE_UP && !event.is_null() {
+        note_left_up(event);
         return event;
     }
     if (etype == LEFT_MOUSE_DOWN || etype == RIGHT_MOUSE_DOWN) && !event.is_null() {
@@ -216,7 +263,9 @@ pub fn install() -> bool {
     let spawned = std::thread::Builder::new()
         .name("clipx-mouse-tap".into())
         .spawn(|| loop {
-            let mask = (1u64 << LEFT_MOUSE_DOWN) | (1u64 << RIGHT_MOUSE_DOWN);
+            let mask = (1u64 << LEFT_MOUSE_DOWN)
+                | (1u64 << LEFT_MOUSE_UP)
+                | (1u64 << RIGHT_MOUSE_DOWN);
             // SAFETY: 回调是 'static 的 extern "C" 函数，不使用 user_info。
             let tap = unsafe {
                 CGEventTapCreate(
