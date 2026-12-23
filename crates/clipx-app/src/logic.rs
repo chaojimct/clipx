@@ -133,6 +133,8 @@ pub enum AppEvt {
         file_paths: Vec<String>,
         file_idx: usize,
         ocr_lines: Vec<OcrLineView>,
+        /// 图片二维码识别结果（无码为空）。
+        qr: Vec<clipx_ocr::qr::QrCode>,
         /// 结构化文档富预览模型（docx/md/pptx/xlsx 等），None = 纯文本/图片/链接预览。
         doc: Option<clipx_doc::RichDoc>,
         /// 富预览对应的源文件路径（空 = 非富预览）。
@@ -2387,6 +2389,8 @@ struct PreviewData {
     file_idx: usize,
     /// OCR 行框（P1a：行列表单击复制；P1b 图上叠加层复用同一数据）。
     ocr_lines: Vec<OcrLineView>,
+    /// 图片二维码识别结果（内容 + 归一化外接框；无码为空）。
+    qr: Vec<clipx_ocr::qr::QrCode>,
     /// 结构化文档富预览模型（交给 xdoc-gpui 原生绘制）。
     preview_doc: Option<clipx_doc::RichDoc>,
     /// 富预览对应源文件路径。
@@ -2413,6 +2417,41 @@ pub struct OcrWordView {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+/// OCR 引擎带框结果 → 预览行框视图（空格/窗格按需识别路径复用）。
+pub(crate) fn ocr_view_lines_from_detailed(lines: &[clipx_ocr::OcrLine]) -> Vec<OcrLineView> {
+    lines
+        .iter()
+        .filter(|l| !l.text.trim().is_empty())
+        .map(|l| OcrLineView {
+            text: l.text.clone(),
+            x: l.x.clamp(0.0, 1.0),
+            y: l.y.clamp(0.0, 1.0),
+            w: l.w.clamp(0.0, 1.0 - l.x.clamp(0.0, 1.0)),
+            h: l.h.clamp(0.0, 1.0 - l.y.clamp(0.0, 1.0)),
+            words: l
+                .words
+                .iter()
+                .filter(|w| !w.text.trim().is_empty())
+                .map(|w| OcrWordView {
+                    text: w.text.clone(),
+                    x: w.x.clamp(0.0, 1.0),
+                    y: w.y.clamp(0.0, 1.0),
+                    w: w.w.clamp(0.0, 1.0 - w.x.clamp(0.0, 1.0)),
+                    h: w.h.clamp(0.0, 1.0 - w.y.clamp(0.0, 1.0)),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// 从已解码预览图识别二维码（快速、无额外 IO；大图在预览解码时已按宽度缩放）。
+pub(crate) fn qr_codes_for_image(image: &ImageData) -> Vec<clipx_ocr::qr::QrCode> {
+    if image.w == 0 || image.h == 0 {
+        return Vec::new();
+    }
+    clipx_ocr::qr::decode_rgba(image.w, image.h, image.bytes())
 }
 
 struct PhraseEdit {
@@ -3290,6 +3329,7 @@ fn handle(
             file_paths,
             file_idx,
             ocr_lines,
+            qr,
             doc,
             doc_path,
         } => {
@@ -3331,6 +3371,7 @@ fn handle(
                 file_paths,
                 file_idx,
                 ocr_lines,
+                qr,
                 preview_doc: doc,
                 preview_doc_path: doc_path,
             };
@@ -3643,6 +3684,8 @@ fn handle(
                         opacity: state.settings.popup_opacity,
                         accent: crate::settings::parse_accent_hex(&state.settings.ui_accent),
                         batch_mode: state.settings.batch_mode.clone(),
+                        ocr_enabled: state.settings.image_ocr_enabled,
+                        ocr_mode: state.settings.ocr_engine.clone(),
                     };
                     crate::space_preview::open(path, frame, style);
                 } else {
@@ -5832,6 +5875,7 @@ fn emit_cached_preview(deps: &LogicDeps, gen: u64, id: i64, p: PreviewData) {
         file_paths: p.file_paths,
         file_idx: p.file_idx,
         ocr_lines: p.ocr_lines,
+        qr: p.qr,
         doc: p.preview_doc,
         doc_path: p.preview_doc_path,
     });
@@ -5951,6 +5995,7 @@ fn full_preview_worker(
                 file_paths: req.file_paths,
                 file_idx: req.file_idx,
                 ocr_lines: Vec::new(),
+                qr: Vec::new(),
                 doc: rp.doc,
                 doc_path: rp.path,
             });
@@ -6044,6 +6089,7 @@ fn preview_tier3(
         file_paths: p.file_paths,
         file_idx: p.file_idx,
         ocr_lines: p.ocr_lines,
+        qr: p.qr,
         doc: p.preview_doc,
         doc_path: p.preview_doc_path,
     });
@@ -6059,6 +6105,7 @@ fn preview_placeholder(_meta: &EntryMeta, _thumbs: &HashMap<i64, ImageData>) -> 
         file_paths: Vec::new(),
         file_idx: 0,
         ocr_lines: Vec::new(),
+        qr: Vec::new(),
         preview_doc: None,
         preview_doc_path: String::new(),
     }
@@ -6166,6 +6213,7 @@ fn image_preview_data(
 
     };
 
+    let qr = qr_codes_for_image(&image);
     PreviewData {
         has_image: true,
         image,
@@ -6175,6 +6223,7 @@ fn image_preview_data(
         file_paths: Vec::new(),
         file_idx: 0,
         ocr_lines,
+        qr,
         preview_doc: None,
         preview_doc_path: String::new(),
     }
@@ -6791,6 +6840,7 @@ fn preview_text_only(text: String, info: String) -> PreviewData {
         file_paths: Vec::new(),
         file_idx: 0,
         ocr_lines: Vec::new(),
+        qr: Vec::new(),
         preview_doc: None,
         preview_doc_path: String::new(),
     }
@@ -6989,6 +7039,7 @@ pub(crate) struct SpaceFilePreview {
     pub mono: bool,
     pub doc: Option<clipx_doc::RichDoc>,
     pub doc_path: String,
+    pub qr: Vec<clipx_ocr::qr::QrCode>,
 }
 
 /// 资源管理器空格预览：从任意文件路径同步加载首屏（后台线程调用）。
@@ -7001,6 +7052,7 @@ pub(crate) fn load_space_file_preview(path: &str, decode_width: u32) -> SpaceFil
             } else {
                 "图片 · 无法解码".to_string()
             };
+            let qr = qr_codes_for_image(&image);
             SpaceFilePreview {
                 image,
                 text: String::new(),
@@ -7008,6 +7060,7 @@ pub(crate) fn load_space_file_preview(path: &str, decode_width: u32) -> SpaceFil
                 mono: false,
                 doc: None,
                 doc_path: String::new(),
+                qr,
             }
         }
         clipx_doc::LoadedFilePreview::Rich(rp) => SpaceFilePreview {
@@ -7017,6 +7070,7 @@ pub(crate) fn load_space_file_preview(path: &str, decode_width: u32) -> SpaceFil
             mono: rp.view.mono,
             doc: rp.doc,
             doc_path: rp.path,
+            qr: Vec::new(),
         },
     }
 }
@@ -7069,6 +7123,7 @@ fn load_files_preview_at(
             file_paths: paths,
             file_idx: 0,
             ocr_lines: Vec::new(),
+            qr: Vec::new(),
             preview_doc: None,
             preview_doc_path: String::new(),
         };
@@ -7090,6 +7145,7 @@ fn load_files_preview_at(
             } else {
                 "无法解码".into()
             };
+            let qr = qr_codes_for_image(&image);
             PreviewData {
                 has_image: image.w > 0,
                 image,
@@ -7099,6 +7155,7 @@ fn load_files_preview_at(
                 file_paths: paths,
                 file_idx: idx,
                 ocr_lines,
+                qr,
                 preview_doc: None,
                 preview_doc_path: String::new(),
             }
@@ -7119,6 +7176,7 @@ fn load_files_preview_at(
                 file_paths: paths,
                 file_idx: idx,
                 ocr_lines: Vec::new(),
+                qr: Vec::new(),
                 preview_doc: rp.doc,
                 preview_doc_path: rp.path,
             }
@@ -7213,6 +7271,7 @@ fn preview_send_file_at(
         file_paths: paths.to_vec(),
         file_idx: idx,
         ocr_lines: Vec::new(),
+        qr: Vec::new(),
         doc: None,
         doc_path: String::new(),
     });
@@ -7236,6 +7295,7 @@ fn send_preview_ready(
         file_paths: p.file_paths,
         file_idx: p.file_idx,
         ocr_lines: p.ocr_lines,
+        qr: p.qr,
         doc: p.preview_doc,
         doc_path: p.preview_doc_path,
     });
@@ -11105,6 +11165,7 @@ pub(crate) struct PopupFrame {
     pub preview_mono: bool,
     pub preview_loading: bool,
     pub preview_ocr_lines: Vec<OcrLineView>,
+    pub preview_qr: Vec<clipx_ocr::qr::QrCode>,
     pub preview_img_w: f32,
     pub preview_img_h: f32,
     pub preview_sel: [f32; 4],
@@ -11206,6 +11267,7 @@ impl PopupFrame {
             preview_mono: false,
             preview_loading: false,
             preview_ocr_lines: Vec::new(),
+            preview_qr: Vec::new(),
             preview_img_w: 1.0,
             preview_img_h: 1.0,
             preview_sel: [0.0; 4],
@@ -11384,6 +11446,7 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         preview_mono: bundle.preview_mono,
         preview_loading: bundle.preview_loading,
         preview_ocr_lines: bundle.preview_ocr_lines,
+        preview_qr: bundle.preview_qr,
         preview_img_w: bundle.preview_img_w,
         preview_img_h: bundle.preview_img_h,
         preview_sel: bundle.preview_sel,
@@ -11459,6 +11522,7 @@ struct UiBundle {
     preview_seq: u32,
     preview_loading: bool,
     preview_ocr_lines: Vec<OcrLineView>,
+    preview_qr: Vec<clipx_ocr::qr::QrCode>,
     preview_img_w: f32,
     preview_img_h: f32,
     preview_sel: [f32; 4],
@@ -11597,6 +11661,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         preview_info,
         preview_mono,
         preview_ocr_lines,
+        preview_qr,
         preview_img_w,
         preview_img_h,
         preview_file_paths,
@@ -11612,6 +11677,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
             p.info.clone(),
             p.mono,
             p.ocr_lines.clone(),
+            p.qr.clone(),
             p.image.w.max(1) as f32,
             p.image.h.max(1) as f32,
             p.file_paths.clone(),
@@ -11626,6 +11692,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
             String::new(),
             String::new(),
             false,
+            Vec::new(),
             Vec::new(),
             1.0,
             1.0,
@@ -11736,6 +11803,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         preview_seq: state.preview_seq,
         preview_loading: state.preview_loading,
         preview_ocr_lines,
+        preview_qr,
         preview_sel: state.preview_sel.unwrap_or([0.0, 0.0, 0.0, 0.0]),
         preview_sel_active: state.preview_sel.is_some(),
         preview_img_w,
@@ -16241,7 +16309,7 @@ fn search_preview_sel(state: &mut State, deps: &LogicDeps) {
     }
 }
 
-fn urlencoding_minimal(s: &str) -> String {
+pub(crate) fn urlencoding_minimal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.as_bytes() {
         match *b {
@@ -18709,6 +18777,27 @@ mod tests {
             rgba.save(&path).unwrap();
             println!("wrote {}", path.display());
         }
+    }
+
+    #[test]
+    fn space_image_preview_carries_qr_result() {
+        let bytes: &[u8] = include_bytes!("../../clipx-ocr/src/test_data/qr_url.png");
+        let path = std::env::temp_dir().join(format!(
+            "clipx-qr-test-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let path_str = path.to_string_lossy().to_string();
+        let preview = load_space_file_preview(&path_str, 600);
+        let _ = std::fs::remove_file(&path);
+        assert!(preview.image.width() > 0, "图片应正常解码");
+        assert_eq!(preview.qr.len(), 1, "空格预览应携带二维码识别结果");
+        assert_eq!(preview.qr[0].text, "https://example.com/clipx?q=1");
+        assert!(preview.text.is_empty(), "纯二维码图片不应被当成富文档文本");
     }
 }
  

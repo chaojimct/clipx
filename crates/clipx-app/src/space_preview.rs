@@ -12,10 +12,11 @@
 //! - 空格预览监听前台离开目标资源管理器/编辑框，窗格模式监听目标窗格是否
 //!   仍然可见、所属 Explorer 是否在前台，不同步时自动隐藏浮窗。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 
-use crate::logic::ImageData;
+use crate::logic::{ImageData, OcrLineView};
 
 #[derive(Clone)]
 pub struct SpaceStyle {
@@ -24,6 +25,10 @@ pub struct SpaceStyle {
     pub opacity: f64,
     pub accent: u32,
     pub batch_mode: String,
+    /// 图片预览是否自动 OCR（跟随设置页「图片 OCR」开关）。
+    pub ocr_enabled: bool,
+    /// OCR 引擎选择（"auto" / "media" / "rapid"）。
+    pub ocr_mode: String,
 }
 
 impl Default for SpaceStyle {
@@ -34,6 +39,8 @@ impl Default for SpaceStyle {
             opacity: 1.0,
             accent: 0x139493,
             batch_mode: "Off".into(),
+            ocr_enabled: false,
+            ocr_mode: "auto".into(),
         }
     }
 }
@@ -56,6 +63,8 @@ pub struct SpaceFrame {
     pub text: String,
     pub mono: bool,
     pub image: ImageData,
+    /// 图片二维码识别结果（无码为空）。
+    pub qr: Vec<clipx_ocr::qr::QrCode>,
     pub doc: Option<clipx_doc::RichDoc>,
     pub doc_path: String,
     pub path: String,
@@ -77,6 +86,13 @@ pub enum SpacePreviewMsg {
         visible: bool,
         rect: (i32, i32, i32, i32),
         scale: f32,
+    },
+    /// 图片 OCR 异步结果（仅当 gen + path 仍匹配当前帧时应用）。
+    Ocr {
+        gen: u64,
+        path: String,
+        lines: Vec<OcrLineView>,
+        text: String,
     },
     /// 窗格被销毁/卸载：只隐藏对应窗格，避免误伤已切换的新预览。
     PaneHide { child: isize },
@@ -100,6 +116,7 @@ static PANE_CHILD: AtomicIsize = AtomicIsize::new(0);
 static SPACE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOADER_TX: OnceLock<Mutex<mpsc::Sender<LoadReq>>> = OnceLock::new();
 static DEFAULT_STYLE: Mutex<Option<SpaceStyle>> = Mutex::new(None);
+static OCR_MODEL_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 /// 最近一次有效的资源管理器预览窗格会话：主弹窗/空格预览临时接管浮窗后，
 /// 关闭时据此恢复右侧窗格预览（处理器不会再重发 SHOW）。
@@ -117,6 +134,163 @@ struct LoadReq {
     path: String,
     kind: LoadKind,
     style: SpaceStyle,
+}
+
+struct OcrReq {
+    gen: u64,
+    path: String,
+    kind: LoadKind,
+    mode: String,
+}
+
+struct OcrCacheEntry {
+    mtime_ms: u64,
+    len: u64,
+    lines: Vec<OcrLineView>,
+    text: String,
+}
+
+static OCR_REQ_TX: OnceLock<Mutex<mpsc::Sender<OcrReq>>> = OnceLock::new();
+/// 按 (路径 + 修改时间 + 大小) 缓存识别结果：重复开关/切换回同一图片无需重跑引擎。
+static OCR_CACHE: Mutex<Option<HashMap<String, OcrCacheEntry>>> = Mutex::new(None);
+
+/// 同步 OCR 模型目录（`ocr-rapid` 拓展包解压位置）。
+pub fn set_ocr_model_dir(dir: std::path::PathBuf) {
+    if let Ok(mut g) = OCR_MODEL_DIR.lock() {
+        *g = Some(dir);
+    }
+}
+
+fn file_stamp(path: &str) -> Option<(u64, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime_ms = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some((mtime_ms, md.len()))
+}
+
+fn cache_lookup(path: &str, stamp: (u64, u64)) -> Option<(Vec<OcrLineView>, String)> {
+    let g = OCR_CACHE.lock().ok()?;
+    let map = g.as_ref()?;
+    let e = map.get(path)?;
+    (e.mtime_ms == stamp.0 && e.len == stamp.1).then(|| (e.lines.clone(), e.text.clone()))
+}
+
+fn cache_store(path: &str, stamp: (u64, u64), lines: &[OcrLineView], text: &str) {
+    if let Ok(mut g) = OCR_CACHE.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(
+            path.to_string(),
+            OcrCacheEntry {
+                mtime_ms: stamp.0,
+                len: stamp.1,
+                lines: lines.to_vec(),
+                text: text.to_string(),
+            },
+        );
+    }
+}
+
+fn dispatch_ocr_msg(kind: LoadKind, msg: SpacePreviewMsg) {
+    match kind {
+        LoadKind::Space { .. } => send(msg),
+        LoadKind::Pane { .. } => send_pane(msg),
+    }
+}
+
+fn enqueue_ocr(req: OcrReq) {
+    let tx = OCR_REQ_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<OcrReq>();
+        let _ = std::thread::Builder::new()
+            .name("clipx-space-ocr".into())
+            .spawn(move || {
+                // 引擎必须在本线程创建（Windows Media OCR 与线程绑定）。
+                let mut engine: Option<(clipx_ocr::OcrEngineMode, std::path::PathBuf, clipx_ocr::AutoOcrEngine)> = None;
+                while let Ok(mut req) = rx.recv() {
+                    // 仅保留最新请求：被跳过代的旧图无需浪费一次识别。
+                    while let Ok(newer) = rx.try_recv() {
+                        req = newer;
+                    }
+                    if !gen_current(req.kind, req.gen) || !crate::policy::is_ocr_enabled() {
+                        continue;
+                    }
+                    let Some(stamp) = file_stamp(&req.path) else {
+                        continue;
+                    };
+                    if let Some((lines, text)) = cache_lookup(&req.path, stamp) {
+                        if gen_current(req.kind, req.gen) {
+                            dispatch_ocr_msg(
+                                req.kind,
+                                SpacePreviewMsg::Ocr {
+                                    gen: req.gen,
+                                    path: req.path,
+                                    lines,
+                                    text,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    let bytes = match std::fs::metadata(&req.path) {
+                        Ok(md) if md.len() <= 96 * 1024 * 1024 => std::fs::read(&req.path).ok(),
+                        _ => None,
+                    };
+                    let Some(bytes) = bytes else {
+                        continue;
+                    };
+                    if !gen_current(req.kind, req.gen) {
+                        continue;
+                    }
+                    let mode = clipx_ocr::OcrEngineMode::parse(&req.mode);
+                    let model_dir = OCR_MODEL_DIR
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_default();
+                    let need_new = engine
+                        .as_ref()
+                        .is_none_or(|(m, d, _)| *m != mode || *d != model_dir);
+                    if need_new {
+                        engine = Some((
+                            mode,
+                            model_dir.clone(),
+                            clipx_ocr::AutoOcrEngine::new(mode, model_dir),
+                        ));
+                    }
+                    let Some((_, _, eng)) = engine.as_mut() else {
+                        continue;
+                    };
+                    let Ok(detailed) = clipx_ocr::OcrEngine::recognize_lines(eng, &bytes) else {
+                        continue;
+                    };
+                    if !gen_current(req.kind, req.gen) {
+                        continue;
+                    }
+                    let lines = crate::logic::ocr_view_lines_from_detailed(&detailed.lines);
+                    let text = detailed.text;
+                    cache_store(&req.path, stamp, &lines, &text);
+                    dispatch_ocr_msg(
+                        req.kind,
+                        SpacePreviewMsg::Ocr {
+                            gen: req.gen,
+                            path: req.path,
+                            lines,
+                            text,
+                        },
+                    );
+                }
+            });
+        Mutex::new(tx)
+    });
+    if let Ok(guard) = tx.lock() {
+        let _ = guard.send(req);
+    }
 }
 
 pub fn install_gpui_sender(tx: mpsc::Sender<SpacePreviewMsg>) {
@@ -142,6 +316,8 @@ pub fn style_from_settings(s: &crate::settings::Settings) -> SpaceStyle {
         opacity: s.popup_opacity,
         accent: crate::settings::parse_accent_hex(&s.ui_accent),
         batch_mode: s.batch_mode.clone(),
+        ocr_enabled: s.image_ocr_enabled,
+        ocr_mode: s.ocr_engine.clone(),
     }
 }
 
@@ -187,6 +363,7 @@ fn sync_frame(
     text: String,
     mono: bool,
     image: ImageData,
+    qr: Vec<clipx_ocr::qr::QrCode>,
     doc: Option<clipx_doc::RichDoc>,
     doc_path: String,
 ) -> SpacePreviewMsg {
@@ -197,6 +374,7 @@ fn sync_frame(
         text,
         mono,
         image,
+        qr,
         doc,
         doc_path,
         path,
@@ -253,11 +431,13 @@ fn ensure_loader() -> &'static Mutex<mpsc::Sender<LoadReq>> {
                         Some(clipx_doc::RichDoc::Pptx(deck)) => deck.truncated,
                         _ => false,
                     };
+                    let image_ready = p.doc.is_none() && p.image.width() > 0;
                     let info = p.info;
                     let text = p.text;
                     let mono = p.mono;
                     let doc_path = p.doc_path;
                     let image = p.image;
+                    let qr = p.qr;
                     let doc = p.doc;
                     let msg = sync_frame(
                         req.gen,
@@ -270,12 +450,22 @@ fn ensure_loader() -> &'static Mutex<mpsc::Sender<LoadReq>> {
                         text.clone(),
                         mono,
                         image,
+                        qr,
                         doc,
                         doc_path.clone(),
                     );
                     match req.kind {
                         LoadKind::Space { .. } => send(msg),
                         LoadKind::Pane { .. } => send_pane(msg),
+                    }
+                    // 首帧先出图，OCR 独立线程异步补行框，不阻塞图片秒开。
+                    if image_ready && req.style.ocr_enabled && crate::policy::is_ocr_enabled() {
+                        enqueue_ocr(OcrReq {
+                            gen: req.gen,
+                            path: req.path.clone(),
+                            kind: req.kind,
+                            mode: req.style.ocr_mode.clone(),
+                        });
                     }
                     if needs_full && !doc_path.is_empty() {
                         let gen = req.gen;
@@ -319,6 +509,7 @@ fn ensure_loader() -> &'static Mutex<mpsc::Sender<LoadReq>> {
                                     text,
                                     mono,
                                     ImageData::default(),
+                                    Vec::new(),
                                     rp.doc,
                                     rp.path,
                                 );
@@ -356,6 +547,7 @@ pub fn open(path: String, frame: isize, style: SpaceStyle) {
         String::new(),
         false,
         ImageData::default(),
+        Vec::new(),
         None,
         String::new(),
     ));
@@ -399,6 +591,7 @@ pub fn open_pane(path: String, child: isize, owner: isize, style: SpaceStyle) {
         String::new(),
         false,
         ImageData::default(),
+        Vec::new(),
         None,
         String::new(),
     ));

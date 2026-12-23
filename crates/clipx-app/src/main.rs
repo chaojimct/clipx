@@ -1536,6 +1536,8 @@ fn spawn_ocr(
                 std::path::PathBuf::new()
             }
         };
+        // 空格/预览窗格图片 OCR 的独立异步路径也使用同一模型目录。
+        crate::space_preview::set_ocr_model_dir(model_dir.clone());
         let queue = OcrQueue::spawn(
             store,
             move || {

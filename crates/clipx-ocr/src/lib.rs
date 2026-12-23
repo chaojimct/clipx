@@ -5,6 +5,7 @@
 //! 队列有界（64），满则丢弃未入队项（下次启动 backfill 补做），不允许堆积。
 
 pub mod postprocess;
+pub mod qr;
 pub mod rapid;
 
 #[cfg(windows)]

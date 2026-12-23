@@ -1416,6 +1416,7 @@ impl Popup {
             img_w: self.frame.preview_img_w,
             img_h: self.frame.preview_img_h,
             ocr: self.frame.preview_ocr_lines.clone(),
+            qr: self.frame.preview_qr.clone(),
             sel: self.frame.preview_sel,
             sel_on: self.frame.preview_sel_active,
             dark: self.frame.dark,
@@ -4112,6 +4113,8 @@ struct PreviewSnap {
     img_w: f32,
     img_h: f32,
     ocr: Vec<logic::OcrLineView>,
+    /// 图片二维码识别结果（归一化框 + 内容）。
+    qr: Vec<clipx_ocr::qr::QrCode>,
     sel: [f32; 4],
     sel_on: bool,
     dark: bool,
@@ -4352,8 +4355,10 @@ struct PreviewFloat {
     img_w: f32,
     img_h: f32,
     ocr: Vec<logic::OcrLineView>,
-    /// 扁平字表缓存：拖选每帧用，禁止在 render 里反复 flatten。
+    /// 扁平行表缓存：拖选每帧用，禁止在 render 里反复 flatten。
     ocr_flat: Arc<Vec<logic::OcrFlatWord>>,
+    /// 图片二维码识别结果（归一化框 + 内容）。
+    qr: Vec<clipx_ocr::qr::QrCode>,
     sel: [f32; 4],
     sel_on: bool,
     dark: bool,
@@ -4516,6 +4521,7 @@ impl PreviewFloat {
             img_h: 1.0,
             ocr: Vec::new(),
             ocr_flat: Arc::new(Vec::new()),
+            qr: Vec::new(),
             sel: [0.0; 4],
             sel_on: false,
             dark: true,
@@ -4705,6 +4711,7 @@ impl PreviewFloat {
         // flatten 本身很轻；贵的是「每字一个 div」。这里只缓存给 render 复用。
         self.ocr_flat = Arc::new(logic::flatten_ocr_words(&snap.ocr));
         self.ocr = snap.ocr;
+        self.qr = snap.qr;
         self.sel = snap.sel;
         self.sel_on = snap.sel_on;
         self.dark = snap.dark;
@@ -5619,6 +5626,29 @@ impl PreviewFloat {
                 self.chrome_glass = None;
                 cx.notify();
             }
+            SpacePreviewMsg::Ocr {
+                gen,
+                path,
+                lines,
+                text,
+            } => {
+                // 仅接收当前空格/窗格帧、当前文件的 OCR 结果，旧代际/旧文件直接丢弃。
+                if !self.space_active || !self.space_mode || gen != self.space_gen {
+                    return;
+                }
+                if self.file_paths.first().map(String::as_str) != Some(path.as_str()) {
+                    return;
+                }
+                self.ocr_flat = Arc::new(logic::flatten_ocr_words(&lines));
+                self.ocr = lines;
+                if !text.trim().is_empty() {
+                    // 二维码/OCR 有结果时在底栏信息补一个轻量标记，不改变窗口尺寸。
+                    if !self.info.contains("OCR") {
+                        self.info.push_str(" · OCR");
+                    }
+                }
+                cx.notify();
+            }
             SpacePreviewMsg::Frame(f) => {
                 if self.space_active && f.gen < self.space_gen {
                     return;
@@ -5657,6 +5687,7 @@ impl PreviewFloat {
                 self.img_h = ih.max(1) as f32;
                 self.ocr = Vec::new();
                 self.ocr_flat = Arc::new(Vec::new());
+                self.qr = f.qr;
                 self.sel = [0.0; 4];
                 self.sel_on = false;
                 self.dark = f.dark;
@@ -6114,6 +6145,7 @@ impl Render for PreviewFloat {
         let img_pan_y = self.img_pan_y;
         let ocr_range = self.ocr_range;
         let flat_words = self.ocr_flat.clone();
+        let qr_codes = self.qr.clone();
         let link_active = self.link_active;
         let link_loading = self.link_loading;
         let link_title = self.link_title.clone();
@@ -6421,6 +6453,7 @@ impl Render for PreviewFloat {
                                             flat_words,
                                             ocr_range,
                                             sel_on,
+                                            qr_codes.clone(),
                                             pal,
                                             entity.clone(),
                                             tx.clone(),
@@ -8477,6 +8510,7 @@ fn preview_image_ocr_viewport(
     words: Arc<Vec<logic::OcrFlatWord>>,
     range: Option<(usize, usize)>,
     _sel_on: bool,
+    qr_codes: Vec<clipx_ocr::qr::QrCode>,
     pal: Pal,
     entity: Entity<PreviewFloat>,
     tx: mpsc::Sender<AppEvt>,
@@ -8533,6 +8567,21 @@ fn preview_image_ocr_viewport(
             );
         }
     }
+    // 二维码定位框：随图片缩放/平移一起走（在图片平移层坐标系内）。
+    for (i, q) in qr_codes.iter().enumerate() {
+        overlays = overlays.child(
+            div()
+                .id(("clipx-qr-box", i as u64))
+                .absolute()
+                .left(px(ox + q.x * cw))
+                .top(px(oy + q.y * ch))
+                .w(px((q.w * cw).max(2.0)))
+                .h(px((q.h * ch).max(2.0)))
+                .rounded(px(4.))
+                .border_2()
+                .border_color(rgba_hex(0x22C55E, 0xEE)),
+        );
+    }
     // 选区高亮：按行合并成连续条，填字缝（编辑器划选观感）。
     if let Some((a, b)) = range {
         for (ri, run) in logic::ocr_selection_runs(&words, a, b).into_iter().enumerate() {
@@ -8588,6 +8637,7 @@ fn preview_image_ocr_viewport(
             Some(
                 div()
                     .absolute()
+                    .occlude()
                     .left(px(bar_x))
                     .top(px(bar_y))
                     .h(px(30.))
@@ -8611,13 +8661,30 @@ fn preview_image_ocr_viewport(
                             .child("复制")
                             .on_mouse_down(MouseButton::Left, {
                                 let entity = entity.clone();
+                                let words_c = words.clone();
                                 move |_, _, cx| {
-                                    let _ = tx_c.send(AppEvt::PreviewCopySelection);
-                                    entity.update(cx, |this, cx| {
+                                    // 空格/窗格预览下逻辑层 preview_open=false，选区复制改走 CopyPlain 直达剪贴板。
+                                    let evt = entity.update(cx, |this, cx| {
+                                        let text = this
+                                            .ocr_range
+                                            .map(|(a, b)| {
+                                                logic::ocr_text_in_word_range(
+                                                    &words_c,
+                                                    a.min(b),
+                                                    a.max(b),
+                                                )
+                                            })
+                                            .unwrap_or_default();
                                         this.ocr_range = None;
                                         this.ocr_drag = None;
                                         cx.notify();
+                                        if this.space_active {
+                                            AppEvt::CopyPlain(text)
+                                        } else {
+                                            AppEvt::PreviewCopySelection
+                                        }
                                     });
+                                    let _ = tx_c.send(evt);
                                     cx.stop_propagation();
                                 }
                             }),
@@ -8632,9 +8699,38 @@ fn preview_image_ocr_viewport(
                             .text_size(px(11.))
                             .text_color(paint(0xF9FAFB))
                             .child("搜索")
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let _ = tx_s.send(AppEvt::PreviewSearchSelection);
-                                cx.stop_propagation();
+                            .on_mouse_down(MouseButton::Left, {
+                                let entity = entity.clone();
+                                let words_s = words.clone();
+                                move |_, _, cx| {
+                                    let evt = entity.update(cx, |this, _| {
+                                        if this.space_active {
+                                            let q = this
+                                                .ocr_range
+                                                .map(|(a, b)| {
+                                                    logic::ocr_text_in_word_range(
+                                                        &words_s,
+                                                        a.min(b),
+                                                        a.max(b),
+                                                    )
+                                                })
+                                                .unwrap_or_default();
+                                            let q = q.trim();
+                                            (!q.is_empty()).then(|| {
+                                                AppEvt::OpenUrl(format!(
+                                                    "https://www.bing.com/search?q={}",
+                                                    logic::urlencoding_minimal(q)
+                                                ))
+                                            })
+                                        } else {
+                                            Some(AppEvt::PreviewSearchSelection)
+                                        }
+                                    });
+                                    if let Some(evt) = evt {
+                                        let _ = tx_s.send(evt);
+                                    }
+                                    cx.stop_propagation();
+                                }
                             }),
                     ),
             )
@@ -8643,6 +8739,112 @@ fn preview_image_ocr_viewport(
         }
     } else {
         None
+    };
+
+    // 二维码结果面板：图片视口底部紧凑叠加，展示内容 + 复制 / 打开链接；
+    // 不改变浮窗尺寸，也不阻塞首帧图片显示（二维码随预览帧一起到达）。
+    let qr_banner = if qr_codes.is_empty() {
+        None
+    } else {
+        let fg = if pal.dark { paint(0xF9FAFB) } else { paint(0x0F172A) };
+        let mut panel = div()
+            .id("clipx-qr-panel")
+            .absolute()
+            .occlude()
+            .left(px(8.))
+            .right(px(8.))
+            .bottom(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(rgba_hex(if pal.dark { 0x111827 } else { 0xF8FAFC }, 0xEB))
+            .border_1()
+            .border_color(rgba_hex(
+                if pal.dark { 0xFFFFFF } else { 0x0F172A },
+                0x22,
+            ));
+        for (i, q) in qr_codes.iter().take(4).enumerate() {
+            let text = q.text.trim().to_string();
+            let preview: String = if text.chars().count() > 56 {
+                format!("{}…", text.chars().take(56).collect::<String>())
+            } else {
+                text.clone()
+            };
+            let text_copy = text.clone();
+            let tx_copy = tx.clone();
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .px(px(5.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(rgba_hex(0x22C55E, 0x33))
+                        .text_size(px(10.))
+                        .text_color(rgba_hex(0x22C55E, 0xFF))
+                        .child("二维码"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5))
+                        .text_color(fg)
+                        .child(preview),
+                )
+                .child(
+                    div()
+                        .id(("clipx-qr-copy", i as u64))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(fg)
+                        .hover(|s| s.bg(rgba_hex(0xFFFFFF, 0x18)))
+                        .child("复制")
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = tx_copy.send(AppEvt::CopyPlain(text_copy.clone()));
+                            cx.stop_propagation();
+                        }),
+                );
+            if let Some(url) = qr_url_target(&text) {
+                let tx_open = tx.clone();
+                row = row.child(
+                    div()
+                        .id(("clipx-qr-open", i as u64))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(rgba_hex(0x60A5FA, 0xFF))
+                        .hover(|s| s.bg(rgba_hex(0xFFFFFF, 0x18)))
+                        .child("打开")
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = tx_open.send(AppEvt::OpenUrl(url.clone()));
+                            cx.stop_propagation();
+                        }),
+                );
+            }
+            panel = panel.child(row);
+        }
+        if qr_codes.len() > 4 {
+            panel = panel.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgba_hex(0x94A3B8, 0xFF))
+                    .child(format!("另有 {} 个二维码", qr_codes.len() - 4)),
+            );
+        }
+        Some(panel)
     };
 
     let words_hit = words.clone();
@@ -8820,9 +9022,28 @@ fn preview_image_ocr_viewport(
                             }
                         })
                         .on_mouse_down(MouseButton::Right, {
+                            let entity = entity.clone();
+                            let words_bg = words.clone();
                             let tx_bg = tx.clone();
                             move |_, _, cx| {
-                                let _ = tx_bg.send(AppEvt::PreviewCopySelection);
+                                let evt = entity.update(cx, |this, _| {
+                                    if this.space_active {
+                                        this.ocr_range
+                                            .filter(|(a, b)| (a.max(b) - a.min(b)) < words_bg.len())
+                                            .map(|(a, b)| {
+                                                AppEvt::CopyPlain(logic::ocr_text_in_word_range(
+                                                    &words_bg,
+                                                    a.min(b),
+                                                    a.max(b),
+                                                ))
+                                            })
+                                    } else {
+                                        Some(AppEvt::PreviewCopySelection)
+                                    }
+                                });
+                                if let Some(evt) = evt {
+                                    let _ = tx_bg.send(evt);
+                                }
                                 cx.stop_propagation();
                             }
                         })
@@ -8910,10 +9131,24 @@ fn preview_image_ocr_viewport(
                             }
                         }),
                 )
-                .children(toolbar),
+                .children(toolbar)
+                .children(qr_banner),
         )
         .into_any_element()
 }
+
+/// 二维码文本若是网址则给出可打开目标（仅放行 http/https 与 www. 前缀）。
+fn qr_url_target(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.starts_with("https://") || t.starts_with("http://") {
+        Some(t.to_string())
+    } else if t.starts_with("www.") {
+        Some(format!("https://{t}"))
+    } else {
+        None
+    }
+}
+
 fn preview_link_body(
     loading: bool,
     title: String,

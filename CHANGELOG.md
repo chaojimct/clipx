@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- **空格预览 / 资源管理器预览窗格：图片 OCR 可拖选 + 二维码识别**：
+  - **图片 OCR 接入统一预览**：`PreviewFloat` 的图片视口能力复用到空格预览与资源管理器预览窗格：首帧先出图不等待识别，独立 `clipx-space-ocr` 线程按需构建 `AutoOcrEngine` 异步返回文字行/词框（按路径+修改时间+大小缓存 64 条），严格按 `gen + path` 校验当前帧后应用；行框高亮支持拖选、双击选词，选区浮条「复制 / 搜索」与右键复制在空格/窗格下直接写剪贴板或调默认浏览器搜索（逻辑层 `preview_open=false` 不参与的路径改走 `CopyPlain` / `OpenUrl`）。OCR 浮条与二维码面板加 `occlude()` 防止点击穿透到底层文字选区。
+  - **二维码识别与展示**：`clipx-ocr` 新增 `qr` 模块（`rqrr 0.10.1`，关闭默认 feature），`decode_rgba` 透明像素按白底合成灰度，支持多码与相对整图的归一化定位框；`PreviewData`/`SpaceFilePreview`/`UiState`/`PreviewSnap`/`PreviewFloat` 透传 `qr`，图片页在图上绘制绿色定位框并在视口底部显示紧凑二维码条（最多 4 条，超出提示「另有 N 个二维码」；每条可复制，`http/https/www.` 文本提供「打开」走系统默认浏览器）。
+  - **验证**：新增 `qr.rs` 真图解码与定位测试（`qr_url.png` / `qr_canvas.png`，600px 画布约 11ms）、`space_image_preview_carries_qr_result` 集成测试；`cargo test --release -p clipx-ocr` 19 passed / 2 ignored，`clipx-app` 333 passed / 6 ignored，`clipx-preview-handler` 7 passed，`xdoc-gpui` 8 passed / 1 ignored。真机资源管理器预览窗格确认图片秒开、二维码绿框/底栏、OCR 异步加载与拖选浮条；同步 Clipx 的表格锁轴补丁到 FindX 并推送 `main`。
+
 - **资源管理器预览窗格空白修复 + 窗格材质 + 空格预览 Shift/截图不穿透**：
   - **侧边预览空白（根因）**：Explorer 默认在低完整性 `prevhost.exe` 中加载 `IPreviewHandler`，该进程无法访问 Explorer（中完整性）的父窗口句柄：`IsWindow(parent)=false`、`CreateWindowEx` 返回 `ERROR_INVALID_WINDOW_HANDLE`，且真实调用顺序是先 `SetWindow(父窗口, 0 尺寸矩形)` 就立刻 `DoPreview`（首次预览前不调 `SetRect`）。处理器注册时写 `DisableLowILProcessIsolation=1`（HKCU 镜像 + 尽量写 HKLM，Explorer 只采纳 HKLM，需管理员运行 Clipx）；`Handler` 新增 `pending` 记录父/矩形，父窗口有效时零尺寸也先建 1×1 子窗口，`SetRect`/`SetWindow` 带真实矩形再贴齐。应用侧窗格 watcher 不再把隐藏式 Shell 预览宿主的 `IsWindowVisible(child)` 当硬条件，初始 700ms 不要求前台匹配并识别任意 Explorer 前台窗口，避免空白/抖动。
   - **空格预览 Shift 穿透与表格横向滚动联动**：预览打开时修饰键（Shift/Ctrl/Alt/Win）与系统截图键（PrtSc、Win+Shift+S）在键盘钩子里直接放行且不关闭预览；GPUI 平台原生把 Shift+滚轮转成横轴 `ScrollDelta::Lines(x)`，Shift+滚轮横向滚动不再关掉预览或触发系统截图。xdoc-gpui 表格的纵向 `uniform_list`（渲染表格行列表的虚拟滚动组件）与单元格浮层加 `restrict_scroll_to_axis`，不再把横向 delta 回退映射成纵向滚动，修复 Shift+滚轮横向滚动时表格同时上下滚动的问题。

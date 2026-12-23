@@ -8,6 +8,8 @@ license.workspace = true
 anyhow = { workspace = true }
 clipx-store = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# 图片预览二维码识别：纯 Rust，无系统依赖。
+rqrr = { version = "0.10.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # RapidOCR ONNX：由 clipx-app 的默认 feature `ocr-rapid` 打开（约 +25MB）。
