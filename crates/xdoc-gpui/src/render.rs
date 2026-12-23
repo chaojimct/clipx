@@ -709,6 +709,9 @@ fn render_sheet_inner(
                                     .flex_shrink_0()
                                     .max_h(px((popup_max_h - row_h).max(row_h)))
                                     .overflow_y_scroll()
+                                    // 同表格列表：浮层只响应纵向滚动，不把横向滚轮
+                                    // 手势转成纵向滚动，避免与底层横向滚动叠加。
+                                    .restrict_scroll_to_axis()
                                     .px_1()
                                     .py(px(2.))
                                     .child(body),
@@ -731,7 +734,13 @@ fn render_sheet_inner(
     };
 
     let total_w = GUTTER_W + CELL_W * cols as f32;
-    let list = uniform_list("sheet-rows", row_count, processor)
+    let mut list = uniform_list("sheet-rows", row_count, processor);
+    // 表格的纵向行列表嵌在横向滚动容器里：必须锁轴，否则 Shift+滚轮产生的
+    // 横向 delta 会在纵向列表里回退成纵向滚动（GPUI 对单轴纵向容器会把
+    // x delta 映射为 y delta），导致横向滚动的同时表格也上下跟着滚。
+    // UniformList 没有 StatefulInteractiveElement 的便捷方法，直接改基础样式。
+    list.style().restrict_scroll_to_axis = Some(true);
+    let list = list
         .track_scroll(scroll)
         .w(px(total_w))
         .flex_1()

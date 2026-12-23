@@ -6,7 +6,7 @@
 
 - **资源管理器预览窗格空白修复 + 窗格材质 + 空格预览 Shift/截图不穿透**：
   - **侧边预览空白（根因）**：Explorer 默认在低完整性 `prevhost.exe` 中加载 `IPreviewHandler`，该进程无法访问 Explorer（中完整性）的父窗口句柄：`IsWindow(parent)=false`、`CreateWindowEx` 返回 `ERROR_INVALID_WINDOW_HANDLE`，且真实调用顺序是先 `SetWindow(父窗口, 0 尺寸矩形)` 就立刻 `DoPreview`（首次预览前不调 `SetRect`）。处理器注册时写 `DisableLowILProcessIsolation=1`（HKCU 镜像 + 尽量写 HKLM，Explorer 只采纳 HKLM，需管理员运行 Clipx）；`Handler` 新增 `pending` 记录父/矩形，父窗口有效时零尺寸也先建 1×1 子窗口，`SetRect`/`SetWindow` 带真实矩形再贴齐。应用侧窗格 watcher 不再把隐藏式 Shell 预览宿主的 `IsWindowVisible(child)` 当硬条件，初始 700ms 不要求前台匹配并识别任意 Explorer 前台窗口，避免空白/抖动。
-  - **空格预览 Shift 穿透**：预览打开时修饰键（Shift/Ctrl/Alt/Win）与系统截图键（PrtSc、Win+Shift+S）在键盘钩子里直接放行且不关闭预览；GPUI 平台原生把 Shift+滚轮转成横轴 `ScrollDelta::Lines(x)`，Shift+滚轮横向滚动不再关掉预览或触发系统截图。
+  - **空格预览 Shift 穿透与表格横向滚动联动**：预览打开时修饰键（Shift/Ctrl/Alt/Win）与系统截图键（PrtSc、Win+Shift+S）在键盘钩子里直接放行且不关闭预览；GPUI 平台原生把 Shift+滚轮转成横轴 `ScrollDelta::Lines(x)`，Shift+滚轮横向滚动不再关掉预览或触发系统截图。xdoc-gpui 表格的纵向 `uniform_list`（渲染表格行列表的虚拟滚动组件）与单元格浮层加 `restrict_scroll_to_axis`，不再把横向 delta 回退映射成纵向滚动，修复 Shift+滚轮横向滚动时表格同时上下滚动的问题。
   - **预览窗格窗口材质**：窗格 `PreviewFloat` 跟随全局 Acrylic/Glass 与深浅主题（`apply_pane_acrylic_hwnd`：`DwmExtendFrameIntoClientArea(-1)` + `Accent=4` legacy 亚克力 + 窗格半透明底色），仍以 `DWMWA_WINDOW_CORNER_PREFERENCE=DONOTROUND`、`DWMWA_NCRENDERING_POLICY=DISABLED`、无边框色压回直角/无阴影/无边框原生轮廓。
   - 验证：真实 Explorer 新窗口选中 `sample.docx` 侧边窗格由同一 GPUI 引擎正常渲染（`sample.xlsx` 同链路通过）；`cargo test --release -p clipx-preview-handler` 7 passed，`cargo test --release -p clipx-app --bin clipx` 330 passed / 6 ignored。
 
