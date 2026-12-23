@@ -245,9 +245,15 @@ enum HwndOp {
     Show {
         raw: isize,
     },
-    /// 资源管理器预览窗格浮窗：显示时不置顶、不激活，保持普通顶层 z-order。
+    /// 资源管理器预览窗格浮窗：显示时不置顶、不激活，插入所属 Explorer 正上方。
     ShowPane {
         raw: isize,
+        owner: isize,
+    },
+    /// Explorer 回到前台：把非置顶窗格重新插回所属 Explorer 正上方。
+    RaisePane {
+        raw: isize,
+        owner: isize,
     },
     /// 呼出：先落到目标下方一截、显示，再逐帧上滑到位。整窗连亚克力一起动。
     #[allow(dead_code)]
@@ -275,9 +281,10 @@ enum HwndOp {
         w: i32,
         h: i32,
     },
-    /// 预览窗格浮窗落位：仅移动/缩放，不改 z-order、不置顶。
+    /// 预览窗格浮窗落位：仅移动/缩放，并把普通（非置顶）窗格插到 owner 正上方。
     PlacePane {
         raw: isize,
+        owner: isize,
         x: i32,
         y: i32,
         w: i32,
@@ -475,12 +482,14 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
             HwndOp::PlaceSpace { .. } => "hwnd.place_space",
             HwndOp::PlacePane { .. } => "hwnd.place_pane",
             HwndOp::ShowPane { .. } => "hwnd.show_pane",
+            HwndOp::RaisePane { .. } => "hwnd.raise_pane",
         };
         // 显隐类操作留诊断（只在 CLIPX_DEBUG 下写盘）：句柄对不上/隐藏无效时,
         // 「点外部不关窗」只能从这里看出到底动了哪个 HWND。
         let raw_of = |op: &HwndOp| match op {
             HwndOp::Show { raw }
-            | HwndOp::ShowPane { raw }
+            | HwndOp::ShowPane { raw, .. }
+            | HwndOp::RaisePane { raw, .. }
             | HwndOp::SlideIn { raw }
             | HwndOp::Hide { raw } => Some(*raw),
             _ => None,
@@ -500,7 +509,8 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
                 crate::win_popup::resize_hwnd(raw, w, h);
             }
             HwndOp::Show { raw } => show_hwnd_raw(raw),
-            HwndOp::ShowPane { raw } => show_pane_hwnd_raw(raw),
+            HwndOp::ShowPane { raw, owner } => show_pane_hwnd_raw(raw, owner),
+            HwndOp::RaisePane { raw, owner } => raise_pane_hwnd(raw, owner),
             HwndOp::SlideIn { raw } => slide_in_hwnd(raw),
             HwndOp::Hide { raw } => hide_hwnd_raw(raw),
             HwndOp::Invalidate { raw } => invalidate_hwnd_raw(raw),
@@ -511,7 +521,14 @@ fn run_hwnd_ops(ops: Vec<HwndOp>) {
                 h,
             } => place_preview_beside(main, preview, w, h),
             HwndOp::PlaceSpace { raw, x, y, w, h } => place_space_hwnd(raw, x, y, w, h),
-            HwndOp::PlacePane { raw, x, y, w, h } => place_pane_hwnd(raw, x, y, w, h),
+            HwndOp::PlacePane {
+                raw,
+                owner,
+                x,
+                y,
+                w,
+                h,
+            } => place_pane_hwnd(raw, owner, x, y, w, h),
         }
         if let Some(raw) = op_raw {
             crate::win_popup::append_debug_log(
@@ -5602,6 +5619,19 @@ impl PreviewFloat {
                     cx.notify();
                 }
             }
+            SpacePreviewMsg::PaneRaise { gen } => {
+                // Explorer 回到前台：窗格非置顶，需重新插到 Explorer 正上方，
+                // 否则会压在 Explorer 后面、露出底层 GDI 留白。
+                if !self.pane_mode || gen != self.space_gen || !self.space_shown {
+                    return;
+                }
+                if let Some(raw) = hwnd_raw(window) {
+                    ops.push(HwndOp::RaisePane {
+                        raw,
+                        owner: self.pane_owner,
+                    });
+                }
+            }
             SpacePreviewMsg::PaneHide { child } => {
                 if !self.pane_mode || self.pane_child != child {
                     return;
@@ -5833,10 +5863,10 @@ impl PreviewFloat {
     }
 
     fn present_space(&mut self, window: &mut Window, ops: &mut Vec<HwndOp>) {
-        if self.chrome_dark != Some(self.dark)
+        let chrome_changed = self.chrome_dark != Some(self.dark)
             || self.chrome_pane != Some(self.pane_mode)
-            || self.chrome_glass != Some(self.glass)
-        {
+            || self.chrome_glass != Some(self.glass);
+        if chrome_changed {
             PANE_ACRYLIC_DARK.store(self.dark, std::sync::atomic::Ordering::Relaxed);
             PANE_ACRYLIC_GLASS.store(self.glass, std::sync::atomic::Ordering::Relaxed);
             ACRYLIC_DARK.store(self.dark, std::sync::atomic::Ordering::Relaxed);
@@ -5845,6 +5875,10 @@ impl PreviewFloat {
             self.chrome_dark = Some(self.dark);
             self.chrome_pane = Some(self.pane_mode);
             self.chrome_glass = Some(self.glass);
+            if self.pane_mode {
+                // 样式切换（含置顶标志变更）后重新按 owner 插入 z-order。
+                self.space_placed = None;
+            }
         }
         let Some(raw) = hwnd_raw(window) else {
             return;
@@ -5857,6 +5891,7 @@ impl PreviewFloat {
             ops.push(if self.pane_mode {
                 HwndOp::PlacePane {
                     raw,
+                    owner: self.pane_owner,
                     x,
                     y,
                     w: pw,
@@ -5877,7 +5912,10 @@ impl PreviewFloat {
         self.visible = true;
         if !self.space_shown {
             if self.pane_mode {
-                ops.push(HwndOp::ShowPane { raw });
+                ops.push(HwndOp::ShowPane {
+                    raw,
+                    owner: self.pane_owner,
+                });
             } else {
                 SPACE_PREVIEW_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
                 ops.push(HwndOp::Show { raw });
@@ -9605,9 +9643,10 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool, pan
             use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
             use windows::Win32::UI::WindowsAndMessaging::{
                 GetWindowLongPtrW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-                ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
-                WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
             };
             let hwnd = HWND(raw as *mut std::ffi::c_void);
             // 不要挂到 message-only owner 上。那种 owner 不在桌面合成树里，
@@ -9626,12 +9665,14 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool, pan
             let _ = SetWindowLongW(hwnd, GWL_STYLE, (style | keep) & !drop);
             let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             // 保住直接合成位。掉了它，交换链 alpha 被丢弃，亚克力永远被实心像素盖住。
-            let mut add = (WS_EX_TOOLWINDOW.0
-                | WS_EX_TOPMOST.0
-                | WS_EX_NOREDIRECTIONBITMAP.0) as isize;
-            // 窗格浮窗必须压住（同为普通窗口的）资源管理器，点击 Explorer 标题栏/列表
-            // 不能把窗格重新盖回去；只在所属 Explorer 位于前台且窗格可见时显示，
-            // 切到别的应用由 space_preview 的前台 watcher 在 25ms 内隐藏。
+            let mut add = (WS_EX_TOOLWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0) as isize;
+            if !pane {
+                add |= WS_EX_TOPMOST.0 as isize;
+            }
+            // 窗格浮窗保持普通（非置顶）顶层窗，展示时由 PlacePane/ShowPane
+            // 插到所属 Explorer 正上方：Explorer 在前台时压住它，切到别的应用时
+            // 被那个应用自然盖住，不需要前台 watcher 隐藏窗格（隐藏会露出
+            // 底层 GDI 留白或加载占位）。
             // 诊断探针需要可激活：部分机子上 NOACTIVATE 会让 TransientWindow
             // 亚克力退化成实心奶灰。日常路径仍保持不抢前台。
             let probe = std::env::var_os("CLIPX_ACRYLIC_PROBE").is_some();
@@ -9647,8 +9688,24 @@ fn apply_popup_style(window: &Window, editing: bool, dark: bool, show: bool, pan
             if !editing {
                 flags |= SWP_NOACTIVATE;
             }
+            let was_topmost = (current & WS_EX_TOPMOST.0 as isize) != 0;
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current | add) & !remove);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            if pane && !was_topmost {
+                // 已是普通 z-order（后续由 PlacePane/ShowPane 按 owner 精确插入），
+                // 样式刷新时不要改动它当前的层叠位置。
+                flags |= SWP_NOZORDER;
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(if pane { HWND_NOTOPMOST } else { HWND_TOPMOST }),
+                    0,
+                    0,
+                    0,
+                    0,
+                    flags,
+                );
+            }
             if show && !editing && !pane {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
@@ -10158,29 +10215,78 @@ fn clear_accent(hwnd: windows::Win32::Foundation::HWND) -> bool {
     set_accent(hwnd, 0, 0)
 }
 
-/// 资源管理器预览窗格落位：置顶但不抢激活（与空格预览同策略），
-/// 仅由前台 watcher 保证只在所属 Explorer 在前台时可见。
-fn place_pane_hwnd(raw: isize, x: i32, y: i32, w: i32, h: i32) {
-    #[cfg(windows)]
+/// 资源管理器预览窗格落位：非置顶、不抢激活，直接插到所属 Explorer（owner）
+/// 正上方。Explorer 在前台时压在它上面；切到其他程序时由那个程序自然盖住，
+/// 不再隐藏窗格，因此失焦不会露出底层 GDI 留白或加载占位。
+#[cfg(windows)]
+fn set_pane_z_above_owner(hwnd: isize, owner: isize, x: i32, y: i32, w: i32, h: i32, move_resize: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+    };
+    // SetWindowPos 的 hWndInsertAfter 语义是「插到这个窗口之后（下方）」，
+    // 传 owner 会把窗格压到 Explorer 下面。要压在 owner 正上方，应传 owner
+    // 当前的前一个同层窗口；若 owner 已经位于普通窗最顶层（或前一个窗口是
+    // 置顶窗），则用 HWND_TOP 放到普通窗带最上方，绝不能把窗格带进置顶层。
+    let mut after = HWND_TOP;
+    if owner != 0 {
+        unsafe {
+            let owner_h = HWND(owner as *mut std::ffi::c_void);
+            if let Ok(prev) = GetWindow(owner_h, GW_HWNDPREV) {
+                if !prev.0.is_null() {
+                    let ex = GetWindowLongPtrW(prev, GWL_EXSTYLE);
+                    if (ex & WS_EX_TOPMOST.0 as isize) == 0 {
+                        after = prev;
+                    }
+                }
+            }
+        }
+    }
+    let mut flags = SWP_NOACTIVATE;
+    if !move_resize {
+        flags |= SWP_NOMOVE | SWP_NOSIZE;
+    }
     unsafe {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE};
         let _ = SetWindowPos(
-            HWND(raw as *mut std::ffi::c_void),
-            Some(HWND_TOPMOST),
+            HWND(hwnd as *mut std::ffi::c_void),
+            Some(after),
             x,
             y,
             w.max(1),
             h.max(1),
-            SWP_NOACTIVATE,
+            flags,
         );
+    }
+}
+
+#[cfg(not(windows))]
+fn set_pane_z_above_owner(_hwnd: isize, _owner: isize, _x: i32, _y: i32, _w: i32, _h: i32, _move_resize: bool) {}
+
+fn place_pane_hwnd(raw: isize, owner: isize, x: i32, y: i32, w: i32, h: i32) {
+    #[cfg(windows)]
+    {
+        set_pane_z_above_owner(raw, owner, x, y, w, h, true);
         raise_space_preview_above_pane();
     }
     #[cfg(not(windows))]
-    let _ = (raw, x, y, w, h);
+    let _ = (raw, owner, x, y, w, h);
 }
 
-fn show_pane_hwnd_raw(raw: isize) {
+fn raise_pane_hwnd(raw: isize, owner: isize) {
+    #[cfg(windows)]
+    {
+        if raw == 0 {
+            return;
+        }
+        set_pane_z_above_owner(raw, owner, 0, 0, 0, 0, false);
+        raise_space_preview_above_pane();
+    }
+    #[cfg(not(windows))]
+    let _ = (raw, owner);
+}
+
+fn show_pane_hwnd_raw(raw: isize, owner: isize) {
     #[cfg(windows)]
     {
         if raw == 0 {
@@ -10189,14 +10295,16 @@ fn show_pane_hwnd_raw(raw: isize) {
         unsafe {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{
-                SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+                ShowWindow, SW_SHOWNOACTIVATE,
             };
             let hwnd = HWND(raw as *mut std::ffi::c_void);
             install_click_subclass(raw);
             cloak_window(raw, true);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            // 非置顶：插到所属 Explorer 正上方后再亮窗，不压其他前台程序。
+            set_pane_z_above_owner(raw, owner, 0, 0, 0, 0, false);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // ShowWindow 可能改变 z-order，亮窗后再压回 owner 正上方。
+            set_pane_z_above_owner(raw, owner, 0, 0, 0, 0, false);
             apply_pane_dwm_attrs(raw);
             invalidate_hwnd_raw(raw);
             let _ = flush_composition();
@@ -10211,11 +10319,12 @@ fn show_pane_hwnd_raw(raw: isize) {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = owner;
         crate::mac_win::show(raw);
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        let _ = raw;
+        let _ = (raw, owner);
     }
 }
 
