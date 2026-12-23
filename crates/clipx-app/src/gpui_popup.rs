@@ -930,7 +930,10 @@ fn run_loop(
             let (btx, brx) = mpsc::channel();
             let ball_options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(
-                    size(px(crate::float_ball::BALL_SIZE), px(crate::float_ball::BALL_SIZE)),
+                    size(
+                        px(crate::float_ball::BALLOON_W),
+                        px(crate::float_ball::BALLOON_H),
+                    ),
                     cx,
                 )),
                 titlebar: Some(TitlebarOptions {

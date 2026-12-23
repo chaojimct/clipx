@@ -234,6 +234,13 @@ enum Cmd {
         id: i64,
         reply: mpsc::Sender<Option<ThumbRow>>,
     },
+    GetMeta {
+        id: i64,
+        reply: mpsc::Sender<Option<EntryMeta>>,
+    },
+    GetLatestMeta {
+        reply: mpsc::Sender<Option<EntryMeta>>,
+    },
     GetImage {
         id: i64,
         reply: mpsc::Sender<Option<ImageRow>>,
@@ -484,6 +491,12 @@ impl Store {
                         }
                         Cmd::GetThumb { id, reply } => {
                             let _ = reply.send(handle_get_thumb(&conn, id));
+                        }
+                        Cmd::GetMeta { id, reply } => {
+                            let _ = reply.send(handle_get_meta(&conn, id));
+                        }
+                        Cmd::GetLatestMeta { reply } => {
+                            let _ = reply.send(handle_get_latest_meta(&conn));
                         }
                         Cmd::GetImage { id, reply } => {
                             let _ = reply.send(handle_get_image(&conn, id));
@@ -898,6 +911,24 @@ impl Store {
     pub fn get_thumb(&self, id: i64) -> Option<ThumbRow> {
         let (reply, rx) = mpsc::channel();
         if self.tx.send(Cmd::GetThumb { id, reply }).is_err() {
+            return None;
+        }
+        rx.recv().unwrap_or(None)
+    }
+
+    /// 按主键取单条元数据（悬浮队列环、外部 ID 定位用），避免为一条记录再扫全表。
+    pub fn get_meta(&self, id: i64) -> Option<EntryMeta> {
+        let (reply, rx) = mpsc::channel();
+        if self.tx.send(Cmd::GetMeta { id, reply }).is_err() {
+            return None;
+        }
+        rx.recv().unwrap_or(None)
+    }
+
+    /// 最新创建的一条（不受置顶排序影响；悬浮环普通模式「最新一条」用）。
+    pub fn get_latest_meta(&self) -> Option<EntryMeta> {
+        let (reply, rx) = mpsc::channel();
+        if self.tx.send(Cmd::GetLatestMeta { reply }).is_err() {
             return None;
         }
         rx.recv().unwrap_or(None)
@@ -2842,6 +2873,26 @@ fn insert_payload(tx: &Transaction, id: i64, payload: &Payload) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn handle_get_meta(conn: &Connection, id: i64) -> Option<EntryMeta> {
+    select_metas(
+        conn,
+        &format!("SELECT {META_COLS} FROM entries WHERE id = ?1"),
+        params![id],
+    )
+    .into_iter()
+    .next()
+}
+
+fn handle_get_latest_meta(conn: &Connection) -> Option<EntryMeta> {
+    select_metas(
+        conn,
+        &format!("SELECT {META_COLS} FROM entries ORDER BY created_ms DESC, id DESC LIMIT 1"),
+        [],
+    )
+    .into_iter()
+    .next()
 }
 
 fn handle_get_thumb(conn: &Connection, id: i64) -> Option<ThumbRow> {

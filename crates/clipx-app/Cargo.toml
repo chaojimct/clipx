@@ -30,6 +30,8 @@ clipx-filejump = { workspace = true }
 xdoc-gpui = { workspace = true }
 xdoc-model = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+# 悬浮队列环真彩光栅（背景渐变/多色环弧无法用 GPUI 单色 svg 蒙版表达）
+resvg = { version = "0.46", default-features = false }
 anyhow = { workspace = true }
 zeroize = { workspace = true }
 gpui-kit = "=0.9.1"

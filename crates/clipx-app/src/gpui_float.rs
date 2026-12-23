@@ -245,6 +245,202 @@ pub(crate) fn show_float_plain(raw: isize, _dark: bool, x: i32, y: i32, w: f32, 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn show_float_plain(_raw: isize, _dark: bool, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
+/// 队列环承载窗显示：不加圆角 region（环、徽标、阴影、悬停胶囊都要画在球体之外），
+/// 命中测试由子类化 WndProc 按圆判断，透明区返回 HTTRANSPARENT 点击穿透。
+#[cfg(windows)]
+pub(crate) fn show_balloon(raw: isize, dark: bool, x: i32, y: i32, w: f32, h: f32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::Graphics::Gdi::SetWindowRgn;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GetWindowLongW, GetWindowRect, SetWindowLongPtrW, SetWindowLongW,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let drop = (0x00C0_0000i32)
+            | (0x0004_0000i32)
+            | (0x0008_0000i32)
+            | (0x0002_0000i32)
+            | (0x0001_0000i32);
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !drop);
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let add = (WS_EX_TOOLWINDOW.0
+            | WS_EX_TOPMOST.0
+            | WS_EX_NOREDIRECTIONBITMAP.0
+            | WS_EX_NOACTIVATE.0) as isize;
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (cur | add) & !(WS_EX_APPWINDOW.0 as isize),
+        );
+        // 旧悬浮球曾套过圆角 region；确保解开，否则环外内容会被裁掉。
+        let _ = SetWindowRgn(hwnd, None, true);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &(if dark { 1u32 } else { 0u32 }) as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let nc: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(2),
+            &nc as *const _ as *const _,
+            std::mem::size_of_val(&nc) as u32,
+        );
+        // 直接改尺寸，不走 resize_hwnd（它会把自己的 POPUP_HWND 覆盖成悬浮环窗）。
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            let (_, (sx, sy)) = crate::win_popup::monitor_work_and_dpi(rc.left, rc.top);
+            let pw = ((w as f64 * sx).round() as i32).max(1);
+            let ph = ((h as f64 * sy).round() as i32).max(1);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                pw,
+                ph,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        crate::mouse_hook::BALL_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // 显示后再抬一次顶置 z-order，避免被后出现的顶置窗压住。
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn show_balloon(raw: isize, _dark: bool, x: i32, y: i32, w: f32, h: f32) {
+    crate::mac_win::show_float(raw, x, y, w, h);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) fn show_balloon(_raw: isize, _dark: bool, _x: i32, _y: i32, _w: f32, _h: f32) {}
+
+#[cfg(windows)]
+static BALL_HIT_SIZE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// 当前球尺寸档（命中测试换算圆半径用）。
+#[cfg(windows)]
+pub(crate) fn set_ball_hit_size(size: crate::float_ball::BallSize) {
+    use std::sync::atomic::Ordering;
+    let v = match size {
+        crate::float_ball::BallSize::Small => 0,
+        crate::float_ball::BallSize::Medium => 1,
+        crate::float_ball::BallSize::Large => 2,
+    };
+    BALL_HIT_SIZE.store(v, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn ball_hit_size() -> crate::float_ball::BallSize {
+    use std::sync::atomic::Ordering;
+    match BALL_HIT_SIZE.load(Ordering::Relaxed) {
+        0 => crate::float_ball::BallSize::Small,
+        2 => crate::float_ball::BallSize::Large,
+        _ => crate::float_ball::BallSize::Medium,
+    }
+}
+
+/// 命中测试子类：只有球体圆内响应鼠标，其余透明区直接穿透给桌面/下层窗口。
+#[cfg(windows)]
+pub(crate) fn install_ball_hit_subclass(raw: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW,
+        GWLP_WNDPROC, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    };
+
+    static ORIG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let current = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        let mine = wndproc as *const () as usize as isize;
+        if current == mine {
+            return;
+        }
+        ORIG.store(current, std::sync::atomic::Ordering::SeqCst);
+
+        unsafe extern "system" fn wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let orig = ORIG.load(std::sync::atomic::Ordering::SeqCst);
+            if orig == 0 {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            match msg {
+                WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+                WM_NCHITTEST => {
+                    let mut rect = RECT::default();
+                    if GetClientRect(hwnd, &mut rect).is_ok() {
+                        let mut pt = POINT {
+                            x: (lparam.0 & 0xffff) as i16 as i32,
+                            y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+                        };
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let cw = rect.right.max(1) as f32;
+                        let ch = rect.bottom.max(1) as f32;
+                        let sx = cw / crate::float_ball::BALLOON_W;
+                        let sy = ch / crate::float_ball::BALLOON_H;
+                        let d = ball_hit_size().diameter() * sx;
+                        let bx = cw - crate::float_ball::BALLOON_RIGHT_INSET * sx - d;
+                        let by = crate::float_ball::BALLOON_TOP_INSET * sy;
+                        let (cx, cy, r) = (bx + d / 2.0, by + d / 2.0, d / 2.0 + 1.0);
+                        let (dx, dy) = (pt.x as f32 - cx, pt.y as f32 - cy);
+                        if dx * dx + dy * dy <= r * r {
+                            return LRESULT(HTCLIENT as isize);
+                        }
+                    }
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
+                _ => {}
+            }
+            CallWindowProcW(
+                Some(std::mem::transmute(orig)),
+                hwnd,
+                msg,
+                wparam,
+                lparam,
+            )
+        }
+
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, mine);
+    }
+}
+
 /// 素窗移动/换尺寸（宽度随角标位数变），同步重算胶囊 region。
 #[cfg(windows)]
 pub(crate) fn move_float_plain(raw: isize, x: i32, y: i32, w: f32, h: f32) {
@@ -574,16 +770,95 @@ pub(crate) fn left_button_down() -> bool {
     false
 }
 
-/// 悬浮球默认落点（主屏工作区右侧、纵向 60%），坐标口径同 `show_float`。
+/// 悬浮球默认落点（鼠标所在屏工作区右侧、纵向 60%），坐标口径同 `show_float`。
+///
+/// 多屏时不能再用 (0,0) 所在主屏：Windows 的「主屏」未必是用户正在用的那块屏，
+/// 而且主屏右侧可能被桌面挂件占住。首次出现跟随鼠标所在屏，用户拖动后落盘为准。
 #[cfg(windows)]
 pub(crate) fn default_ball_pos(size: f32) -> (i32, i32) {
-    // (0,0) 落在主屏：取主屏工作区与缩放。
-    let ((l, t, r, b), (scale, _)) = crate::win_popup::monitor_work_and_dpi(0, 0);
-    let _ = l;
+    let (cx, cy) = cursor_point().unwrap_or((0, 0));
+    let ((l, t, r, b), (scale, _)) = crate::win_popup::monitor_work_and_dpi(cx, cy);
     let s = (size as f64 * scale).round() as i32;
-    let x = r - s - (24.0 * scale).round() as i32;
+    let margin = (24.0 * scale).round() as i32;
+    let x = (r - s - margin).max(l);
     let y = t + ((b - t) as f64 * 0.6).round() as i32 - s;
+    (x, y.clamp(t, (b - s).max(t)))
+}
+
+/// 鼠标当前物理坐标。
+#[cfg(windows)]
+pub(crate) fn cursor_point() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
+}
+
+/// 球体是否被拖到了屏幕外/失效显示器：失效或越界就回默认落点，部分出界则夹回工作区。
+#[cfg(windows)]
+pub(crate) fn clamp_ball_pos(x: i32, y: i32, size: crate::float_ball::BallSize) -> (i32, i32) {
+    let d = size.diameter();
+    // 先用球心近似探测所在屏缩放，再用物理球径判断工作区。
+    let mut probe = (x + 8, y + 8);
+    let mut s;
+    for _ in 0..2 {
+        let (_, (sx, _)) = crate::win_popup::monitor_work_and_dpi(probe.0, probe.1);
+        s = (d * sx as f32).round() as i32;
+        probe = (x + s / 2, y + s / 2);
+    }
+    let ((l, t, r, b), (sx, _)) = crate::win_popup::monitor_work_and_dpi(probe.0, probe.1);
+    s = (d * sx as f32).round() as i32;
+    let center_in = probe.0 >= l && probe.0 < r && probe.1 >= t && probe.1 < b;
+    if !center_in {
+        return default_ball_pos(d);
+    }
+    let nx = x.clamp(l, (r - s).max(l));
+    let ny = y.clamp(t, (b - s).max(t));
+    (nx, ny)
+}
+
+/// 轮询鼠标是否在球体圆内（透明区被子类化命中测试放行后 GPUI 收不到 mouse-leave，
+/// 悬停态必须靠全局光标位置兜底，否则胶囊会粘住不消失）。
+#[cfg(windows)]
+pub(crate) fn cursor_over_ball(raw: isize) -> Option<bool> {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    if raw == 0 {
+        return Some(false);
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return Some(false);
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return Some(false);
+        }
+        let _ = ScreenToClient(hwnd, &mut pt);
+        let cw = rc.right.max(1) as f32;
+        let ch = rc.bottom.max(1) as f32;
+        let sx = cw / crate::float_ball::BALLOON_W;
+        let sy = ch / crate::float_ball::BALLOON_H;
+        let d = ball_hit_size().diameter() * sx;
+        let bx = cw - crate::float_ball::BALLOON_RIGHT_INSET * sx - d;
+        let by = crate::float_ball::BALLOON_TOP_INSET * sy;
+        let (cx, cy, r) = (bx + d / 2.0, by + d / 2.0, d / 2.0 + 1.0);
+        let (dx, dy) = (pt.x as f32 - cx, pt.y as f32 - cy);
+        Some(dx * dx + dy * dy <= r * r)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn clamp_ball_pos(x: i32, y: i32, _size: crate::float_ball::BallSize) -> (i32, i32) {
     (x, y)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn cursor_over_ball(_raw: isize) -> Option<bool> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -594,6 +869,60 @@ pub(crate) fn default_ball_pos(size: f32) -> (i32, i32) {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn default_ball_pos(_size: f32) -> (i32, i32) {
     (0, 0)
+}
+
+/// 由球本体左上角（物理像素）反推承载窗左上角。
+/// 承载窗比球大：球靠右、距顶 88 逻辑像素，其余透明区给胶囊/阴影/徽标留位。
+#[cfg(windows)]
+pub(crate) fn ball_window_pos(ball_x: i32, ball_y: i32, size: crate::float_ball::BallSize) -> (i32, i32) {
+    // 先按球心所在显示器取 DPI（跨屏时缩放可能不同）。
+    let mut probe = (ball_x + 8, ball_y + 8);
+    for _ in 0..2 {
+        let (_, (sx, sy)) = crate::win_popup::monitor_work_and_dpi(probe.0, probe.1);
+        let d = size.diameter();
+        probe = (
+            ball_x + (d * sx as f32 * 0.5).round() as i32,
+            ball_y + (d * sy as f32 * 0.5).round() as i32,
+        );
+    }
+    let (_, (sx, sy)) = crate::win_popup::monitor_work_and_dpi(probe.0, probe.1);
+    let (ix, iy) = crate::float_ball::logical_ball_inset(size, sx, sy);
+    (ball_x - ix, ball_y - iy)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ball_window_pos(ball_x: i32, ball_y: i32, size: crate::float_ball::BallSize) -> (i32, i32) {
+    let (ix, iy) = crate::float_ball::logical_ball_inset(size, 1.0, 1.0);
+    (ball_x - ix, ball_y - iy)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) fn ball_window_pos(ball_x: i32, ball_y: i32, _size: crate::float_ball::BallSize) -> (i32, i32) {
+    (ball_x, ball_y)
+}
+
+/// 由承载窗左上角（物理像素）正推球本体左上角；拖拽结束后回投落盘用。
+#[cfg(windows)]
+pub(crate) fn ball_origin_from_window(win_x: i32, win_y: i32, size: crate::float_ball::BallSize) -> (i32, i32) {
+    let mut probe = (win_x + 8, win_y + 8);
+    let mut inset = (0, 0);
+    for _ in 0..2 {
+        let (_, (sx, sy)) = crate::win_popup::monitor_work_and_dpi(probe.0, probe.1);
+        inset = crate::float_ball::logical_ball_inset(size, sx, sy);
+        probe = (win_x + inset.0, win_y + inset.1);
+    }
+    (win_x + inset.0, win_y + inset.1)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ball_origin_from_window(win_x: i32, win_y: i32, size: crate::float_ball::BallSize) -> (i32, i32) {
+    let (ix, iy) = crate::float_ball::logical_ball_inset(size, 1.0, 1.0);
+    (win_x + ix, win_y + iy)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) fn ball_origin_from_window(win_x: i32, win_y: i32, _size: crate::float_ball::BallSize) -> (i32, i32) {
+    (win_x, win_y)
 }
 
 /// 拖动排队：SetWindowPos 不能在 GPUI 鼠标事件里同步跑

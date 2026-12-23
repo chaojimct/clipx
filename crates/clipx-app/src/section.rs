@@ -268,11 +268,20 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
     #[allow(unused_mut)]
     let mut rows = vec![
             tg("开机自启动", "", "startup", s.run_at_startup),
+            tg("显示悬浮球", "桌面常驻队列环，可拖到任意位置，点一下呼出剪贴板", "floatball", s.floating_ball_enabled),
+            ch(
+                "悬浮环尺寸",
+                "小 / 标准 / 大，对应设计 42 / 64 / 96 基准",
+                "ballsize",
+                crate::float_ball::BallSize::from_setting(&s.floating_ball_size)
+                    .label()
+                    .to_string(),
+            ),
             tg(
-                "显示悬浮球",
-                "桌面常驻小圆球，可拖到任意位置，点一下呼出剪贴板",
-                "floatball",
-                s.floating_ball_enabled,
+                "环心仅显示类型",
+                "开 = 环心只显示内容类型图标，悬停也不再展示内容摘要",
+                "balltype",
+                s.floating_ball_show_type,
             ),
             tg(
                 "强制自绘通知",

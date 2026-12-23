@@ -130,7 +130,7 @@ pub fn hide_channel() -> std::sync::mpsc::Receiver<()> {
 
 #[cfg(windows)]
 mod platform {
-    use super::{FJ_HWND, POPUP_HWND, PREVIEW_HWND, SENDER};
+    use super::{BALL_HWND, FJ_HWND, POPUP_HWND, PREVIEW_HWND, SENDER};
 
     use std::sync::atomic::Ordering;
 
@@ -274,6 +274,22 @@ mod platform {
         }
     }
 
+    /// 光标是否落在悬浮环本体上。承载窗比球大一圈（胶囊/徽标/阴影的透明留白），
+    /// 命中测试会放行透明区，这里用 `WindowFromPoint` 精确判断圆内，而不是整窗矩形。
+    fn cursor_on_ball(ball: isize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+        if ball == 0 || !window_shown(ball) {
+            return false;
+        }
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return false;
+            }
+            WindowFromPoint(pt).0 as isize == ball
+        }
+    }
+
     /// 本进程任一浮窗（主弹窗/预览/FileJump）当前可见。
     fn any_window_shown() -> bool {
         let popup = POPUP_HWND.load(Ordering::SeqCst);
@@ -315,8 +331,7 @@ mod platform {
                 let inside_popup = popup != 0 && cursor_hits_popup(popup);
                 let inside_preview = preview != 0 && cursor_hits_popup(preview);
                 let inside_fj = fj != 0 && cursor_inside(HWND(fj as *mut _));
-                let ball = BALL_HWND.load(Ordering::SeqCst);
-                let inside_ball = window_shown(ball) && cursor_inside(HWND(ball as *mut _));
+                let inside_ball = cursor_on_ball(BALL_HWND.load(Ordering::SeqCst));
                 LAST_POPUP.store(popup, Ordering::Relaxed);
                 LAST_PREVIEW.store(preview, Ordering::Relaxed);
                 LAST_FJ.store(fj, Ordering::Relaxed);
@@ -358,8 +373,7 @@ mod platform {
             let inside_preview = preview != 0 && cursor_hits_popup(preview);
             let inside_fj = fj != 0 && cursor_inside(HWND(fj as *mut _));
             let inside_popup = inside_popup || inside_preview;
-            let ball = BALL_HWND.load(Ordering::SeqCst);
-            let inside_fj = inside_fj || (window_shown(ball) && cursor_inside(HWND(ball as *mut _)));
+            let inside_fj = inside_fj || cursor_on_ball(BALL_HWND.load(Ordering::SeqCst));
             if !inside_popup && !inside_fj {
                 unsafe {
                     let fg = GetForegroundWindow();

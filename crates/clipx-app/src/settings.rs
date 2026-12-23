@@ -234,6 +234,9 @@ impl PassthroughRule {
 fn default_true() -> bool {
     true
 }
+fn default_ball_size() -> String {
+    "Medium".to_string()
+}
 /// OCR 引擎默认：自动（有拓展包用拓展包，否则系统引擎）。
 fn default_auto() -> String {
     "auto".to_string()
@@ -384,6 +387,12 @@ pub struct Settings {
     pub floating_ball_x: Option<i32>,
     #[serde(default)]
     pub floating_ball_y: Option<i32>,
+    /// 悬浮队列环尺寸档：Small / Medium / Large（对应设计 42 / 64 / 96 基准）。
+    #[serde(default = "default_ball_size")]
+    pub floating_ball_size: String,
+    /// 环心仅显示类型图标（不展示文本片段/域名/扩展名/缩略图，悬停也不展示摘要）。
+    #[serde(default)]
+    pub floating_ball_show_type: bool,
     /// 自动更新：发现新版本即自动下载安装并重启（托盘菜单开关；默认关）。
     #[serde(default, alias = "AutoUpdate")]
     pub auto_update: bool,
@@ -715,6 +724,8 @@ impl Settings {
             floating_ball_enabled: false,
             floating_ball_x: None,
             floating_ball_y: None,
+            floating_ball_size: default_ball_size(),
+            floating_ball_show_type: false,
             auto_update: false,
             system_notify: true,
             replace_win_v: false,

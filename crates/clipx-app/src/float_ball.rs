@@ -1,25 +1,241 @@
-//! 桌面悬浮球：逻辑层 → GPUI 悬浮球窗的消息通道（不依赖 UI 框架）。
+//! 桌面悬浮队列环：逻辑层 → GPUI 悬浮窗的消息通道（不依赖 UI 框架）。
 //!
-//! 悬浮球常驻、可拖动，点一下等同托盘「显示/隐藏」呼出剪贴板面板（面板落在鼠标旁）。
+//! 设计基线：OpenDesign「桌面悬浮图标 · 队列环」。三种模式：
+//! - Normal：普通总览，环心显示最新一条、细环呼吸、无数字徽标；
+//! - FIFO / LIFO：队列环，环心显示下一个待粘贴条目、进度弧 + 数字徽标。
+//!
 //! 位置由 GPUI 侧拖动结束后回投 `AppEvt::FloatBallMoved` 落盘；坐标口径随平台：
-//! Windows 为物理像素左上角，macOS 为 AppKit 顶边左角。
+//! Windows 为物理像素（球本体左上角），macOS 为 AppKit 顶边左角。
 
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// 悬浮球直径（逻辑像素）。
-pub const BALL_SIZE: f32 = 64.0;
+use clipx_core::{EntryKind, EntryMeta};
+use clipx_store::Store;
+
+/// 设计稿基准：`--sz`（42/64/96）÷ 4 得 em，widget 直径 4.3em。
+pub const BALL_SIZE_SM: f32 = 45.15;
+pub const BALL_SIZE_MD: f32 = 68.8;
+pub const BALL_SIZE_LG: f32 = 103.2;
+
+/// 透明承载窗逻辑尺寸：给上方悬停胶囊、阴影、右下徽标留足绘制空间。
+/// 球在窗内固定靠右、距顶 88；透明区由 Windows 命中测试放行。
+pub const BALLOON_W: f32 = 300.0;
+pub const BALLOON_H: f32 = 236.0;
+pub const BALLOON_RIGHT_INSET: f32 = 28.0;
+pub const BALLOON_TOP_INSET: f32 = 88.0;
+/// 悬停胶囊宽/高（设计：min 150 / max 226，实测一行摘要时约 50 高）。
+pub const CAPSULE_MAX_W: f32 = 226.0;
+pub const CAPSULE_GAP: f32 = 12.0;
 
 /// 按下到抬起的位移不超过该值（像素）算「点击」，否则是拖动。
 pub const CLICK_SLOP_PX: i32 = 3;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BallMode {
+    #[default]
+    Normal,
+    Fifo,
+    Lifo,
+}
+
+impl BallMode {
+    pub fn from_setting(s: &str) -> Self {
+        match s {
+            "Fifo" => Self::Fifo,
+            "Lifo" => Self::Lifo,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "普通",
+            Self::Fifo => "FIFO",
+            Self::Lifo => "LIFO",
+        }
+    }
+
+    /// 模式语义色（浅色主题）；深色主题色见 `mode_color(dark)`。
+    pub fn color(self, dark: bool) -> u32 {
+        match (self, dark) {
+            (Self::Normal, false) => 0x56606c,
+            (Self::Normal, true) => 0xa7b4c0,
+            (Self::Fifo, false) => 0xa35c12,
+            (Self::Fifo, true) => 0xf0b661,
+            (Self::Lifo, false) => 0x1f63bc,
+            (Self::Lifo, true) => 0x79b8ff,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BallSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl BallSize {
+    pub fn from_setting(s: &str) -> Self {
+        match s {
+            "Small" => Self::Small,
+            "Large" => Self::Large,
+            _ => Self::Medium,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "小",
+            Self::Medium => "标准",
+            Self::Large => "大",
+        }
+    }
+
+    /// 球逻辑直径（= 4.3em）。设计稿：sm 42/4*4.3、md 64/4*4.3、lg 96/4*4.3。
+    pub fn diameter(self) -> f32 {
+        match self {
+            Self::Small => BALL_SIZE_SM,
+            Self::Medium => BALL_SIZE_MD,
+            Self::Large => BALL_SIZE_LG,
+        }
+    }
+
+    /// em 基准字号（总设计里 1em = sz/4 px，尺寸档决定环内所有比例）。
+    pub fn em(self) -> f32 {
+        self.diameter() / 4.3
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BallKind {
+    #[default]
+    Empty,
+    Text,
+    Code,
+    Image,
+    Link,
+    Color,
+    File,
+}
+
+impl BallKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "内容",
+            Self::Text => "文本",
+            Self::Code => "代码",
+            Self::Image => "图片",
+            Self::Link => "链接",
+            Self::Color => "颜色",
+            Self::File => "文件",
+        }
+    }
+
+    /// OpenDesign 线性图标名（`icons.js` 同名）。
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Empty => "clipboard",
+            Self::Text => "text",
+            Self::Code => "code",
+            Self::Image => "image",
+            Self::Link => "link",
+            Self::Color => "swatch",
+            Self::File => "file",
+        }
+    }
+}
+
+/// 环心当前条目（已按展示语义提炼，避免 UI 侧再碰库）。
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct BallHead {
+    /// 稳定身份：同一条目不重复触发换头动画。
+    pub token: String,
+    pub kind: BallKind,
+    /// 清理后的标题/摘要（已限长，悬停行最多再截 13 字）。
+    pub title: String,
+    /// 文本条目的环心两行片段（已清理、限长）。
+    pub snippet: String,
+    /// 链接条目的主域名（设计 `domainOf`：去掉 www 后取首段）。
+    pub domain: String,
+    /// 文件条目的扩展名徽章（大写；无扩展名 = FILE）。
+    pub ext: String,
+    /// 颜色条目的 RGB（0xRRGGBB）。
+    pub color: u32,
+    /// 图片缩略图 PNG 字节；缺失时退回类型图标。
+    pub thumb: Option<Arc<[u8]>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct FloatBallFrame {
     pub show: bool,
     pub dark: bool,
+    /// 主题强调色（保留旧字段；队列环按模式色绘制）。
     pub accent: u32,
-    /// 上次拖动落点；None = 用默认位置（主屏右侧偏下）。
+    /// 球本体左上角（物理像素；macOS 为顶边左角）。
     pub pos: Option<(i32, i32)>,
+    pub size: BallSize,
+    pub mode: BallMode,
+    /// Normal = 历史总条数；FIFO/LIFO = 待粘贴队列条数。
+    pub count: usize,
+    pub head: Option<BallHead>,
+    /// 设置：环心仅显示类型图标（悬停摘要也不再展示内容）。
+    pub show_type: bool,
+    /// 剪贴板主面板是否展开（对应设计 `.is-live` 外圈强调环）。
+    pub popup_open: bool,
+    /// 动画触发序号：变化即重播；内容重复帧不会因 PartialEq 被吞掉。
+    pub pulse_seq: u64,
+    pub pulse_in: bool,
+    pub swap_seq: u64,
+    pub swap_from_bottom: bool,
+    pub nod_seq: u64,
+    pub bump_seq: u64,
+}
+
+impl Default for FloatBallFrame {
+    fn default() -> Self {
+        Self {
+            show: false,
+            dark: true,
+            accent: 0x139493,
+            pos: None,
+            size: BallSize::Medium,
+            mode: BallMode::Normal,
+            count: 0,
+            head: None,
+            show_type: false,
+            popup_open: false,
+            pulse_seq: 0,
+            pulse_in: false,
+            swap_seq: 0,
+            swap_from_bottom: false,
+            nod_seq: 0,
+            bump_seq: 0,
+        }
+    }
+}
+
+/// 触发悬浮环动画的语义动作（其余刷新走 None，仅按头/模式变化自动补换头）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BallMotion {
+    #[default]
+    None,
+    /// 新复制：外扩涟漪 + 徽标弹跳；头变化时自上换头。
+    Copy,
+    /// 粘贴：内收涟漪；普通模式点头，队列模式自下换头 + 徽标变化。
+    Paste,
+    /// 清空历史 / 清空队列：内收涟漪 + 徽标弹跳。
+    Clear,
 }
 
 static TX: OnceLock<Sender<FloatBallFrame>> = OnceLock::new();
@@ -35,6 +251,10 @@ pub fn install_sender(tx: Sender<FloatBallFrame>) -> bool {
         }
     }
     ok
+}
+
+pub fn last_frame() -> Option<FloatBallFrame> {
+    LAST.lock().ok().and_then(|g| g.clone())
 }
 
 pub fn publish(frame: FloatBallFrame) {
@@ -54,14 +274,42 @@ pub fn publish(frame: FloatBallFrame) {
     }
 }
 
-/// 由设置算出当前应显示的一帧。
+/// 由设置算出基础一帧（尚不含真实条目/队列数据；逻辑层随后补齐）。
 pub fn frame_of(s: &crate::settings::Settings, dark: bool) -> FloatBallFrame {
     FloatBallFrame {
         show: s.floating_ball_enabled,
         dark,
         accent: crate::settings::parse_accent_hex(&s.ui_accent),
         pos: s.floating_ball_x.zip(s.floating_ball_y),
+        size: BallSize::from_setting(&s.floating_ball_size),
+        mode: BallMode::from_setting(&s.batch_mode),
+        show_type: s.floating_ball_show_type,
+        ..Default::default()
     }
+}
+
+pub fn ball_diameter(s: &crate::settings::Settings) -> f32 {
+    BallSize::from_setting(&s.floating_ball_size).diameter()
+}
+
+/// 球在承载窗内的逻辑矩形 `(x, y, w, h)`。
+pub fn ball_rect_in_window(size: BallSize) -> (f32, f32, f32, f32) {
+    let d = size.diameter();
+    (
+        BALLOON_W - BALLOON_RIGHT_INSET - d,
+        BALLOON_TOP_INSET,
+        d,
+        d,
+    )
+}
+
+/// 像素内缩（物理像素）：给拖拽/点击/窗口落位换算。
+pub fn logical_ball_inset(size: BallSize, sx: f64, sy: f64) -> (i32, i32) {
+    let (x, y, _, _) = ball_rect_in_window(size);
+    (
+        (x as f64 * sx).round() as i32,
+        (y as f64 * sy).round() as i32,
+    )
 }
 
 /// 球与面板之间的留白（逻辑像素）。
@@ -80,6 +328,243 @@ pub fn popup_x_beside_ball(ball_x: i32, ball_w: i32, popup_w: i32, mid_x: i32, g
 /// 按下 → 抬起的位移是否仍算点击（纯函数，单测覆盖）。
 pub fn is_click(dx: i32, dy: i32) -> bool {
     dx.abs() <= CLICK_SLOP_PX && dy.abs() <= CLICK_SLOP_PX
+}
+
+// ---------------------------------------------------------------------------
+// 条目 → 环心内容
+// ---------------------------------------------------------------------------
+
+fn chars_limited(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let end = s.char_indices().nth(max).map(|(i, _)| i).unwrap_or(s.len());
+    format!("{}…", &s[..end])
+}
+
+/// 对齐设计 `cleanText`：去零宽、压缩空白、剥掉行首编号/项目符号。
+pub fn clean_ball_text(value: &str) -> String {
+    let mut s: String = value
+        .chars()
+        .filter(|c| !matches!(*c, '\u{200B}'..='\u{200D}' | '\u{FEFF}'))
+        .collect();
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = s.trim_start();
+    let mut cut = 0usize;
+    let mut chars = trimmed.char_indices().peekable();
+    // 开头的数字 + `.` / `、` / `)` 或项目符号：剥一轮（对齐 JS 单次 replace）。
+    if let Some((_, c0)) = chars.peek().copied() {
+        if c0.is_ascii_digit() {
+            let mut idx = 0usize;
+            let mut end_num = 0usize;
+            while let Some((i, c)) = chars.peek().copied() {
+                if c.is_ascii_digit() {
+                    end_num = i + c.len_utf8();
+                    chars.next();
+                } else {
+                    idx = i;
+                    break;
+                }
+            }
+            if chars.peek().is_some() {
+                let (i, c) = chars.peek().copied().unwrap();
+                if matches!(c, '.' | '、' | ')') {
+                    let after = trimmed[i + c.len_utf8()..].trim_start();
+                    cut = trimmed.len() - after.len();
+                } else {
+                    let _ = (idx, end_num);
+                }
+            }
+        } else if matches!(c0, '•' | '·' | '-' | '–' | '—') {
+            let after = trimmed[c0.len_utf8()..].trim_start();
+            cut = trimmed.len() - after.len();
+        }
+    }
+    let s = trimmed[cut..].trim();
+    s.to_string()
+}
+
+fn strip_scheme(raw: &str) -> &str {
+    if let Some(pos) = raw.find("://") {
+        let prefix = &raw[..pos];
+        if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_alphabetic()) {
+            return &raw[pos + 3..];
+        }
+    }
+    raw
+}
+
+/// 对齐设计 `domainOf`：去掉协议、路径、userinfo、www 与端口，取主机名首段。
+pub fn domain_of(raw: &str) -> String {
+    let s = raw.trim();
+    let after_scheme = strip_scheme(s);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let host_port = authority;
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = if host.len() >= 4 && host[..4].eq_ignore_ascii_case("www.") {
+        &host[4..]
+    } else {
+        host
+    };
+    let host = host.trim_end_matches('.');
+    let first = host.split('.').next().unwrap_or("").trim();
+    if first.is_empty() {
+        "链接".to_string()
+    } else {
+        first.to_string()
+    }
+}
+
+/// 从 `preview`/标题里抽扩展名（设计 `extOf`，兼容多文件 `a.pptx, b.pdf`）。
+pub fn ext_of(text: &str) -> String {
+    let bytes = text.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != b'.' {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && j - (i + 1) < 6 && bytes[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        let len = j - (i + 1);
+        if len == 0 {
+            continue;
+        }
+        let boundary = j >= bytes.len()
+            || matches!(
+                bytes[j],
+                b'?' | b'#' | b',' | b';' | b')' | b']' | b'}' | b' ' | b'\t' | b'\n' | b'\r'
+            );
+        if boundary {
+            let ext: String = text[i + 1..j].to_ascii_uppercase();
+            if !ext.is_empty() {
+                return ext;
+            }
+        }
+    }
+    "FILE".to_string()
+}
+
+/// 由历史条目生成环心展示内容；图片顺带取 64px 缩略图。
+pub fn head_from_meta(meta: &EntryMeta, store: &Store) -> BallHead {
+    let mut head = BallHead {
+        token: format!("db:{}", meta.id),
+        ..Default::default()
+    };
+    let raw_preview = chars_limited(&meta.preview, 400);
+    match meta.kind {
+        EntryKind::Image => {
+            head.kind = BallKind::Image;
+            head.title = chars_limited(&clean_ball_text(&raw_preview), 80);
+            if head.title.is_empty() {
+                head.title = "图片".to_string();
+            }
+            head.thumb = store
+                .get_thumb(meta.id)
+                .map(|t| Arc::<[u8]>::from(t.blob))
+                .filter(|b| !b.is_empty());
+        }
+        EntryKind::Files => {
+            head.kind = BallKind::File;
+            let names = clipx_core::files_list_parts(&raw_preview).0;
+            let clean = clean_ball_text(&names);
+            head.title = chars_limited(&clean, 80);
+            head.ext = ext_of(&clean);
+        }
+        EntryKind::Text | EntryKind::RichText => {
+            let clean = clean_ball_text(&raw_preview);
+            head.title = chars_limited(&clean, 80);
+            if let Some((rgb, hex)) = crate::logic::parse_clipboard_color(&raw_preview) {
+                head.kind = BallKind::Color;
+                head.color = rgb;
+                head.title = hex;
+            } else if crate::logic::looks_like_link(&raw_preview) {
+                head.kind = BallKind::Link;
+                head.domain = domain_of(&raw_preview);
+            } else if crate::logic::looks_like_code(&raw_preview) {
+                head.kind = BallKind::Code;
+            } else {
+                head.kind = BallKind::Text;
+                head.snippet = if clean.is_empty() {
+                    "（空文本）".to_string()
+                } else {
+                    chars_limited(&clean, 120)
+                };
+            }
+        }
+    }
+    head
+}
+
+/// 把当前数据与上一帧合成最终帧：保留动画序号，并按动作推进脉冲/换头/徽标。
+pub fn compose(
+    mut next: FloatBallFrame,
+    motion: BallMotion,
+    prev: Option<&FloatBallFrame>,
+) -> FloatBallFrame {
+    let Some(p) = prev else {
+        return next;
+    };
+    next.pulse_seq = p.pulse_seq;
+    next.pulse_in = p.pulse_in;
+    next.swap_seq = p.swap_seq;
+    next.swap_from_bottom = p.swap_from_bottom;
+    next.nod_seq = p.nod_seq;
+    next.bump_seq = p.bump_seq;
+
+    let was_shown = p.show && p.head.is_some();
+    let now_shown = next.show;
+    let head_changed = p.head.as_ref().map(|h| &h.token) != next.head.as_ref().map(|h| &h.token);
+    if !was_shown || !now_shown {
+        // 首次出现/从隐藏恢复：直接呈现终态，不放入场动画。
+        return next;
+    }
+    match motion {
+        BallMotion::Copy => {
+            next.pulse_seq = p.pulse_seq.wrapping_add(1);
+            next.pulse_in = false;
+            next.bump_seq = p.bump_seq.wrapping_add(1);
+            if head_changed {
+                next.swap_seq = p.swap_seq.wrapping_add(1);
+                next.swap_from_bottom = false;
+            }
+        }
+        BallMotion::Paste => {
+            next.pulse_seq = p.pulse_seq.wrapping_add(1);
+            next.pulse_in = true;
+            // 以粘贴前的模式判定：普通列表直接粘贴是点头；队列出队才是徽标跳动 + 换头。
+            if p.mode == BallMode::Normal {
+                next.nod_seq = p.nod_seq.wrapping_add(1);
+            } else {
+                next.bump_seq = p.bump_seq.wrapping_add(1);
+                next.swap_seq = p.swap_seq.wrapping_add(1);
+                next.swap_from_bottom = true;
+            }
+        }
+        BallMotion::Clear => {
+            next.pulse_seq = p.pulse_seq.wrapping_add(1);
+            next.pulse_in = true;
+            next.bump_seq = p.bump_seq.wrapping_add(1);
+        }
+        BallMotion::None => {
+            if head_changed {
+                next.swap_seq = p.swap_seq.wrapping_add(1);
+                next.swap_from_bottom = false;
+            }
+        }
+    }
+    next
 }
 
 #[cfg(test)]
@@ -107,14 +592,82 @@ mod tests {
         let f = frame_of(&s, true);
         assert!(!f.show, "默认不显示悬浮球");
         assert_eq!(f.pos, None);
+        assert_eq!(f.size, BallSize::Medium);
+        assert_eq!(f.mode, BallMode::Normal);
         s.floating_ball_enabled = true;
         s.floating_ball_x = Some(100);
         s.floating_ball_y = Some(200);
+        s.floating_ball_size = "Large".to_string();
+        s.batch_mode = "Fifo".to_string();
+        s.floating_ball_show_type = true;
         let f = frame_of(&s, false);
         assert!(f.show);
         assert_eq!(f.pos, Some((100, 200)));
+        assert_eq!(f.size, BallSize::Large);
+        assert_eq!(f.mode, BallMode::Fifo);
+        assert!(f.show_type);
         // 只记了一个坐标（手改配置）：视为未记录，走默认位置。
         s.floating_ball_y = None;
         assert_eq!(frame_of(&s, false).pos, None);
+    }
+
+    #[test]
+    fn clean_text_matches_design_rules() {
+        assert_eq!(clean_ball_text("  1. hello\t world \u{200B}"), "hello world");
+        assert_eq!(clean_ball_text("2、你好\n世界"), "你好 世界");
+        assert_eq!(clean_ball_text("• 项目"), "项目");
+        assert_eq!(clean_ball_text("— 无编号"), "无编号");
+        assert_eq!(clean_ball_text("42 不加标点"), "42 不加标点");
+    }
+
+    #[test]
+    fn domain_and_ext_follow_design() {
+        assert_eq!(domain_of("https://www.fluent2.microsoft.design/x"), "fluent2");
+        assert_eq!(domain_of("learn.microsoft.com/zh-cn"), "learn");
+        assert_eq!(domain_of("http://user:pw@www.example.com:8080/a"), "example");
+        assert_eq!(domain_of(""), "链接");
+        assert_eq!(ext_of("2 个文件 · 报告.pptx, 附表.xlsx"), "PPTX");
+        assert_eq!(ext_of("archive.tar.gz"), "GZ");
+        assert_eq!(ext_of("无扩展名"), "FILE");
+    }
+
+    #[test]
+    fn compose_advances_motion_sequences() {
+        let mut a = FloatBallFrame {
+            show: true,
+            count: 1,
+            head: Some(BallHead {
+                token: "db:1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.head = Some(BallHead {
+            token: "db:2".into(),
+            ..Default::default()
+        });
+        b.count = 2;
+        let c = compose(b.clone(), BallMotion::Copy, Some(&a));
+        assert_eq!(c.pulse_seq, 1);
+        assert!(!c.pulse_in);
+        assert_eq!(c.bump_seq, 1);
+        assert_eq!(c.swap_seq, 1);
+        assert!(!c.swap_from_bottom);
+
+        a.mode = BallMode::Fifo;
+        b.mode = BallMode::Fifo;
+        let c2 = compose(b.clone(), BallMotion::Paste, Some(&a));
+        assert_eq!(c2.pulse_seq, 1);
+        assert!(c2.pulse_in);
+        assert_eq!(c2.swap_seq, 1);
+        assert!(c2.swap_from_bottom);
+        assert_eq!(c2.bump_seq, 1);
+
+        let mut normal = a.clone();
+        normal.mode = BallMode::Normal;
+        let n = compose(b.clone(), BallMotion::Paste, Some(&normal));
+        assert_eq!(n.nod_seq, 1);
+        assert_eq!(n.swap_seq, 0);
     }
 }

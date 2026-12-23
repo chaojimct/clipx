@@ -2513,6 +2513,7 @@ pub fn spawn(
                     .spawn(move || preview_worker(rx, store, evt_tx, xlsx_full_tx, pptx_full_tx));
             }
             let mut state = State::new(&deps, preview_tx);
+            publish_float_ball(&state, &deps);
             let clipboard = ClipboardContext::new().ok();
             // 密码库开启时启动即探活一次（后台 ~4s）：用户首次打开设置窗时
             // 阶段已是探活结论（登录/解锁按钮直接就位），不用对着快速快照
@@ -2531,7 +2532,15 @@ pub fn spawn(
             }
             loop {
                 match evt_rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(evt) => handle(evt, &mut state, &deps, clipboard.as_ref()),
+                    Ok(evt) => {
+                        let motion = ball_motion_of(&evt);
+                        let touch_ball = motion != crate::float_ball::BallMotion::None
+                            || ball_event_relevant(&evt);
+                        handle(evt, &mut state, &deps, clipboard.as_ref());
+                        if touch_ball {
+                            publish_float_ball_motion(&state, &deps, motion);
+                        }
+                    }
                     Err(RecvTimeoutError::Timeout) => {
                         flush_query_dirty_aged(&mut state, &deps);
                         check_foreground(&mut state, &deps);
@@ -2571,6 +2580,7 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "updates" => s.check_updates ^= true,
         "menubar" => s.show_menubar_icon ^= true,
         "floatball" => s.floating_ball_enabled ^= true,
+        "balltype" => s.floating_ball_show_type ^= true,
         // 强制自绘 = 关掉系统通知（同一个字段，两个入口说同一件事）。
         "force_app" => s.system_notify = !s.system_notify,
         "autoupdate" => s.auto_update ^= true,
@@ -2715,6 +2725,16 @@ fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
     }
     match key {
         "theme" => s.theme = cycle(&s.theme, &["System", "Dark", "Light"]),
+        "ballsize" => {
+            s.floating_ball_size = cycle(
+                &s.floating_ball_size,
+                &[
+                    crate::float_ball::BallSize::Small.key(),
+                    crate::float_ball::BallSize::Medium.key(),
+                    crate::float_ball::BallSize::Large.key(),
+                ],
+            )
+        }
         "pos" => s.popup_position = cycle(&s.popup_position, &["Caret", "Mouse"]),
         "hide" => s.hide_on_click_outside ^= true,
         "paste" => s.paste_mode = cycle(&s.paste_mode, &["CtrlV", "ShiftInsert"]),
@@ -3102,8 +3122,12 @@ fn handle(
         }
         AppEvt::FloatBallClick(bx, by) => {
             if !state.visible {
-                state.popup_anchor_once =
-                    Some(win_popup::popup_anchor_beside_ball(bx, by, state.settings.popup_width as f32));
+                state.popup_anchor_once = Some(win_popup::popup_anchor_beside_ball(
+                    bx,
+                    by,
+                    state.settings.popup_width as f32,
+                    crate::float_ball::ball_diameter(&state.settings),
+                ));
             }
             handle(AppEvt::Toggle, state, deps, clipboard);
             state.popup_anchor_once = None;
@@ -3114,7 +3138,7 @@ fn handle(
             if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
                 notify_error(state, deps, "悬浮球位置保存失败");
             }
-            publish_float_ball(state);
+            publish_float_ball(state, deps);
         }
         AppEvt::VaultShow => {
             // 总开关关着：全局热键/钥匙按钮都不该走到这里（钩子侧已拒收，
@@ -13572,8 +13596,8 @@ fn apply_live_settings(
     // macOS 菜单栏图标显隐。
     #[cfg(target_os = "macos")]
     crate::mac_win::set_status_item_visible(s.show_menubar_icon);
-    // 桌面悬浮球（开关 / 主题色跟随）。
-    crate::float_ball::publish(crate::float_ball::frame_of(s, theme_dark(s)));
+    // 桌面悬浮队列环：随设置/主题立即重发完整帧（含真实队列与环心内容）。
+    publish_float_ball(state, deps);
     // 钩子与策略。
     crate::keyboard_hook::set_qf_enabled(s.explorer_everything_quickfind_enabled);
     crate::keyboard_hook::set_inline_enabled(s.inline_enabled);
@@ -13675,12 +13699,113 @@ fn sync_edit_chrome(state: &State) {
 }
 
 /// 当前生效的是深色还是浅色（System 在这里就判定完，UI 不再各判一遍）。
-/// 按当前设置重发一帧悬浮球状态（内容未变时通道侧去重）。
-fn publish_float_ball(state: &State) {
-    crate::float_ball::publish(crate::float_ball::frame_of(
-        &state.settings,
-        theme_dark(&state.settings),
-    ));
+/// 按当前设置 + 真实历史/队列数据拼一帧悬浮队列环。
+fn float_ball_frame_now(state: &State, deps: &LogicDeps) -> crate::float_ball::FloatBallFrame {
+    let mut f = crate::float_ball::frame_of(&state.settings, theme_dark(&state.settings));
+    f.popup_open = state.visible;
+    match f.mode {
+        crate::float_ball::BallMode::Normal => {
+            f.count = deps.store.list_count(None, None).total.max(0) as usize;
+            f.head = deps
+                .store
+                .get_latest_meta()
+                .map(|m| crate::float_ball::head_from_meta(&m, &deps.store));
+        }
+        crate::float_ball::BallMode::Fifo | crate::float_ball::BallMode::Lifo => {
+            f.count = state.batch_queue.len();
+            let head = queue_next(&state.settings.batch_mode, &state.batch_queue);
+            f.head = match head {
+                Some(ItemId::Db(id)) => deps
+                    .store
+                    .get_meta(id)
+                    .map(|m| crate::float_ball::head_from_meta(&m, &deps.store)),
+                _ => None,
+            };
+        }
+    }
+    f
+}
+
+/// 按当前设置 + 数据重发一帧悬浮队列环（内容未变时通道侧去重）。
+fn publish_float_ball(state: &State, deps: &LogicDeps) {
+    publish_float_ball_motion(state, deps, crate::float_ball::BallMotion::None);
+}
+
+fn publish_float_ball_motion(
+    state: &State,
+    deps: &LogicDeps,
+    motion: crate::float_ball::BallMotion,
+) {
+    let prev = crate::float_ball::last_frame();
+    let next =
+        crate::float_ball::compose(float_ball_frame_now(state, deps), motion, prev.as_ref());
+    crate::float_ball::publish(next);
+}
+
+/// 哪些事件可能改变悬浮环的数据/可见态（其余事件不查库，避免打字路径多付往返）。
+fn ball_event_relevant(evt: &AppEvt) -> bool {
+    let paste_key = matches!(
+        evt,
+        AppEvt::Key(
+            KeyEvt::Enter
+                | KeyEvt::CtrlEnter
+                | KeyEvt::ShiftEnter
+                | KeyEvt::PasteQueueAll
+                | KeyEvt::BatchAdvance
+                | KeyEvt::CycleRelease
+                | KeyEvt::QuickNum(_)
+        )
+    );
+    paste_key
+        || matches!(
+            evt,
+            AppEvt::ListChanged
+            | AppEvt::BatchCycle
+            | AppEvt::BatchSet(_)
+            | AppEvt::BatchPin(_)
+            | AppEvt::BatchDemo(_)
+            | AppEvt::QueueClear
+            | AppEvt::QueueViewToggle
+            | AppEvt::RowQueueGesture { .. }
+            | AppEvt::RowClickMod { .. }
+            | AppEvt::RowClicked(_)
+            | AppEvt::RowDoubleClicked(_)
+            | AppEvt::MiddlePreview(_)
+            | AppEvt::MenuAction(_)
+            | AppEvt::Toggle
+            | AppEvt::Hide
+            | AppEvt::FloatBallClick(..)
+            | AppEvt::FloatBallMoved(..)
+            | AppEvt::TrayClear
+            | AppEvt::CfgBool(_)
+            | AppEvt::CfgChoice(_)
+            | AppEvt::AppearancePref { .. }
+            | AppEvt::WpfImported { .. }
+            | AppEvt::SysHistoryBackfilled { .. }
+            | AppEvt::PreviewDocCopied(_)
+        )
+}
+
+/// 事件语义 → 悬浮环动画动作。
+fn ball_motion_of(evt: &AppEvt) -> crate::float_ball::BallMotion {
+    use crate::float_ball::BallMotion;
+    match evt {
+        AppEvt::ListChanged => BallMotion::Copy,
+        AppEvt::QueueClear | AppEvt::TrayClear => BallMotion::Clear,
+        AppEvt::RowClicked(_)
+        | AppEvt::RowDoubleClicked(_)
+        | AppEvt::MiddlePreview(_)
+        | AppEvt::Key(
+            KeyEvt::Enter
+            | KeyEvt::CtrlEnter
+            | KeyEvt::ShiftEnter
+            | KeyEvt::PasteQueueAll
+            | KeyEvt::BatchAdvance
+            | KeyEvt::CycleRelease
+            | KeyEvt::QuickNum(_),
+        ) => BallMotion::Paste,
+        _ => BallMotion::None,
+    }
 }
 
 pub(crate) fn theme_dark(s: &crate::settings::Settings) -> bool {
@@ -17607,6 +17732,7 @@ mod tests {
             ("updates", |s| s.check_updates),
             ("menubar", |s| s.show_menubar_icon),
             ("floatball", |s| s.floating_ball_enabled),
+            ("balltype", |s| s.floating_ball_show_type),
             ("force_app", |s| !s.system_notify),
             ("autoupdate", |s| s.auto_update),
             ("winv", |s| s.replace_win_v),
