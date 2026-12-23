@@ -37,6 +37,15 @@ pub const SUPPORTED_EXTS: &[&str] = &[
     "vue", "html", "htm", "svg", "srt", "vtt",
 ];
 
+/// 仅提供元数据卡兜底的扩展名：无法提取正文的二进制/安装包/压缩包/字体等。
+/// 预览窗格注册时只在该类型尚无第三方预览器时启用，绝不覆盖已有的真实预览能力；
+/// 命中后走同一 `load_file_preview` 管线展示文件名、类型、大小、修改时间与路径。
+pub const FALLBACK_EXTS: &[&str] = &[
+    "exe", "com", "msi", "dll", "sys", "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz",
+    "iso", "img", "apk", "jar", "bin", "dat", "db", "sqlite", "woff", "woff2", "eot", "lnk",
+    "url", "reg", "cer", "crt", "p12", "pfx",
+];
+
 /// 单文件头部读取上限：摘录只看头部，超限标"已截断"。
 const HEAD_MAX_BYTES: u64 = 64 * 1024;
 /// 结构化文档/PDF 全量解析上限（内存纪律：超限走元数据卡，不读内容）。
@@ -479,7 +488,7 @@ fn sheet_preview(
     })
 }
 
-/// 元数据卡：大小/类型/修改时间 + 一句备注，内容不读。
+/// 元数据卡：大小/类型/修改时间/路径 + 一句备注，内容不读。
 fn binary_card(
     path: &str,
     ext: &str,
@@ -492,9 +501,21 @@ fn binary_card(
     } else {
         format!("{} 文件", ext.to_uppercase())
     };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| clipx_core::time::format_datetime(d.as_millis() as i64))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "未知".to_string());
+    let name = file_name(path);
+    let text = format!(
+        "（{note}）\n\n文件名：{name}\n类型：{kind}\n大小：{}（{size} 字节）\n修改时间：{modified}\n位置：{path}",
+        fmt_size(size),
+    );
     FileView {
-        text: format!("（{note}）\n{path}"),
-        info: format!("文件 · {} · {kind} · {}", fmt_size(size), modified_ago(meta)),
+        text,
+        info: format!("文件 · {name} · {kind} · {} · {}", fmt_size(size), modified_ago(meta)),
         mono: false,
     }
 }
@@ -789,6 +810,9 @@ mod tests {
         let v = preview(&[p]);
         assert!(!v.mono);
         assert!(v.text.contains("二进制"), "{}", v.text);
+        assert!(v.text.contains("文件名：a.bin"), "{}", v.text);
+        assert!(v.text.contains("修改时间："), "{}", v.text);
+        assert!(v.text.contains("位置："), "{}", v.text);
         assert!(v.info.contains("BIN 文件"), "{}", v.info);
     }
 

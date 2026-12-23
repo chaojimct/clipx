@@ -16,6 +16,8 @@ pub const SHELL_HANDLER_KEY: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 
 /// Clipx 预览支持的格式（来自共享 `clipx-doc::SUPPORTED_EXTS`）。
 pub use clipx_doc::SUPPORTED_EXTS;
+/// 仅做文件信息兜底的扩展名（共享 `clipx-doc::FALLBACK_EXTS`）。
+pub use clipx_doc::FALLBACK_EXTS;
 
 /// 空格预览冲突检测结果（PowerToys Peek / QuickLook / Seer）。
 #[derive(Debug, Clone)]
@@ -298,7 +300,7 @@ mod imp {
         unsafe {
             let backup_sub = format!("{}\\ClipxBackup", clsid_key_sub());
             let backup = open_key(HKEY_CURRENT_USER, &backup_sub, false);
-            for ext in SUPPORTED_EXTS {
+            for ext in SUPPORTED_EXTS.iter().chain(FALLBACK_EXTS.iter()) {
                 let sub = format!(
                     "Software\\Classes\\.{ext}\\shellex\\{SHELL_HANDLER_KEY}"
                 );

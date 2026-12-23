@@ -39,7 +39,7 @@ clipx/
 | clipx-store | core + rusqlite | 单写线程、表结构/迁移、分页与搜索 SQL、WPF 历史读取 |
 | clipx-monitor | core；平台 crate 隔离 | 剪贴板采集事件流 |
 | clipx-ocr | core；平台引擎在 cfg/feature 后 | 引擎抽象、队列线程、模型/引擎降级 |
-| clipx-doc | core + xdoc-model；纯 Rust 解析依赖 + Windows 下 WIC（cfg(windows)） | 三端唯一预览加载层：`load_file_preview(path, max_image_width)` 统一做图片（WIC 边解边缩 / `image` 回退）与富文档/文本/目录/元数据卡分派；`SUPPORTED_EXTS` 唯一格式矩阵；富预览调度（模型或文本/元数据卡）、类型嗅探，不进 FTS |
+| clipx-doc | core + xdoc-model；纯 Rust 解析依赖 + Windows 下 WIC（cfg(windows)） | 三端唯一预览加载层：`load_file_preview(path, max_image_width)` 统一做图片（WIC 边解边缩 / `image` 回退）与富文档/文本/目录/元数据卡分派；`SUPPORTED_EXTS` 完整预览格式矩阵、`FALLBACK_EXTS` 仅在无既有预览器时接入的文件信息卡兜底扩展名；富预览调度（模型或文本/元数据卡）、类型嗅探，不进 FTS |
 | xdoc-model | 纯解析/光栅库；无 UI 依赖（feature `docx/xlsx/pptx/markdown/csv/odf/msg/text/pdf/pinyin` 均启用；`pdf` 为纯 Rust `hayro`，MSRV 1.92） | 结构化模型：`DocxDoc` / `Workbook` / `Deck` / `MdDoc`（PPT 备注过滤日期/页码/页眉/页脚占位符）；`pdf::PdfDocument` 页面光栅（RGBA/PNG，Send+Sync，CJK 系统字体回退）；流式文件解析，可跨线程 |
 | xdoc-gpui | `gpui-kit =0.9.1` + xdoc-model；默认 feature `pdf` | 文档渲染：docx/md 单块渲染、pptx 绝对坐标版式（`render_pptx_deck` / 单页 `render_pptx_slide`：背景/母版装饰/形状/图片裁切旋转翻转/表格/组合/文本，备注独立块在下，旧 `.ppt` 回退文字流）、xlsx 虚拟表格（列宽估算预截断 + 格浮层 occlude，浮层正文可拖选）、PDF 单页纸张样式；`SelectableStyledText`（`selectable.rs`）把正文接入 `gpui_kit::base::TextSelection` 窗口选区；`DocTheme` / `ImageProvider`（含 `image_box` 裁切/旋转/翻转钩子）宿主注入 |
 | findx2-pinyin | 无 UI 依赖 | xdoc-model 的拼音匹配依赖 |

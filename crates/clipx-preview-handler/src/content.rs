@@ -563,6 +563,8 @@ pub fn render_pdf_page(doc: &PdfDocument, idx: u32, max_edge: u32) -> Result<Rgb
 
 /// 支持的扩展名（来自共享 `clipx-doc::SUPPORTED_EXTS`，与插件注册/冲突检测唯一口径）。
 pub use clipx_doc::SUPPORTED_EXTS;
+/// 仅做文件信息兜底的扩展名（仅在无既有预览器时注册）。
+pub use clipx_doc::FALLBACK_EXTS;
 
 #[cfg(test)]
 mod tests {
@@ -588,6 +590,14 @@ mod tests {
         }
         for e in ["png", "pdf", "docx", "xlsx", "pptx", "md", "txt"] {
             assert!(set.contains(e), "missing {e}");
+        }
+        let mut fallback = std::collections::HashSet::new();
+        for e in FALLBACK_EXTS {
+            assert!(fallback.insert(*e), "duplicate fallback ext {e}");
+            assert!(!set.contains(e), "fallback overlaps supported: {e}");
+        }
+        for e in ["exe", "msi", "zip", "7z", "iso", "apk"] {
+            assert!(fallback.contains(e), "missing fallback {e}");
         }
     }
 

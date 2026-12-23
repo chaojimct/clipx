@@ -47,7 +47,7 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, MSG, SetParent, WM_KEYDOWN, WM_SYSKEYDOWN};
 
-    use crate::content::SUPPORTED_EXTS;
+    use crate::content::{FALLBACK_EXTS, SUPPORTED_EXTS};
     use crate::render::{create_ui, Ui};
 
     /// Clipx 预览处理器的固定 CLSID（与 clipx-app `preview_plugins.rs` 共用）。
@@ -470,6 +470,31 @@ mod win {
         }
     }
 
+    fn read_effective_handler(ext: &str) -> Option<String> {
+        let ext_sub = format!("Software\\Classes\\.{ext}\\shellex\\{SHELL_HANDLER_KEY}");
+        for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Some(v) = read_hive_sz(hive, &ext_sub, "") {
+                return Some(v);
+            }
+        }
+        for progid in progids_for_ext(ext) {
+            let sub = format!("Software\\Classes\\{progid}\\ShellEx\\{SHELL_HANDLER_KEY}");
+            for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+                if let Some(v) = read_hive_sz(hive, &sub, "") {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// 兜底扩展名只在没有第三方预览器时接入；已有真实预览器（如压缩包/字体预览）
+    /// 保持原样，避免元数据卡顶掉原本可用的预览。
+    fn has_foreign_handler(ext: &str) -> bool {
+        read_effective_handler(ext)
+            .is_some_and(|v| !v.eq_ignore_ascii_case(CLSID_HANDLER_STR))
+    }
+
     /// 某个扩展名可能解析到的 ProgID：Classes\.ext 默认值（HKCU 优先、HKLM 兜底）
     /// 以及资源管理器 UserChoice\ProgId。Explorer 对 Office/WPS 等类型会优先使用
     /// ProgID 下 `ShellEx\{8895…}` 的预览处理器，仅改扩展名映射会被它们抢走。
@@ -549,7 +574,11 @@ mod win {
         drop(inproc);
         let backup = reg_create(HKEY_CURRENT_USER, &format!("{CLSID_KEY_PATH}\\ClipxBackup"))?;
 
-        for ext in SUPPORTED_EXTS {
+        for ext in SUPPORTED_EXTS.iter().chain(FALLBACK_EXTS.iter()) {
+            // 兜底类型不抢第三方预览器；已有真实预览器就保持原映射。
+            if FALLBACK_EXTS.contains(ext) && has_foreign_handler(ext) {
+                continue;
+            }
             let sub = format!("Software\\Classes\\.{ext}\\shellex\\{SHELL_HANDLER_KEY}");
             let key = reg_create(HKEY_CURRENT_USER, &sub)?;
             let current = reg_get_sz(&key, w!(""))?;
@@ -621,7 +650,7 @@ mod win {
         let backup_path = format!("{CLSID_KEY_PATH}\\ClipxBackup");
         let backup = reg_open(HKEY_CURRENT_USER, &backup_path, false).ok().flatten();
 
-        for ext in SUPPORTED_EXTS {
+        for ext in SUPPORTED_EXTS.iter().chain(FALLBACK_EXTS.iter()) {
             let sub = format!("Software\\Classes\\.{ext}\\shellex\\{SHELL_HANDLER_KEY}");
             let mut delete_empty_key = false;
             if let Ok(Some(key)) = reg_open(HKEY_CURRENT_USER, &sub, true) {

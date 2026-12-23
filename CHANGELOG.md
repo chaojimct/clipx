@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- **资源管理器预览窗格：无法提取正文的文件展示文件信息卡**：
+  - 新增共享 `clipx_doc::FALLBACK_EXTS`（`exe/msi/dll/sys/zip/rar/7z/tar/gz/xz/iso/apk/jar/bin/db/sqlite/woff2/lnk` 等 31 种二进制、安装包、压缩包、字体与快捷方式类型）。预览处理器注册时仅在这些类型尚无第三方预览器时写入 HKCU 映射，已有真实预览器（如字体预览或第三方压缩包预览）保持原样；关闭插件按备份恢复。
+  - 元数据卡 `binary_card` 改为结构化文件信息（文件名、类型、大小及字节数、修改时间、完整路径），主面板、空格预览与资源管理器预览窗格共用；修改时间使用本地 `YYYY-MM-DD HH:MM`。
+  - 说明：从网上下载且带 Mark-of-the-Web 标记的文件（如浏览器下载的 PDF）在 Explorer 预览窗前会由 Windows 自身弹「你尝试预览的文件可能对你的计算机有害…仍然预览」，该安全门控发生在调用 `IPreviewHandler` 之前，处理器无法绕过；点击「仍然预览」或文件属性里勾选「解除锁定」即可，Clipx 空格预览直接读文件不受影响。
 - **空格预览与资源管理器侧边预览窗格改为独立窗口，可同时存在**：
   - 此前空格预览、主面板预览与资源管理器预览窗格共用同一个 GPUI `PreviewFloat` 窗口与同一 `SpacePreviewMsg` 通道/代际：按空格打开居中预览会清掉 `PANE_CHILD` 并把窗格浮窗挪作空格预览，右侧窗格只剩底层处理器子窗口的 GDI「正在加载预览…」占位。现在资源管理器窗格拥有独立的 `PreviewFloat` 窗口（`PendingGpui`/`run_loop` 启动时创建并常驻）、独立消息通道（`install_pane_gpui_sender`/`send_pane`）与独立代际（`PANE_GEN` 与空格 `SPACE_GEN` 分离，`LoadKind::Space/Pane` 分别路由），空格预览的 `open()`/`disable()`/`disable_space_only()` 与 watcher 不再触碰窗格状态；窗格 watcher 与隐藏逻辑也只作用于窗格通道。
   - 窗格更新置顶时通过 `SPACE_PREVIEW_HWND` 把可见的空格浮窗重新抬到最上层，避免空格预览打开期间在资源管理器切换文件时窗格盖住空格浮窗；`install_click_subclass` 窗口槽位从 4 扩到 16，避免多浮窗场景下子类槽位被覆盖。

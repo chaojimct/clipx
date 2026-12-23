@@ -21,6 +21,15 @@ fn format_local(ms: i64) -> String {
     }
 }
 
+/// 本地绝对日期时间 `YYYY-MM-DD HH:MM`，用于文件元数据卡等信息展示。
+pub fn format_datetime(ms: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_millis_opt(ms) {
+        chrono::LocalResult::Single(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
 /// 诊断日志时间戳：`HH:MM:SS.mmm`（本地时区）。
 pub fn hms_now() -> String {
     use chrono::TimeZone;
