@@ -832,10 +832,16 @@ impl Ui {
         if w <= 0 || h <= 0 {
             return;
         }
-        let fonts = Fonts::new(self.dpi, &self.face);
         unsafe {
             fill(hdc, 0, 0, w, h, self.bg);
         }
+        // 已委托主进程 GPUI 浮窗时，本子窗口只做定位锚点：Explorer 失焦/最小化时
+        // 主进程会收起置顶浮窗，这里必须保持空白，不能露出「正在加载预览…」，
+        // 否则失焦瞬间预览窗格会变成一句误导性的加载提示。
+        if self.delegated {
+            return;
+        }
+        let fonts = Fonts::new(self.dpi, &self.face);
         match self.state {
             ContentState::Loading => {
                 self.paint_centered(hdc, &fonts, "正在加载预览…", self.fg_dim());
