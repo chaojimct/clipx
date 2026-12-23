@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use crate::float_ball::{
-    BallHead, BallKind, BallMode, BallSize, FloatBallFrame, BALLOON_H, BALLOON_W, CAPSULE_GAP,
+    BallKind, BallMode, BallSize, FloatBallFrame, BALLOON_H, BALLOON_W, CAPSULE_GAP,
     CAPSULE_MAX_W,
 };
 use crate::gpui_popup::{hwnd_raw, paint, rgba_hex};
@@ -103,10 +103,6 @@ impl Tween {
     fn done(&self, now: Instant) -> bool {
         self.dur <= 0.0
             || now.saturating_duration_since(self.start).as_secs_f32() * 1000.0 >= self.dur
-    }
-
-    fn active(&self, now: Instant) -> bool {
-        !self.done(now) && (self.to - self.from).abs() > 1e-4
     }
 
     fn retarget(&self, now: Instant, to: f32, dur_ms: f32) -> Self {
@@ -501,7 +497,6 @@ fn center_content(
             if let Some(thumb_img) = thumb {
                 let sz = lerp(1.8, 2.2, normal_mix) * em_v * cs;
                 let (tile_c, tile_a) = tile_bg(dark);
-                let (h2_c, h2_a) = hair2(dark);
                 return div()
                     .relative()
                     .w(px(sz))
@@ -509,15 +504,11 @@ fn center_content(
                     .rounded(px(sz / 2.0))
                     .overflow_hidden()
                     .bg(col(tile_c, tile_a))
-                    .shadow(vec![
-                        BoxShadow::new(px(0.0), px(0.0), col(h2_c, h2_a)).spread_radius(px(1.0)),
-                        BoxShadow::new(px(0.0), px(0.22 * em_v * cs), col(0x000000, 0.16))
-                            .blur_radius(px(0.5 * em_v * cs)),
-                    ])
                     .child(
                         img(thumb_img.clone())
                             .w(px(sz))
                             .h(px(sz))
+                            .rounded(px(sz / 2.0))
                             .object_fit(ObjectFit::Cover),
                     )
                     .child(
@@ -528,14 +519,8 @@ fn center_content(
                             .w(px(sz))
                             .h(px(sz))
                             .rounded(px(sz / 2.0))
-                            .shadow(vec![
-                                BoxShadow::new(px(0.0), px(0.0), col(0xffffff, 0.26))
-                                    .spread_radius(px(1.0))
-                                    .inset(),
-                                BoxShadow::new(px(0.0), px(0.25 * em_v * cs), col(0x000000, 0.12))
-                                    .blur_radius(px(0.5 * em_v * cs))
-                                    .inset(),
-                            ]),
+                            .border_1()
+                            .border_color(col(0xffffff, 0.32)),
                     )
                     .into_any_element();
             }
@@ -643,34 +628,52 @@ fn center_content(
     }
 }
 
+fn badge_text_for(count: usize) -> String {
+    if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    }
+}
+
+fn badge_fs_px(em: f32) -> f32 {
+    (0.56 * em).max(7.0)
+}
+
+/// 徽标宽度（em 单位）：小号胶囊，仅包住数字；三位数（99+）略加宽。
+fn badge_width_em(text: &str, em: f32) -> f32 {
+    let is_wide = text.chars().count() >= 3;
+    let fs = badge_fs_px(em);
+    let padx = 0.30 * em;
+    let min_w = if is_wide { 1.56 * em } else { 1.30 * em };
+    (text_w(text, fs) + 2.0 * padx).max(min_w) / em
+}
+
+fn badge_width_em_for_count(count: usize, em: f32) -> f32 {
+    badge_width_em(&badge_text_for(count), em)
+}
+
 fn badge_el(
-    f: &FloatBallFrame,
     em_v: f32,
     mode_rgb: u32,
     dark: bool,
     bump_scale: f32,
+    badge_in: f32,
+    text: &str,
+    bw_em: f32,
 ) -> AnyElement {
-    let text = if f.count > 99 {
-        "99+".to_string()
-    } else {
-        f.count.to_string()
-    };
-    let is_wide = text.len() >= 3;
-    let fs = (0.74 * em_v).max(10.0 * (em_v / f.size.em()));
-    let padx = if is_wide { 0.42 * em_v } else { 0.46 * em_v };
-    let min_w = 1.72 * em_v;
-    let h = 1.62 * em_v;
-    let bw = (text_w(&text, fs) + 2.0 * padx).max(min_w);
-    let bs = bump_scale;
+    let is_wide = text.chars().count() >= 3;
+    let fs = badge_fs_px(em_v);
+    // 宽度由 tween 平滑形变；若滚动过程中出现更长的数字，至少保证文字不被裁切。
+    let bw = (bw_em * em_v).max(badge_width_em(text, em_v) * em_v * 0.96);
+    let h = 1.18 * em_v;
+    let bs = bump_scale * (0.80 + 0.20 * badge_in);
     let bw_v = bw * bs;
     let h_v = h * bs;
     let fs_v = fs * bs;
-    let right_off = if is_wide { -5.0 } else { -3.0 } * (em_v / f.size.em());
-    let bottom_off = -2.0 * (em_v / f.size.em());
-    let right = right_off + (bw_v - bw) / 2.0;
-    let bottom = bottom_off + (h_v - h) / 2.0;
-    let (edge_c, edge_a) = widget_edge(dark);
-    let _ = (edge_c, edge_a);
+    // 缩小并外移到球体右下角外侧，锚定右下角做心跳缩放，避免盖住环与模式标签。
+    let right = if is_wide { -0.66 * em_v } else { -0.52 * em_v };
+    let bottom = -0.34 * em_v;
     div()
         .absolute()
         .right(px(right))
@@ -681,12 +684,13 @@ fn badge_el(
         .flex()
         .items_center()
         .justify_center()
+        .overflow_hidden()
+        .opacity(badge_in)
         .bg(paint(mode_rgb))
+        // 仅保留一圈干净的白色描边（无外阴影）。
         .shadow(vec![
             BoxShadow::new(px(0.0), px(0.0), paint(bubble_ring(dark)))
-                .spread_radius(px(0.17 * em_v * bs)),
-            BoxShadow::new(px(0.0), px(0.32 * em_v * bs), col(0x08101e, 0.30))
-                .blur_radius(px(0.7 * em_v * bs)),
+                .spread_radius(px(0.10 * em_v * bs)),
         ])
         .child(
             div()
@@ -696,14 +700,30 @@ fn badge_el(
                 .line_height(px(fs_v))
                 .text_color(paint(ink_on_mode(dark)))
                 .whitespace_nowrap()
-                .child(text),
+                .child(text.to_string()),
         )
         .into_any_element()
 }
 
+/// 胶囊当前显示的滚动数字文本：数字随 tween 逐帧变化，>99 稳定显示 99+。
+fn rollout_badge_text(f: &FloatBallFrame, val: f32, done: bool) -> String {
+    let shown = val.round().max(0.0) as usize;
+    if f.count > 99 {
+        if shown >= 99 || done {
+            "99+".to_string()
+        } else {
+            shown.to_string()
+        }
+    } else if shown > 99 {
+        "99+".to_string()
+    } else {
+        shown.to_string()
+    }
+}
+
 fn capsule_el(
     f: &FloatBallFrame,
-    em_v: f32,
+    _em_v: f32,
     d_v: f32,
     vs: f32,
     cap_t: f32,
@@ -728,7 +748,6 @@ fn capsule_el(
     let f2 = 10.0 * vs * scale;
     let f3 = 10.5 * vs * scale;
     let dot = 6.0 * vs * scale;
-    let (msoft_hex, msoft_a) = (mode_rgb, mode_soft_a(dark, f.mode));
     let el = div()
         .absolute()
         .right(px(right))
@@ -742,12 +761,6 @@ fn capsule_el(
         .bg(col(mock_bg(dark), 0.97))
         .border_1()
         .border_color(col(edge_c, edge_a))
-        .shadow(vec![
-            BoxShadow::new(px(0.0), px(14.0 * vs * scale), col(0x040c18, 0.30))
-                .blur_radius(px(30.0 * vs * scale)),
-            BoxShadow::new(px(0.0), px(2.0 * vs * scale), col(0x040c18, 0.14))
-                .blur_radius(px(6.0 * vs * scale)),
-        ])
         .opacity(cap_t)
         .child(
             div()
@@ -761,9 +774,7 @@ fn capsule_el(
                         .w(px(dot))
                         .h(px(dot))
                         .rounded(px(dot / 2.0))
-                        .bg(paint(mode_rgb))
-                        .shadow(vec![BoxShadow::new(px(0.0), px(0.0), col(msoft_hex, msoft_a))
-                            .spread_radius(px(2.5 * vs * scale))]),
+                        .bg(paint(mode_rgb)),
                 )
                 .child(
                     div()
@@ -835,11 +846,15 @@ pub struct FloatBall {
     hover_t: Tween,
     press_t: Tween,
     capsule_t: Tween,
+    /// 徽标数字滚动（真实计数值的平滑插值）与徽标宽度形变（em 单位）。
+    count_val: Tween,
+    badge_w: Tween,
+    /// 进入队列模式时徽标从底部右下角弹入的透明度/缩放进度。
+    badge_in: Tween,
     pulse: Option<PulseAnim>,
     swap: Option<SwapAnim>,
     nod: Option<Instant>,
     bump: Option<Instant>,
-    animating: bool,
 }
 
 impl FloatBall {
@@ -885,12 +900,12 @@ impl FloatBall {
         })
         .detach();
 
-        // 常驻低频轮询：① 透明区命中测试放行后 GPUI 收不到 mouse-leave，靠全局光标位置判定悬停/离开；
-        // ② 普通模式 4.4s 呼吸与实时数据驱动的环形刷新需要一个时基。
+        // 常驻 60fps 帧循环：① 透明区命中测试放行后 GPUI 收不到 mouse-leave，靠全局光标位置判定悬停/离开；
+        // ② 普通模式 4.4s 呼吸、数字滚动、进度弧/光点/涟漪等所有过渡都靠这个统一时基驱动，保证丝滑。
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(40))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let cont = this
                     .update(cx, |ui, cx| {
@@ -943,11 +958,13 @@ impl FloatBall {
             hover_t: Tween::at(0.0),
             press_t: Tween::at(0.0),
             capsule_t: Tween::at(0.0),
+            count_val: Tween::at(0.0),
+            badge_w: Tween::at(badge_width_em_for_count(0, BallSize::Medium.em())),
+            badge_in: Tween::at(0.0),
             pulse: None,
             swap: None,
             nod: None,
             bump: None,
-            animating: false,
         }
     }
 
@@ -978,6 +995,9 @@ impl FloatBall {
         self.color_from = c;
         self.color_to = c;
         self.color_mix = Tween::at(1.0);
+        self.count_val = Tween::at(frame.count as f32);
+        self.badge_w = Tween::at(badge_width_em_for_count(frame.count, frame.size.em()));
+        self.badge_in = Tween::at(if frame.mode == BallMode::Normal { 0.0 } else { 1.0 });
         self.pulse = None;
         self.swap = None;
         self.nod = None;
@@ -986,35 +1006,68 @@ impl FloatBall {
 
     fn advance_anim(&mut self, prev: &FloatBallFrame, frame: &FloatBallFrame, now: Instant) {
         let normal_target = if frame.mode == BallMode::Normal { 1.0 } else { 0.0 };
-        self.mode_mix = self.mode_mix.retarget(now, normal_target, 220.0);
+        self.mode_mix = self.mode_mix.retarget(now, normal_target, 300.0);
 
         let c = frame.mode.color(frame.dark);
         if c != self.color_to || prev.dark != frame.dark {
             let cur = self.current_color(now);
             self.color_from = cur;
             self.color_to = c;
-            self.color_mix = Tween::new(0.0, 1.0, now, 200.0);
+            self.color_mix = Tween::new(0.0, 1.0, now, 260.0);
         }
 
         let arc_target = if frame.count == 0 { 0.0 } else { 1.0 };
-        self.arc_op = self.arc_op.retarget(now, arc_target, 220.0);
+        self.arc_op = self.arc_op.retarget(now, arc_target, 280.0);
         let r = (frame.count as f32 / 20.0).clamp(0.0, 1.0);
         let er = ((frame.count.saturating_sub(20)) as f32 / 80.0).clamp(0.0, 1.0);
-        self.arc_ratio = self.arc_ratio.retarget(now, r, 380.0);
-        self.extra_ratio = self.extra_ratio.retarget(now, er, 380.0);
+        self.arc_ratio = self.arc_ratio.retarget(now, r, 560.0);
+        self.extra_ratio = self.extra_ratio.retarget(now, er, 560.0);
         let extra_target = if frame.count > 20 { 0.56 } else { 0.0 };
-        self.extra_op = self.extra_op.retarget(now, extra_target, 220.0);
+        self.extra_op = self.extra_op.retarget(now, extra_target, 280.0);
         let angle = if frame.mode == BallMode::Fifo {
             r * 360.0
         } else {
             0.0
         };
-        self.head_angle = self.head_angle.retarget(now, angle, 380.0);
+        self.head_angle = self.head_angle.retarget(now, angle, 560.0);
 
+        // 数字滚动 + 徽标宽度形变（每次计数变化都从当前显示值接续，连续入队也顺滑）。
+        // 普通态 → 队列态时徽标刚出现，从 0 滚到真实队列数，比从历史总数（如 9053）倒着跳下来自然。
+        let count_changed = frame.count != prev.count;
+        let mode_changed = frame.mode != prev.mode;
+        let head_changed = prev.head.as_ref().map(|h| h.token.as_str())
+            != frame.head.as_ref().map(|h| h.token.as_str());
+        if mode_changed && prev.mode == BallMode::Normal && frame.mode != BallMode::Normal {
+            self.count_val = Tween::new(0.0, frame.count as f32, now, 460.0);
+        } else {
+            self.count_val = self.count_val.retarget(now, frame.count as f32, 520.0);
+        }
+        self.badge_w = self
+            .badge_w
+            .retarget(now, badge_width_em_for_count(frame.count, frame.size.em()), 360.0);
+
+        if mode_changed && prev.mode == BallMode::Normal && frame.mode != BallMode::Normal {
+            self.badge_in = Tween::new(0.0, 1.0, now, 300.0);
+        } else if mode_changed && frame.mode == BallMode::Normal {
+            self.badge_in = Tween::at(0.0);
+        }
+        if mode_changed {
+            // 模式切换：一整圈轻柔外扩涟漪 + 轻微点头，颜色与弧线渐变接管视觉。
+            self.pulse = Some(PulseAnim {
+                start: now,
+                in_: false,
+            });
+        }
         if frame.pulse_seq != prev.pulse_seq {
             self.pulse = Some(PulseAnim {
                 start: now,
                 in_: frame.pulse_in,
+            });
+        } else if count_changed && !mode_changed {
+            // 未带动作语义的计数变化（Alt+点击入队等）也补一圈涟漪：增加外扩、减少内收。
+            self.pulse = Some(PulseAnim {
+                start: now,
+                in_: frame.count < prev.count,
             });
         }
         if frame.swap_seq != prev.swap_seq {
@@ -1023,12 +1076,18 @@ impl FloatBall {
                 from_bottom: frame.swap_from_bottom,
             });
             self.nod = None;
+        } else if head_changed {
+            self.swap = Some(SwapAnim {
+                start: now,
+                from_bottom: prev.mode != BallMode::Normal && frame.mode == prev.mode,
+            });
+            self.nod = None;
         }
         if frame.nod_seq != prev.nod_seq {
             self.nod = Some(now);
             self.swap = None;
         }
-        if frame.bump_seq != prev.bump_seq {
+        if frame.bump_seq != prev.bump_seq || count_changed || mode_changed {
             self.bump = Some(now);
         }
     }
@@ -1130,62 +1189,9 @@ impl FloatBall {
         cx.notify();
     }
 
-    fn has_active_anim(&self, now: Instant) -> bool {
-        if !self.visible {
-            return false;
-        }
-        let running = |start: Instant, dur: f32| anim_elapsed_ms(start, now) < dur;
-        self.mode_mix.active(now)
-            || self.arc_op.active(now)
-            || self.extra_op.active(now)
-            || self.arc_ratio.active(now)
-            || self.extra_ratio.active(now)
-            || self.head_angle.active(now)
-            || self.color_mix.active(now)
-            || self.hover_t.active(now)
-            || self.press_t.active(now)
-            || self.capsule_t.active(now)
-            || self
-                .pulse
-                .map(|p| running(p.start, if p.in_ { 480.0 } else { 580.0 }))
-                .unwrap_or(false)
-            || self
-                .swap
-                .map(|s| running(s.start, 280.0))
-                .unwrap_or(false)
-            || self.nod.map(|s| running(s, 320.0)).unwrap_or(false)
-            || self.bump.map(|s| running(s, 280.0)).unwrap_or(false)
-    }
-
     fn kick_animation(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        if self.animating || !self.has_active_anim(now) {
-            return;
-        }
-        self.animating = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let cont = this
-                    .update(cx, |ui, cx| {
-                        let now = Instant::now();
-                        if ui.has_active_anim(now) {
-                            cx.notify();
-                            true
-                        } else {
-                            ui.animating = false;
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !cont {
-                    break;
-                }
-            }
-        })
-        .detach();
+        // 常驻 16ms 帧循环已在可见时持续 notify；这里只负责让事件处理后的画面立即刷新。
+        cx.notify();
     }
 
     fn begin_press(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1326,12 +1332,12 @@ impl FloatBall {
             _ => 1.0,
         };
         let bump_scale = match self.bump {
-            Some(s) if anim_elapsed_ms(s, now) < 280.0 => {
-                let u = (anim_elapsed_ms(s, now) / 280.0).clamp(0.0, 1.0);
-                if u < 0.4 {
-                    1.0 + 0.16 * ease_design(u / 0.4)
+            Some(s) if anim_elapsed_ms(s, now) < 360.0 => {
+                let u = (anim_elapsed_ms(s, now) / 360.0).clamp(0.0, 1.0);
+                if u < 0.36 {
+                    1.0 + 0.085 * ease_design(u / 0.36)
                 } else {
-                    1.16 - 0.16 * ease_design((u - 0.4) / 0.6)
+                    1.085 - 0.085 * ease_design((u - 0.36) / 0.64)
                 }
             }
             _ => 1.0,
@@ -1368,29 +1374,6 @@ impl FloatBall {
                 self.ball_image = Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
                 self.ball_key = png_key;
             }
-        }
-
-        // 阴影（内高光已画进 PNG，这里只负责球体外投影与展开态 2px 模式描边）
-        let mut shadows: Vec<BoxShadow> = if dark {
-            vec![
-                BoxShadow::new(px(0.0), px(18.0 * vs), col(0x000000, 0.55))
-                    .blur_radius(px(36.0 * vs)),
-                BoxShadow::new(px(0.0), px(2.0 * vs), col(0x000000, 0.40))
-                    .blur_radius(px(6.0 * vs)),
-            ]
-        } else {
-            vec![
-                BoxShadow::new(px(0.0), px(14.0 * vs), col(0x091424, 0.24))
-                    .blur_radius(px(30.0 * vs)),
-                BoxShadow::new(px(0.0), px(2.0 * vs), col(0x091424, 0.13))
-                    .blur_radius(px(6.0 * vs)),
-            ]
-        };
-        if f.popup_open {
-            shadows.push(
-                BoxShadow::new(px(0.0), px(0.0), col(mode_rgb, mode_line_a(dark, f.mode)))
-                    .spread_radius(px(2.0 * vs)),
-            );
         }
 
         // 环心
@@ -1468,7 +1451,6 @@ impl FloatBall {
                     .w(px(d_v))
                     .h(px(d_v))
                     .rounded(px(d_v / 2.0))
-                    .shadow(shadows)
                     .children(self.ball_image.clone().map(|bitmap| {
                         img(bitmap)
                             .absolute()
@@ -1482,7 +1464,18 @@ impl FloatBall {
             .child(center_col);
 
         if f.mode != BallMode::Normal {
-            wrapper = wrapper.child(badge_el(&f, em_v, mode_rgb, dark, bump_scale));
+            let badge_text = rollout_badge_text(&f, self.count_val.value(now), self.count_val.done(now));
+            let bw_em = self.badge_w.value(now);
+            let badge_in = self.badge_in.value(now);
+            wrapper = wrapper.child(badge_el(
+                em_v,
+                mode_rgb,
+                dark,
+                bump_scale,
+                badge_in,
+                &badge_text,
+                bw_em,
+            ));
         }
         let cap_t = self.capsule_t.value(now);
         if let Some(cap) = capsule_el(&f, em_v, d_v, vs, cap_t, mode_rgb, dark) {
@@ -1501,7 +1494,31 @@ impl Render for FloatBall {
 
 #[cfg(test)]
 mod ball_png_tests {
-    use super::{ball_svg, rasterize_ball_png, BallSize, RingPaint};
+    use super::{
+        badge_text_for, badge_width_em_for_count, ball_svg, rasterize_ball_png, rollout_badge_text,
+        BallSize, FloatBallFrame, RingPaint,
+    };
+
+    #[test]
+    fn badge_is_compact_and_rolls_smoothly() {
+        let em = BallSize::Medium.em();
+        let w = badge_width_em_for_count(48, em);
+        assert!((1.29..=1.34).contains(&w), "两位数徽标应紧凑: {w}em");
+        assert!(badge_width_em_for_count(120, em) > w, "99+ 徽标应略加宽");
+        assert_eq!(badge_text_for(120), "99+");
+        let f = FloatBallFrame {
+            count: 48,
+            ..Default::default()
+        };
+        assert_eq!(rollout_badge_text(&f, 47.6, false), "48");
+        let f2 = FloatBallFrame {
+            count: 120,
+            ..Default::default()
+        };
+        assert_eq!(rollout_badge_text(&f2, 60.0, false), "60");
+        assert_eq!(rollout_badge_text(&f2, 99.0, false), "99+");
+        assert_eq!(rollout_badge_text(&f2, 50.0, true), "99+");
+    }
 
     fn preview_one(
         name: &str,
