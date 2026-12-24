@@ -821,6 +821,11 @@ pub(crate) fn clamp_ball_pos(x: i32, y: i32, size: crate::float_ball::BallSize) 
 /// 悬停态必须靠全局光标位置兜底，否则胶囊会粘住不消失）。
 #[cfg(windows)]
 pub(crate) fn cursor_over_ball(raw: isize) -> Option<bool> {
+    // 诊断开关：自动化/无交互桌面抓图时设置 CLIPX_FLOATBALL_FORCE_HOVER=1 固定展示悬停胶囊。
+    static FORCE_HOVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FORCE_HOVER.get_or_init(|| std::env::var_os("CLIPX_FLOATBALL_FORCE_HOVER").is_some()) {
+        return Some(true);
+    }
     use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};

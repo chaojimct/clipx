@@ -580,35 +580,48 @@ fn truncate_chars(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-fn capsule_texts(f: &FloatBallFrame) -> (String, String, String) {
-    let mode_name = f.mode.label().to_string();
-    let count = match f.mode {
-        BallMode::Normal => format!("共 {} 条", f.count),
-        _ => format!("{} 项待粘贴", f.count),
-    };
-    let line = match &f.head {
-        None => {
-            if f.mode == BallMode::Normal {
-                "暂无记录".to_string()
-            } else {
-                "队列为空".to_string()
+/// 悬停摘要的语义前缀：普通态提示「即将粘贴」，队列态提示「下一个」。
+fn capsule_prefix(f: &FloatBallFrame) -> &'static str {
+    if f.mode == BallMode::Normal {
+        "即将粘贴"
+    } else {
+        "下一个"
+    }
+}
+
+/// 图片条目的标题本来就是「图片 1752×965」，展示时去掉重复的类型词，只留尺寸。
+fn image_caption(title: &str) -> String {
+    let t = title.trim();
+    let rest = t.strip_prefix("图片").map(str::trim).unwrap_or(t);
+    if rest.is_empty() {
+        "图片".to_string()
+    } else {
+        rest.to_string()
+    }
+}
+
+/// 拆出多文件标题里的文件名列表与真实总数（`a.pptx, b.xlsx (+2)`）。
+fn file_names(title: &str) -> (Vec<String>, usize) {
+    let mut parts: Vec<String> = title
+        .split(", ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let mut extra = 0usize;
+    if let Some(last) = parts.last_mut() {
+        if let Some(pos) = last.rfind(" (+") {
+            if let Some(num) = last[pos + 2..]
+                .strip_suffix(')')
+                .and_then(|s| s.trim().parse::<usize>().ok())
+            {
+                extra = num;
+                *last = last[..pos].trim().to_string();
             }
         }
-        Some(h) => {
-            let prefix = if f.mode == BallMode::Normal {
-                "最新"
-            } else {
-                "下一个"
-            };
-            let mut s = format!("{} · {}", prefix, h.kind.label());
-            if !f.show_type {
-                s.push_str(" · ");
-                s.push_str(&truncate_chars(&h.title, 13));
-            }
-            s
-        }
-    };
-    (mode_name, count, line)
+    }
+    let total = parts.len() + extra;
+    (parts, total.max(1))
 }
 
 /// 近似字宽估算（只为定胶囊宽度；CJK 按 1em，西文按 0.56em，空格 0.32em）。
@@ -632,10 +645,8 @@ fn text_w(s: &str, font_px: f32) -> f32 {
     units * font_px
 }
 
-fn capsule_width(mode_name: &str, count: &str, line: &str) -> f32 {
-    let row1 = 6.0 + 6.0 + text_w(mode_name, 11.0) + 6.0 + 10.0 + text_w(count, 10.0);
-    let row2 = text_w(line, 10.5);
-    (row1.max(row2) + 20.0 + 2.0).clamp(150.0, CAPSULE_MAX_W)
+fn header_width(mode_name: &str, count: &str) -> f32 {
+    6.0 + 6.0 + text_w(mode_name, 11.0) + 10.0 + text_w(count, 10.0)
 }
 
 fn center_content(
@@ -895,25 +906,395 @@ fn capsule_el(
     cap_t: f32,
     mode_rgb: u32,
     dark: bool,
+    thumb: &Option<Arc<Image>>,
 ) -> Option<AnyElement> {
     if cap_t <= 0.002 {
         return None;
     }
-    let (mode_name, count, line) = capsule_texts(f);
-    let w = capsule_width(&mode_name, &count, &line);
     let scale = 0.97 + 0.03 * cap_t;
-    let cap_w = w * vs * scale;
-    let cap_h = 49.05 * vs * scale;
+    let s = vs * scale;
+    let px_s = |v: f32| px(v * s);
+
+    let mode_name = f.mode.label().to_string();
+    let count = match f.mode {
+        BallMode::Normal => format!("共 {} 条", f.count),
+        _ => format!("{} 项待粘贴", f.count),
+    };
+    let prefix = capsule_prefix(f);
+    let header_w = header_width(&mode_name, &count);
+    let fg_c = fg(dark);
+    let fg3_c = fg3(dark);
+    let (tile_c, tile_a) = tile_bg(dark);
+    let (hair_c, hair_a) = hair2(dark);
+    let eyebrow_fs = 9.5;
+    let eyebrow_lh = eyebrow_fs * 1.3;
+    let simple_fs = 10.5;
+    let simple_lh = simple_fs * 1.35;
+
+    let simple_line = || match &f.head {
+        None => {
+            if f.mode == BallMode::Normal {
+                "暂无记录".to_string()
+            } else {
+                "队列为空".to_string()
+            }
+        }
+        Some(h) => format!("{} · {}", prefix, h.kind.label()),
+    };
+
+    let (body, body_w, body_h, gap) = if let Some(h) = f.head.as_ref().filter(|_| !f.show_type) {
+        match h.kind {
+            BallKind::Image => {
+                let eyebrow = format!("{} · 图片", prefix);
+                let caption = truncate_chars(&image_caption(&h.title), 14);
+                let info_w = text_w(&eyebrow, eyebrow_fs)
+                    .max(text_w(&caption, 11.0))
+                    .clamp(70.0, CAPSULE_MAX_W - 22.0 - 68.0 - 10.0);
+                // 68×46 预览框内按缩略图真实比例 contain，避免裁掉截图内容、也不放大过头。
+                let preview = if let Some(t) = thumb {
+                    let (bw, bh) = if h.thumb_w > 0 && h.thumb_h > 0 {
+                        let iw = h.thumb_w as f32;
+                        let ih = h.thumb_h as f32;
+                        let k = (68.0 / iw).min(46.0 / ih);
+                        ((iw * k).max(1.0), (ih * k).max(1.0))
+                    } else {
+                        (68.0, 46.0)
+                    };
+                    div()
+                        .flex_shrink_0()
+                        .w(px_s(68.0))
+                        .h(px_s(46.0))
+                        .rounded(px_s(7.0))
+                        .overflow_hidden()
+                        .bg(col(tile_c, tile_a))
+                        .border_1()
+                        .border_color(col(hair_c, hair_a))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(t.clone())
+                                .w(px_s(bw))
+                                .h(px_s(bh))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .w(px_s(68.0))
+                        .h(px_s(46.0))
+                        .rounded(px_s(7.0))
+                        .bg(col(tile_c, tile_a))
+                        .border_1()
+                        .border_color(col(hair_c, hair_a))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_el("image", fg2(dark), 1.0, 24.0 * s))
+                        .into_any_element()
+                };
+                let body = div()
+                    .w_full()
+                    .h(px_s(46.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px_s(10.0))
+                    .child(preview)
+                    .child(
+                        div()
+                            .w(px_s(info_w))
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px_s(2.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .font_family(font_ui())
+                                    .text_size(px_s(eyebrow_fs))
+                                    .font_weight(FontWeight(600.0))
+                                    .line_height(px_s(eyebrow_lh))
+                                    .text_color(paint(fg3_c))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(eyebrow),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .font_family(font_ui())
+                                    .text_size(px_s(11.0))
+                                    .font_weight(FontWeight(600.0))
+                                    .line_height(px_s(11.0 * 1.3))
+                                    .text_color(paint(fg_c))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(caption),
+                            ),
+                    )
+                    .into_any_element();
+                (body, 68.0 + 10.0 + info_w, 46.0, 5.0)
+            }
+            BallKind::File => {
+                let eyebrow = format!("{} · 文件", prefix);
+                let (names, n) = file_names(&h.title);
+                let first = truncate_chars(
+                    names.first().map(String::as_str).unwrap_or("文件"),
+                    18,
+                );
+                let second = if names.len() >= 2 {
+                    if n == 2 {
+                        truncate_chars(&names[1], 18)
+                    } else {
+                        format!("{} 等 {} 个文件", truncate_chars(&names[1], 12), n)
+                    }
+                } else if n > 1 {
+                    format!("共 {} 个文件", n)
+                } else {
+                    String::new()
+                };
+                let info_w = text_w(&eyebrow, eyebrow_fs)
+                    .max(text_w(&first, 11.0))
+                    .max(text_w(&second, 10.5))
+                    .clamp(70.0, CAPSULE_MAX_W - 22.0 - 46.0 - 10.0);
+                let ext = h.ext.trim().trim_start_matches('.').to_uppercase();
+                let ext = truncate_chars(&ext, 5);
+                let badge = if ext.is_empty() || ext == "FILE" {
+                    icon_el("file", fg2(dark), 1.0, 22.0 * s)
+                } else {
+                    div()
+                        .font_family(font_mono())
+                        .text_size(px_s(10.0))
+                        .font_weight(FontWeight(700.0))
+                        .line_height(px_s(12.0))
+                        .text_color(paint(fg_c))
+                        .whitespace_nowrap()
+                        .child(ext)
+                        .into_any_element()
+                };
+                let mut info_col = div()
+                    .w(px_s(info_w))
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px_s(2.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(font_ui())
+                            .text_size(px_s(eyebrow_fs))
+                            .font_weight(FontWeight(600.0))
+                            .line_height(px_s(eyebrow_lh))
+                            .text_color(paint(fg3_c))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(eyebrow),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(font_ui())
+                            .text_size(px_s(11.0))
+                            .font_weight(FontWeight(600.0))
+                            .line_height(px_s(11.0 * 1.3))
+                            .text_color(paint(fg_c))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(first),
+                    );
+                if !second.is_empty() {
+                    info_col = info_col.child(
+                        div()
+                            .w_full()
+                            .font_family(font_ui())
+                            .text_size(px_s(10.5))
+                            .font_weight(FontWeight(500.0))
+                            .line_height(px_s(10.5 * 1.35))
+                            .text_color(paint(fg3_c))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(second),
+                    );
+                }
+                let body = div()
+                    .w_full()
+                    .h(px_s(48.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px_s(10.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px_s(46.0))
+                            .h(px_s(48.0))
+                            .rounded(px_s(7.0))
+                            .bg(col(tile_c, tile_a))
+                            .border_1()
+                            .border_color(col(hair_c, hair_a))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(badge),
+                    )
+                    .child(info_col)
+                    .into_any_element();
+                (body, 46.0 + 10.0 + info_w, 48.0, 5.0)
+            }
+            BallKind::Color => {
+                let eyebrow = format!("{} · 颜色", prefix);
+                let main = truncate_chars(&h.title, 16);
+                let main_w = text_w(&main, 11.0) + 14.0 + 6.0;
+                let info_w = text_w(&eyebrow, eyebrow_fs).max(main_w).clamp(70.0, 204.0);
+                let body_h = eyebrow_lh + 2.0 + 11.0 * 1.35;
+                let body = div()
+                    .w_full()
+                    .h(px_s(body_h))
+                    .flex()
+                    .flex_col()
+                    .gap(px_s(2.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(font_ui())
+                            .text_size(px_s(eyebrow_fs))
+                            .font_weight(FontWeight(600.0))
+                            .line_height(px_s(eyebrow_lh))
+                            .text_color(paint(fg3_c))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(eyebrow),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px_s(6.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px_s(14.0))
+                                    .h(px_s(14.0))
+                                    .rounded(px_s(7.0))
+                                    .bg(paint(h.color))
+                                    .border_1()
+                                    .border_color(col(hair_c, hair_a)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(font_mono())
+                                    .text_size(px_s(11.0))
+                                    .font_weight(FontWeight(650.0))
+                                    .line_height(px_s(11.0 * 1.35))
+                                    .text_color(paint(fg_c))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(main),
+                            ),
+                    )
+                    .into_any_element();
+                (body, info_w, body_h, 5.0)
+            }
+            _ => {
+                let eyebrow = format!("{} · {}", prefix, h.kind.label());
+                let raw = match h.kind {
+                    BallKind::Text => {
+                        if h.snippet.trim().is_empty() {
+                            h.title.as_str()
+                        } else {
+                            h.snippet.as_str()
+                        }
+                    }
+                    _ => h.title.as_str(),
+                };
+                let flat: String = raw
+                    .chars()
+                    .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+                    .collect();
+                let main = truncate_chars(flat.trim(), 64);
+                let max_inner = CAPSULE_MAX_W - 22.0;
+                let main_w = text_w(&main, 10.5);
+                let body_w = main_w.min(max_inner).max(text_w(&eyebrow, eyebrow_fs));
+                let lines = ((main_w / max_inner).ceil() as usize).clamp(1, 2);
+                let main_fs = 10.5;
+                let main_lh = main_fs * 1.4;
+                let body_h = eyebrow_lh + 2.0 + lines as f32 * main_lh;
+                let mono = matches!(h.kind, BallKind::Code | BallKind::Link);
+                let body = div()
+                    .w_full()
+                    .h(px_s(body_h))
+                    .flex()
+                    .flex_col()
+                    .gap(px_s(2.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(font_ui())
+                            .text_size(px_s(eyebrow_fs))
+                            .font_weight(FontWeight(600.0))
+                            .line_height(px_s(eyebrow_lh))
+                            .text_color(paint(fg3_c))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(eyebrow),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(if mono { font_mono() } else { font_ui() })
+                            .text_size(px_s(main_fs))
+                            .font_weight(FontWeight(500.0))
+                            .line_height(px_s(main_lh))
+                            .text_color(paint(fg_c))
+                            .line_clamp(lines)
+                            .child(main),
+                    )
+                    .into_any_element();
+                (body, body_w, body_h, 5.0)
+            }
+        }
+    } else {
+        let line = simple_line();
+        let line_w = text_w(&line, simple_fs);
+        let body = div()
+            .w_full()
+            .h(px_s(simple_lh))
+            .font_family(font_ui())
+            .text_size(px_s(simple_fs))
+            .line_height(px_s(simple_lh))
+            .text_color(paint(fg3_c))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .child(line)
+            .into_any_element();
+        (body, line_w, simple_lh, 3.0)
+    };
+
+    let w = (header_w.max(body_w) + 20.0 + 2.0).clamp(150.0, CAPSULE_MAX_W);
+    let h = 8.0 + 11.0 * 1.35 + gap + body_h + 9.0;
+    let cap_w = w * s;
+    let cap_h = h * s;
     let right = -2.0 * vs;
     let bottom = d_v + CAPSULE_GAP * vs - (1.0 - cap_t) * 4.0 * vs;
     let (edge_c, edge_a) = widget_edge(dark);
-    let pad_x = 10.0 * vs * scale;
-    let pad_t = 8.0 * vs * scale;
-    let pad_b = 9.0 * vs * scale;
-    let f1 = 11.0 * vs * scale;
-    let f2 = 10.0 * vs * scale;
-    let f3 = 10.5 * vs * scale;
-    let dot = 6.0 * vs * scale;
+    let pad_x = 10.0 * s;
+    let pad_t = 8.0 * s;
+    let pad_b = 9.0 * s;
+    let f1 = 11.0 * s;
+    let f2 = 10.0 * s;
+    let dot = 6.0 * s;
     let el = div()
         .absolute()
         .right(px(right))
@@ -923,17 +1304,18 @@ fn capsule_el(
         .pt(px(pad_t))
         .pb(px(pad_b))
         .px(px(pad_x))
-        .rounded(px(11.0 * vs * scale))
+        .rounded(px(11.0 * s))
         .bg(col(mock_bg(dark), 0.97))
         .border_1()
         .border_color(col(edge_c, edge_a))
         .opacity(cap_t)
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0 * vs * scale))
+                .gap(px_s(6.0))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -944,18 +1326,20 @@ fn capsule_el(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font_family(font_ui())
                         .text_size(px(f1))
                         .font_weight(FontWeight(650.0))
                         .line_height(px(f1 * 1.35))
-                        .text_color(paint(fg(dark)))
+                        .text_color(paint(fg_c))
                         .whitespace_nowrap()
                         .child(mode_name),
                 )
                 .child(div().flex_1().min_w(px(0.0)))
                 .child(
                     div()
-                        .pl(px(10.0 * vs * scale))
+                        .flex_shrink_0()
+                        .pl(px_s(10.0))
                         .font_family(font_mono())
                         .text_size(px(f2))
                         .font_weight(FontWeight(600.0))
@@ -967,16 +1351,9 @@ fn capsule_el(
         )
         .child(
             div()
-                .mt(px(3.0 * vs * scale))
+                .mt(px_s(gap))
                 .w_full()
-                .font_family(font_ui())
-                .text_size(px(f3))
-                .line_height(px(f3 * 1.35))
-                .text_color(paint(fg3(dark)))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(line),
+                .child(body),
         );
     Some(el.into_any_element())
 }
@@ -1611,7 +1988,16 @@ impl FloatBall {
             ));
         }
         let cap_t = self.capsule_t.value(now);
-        if let Some(cap) = capsule_el(&f, em_v, d_v, vs, cap_t, mode_rgb, dark) {
+        if let Some(cap) = capsule_el(
+            &f,
+            em_v,
+            d_v,
+            vs,
+            cap_t,
+            mode_rgb,
+            dark,
+            &self.thumb_image,
+        ) {
             wrapper = wrapper.child(cap);
         }
 
@@ -1632,8 +2018,8 @@ impl Render for FloatBall {
 #[cfg(test)]
 mod floatball_tests {
     use super::{
-        arc_point, badge_text_for, badge_width_em_for_count, queue_ring_targets,
-        rollout_badge_text, BallMode, BallSize, FloatBallFrame,
+        arc_point, badge_text_for, badge_width_em_for_count, file_names, image_caption,
+        queue_ring_targets, rollout_badge_text, BallMode, BallSize, FloatBallFrame,
     };
 
     #[test]
@@ -1676,6 +2062,24 @@ mod floatball_tests {
         assert_eq!(op, 1.0);
         let (_, _, angle, _) = queue_ring_targets(BallMode::Lifo, 5);
         assert_eq!(angle, 0.0);
+    }
+
+    #[test]
+    fn hover_capsule_preview_helpers_strip_duplicate_and_split_files() {
+        // 图片标题「图片 1752×965」在胶囊里只展示尺寸，避免「图片 · 图片 1752×965」。
+        assert_eq!(image_caption("图片 1752×965"), "1752×965");
+        assert_eq!(image_caption("图片"), "图片");
+        assert_eq!(image_caption("1752×965"), "1752×965");
+        // 多文件标题拆出文件名与真实总数（超过 3 个时 core 追加 (+N)）。
+        let (names, n) = file_names("a.pptx, b.xlsx, c.docx (+2)");
+        assert_eq!(names, vec!["a.pptx", "b.xlsx", "c.docx"]);
+        assert_eq!(n, 5);
+        let (names, n) = file_names("单文件.pdf");
+        assert_eq!(names, vec!["单文件.pdf"]);
+        assert_eq!(n, 1);
+        let (names, n) = file_names("");
+        assert!(names.is_empty());
+        assert_eq!(n, 1);
     }
 
     #[test]

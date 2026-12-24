@@ -23,7 +23,8 @@ pub const BALL_SIZE_LG: f32 = 103.2;
 pub const BALLOON_W: f32 = 300.0;
 pub const BALLOON_H: f32 = 236.0;
 pub const BALLOON_RIGHT_INSET: f32 = 28.0;
-pub const BALLOON_TOP_INSET: f32 = 88.0;
+/// 球顶到窗口顶的逻辑留白：需容纳悬停预览卡（图片缩略图/多文件约 83 高 + 12 间隙）。
+pub const BALLOON_TOP_INSET: f32 = 104.0;
 /// 悬停胶囊宽/高（设计：min 150 / max 226，实测一行摘要时约 50 高）。
 pub const CAPSULE_MAX_W: f32 = 226.0;
 pub const CAPSULE_GAP: f32 = 12.0;
@@ -160,7 +161,7 @@ pub struct BallHead {
     /// 稳定身份：同一条目不重复触发换头动画。
     pub token: String,
     pub kind: BallKind,
-    /// 清理后的标题/摘要（已限长，悬停行最多再截 13 字）。
+    /// 清理后的标题/摘要（悬停预览卡展示图片尺寸、文件名或最多两行摘要）。
     pub title: String,
     /// 文本条目的环心两行片段（已清理、限长）。
     pub snippet: String,
@@ -172,6 +173,9 @@ pub struct BallHead {
     pub color: u32,
     /// 图片缩略图 PNG 字节；缺失时退回类型图标。
     pub thumb: Option<Arc<[u8]>>,
+    /// 缩略图像素尺寸（保持原图宽高比），供悬停预览按比例展示。
+    pub thumb_w: u32,
+    pub thumb_h: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -468,10 +472,13 @@ pub fn head_from_meta(meta: &EntryMeta, store: &Store) -> BallHead {
             if head.title.is_empty() {
                 head.title = "图片".to_string();
             }
-            head.thumb = store
-                .get_thumb(meta.id)
-                .map(|t| Arc::<[u8]>::from(t.blob))
-                .filter(|b| !b.is_empty());
+            if let Some(t) = store.get_thumb(meta.id) {
+                if !t.blob.is_empty() {
+                    head.thumb = Some(Arc::<[u8]>::from(t.blob));
+                    head.thumb_w = t.w;
+                    head.thumb_h = t.h;
+                }
+            }
         }
         EntryKind::Files => {
             head.kind = BallKind::File;
