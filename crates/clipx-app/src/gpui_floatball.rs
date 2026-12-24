@@ -266,73 +266,15 @@ fn icon_el(name: &str, color: u32, alpha: f32, size_px: f32) -> AnyElement {
 // 环体与胶囊绘制
 // ---------------------------------------------------------------------------
 
-/// 球体底（玻璃球体 + 模式色柔光 + 边框 + 顶部内高光）的 SVG；不含任何会逐帧变化的圆环，
-/// 整段动画期间只需光栅一次、由 GPUI 复用同一张位图。
-///
-/// 注意：GPUI 的 `svg()` 是单色 alpha 蒙版（所有颜色都会被 text_color 统一染色），
-/// 没法表达设计里的双渐变底、多色环弧，所以静态球底仍用 resvg 真彩光栅成 PNG。
-fn ball_svg(d: f32, dark: bool, mode_rgb: u32, soft_a: f32) -> String {
-    let (wa, wb) = if dark {
-        (0x20252e, 0x0d1016)
-    } else {
-        (0xffffff, 0xf1f5f9)
-    };
-    let (wa_a, wb_a) = if dark { (0.94, 0.92) } else { (0.95, 0.86) };
-    let (edge_rgb, edge_a) = widget_edge(dark);
-    let border_w = 64.0 / d.max(1.0); // 1 CSS 像素在 64 单位 viewBox 里的宽度
-    let hi_a = if dark { 0.12 } else { 0.92 };
-    let mode = format!("#{mode_rgb:06x}");
-    let mut s = String::with_capacity(1400);
-    s.push_str(&format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" viewBox="-1.92 -1.92 67.84 67.84"><defs><linearGradient id="w" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="64"><stop offset="0" stop-color="#{wa:06x}" stop-opacity="{wa_a:.3}"/><stop offset="1" stop-color="#{wb:06x}" stop-opacity="{wb_a:.3}"/></linearGradient><radialGradient id="m" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="scale(83.2 70.4)"><stop offset="0" stop-color="#{mode}" stop-opacity="{soft_a:.3}"/><stop offset=".58" stop-color="#{mode}" stop-opacity="0"/></radialGradient><clipPath id="c"><circle cx="32" cy="32" r="32"/></clipPath></defs>"##,
-        px = (67.84 / 64.0 * d.max(1.0) * BALL_SS).ceil() as u32,
-        wa = wa,
-        wb = wb,
-        wa_a = wa_a,
-        wb_a = wb_a,
-        soft_a = soft_a,
-    ));
-    // 球体底：线性渐变 + 左上次模式色径向柔光 + 边框 + 顶部内高光。
-    s.push_str(r##"<circle cx="32" cy="32" r="32" fill="url(#w)"/><circle cx="32" cy="32" r="32" fill="url(#m)"/>"##);
-    s.push_str(&format!(
-        r##"<g clip-path="url(#c)"><circle cx="32" cy="33" r="32" fill="none" stroke="#ffffff" stroke-opacity="{hi_a:.3}" stroke-width="{bw:.4}"/></g><circle cx="32" cy="32" r="{br:.3}" fill="none" stroke="#{edge:06x}" stroke-opacity="{edge_a:.3}" stroke-width="{bw:.4}"/>"##,
-        bw = border_w,
-        br = 32.0 - border_w / 2.0,
-        edge = edge_rgb,
-        edge_a = edge_a,
-    ));
-    s.push_str("</svg>");
-    s
-}
+// 静态球底（渐变 + 模式色柔光 + 描边 + 顶部内高光）与动态圆环全部由 GPUI canvas 矢量绘制。
+// 不再光栅 PNG：GPUI 图片走线性采样，直通 alpha 的透明像素 RGB=0 会在球缘混出 1px 深灰毛边；
+// 矢量路径由 GPU 直接抗锯齿，任意 DPI 下圆周都干净平滑、没有贴图采样抖动。
 
-/// 光栅倍率：2~3 倍超采样保证半透明边、细弧和 1px 描边锐利。
-const BALL_SS: f32 = 3.0;
-
-fn rasterize_ball_png(svg: &str) -> Option<Vec<u8>> {
-    let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_str(svg, &opt).ok()?;
-    let sz = tree.size().to_int_size();
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(sz.width().max(1), sz.height().max(1))?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::identity(),
-        &mut pixmap.as_mut(),
-    );
-    pixmap.encode_png().ok()
-}
-
-/// 静态球底位图缓存键：只在尺寸 / 主题 / 模式色变化时重建，动画帧不重光栅。
-fn ball_png_key(d: f32, dark: bool, mode_rgb: u32, soft_a: f32) -> String {
-    format!(
-        "d={d:.2}|dark={}|mode={mode_rgb:06x}|soft={}",
-        dark as u8,
-        (soft_a * 100.0).round() as i32
-    )
-}
-
-/// 每帧圆环的矢量绘制参数：交给 GPUI 直接画路径，避免 60fps 反复光栅/解码 PNG。
+/// 整颗悬浮环的矢量绘制参数（球底 + 轨道/进度弧/外圈细轨/光点）。
 #[derive(Clone, Copy)]
 struct RingDraw {
+    dark: bool,
+    soft_a: f32,
     track_rgb: u32,
     track_a: f32,
     track_w: f32,
@@ -456,6 +398,118 @@ fn draw_arc(
     }
 }
 
+fn arc_span_path(
+    cx: f32,
+    cy: f32,
+    r: f32,
+    width: f32,
+    a0_deg: f32,
+    a1_deg: f32,
+) -> Option<Path<Pixels>> {
+    if r <= 0.01 || width <= 0.01 || (a1_deg - a0_deg).abs() <= 0.01 {
+        return None;
+    }
+    let a0 = a0_deg.to_radians();
+    let a1 = a1_deg.to_radians();
+    let (sx, sy) = (cx + r * a0.cos(), cy + r * a0.sin());
+    let (ex, ey) = (cx + r * a1.cos(), cy + r * a1.sin());
+    let mut b = PathBuilder::stroke(px(width));
+    b.move_to(point(px(sx), px(sy)));
+    b.arc_to(
+        point(px(r), px(r)),
+        px(0.0),
+        (a1_deg - a0_deg).abs() > 180.0,
+        true,
+        point(px(ex), px(ey)),
+    );
+    b.build().ok()
+}
+
+/// 画一段带圆帽的指定角度弧（用于球顶内高光）。角度约定：0° 正右、90° 正下（顺时针）。
+fn draw_arc_span(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    width: f32,
+    a0_deg: f32,
+    a1_deg: f32,
+    rgb: u32,
+    alpha: f32,
+) {
+    if alpha <= 0.002 {
+        return;
+    }
+    let color = col(rgb, alpha);
+    if let Some(p) = arc_span_path(cx, cy, r, width, a0_deg, a1_deg) {
+        window.paint_path(p, color);
+    }
+    for a in [a0_deg, a1_deg] {
+        let rad = a.to_radians();
+        if let Some(p) = circle_fill_path(
+            cx + r * rad.cos(),
+            cy + r * rad.sin(),
+            width * 0.5,
+        ) {
+            window.paint_path(p, color);
+        }
+    }
+}
+
+/// 玻璃球底：竖向渐变 + 左上模式色柔光 + 1px 内描边 + 顶部内高光，全部矢量路径绘制。
+fn paint_ball_base(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    dark: bool,
+    mode_rgb: u32,
+    soft_a: f32,
+) {
+    let (wa, wb) = if dark {
+        (0x20252e, 0x0d1016)
+    } else {
+        (0xffffff, 0xf1f5f9)
+    };
+    let (wa_a, wb_a) = if dark { (0.94, 0.92) } else { (0.95, 0.86) };
+    let Some(circle) = circle_fill_path(cx, cy, r) else {
+        return;
+    };
+    window.paint_path(
+        circle.clone(),
+        linear_gradient(
+            180.0,
+            linear_color_stop(col(wa, wa_a), 0.0),
+            linear_color_stop(col(wb, wb_a), 1.0),
+        ),
+    );
+    // 近似原 SVG 径向柔光：左上角模式色淡入、向右下收敛到透明。
+    window.paint_path(
+        circle,
+        linear_gradient(
+            135.0,
+            linear_color_stop(col(mode_rgb, soft_a), 0.0),
+            linear_color_stop(col(mode_rgb, 0.0), 0.62),
+        ),
+    );
+    let (edge_rgb, edge_a) = widget_edge(dark);
+    if let Some(p) = ring_stroke_path(cx, cy, r - 0.5, 1.0) {
+        window.paint_path(p, col(edge_rgb, edge_a));
+    }
+    let hi_a = if dark { 0.12 } else { 0.92 };
+    draw_arc_span(
+        window,
+        cx,
+        cy,
+        r - 1.8,
+        0.9,
+        205.0,
+        335.0,
+        0xffffff,
+        hi_a,
+    );
+}
+
 fn paint_ring_layer(bounds: Bounds<Pixels>, ring: RingDraw, window: &mut Window) {
     let w = bounds.size.width.as_f32();
     let h = bounds.size.height.as_f32();
@@ -465,6 +519,15 @@ fn paint_ring_layer(bounds: Bounds<Pixels>, ring: RingDraw, window: &mut Window)
     }
     let cx = bounds.origin.x.as_f32() + w * 0.5;
     let cy = bounds.origin.y.as_f32() + h * 0.5;
+    paint_ball_base(
+        window,
+        cx,
+        cy,
+        d * 0.5,
+        ring.dark,
+        ring.arc_rgb,
+        ring.soft_a,
+    );
     let u = d / 64.0;
     let r_inner = 26.0 * u;
     if ring.track_a > 0.002 {
@@ -933,9 +996,6 @@ pub struct FloatBall {
     raw: isize,
     evt_tx: mpsc::Sender<AppEvt>,
     thumb_image: Option<Arc<Image>>,
-    /// 静态球底真彩 PNG 的缓存键与位图；动画期间参数不变就复用，避免每帧光栅。
-    ball_key: String,
-    ball_image: Option<Arc<Image>>,
     born: Instant,
     mode_mix: Tween,
     arc_op: Tween,
@@ -1064,8 +1124,6 @@ impl FloatBall {
             raw,
             evt_tx,
             thumb_image: None,
-            ball_key: String::new(),
-            ball_image: None,
             born: now,
             mode_mix: Tween::at(1.0),
             arc_op: Tween::at(0.0),
@@ -1434,7 +1492,7 @@ impl FloatBall {
         };
         let content_scale = swap_scale * nod_scale;
 
-        // 外环（逐帧矢量绘制；球底 PNG 只在尺寸/主题/模式变化时重新光栅一次）
+        // 球底与圆环全部逐帧矢量绘制（无贴图缩放，圆周始终平滑干净）
         let breathe_phase = (anim_elapsed_ms(self.born, now) / 4400.0) % 1.0;
         let breathe = 0.75 - 0.25 * (2.0 * std::f32::consts::PI * breathe_phase).cos();
         let (rt_c, rt_a) = ring_track(dark);
@@ -1443,6 +1501,8 @@ impl FloatBall {
         let track_w = 3.4 - 1.2 * normal_mix;
         let track_op = lerp(1.0, breathe, normal_mix);
         let ring = RingDraw {
+            dark,
+            soft_a: mode_soft_a(dark, f.mode),
             track_rgb,
             track_a: track_a * track_op,
             track_w,
@@ -1455,18 +1515,6 @@ impl FloatBall {
             head_a: arc_op * queue_mix,
             bubble_rgb: bubble_ring(dark),
         };
-        let ring_sz = d_v * 1.06;
-        let soft_a = mode_soft_a(dark, f.mode);
-        // 球底柔光用目标模式色（不随 color_mix 每帧重光栅）；圆环/进度弧由 canvas 实时插值。
-        let base_rgb = f.mode.color(f.accent);
-        let png_key = ball_png_key(d, dark, base_rgb, soft_a);
-        if png_key != self.ball_key {
-            let svg = ball_svg(d, dark, base_rgb, soft_a);
-            if let Some(bytes) = rasterize_ball_png(&svg) {
-                self.ball_image = Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-                self.ball_key = png_key;
-            }
-        }
 
         // 环心
         let pw = lerp(2.3, 2.55, normal_mix) * em_v;
@@ -1536,24 +1584,6 @@ impl FloatBall {
                 }),
             )
             .child(
-                div()
-                    .absolute()
-                    .left(px(0.0))
-                    .top(px(0.0))
-                    .w(px(d_v))
-                    .h(px(d_v))
-                    .rounded(px(d_v / 2.0))
-                    .children(self.ball_image.clone().map(|bitmap| {
-                        img(bitmap)
-                            .absolute()
-                            .left(px((d_v - ring_sz) / 2.0))
-                            .top(px((d_v - ring_sz) / 2.0))
-                            .w(px(ring_sz))
-                            .h(px(ring_sz))
-                            .object_fit(ObjectFit::Contain)
-                    })),
-            )
-            .child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| paint_ring_layer(bounds, ring, window),
@@ -1600,10 +1630,10 @@ impl Render for FloatBall {
 }
 
 #[cfg(test)]
-mod ball_png_tests {
+mod floatball_tests {
     use super::{
-        arc_point, badge_text_for, badge_width_em_for_count, ball_svg, queue_ring_targets,
-        rasterize_ball_png, rollout_badge_text, BallMode, BallSize, FloatBallFrame,
+        arc_point, badge_text_for, badge_width_em_for_count, queue_ring_targets,
+        rollout_badge_text, BallMode, BallSize, FloatBallFrame,
     };
 
     #[test]
@@ -1659,27 +1689,5 @@ mod ball_png_tests {
         assert!(near(x, 0.0) && near(y, 10.0), "50% 应在正下方");
         let (x, y) = arc_point(0.0, 0.0, 10.0, 0.75);
         assert!(near(x, -10.0) && near(y, 0.0), "75% 应在正左方");
-    }
-
-    fn preview_one(name: &str, dark: bool, mode_rgb: u32, soft_a: f32) {
-        let d = BallSize::Medium.diameter();
-        let svg = ball_svg(d, dark, mode_rgb, soft_a);
-        let png = rasterize_ball_png(&svg).expect("悬浮环 PNG 光栅应成功");
-        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "应为合法 PNG");
-        assert!(png.len() > 1000, "PNG 不应为空壳");
-        if let Ok(dir) = std::env::var("CLIPX_BALL_PREVIEW_DIR") {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(
-                std::path::Path::new(&dir).join(format!("ball_preview_{name}.png")),
-                &png,
-            );
-        }
-    }
-
-    #[test]
-    fn ball_png_preview() {
-        preview_one("normal_light", false, 0x139493, 0.12);
-        preview_one("fifo_light", false, 0x2563eb, 0.13);
-        preview_one("lifo_light", false, 0xca8a04, 0.12);
     }
 }
