@@ -672,7 +672,9 @@ fn center_content(
     match head.kind {
         BallKind::Image => {
             if let Some(thumb_img) = thumb {
-                let sz = lerp(1.8, 2.2, normal_mix) * em_v * cs;
+                // 普通态没有模式标签占位，图片圆撑满内圈（3.0em ≈ 44.6u，距环内沿约 2.8u），
+                // 不再沿用旧的 2.2em 小圆浪费球心空间；队列态仍给下方模式标签留位。
+                let sz = lerp(1.8, 3.0, normal_mix) * em_v * cs;
                 let (tile_c, tile_a) = tile_bg(dark);
                 return div()
                     .relative()
