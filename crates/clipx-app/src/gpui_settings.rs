@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 
+use gpui_kit::base::{Align, ElementExt as _, Placement, Positioner};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -46,8 +47,10 @@ pub struct SettingsWindow {
     /// 打开时以哪一点所在显示器为落点（剪贴板弹窗中心；None = 本窗所在屏）。
     anchor: Option<(i32, i32)>,
     drag_origin: Option<(i32, i32, i32, i32)>,
-    /// 当前展开的下拉选择行 key（None = 都收起）。展开列表渲染在该行下方卡片内。
+    /// 当前展开的下拉选择行 key（None = 都收起）。
     open_choice: Option<String>,
+    /// 各下拉触发器在窗口坐标里的最新 bounds（prepaint 捕获），浮层按它锚定。
+    choice_bounds: HashMap<String, Bounds<Pixels>>,
 }
 
 impl SettingsWindow {
@@ -188,6 +191,7 @@ impl SettingsWindow {
             anchor: None,
             drag_origin: None,
             open_choice: None,
+            choice_bounds: HashMap::new(),
         }
     }
 
@@ -438,7 +442,7 @@ impl SettingsWindow {
         }
 
         let mut right = div().flex_shrink_0().flex().items_center().gap(px(8.));
-        let mut extra: Option<AnyElement> = None;
+        let mut popup: Option<AnyElement> = None;
 
         match &row.kind {
             CfgKind::Toggle { key, on } => {
@@ -490,83 +494,123 @@ impl SettingsWindow {
             CfgKind::Choice { key, value, label, options } => {
                 let open = self.open_choice.as_deref() == Some(*key);
                 let k = key.to_string();
-                right = right.child(
-                    div()
-                        .id(("sel", ri))
-                        .h(px(30.))
-                        .min_w(px(150.))
-                        .px(px(10.))
-                        .rounded(px(6.))
+                let view = cx.entity();
+                let bounds_key = key.to_string();
+                let trigger = div()
+                    .id(("sel", ri))
+                    .h(px(30.))
+                    .w(px(172.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if open { accent } else { border })
+                    .bg(surface)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
+                    .text_size(px(12.))
+                    .text_color(text)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(9.))
+                            .text_color(if open { accent } else { muted })
+                            .child(if open { "▴" } else { "▾" }),
+                    )
+                    .on_prepaint(move |bounds, _, cx| {
+                        view.update(cx, |this, _| {
+                            this.choice_bounds.insert(bounds_key.clone(), bounds);
+                        });
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_choice = if open { None } else { Some(k.clone()) };
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
+                right = right.child(trigger);
+                if open {
+                    // 浮层下拉：锚定在触发器下方右对齐，不挤压、不推动其它设置行。
+                    let anchor = self.choice_bounds.get(*key).cloned().unwrap_or_else(|| {
+                        Bounds::new(point(px(0.), px(0.)), size(px(172.), px(30.)))
+                    });
+                    let mut menu = div()
+                        .id(("choice-menu", ri))
+                        .occlude()
+                        .w(px(204.))
+                        .p(px(5.))
+                        .rounded(px(9.))
+                        .bg(paint(pal.card))
                         .border_1()
-                        .border_color(if open { accent } else { border })
-                        .bg(surface)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
-                        .text_size(px(12.))
-                        .text_color(text)
-                        .child(div().child(label.clone()))
-                        .child(
-                            div()
-                                .text_size(px(9.))
-                                .text_color(muted)
-                                .child(if open { "▴" } else { "▾" }),
+                        .border_color(rgba_hex(pal.border, if pal.dark { 0xAA } else { 0xCC }))
+                        .shadow(vec![BoxShadow::new(
+                            px(0.),
+                            px(4.),
+                            rgba_hex(0x000000, if pal.dark { 0x66 } else { 0x24 }),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_choice = if this.open_choice.as_deref()
-                                    == Some(k.as_str())
-                                {
-                                    None
-                                } else {
-                                    Some(k.clone())
-                                };
+                        .blur_radius(px(14.))
+                        .spread_radius(px(0.))])
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            if this.open_choice.is_some() {
+                                this.open_choice = None;
                                 cx.stop_propagation();
                                 cx.notify();
-                            }),
-                        ),
-                );
-                if open {
-                    // 候选列表直接展开在该行下方：全部候选项 + 当前勾选都一眼可见，
-                    // 不再「点一下切一档，不知道下一档是什么」。
-                    let mut list = div().w_full().flex().flex_col().gap(px(2.)).pt(px(2.));
+                            }
+                        }));
                     for (oi, (v, l)) in options.iter().enumerate() {
                         let cur = v == value;
                         let tx2 = self.evt_tx.clone();
                         let k2 = key.to_string();
                         let v2 = v.clone();
-                        list = list.child(
+                        menu = menu.child(
                             div()
                                 .id(("opt", (ri as u64) * 1000 + oi as u64))
                                 .h(px(30.))
                                 .w_full()
-                                .px(px(10.))
+                                .px(px(8.))
                                 .rounded(px(6.))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(6.))
                                 .cursor_pointer()
-                                .when(cur, |d| d.bg(rgba_hex(pal.mode, 0x1A)))
-                                .when(!cur, |d| d.hover(|s| s.bg(rgba_hex(pal.mode, 0x10))))
+                                .when(cur, |d| d.bg(rgba_hex(pal.mode, 0x16)))
+                                .when(!cur, |d| d.hover(|s| s.bg(rgba_hex(pal.mode, 0x0E))))
                                 .text_size(px(12.))
-                                .text_color(if cur { accent } else { text })
+                                .text_color(if cur { text } else { secondary })
                                 .child(
                                     div()
-                                        .w(px(12.))
+                                        .w(px(14.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .text_size(px(11.))
                                         .text_color(accent)
                                         .child(if cur { "✓" } else { "" }),
                                 )
-                                .child(div().flex_1().child(l.clone()))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
-                                        .text_color(muted)
-                                        .child(if cur { "当前" } else { "" }),
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .when(cur, |d| d.font_weight(FontWeight::MEDIUM))
+                                        .child(l.clone()),
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -582,7 +626,18 @@ impl SettingsWindow {
                                 ),
                         );
                     }
-                    extra = Some(list.into_any_element());
+                    let positioned = Positioner::side(anchor)
+                        .placement(Placement::Bottom)
+                        .align(Align::End)
+                        .offset(px(6.))
+                        .margin(px(8.))
+                        .occlude()
+                        .child(menu);
+                    popup = Some(
+                        deferred(positioned)
+                            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+                            .into_any_element(),
+                    );
                 }
             }
             CfgKind::Action { key, label, danger: d, enabled } => {
@@ -664,12 +719,13 @@ impl SettingsWindow {
             .gap(px(16.))
             .child(left)
             .child(right);
-        let mut body = div().w_full().flex().flex_col().gap(px(6.)).child(top);
-        if let Some(list) = extra {
-            // 候选列表与左列文案对齐（缩进 0，行满宽），在卡片内自然撑开，不被窗口裁剪。
-            body = body.child(div().w_full().pl(px(2.)).child(list));
+        let body = div().w_full().flex().flex_col().gap(px(6.)).child(top);
+        let mut row_el = wrap(body);
+        if let Some(pop) = popup {
+            // deferred 浮层：挂在行元素下但不占布局，由 Positioner 锚定到窗口坐标。
+            row_el = row_el.child(pop);
         }
-        wrap(body).into_any_element()
+        row_el.into_any_element()
     }
 }
 
