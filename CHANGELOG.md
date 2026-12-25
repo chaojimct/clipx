@@ -2,6 +2,14 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## Unreleased
+
+- **修复资源管理器预览窗格尺寸溢出 Explorer、拖动 Explorer 时窗格不跟随或延迟数秒**：
+  - **尺寸不对（根因 → 修复）**：窗格浮窗选项里设置了 `window_min_size: 280×200`，GPUI 把它折成 `WM_GETMINMAXINFO` 的 `ptMinTrackSize`（再加窗口边框偏移，宽度下限约 294 逻辑 px，125% 下滑放下约 368 物理 px）；`DefWindowProc` 对 `SetWindowPos` 同样按该最小值钳制。Explorer 预览宿主子窗在 125% 缩放下实测仅约 274 逻辑 px（342 物理 px）宽，落位宽度被静默钳到下限，浮窗比预览子窗宽出约 20 逻辑 px、右缘溢出 Explorer 边界且列被裁。现 `pane_preview_options` 不再设置 `window_min_size`，浮窗矩形与预览子窗逐像素一致。
+  - **拖拽不跟随（根因 → 修复）**：`set_pane_z_above_owner` 拿 `GetWindow(owner, GW_HWNDPREV)` 当 `SetWindowPos` 的 `hWndInsertAfter`；稳态下该窗口正是窗格浮窗自己，而 `SetWindowPos(hwnd, hwnd, x, y, w, h, …)` 是静默 no-op——返回成功但 move/resize 全部被丢弃，浮窗就冻在首次落位的矩形上（拖 Explorer 全程不动）；只有 z-order 被别的操作（焦点切换等）改变后才“补一次”，体感即延迟好几秒。现若 owner 的 `GW_HWNDPREV` 已是浮窗自己，改用 `SWP_NOZORDER` 只做移动/缩放；否则沿用原插入逻辑（插到 owner 正上方）。
+  - **自愈兜底**：`spawn_pane_watcher` 每 8 拍（≈200ms）心跳复报一次 `PanePlace`；GPUI 侧处理 `PanePlace` 时用 `GetWindowRect` 比对窗格实际矩形是否等于请求矩形，并检查 owner 的 `GW_HWNDPREV` 是否仍是窗格（点一下 Explorer 会把 Explorer 提到浮窗之上、窗格被预览宿主窗盖住），任一不满足就按几何变化强制重新落位。`CLIPX_DEBUG=1` 时落位结果写入 `Data/pane.log` 便于排查。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 352 passed / 0 failed / 6 ignored；Release 部署后真机实测（Explorer 1411×708 @125%，预览子窗 342×675 物理 px）：浮窗与预览子窗矩形完全相等、z-order 紧贴 owner 上方；以 16ms/步模拟拖动 Explorer 20 步，子窗每动一步后 1 帧内（≤35ms）浮窗即跟到同一坐标，停下即与子窗相等，拖动结束还原位置同样相等；改 Explorer 高度（560 / 860 / 708）、最大化 / 还原后浮窗矩形均与子窗完全相等；用 `BringWindowToTop` 把 Explorer 提到浮窗之上后，约 190~210ms 内浮窗自动插回 owner 正上方。
+
 ## v0.10.48 — 2026-12-25
 
 - **修复 macOS / Linux 发布构建失败**：

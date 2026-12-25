@@ -737,7 +737,12 @@ fn run_loop(
                 is_resizable: false,
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Transparent,
-                window_min_size: Some(size(px(280.), px(200.))),
+                // 不能设 window_min_size：GPUI 会把它折成 WM_GETMINMAXINFO 的
+                // ptMinTrackSize，而 DefWindowProc 对 SetWindowPos 也会按它钳制。
+                // Explorer 预览窗格常窄于 280 逻辑像素（125% 缩放下实测约 274
+                // 逻辑 px / 342 物理 px），一旦被钳制窗格就比窗格子窗口宽、
+                // 溢出 Explorer 右边界。
+                window_min_size: None,
                 inactive_frame_interval: None,
                 ..Default::default()
             };
@@ -5659,10 +5664,18 @@ impl PreviewFloat {
                 if pw < 40 || ph < 40 {
                     return;
                 }
+                // 自愈：GPUI 记录的 space_placed 只代表「发过 PlacePane」，不代表系统
+                // 真的照做了（被钳制/被别的 z-order 操作顶掉时窗口实际矩形会对不上）。
+                // 对不上就当作几何变化，强制重新落位。z-order 被顶掉（例如点了一下
+                // Explorer 使其升到窗格之上）同样要自愈，否则窗格被预览宿主窗盖住。
+                let placed_wrong = hwnd_raw(window).is_some_and(|raw| pane_window_rect(raw) != Some(rect));
+                let z_wrong = hwnd_raw(window).is_some_and(|raw| !pane_is_above_owner(raw, self.pane_owner));
                 let sc = scale.max(0.5);
                 let lw = pw as f32 / sc;
                 let lh = ph as f32 / sc;
-                let changed = self.space_rect != Some(rect)
+                let changed = placed_wrong
+                    || z_wrong
+                    || self.space_rect != Some(rect)
                     || (self.space_w - lw).abs() > 0.5
                     || (self.space_h - lh).abs() > 0.5
                     || !self.space_shown;
@@ -10270,6 +10283,47 @@ fn clear_accent(hwnd: windows::Win32::Foundation::HWND) -> bool {
     set_accent(hwnd, 0, 0)
 }
 
+/// 读取窗口当前屏幕矩形（物理像素）。窗格落位自愈比对用。
+#[cfg(windows)]
+fn pane_window_rect(raw: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let mut rc = RECT::default();
+        if GetWindowRect(HWND(raw as *mut std::ffi::c_void), &mut rc).is_ok() {
+            Some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn pane_window_rect(_raw: isize) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+/// 窗格是否紧贴在所属 Explorer（owner）正上方（z-order 稳态）。
+/// 用户点一下 Explorer（窗口被提到最上层）后窗格会落到它后面、被预览宿主窗
+/// 盖住，需要靠自愈逻辑重新插回。
+#[cfg(windows)]
+fn pane_is_above_owner(raw: isize, owner: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_HWNDPREV};
+    if raw == 0 || owner == 0 {
+        return true;
+    }
+    unsafe {
+        let owner_h = HWND(owner as *mut std::ffi::c_void);
+        matches!(GetWindow(owner_h, GW_HWNDPREV), Ok(prev) if prev.0 as isize == raw)
+    }
+}
+
+#[cfg(not(windows))]
+fn pane_is_above_owner(_raw: isize, _owner: isize) -> bool {
+    true
+}
+
 /// 资源管理器预览窗格落位：非置顶、不抢激活，直接插到所属 Explorer（owner）
 /// 正上方。Explorer 在前台时压在它上面；切到其他程序时由那个程序自然盖住，
 /// 不再隐藏窗格，因此失焦不会露出底层 GDI 留白或加载占位。
@@ -10278,40 +10332,65 @@ fn set_pane_z_above_owner(hwnd: isize, owner: isize, x: i32, y: i32, w: i32, h: 
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindow, GetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TOPMOST,
     };
     // SetWindowPos 的 hWndInsertAfter 语义是「插到这个窗口之后（下方）」，
     // 传 owner 会把窗格压到 Explorer 下面。要压在 owner 正上方，应传 owner
     // 当前的前一个同层窗口；若 owner 已经位于普通窗最顶层（或前一个窗口是
     // 置顶窗），则用 HWND_TOP 放到普通窗带最上方，绝不能把窗格带进置顶层。
-    let mut after = HWND_TOP;
+    let self_h = HWND(hwnd as *mut std::ffi::c_void);
+    let mut after: Option<HWND> = None;
+    let mut already_above = false;
     if owner != 0 {
         unsafe {
             let owner_h = HWND(owner as *mut std::ffi::c_void);
             if let Ok(prev) = GetWindow(owner_h, GW_HWNDPREV) {
                 if !prev.0.is_null() {
-                    let ex = GetWindowLongPtrW(prev, GWL_EXSTYLE);
-                    if (ex & WS_EX_TOPMOST.0 as isize) == 0 {
-                        after = prev;
+                    if prev == self_h {
+                        // 已经紧贴在 owner 正上方（稳态）。不能再把 owner 的
+                        // GW_HWNDPREV（就是窗格自己）当 hWndInsertAfter 传回去：
+                        // SetWindowPos 遇到 hInsertAfter == hwnd 是静默 no-op，
+                        // 连 move/resize 一起丢掉 → 窗格冻在首次落位的矩形上，
+                        // 拖 Explorer 不跟随、窗格宽度变化也不更新。
+                        already_above = true;
+                    } else {
+                        let ex = GetWindowLongPtrW(prev, GWL_EXSTYLE);
+                        if (ex & WS_EX_TOPMOST.0 as isize) == 0 {
+                            after = Some(prev);
+                        }
                     }
                 }
             }
         }
     }
+    if !already_above && after.is_none() {
+        after = Some(HWND_TOP);
+    }
     let mut flags = SWP_NOACTIVATE;
+    if already_above {
+        // 保持 z-order，只做移动/缩放。
+        flags |= SWP_NOZORDER;
+    }
     if !move_resize {
         flags |= SWP_NOMOVE | SWP_NOSIZE;
     }
     unsafe {
-        let _ = SetWindowPos(
-            HWND(hwnd as *mut std::ffi::c_void),
-            Some(after),
-            x,
-            y,
-            w.max(1),
-            h.max(1),
-            flags,
-        );
+        let ok = SetWindowPos(self_h, after, x, y, w.max(1), h.max(1), flags).is_ok();
+        if move_resize {
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            let got = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self_h, &mut rc).is_ok();
+            crate::win_popup::append_debug_log(
+                "pane.log",
+                &format!(
+                    "set_pane_z hwnd={hwnd:#x} owner={owner:#x} req=({x},{y},{w},{h}) above={already_above} ok={ok} now={:?}",
+                    if got {
+                        Some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+                    } else {
+                        None
+                    }
+                ),
+            );
+        }
     }
 }
 
