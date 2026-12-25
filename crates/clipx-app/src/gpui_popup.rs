@@ -2679,7 +2679,7 @@ impl Popup {
             .px(px(12.))
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(5.))
             .child(
                 div()
                     .id("clipx-drag")
@@ -2724,7 +2724,9 @@ impl Popup {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    // 顶栏新增钉住按钮后更紧凑：图标 24×24 与筛选/模式控件同高，
+                    // 组内间距 4px，给队列胶囊留出位置（默认 422 宽也不会挤掉项）。
+                    .gap(px(4.))
                     .when(self.frame.queue_count > 0 || self.frame.queue_view, |this| {
                         let entity_t = entity.clone();
                         let entity_c = entity.clone();
@@ -2784,11 +2786,11 @@ impl Popup {
                         div()
                             .id("clipx-filter-btn")
                             .h(px(24.))
-                            .px(px(8.))
+                            .px(px(6.))
                             .rounded(px(7.))
                             .flex()
                             .items_center()
-                            .gap(px(3.))
+                            .gap(px(2.))
                             .cursor_pointer()
                             .text_size(px(11.))
                             .text_color(if filter_on {
@@ -2833,7 +2835,7 @@ impl Popup {
                     )
                     .child(icon_button(
                         "clipx-appearance",
-                        mark(IconName::Palette, header_ink(pal, true), 15.),
+                        mark(IconName::Palette, header_ink(pal, true), 14.5),
                         self.appearance_open,
                         pal,
                         {
@@ -2852,9 +2854,33 @@ impl Popup {
                             }
                         },
                     ))
+                    .child({
+                        let pinned = self.frame.window_pinned;
+                        icon_button(
+                            "clipx-pin-btn",
+                            mark(
+                                if pinned { IconName::Pin } else { IconName::PinOff },
+                                if pinned {
+                                    paint(pal.accent_ink)
+                                } else {
+                                    header_ink(pal, true)
+                                },
+                                14.5,
+                            ),
+                            pinned,
+                            pal,
+                            {
+                                let entity = entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |this, _| this.send(AppEvt::PinWindow));
+                                    cx.stop_propagation();
+                                }
+                            },
+                        )
+                    })
                     .child(icon_button(
                         "clipx-more-btn",
-                        mark(IconName::EllipsisVertical, header_ink(pal, true), 15.),
+                        mark(IconName::EllipsisVertical, header_ink(pal, true), 14.5),
                         self.more_menu_open,
                         pal,
                         {
@@ -3146,11 +3172,9 @@ impl Popup {
     fn more_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.pal();
         let entity = cx.entity();
-        let pinned = self.frame.window_pinned;
         let items: &[(&str, &str, bool)] = &[
             ("settings", "设置", false),
             ("about", "关于剪贴板", false),
-            ("pin", if pinned { "取消钉住窗口" } else { "钉住窗口" }, false),
             ("help", "快捷键", false),
             ("clear", "清除未固定", true),
         ];
@@ -3208,7 +3232,6 @@ impl Popup {
                                         "about" => {
                                             this.send(AppEvt::OpenPluginAt("about".into()))
                                         }
-                                        "pin" => this.send(AppEvt::PinWindow),
                                         "help" => {
                                             this.help_open = true;
                                             this.appearance_open = false;
@@ -8311,7 +8334,7 @@ fn mode_switch(
     pinned: bool,
 ) -> impl IntoElement {
     // 顶栏空间紧：段宽/高度压紧，避免挡住「全部」与右侧图标组。
-    const SEG: f32 = 38.0;
+    const SEG: f32 = 36.0;
     // 轨道外框固定 24 高并带 1px 边框（border 算在宽高内）：
     // 内区实际只有 w-2 × 22，滑块 20 高 + 上下各 1px、三段 114 宽 + 左右各 1px
     // 刚好铺满；外宽多算这 2px 边框，否则滑块会被挤偏/裁掉半像素。
@@ -8478,9 +8501,9 @@ fn icon_button(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(8.))
+        .w(px(24.))
+        .h(px(24.))
+        .rounded(px(7.))
         .flex()
         .items_center()
         .justify_center()

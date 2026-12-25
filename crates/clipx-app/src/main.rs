@@ -104,8 +104,9 @@ pub enum HotkeyKind {
 #[derive(Debug, Clone)]
 pub struct HotkeySet {
     pub entries: Vec<(Hotkey, HotkeyKind)>,
-    /// 「替换系统 Win+V」：为真时除了拦截，**还尝试把 Win+V 注册成自己的热键**。
-    /// 系统让出（`DisabledHotkeys` 生效 / 历史已关）时就能走注册路径：不吞键、不注入。
+    /// 「替换系统 Win+V」：为真时由键盘钩子吞掉 Win+V 完成呼出/连点轮选/松手粘贴，
+    /// 同时尝试把 Win+V 注册成自己的热键（`DisabledHotkeys` 已让 Explorer 让出时能成功），
+    /// 注册项只在钩子失效时兜底，不接管正常按键流。
     pub replace_win_v: bool,
 }
 
@@ -127,7 +128,7 @@ pub fn hotkeys_from_settings(s: &settings::Settings) -> HotkeySet {
         entries.push((s.vault_hotkey, HotkeyKind::Vault));
     }
     if s.replace_win_v {
-        // Win+V 由键盘钩子拦截并注入 Win KeyUp，不再 RegisterHotKey（避免闪开始菜单）
+        // Win+V 主路径由键盘钩子拦截（连点轮选 + 松手粘贴）；注册项见 register_all，仅作钩子失效兜底。
     }
     HotkeySet {
         entries,
@@ -1240,16 +1241,16 @@ fn spawn_hotkey(
                     }
                 }
                 // 「替换系统 Win+V」：尝试把 Win+V 注册成自己的全局热键。
-                // 成功 = 系统已让出（DisabledHotkeys / 历史已关）→ 走注册路径，不吞键、不注入。
+                // 成功 = 系统已让出（DisabledHotkeys / 历史已关）。注册成功时**仍保留
+                // 钩子接管**：WM_HOTKEY 只能把每次 Win+V 都变成一次 Toggle，没法表达
+                // 「按住 Win 连点 V 轮选下一条 / 松开 Win 粘贴」（会变成开了又关）。
+                // 所以正常路径继续由钩子吞 Win+V 并轮选；注册项只在钩子失效时兜底。
                 if set.replace_win_v {
                     let winv = HotKey::new(Some(Modifiers::SUPER), Code::KeyV);
                     match manager.register(winv) {
                         Ok(()) => {
                             ok += 1;
                             table.push((winv.id(), AppEvt::Toggle, winv));
-                            // 注册成功就不需要钩子再拦截/吞键了。
-                            #[cfg(windows)]
-                            crate::keyboard_hook::set_replace_win_v(false);
                             #[cfg(windows)]
                             crate::win_popup::append_debug_log(
                                 "hotkey_debug.log",

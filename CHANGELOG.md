@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+- **修复按住 Win 连点 V 无法切换下一条（Win+V 轮选被全局热键退化为开关）**：
+  - **根因**：`replace_win_v` 打开时 `register_all` 会先注册 `Win+V` 全局热键，注册成功分支又调用 `set_replace_win_v(false)` 关掉低级键盘钩子。钩子退出后 Win+V 只剩热键 `AppEvt::Toggle` 语义（开→关→开），不再有「同一轮按住 Win 期间重复 V = 切下一条、松开 Win = 粘贴并隐藏」的轮选行为；注册失败时才回退钩子拦截，所以早期现场正常、配置生效后反而回归。
+  - **修复**：注册成功分支不再关闭 `set_replace_win_v`，Win+V 继续由低级键盘钩子接管（吞掉按键并负责连点 `cycle_advance` / 松手 `cycle_release`），已注册的全局热键仅作钩子失效时的兜底；同步修正 `HotkeySet.replace_win_v` 与 `hotkeys_from_settings` 的注释说明。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 347 passed / 6 ignored；用 debug 实例的注入键物理模拟开关（`CLIPX_TEST_KEY_INJECT` + `CLIPX_TEST_PHYS`，验证后已还原临时代码）注入 Win↓ + V×3 + Win↑：修复前 `hotkey_debug.log` 出现 `fire id=536870952 evt=Toggle`、`winv_debug.log` 为空；修复后 `winv_debug.log` 记录三次 `SwallowAsHotkey` + `INTERCEPT`，帧日志 `sel=0→1→2`，Win↑ 后 `hide ... cyc=1` 走松手粘贴，Release 部署后等待物理键盘实测。
+
+- **「钉住窗口」移出更多菜单，改为顶栏独立图标按钮切换；顶栏同步收紧以容纳三项图标与队列胶囊**：
+  - **改动**：主弹窗顶栏右侧由「筛选 → 外观 → 更多」改为「筛选 → 外观 → 钉住 → 更多」，钉住按钮用 `Pin` / `PinOff` 图标，已钉住时以主题强调色 + 淡主色底高亮（与外观/更多 `icon_button` 同一视觉语言），点击发送 `AppEvt::PinWindow`；更多菜单删除「钉住窗口 / 取消钉住窗口」项（保留快捷键、关于、帮助、清除未固定），清除项上间距随新顺序修正。
+  - **顶栏适配**：新增第三个图标后在 422px 宽度会挤掉队列胶囊，故图标按钮由 28×28 缩到 24×24（圆角 7，与筛选按钮/模式切换轨道同高对齐，图标字号 14.5），右侧图标组间距 6→4，筛选按钮左右内边距 8→6、图文间距 3→2，模式分段宽 38→36，顶栏主间距 6→5；标题与模式切换之间留出约 40px 弹性空隙，队列胶囊（最小 22px + 4px 间距）出现时仍可完整容纳。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 347 passed / 6 ignored；Release 部署后真机截屏确认未钉住态顶栏三图标与筛选、模式控件对齐、标题到模式切换留白约 40px；点击钉住图标后弹窗在移开鼠标后保持显示、图标变主题色高亮、底部「释放」变「解除」，再次点击取消钉住并点击外部后弹窗正常隐藏。
+
 - **悬浮球透明承载窗不再拦截下层点击（修复悬停预览隐藏后原区域仍吃鼠标的问题）**：
   - **根因**：悬浮球与悬停胶囊共用一块 `300×236`（随 DPI 缩放）的透明承载窗，此前只在 `WM_NCHITTEST` 里把球圆外返回 `HTTRANSPARENT`；但跨进程窗口不采纳 `HTTRANSPARENT`，`WindowFromPoint` 仍命中原窗，导致胶囊收起后的空白透明区域、以及球体四周都挡住下层窗口点击。而 DirectComposition 承载窗只有同时叠加 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 才会被系统命中测试跳过，但该样式会让整窗（包括球体）一起穿透。
   - **修复**：新增 `set_ball_click_through`，按全局光标位置动态切换承载窗穿透态——光标不在球圆内时加 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 让整窗透明区（含隐藏的悬停胶囊区域）真正放行点击；光标进入球圆或按压拖拽期间恢复原样式，保证球体悬停、点击呼出剪贴板与拖拽正常；`show`/`hide` 与初始化时也同步一次穿透态，避免残留可点击状态。悬停胶囊内容预览保持原样。
