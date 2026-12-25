@@ -1463,6 +1463,14 @@ fn capsule_el(
 // Entity
 // ---------------------------------------------------------------------------
 
+/// 待确认的单击：抬起后先不呼出剪贴板，等双击窗口内没有第二击才结算为单击。
+/// 期间第二击到来则直接走双击粘贴，剪贴板弹窗全程不出现、不闪烁。
+struct PendingClick {
+    ball: (i32, i32),
+    /// 这次单击按下的时刻；与第二次按下的间隔按 `double_click_ms` 判定（沿用双击节奏口径）。
+    at: Instant,
+}
+
 pub struct FloatBall {
     frame: FloatBallFrame,
     visible: bool,
@@ -1471,8 +1479,8 @@ pub struct FloatBall {
     placed: Option<(i32, i32, u32)>,
     /// 一次按下-松开会话进行中（防重复起轮询）。
     pressing: bool,
-    /// 上一次「单击」按下的时间：下一次按下是否算双击由配置的间隔阈值本地判定。
-    last_click_at: Option<Instant>,
+    /// 待确认的单击（延迟到双击窗口结束才呼出剪贴板）。
+    pending_click: Option<PendingClick>,
     /// 当前这次按压的起点信息：抬起（`on_mouse_up` 或轮询兜底）时据此结算点击/双击/拖动。
     press_started_at: Option<Instant>,
     press_double: bool,
@@ -1593,6 +1601,8 @@ impl FloatBall {
                             crate::gpui_float::set_ball_click_through(raw, true);
                             return true;
                         }
+                        // 16ms 轮询顺带结算到期的单击：双击窗口内无第二击才呼出剪贴板。
+                        ui.flush_pending_click(Instant::now());
                         if let Some(hovered) = crate::gpui_float::cursor_over_ball(raw) {
                             // 透明承载窗只有叠加 LAYERED|TRANSPARENT 才能跨进程放行点击；该样式会让整窗穿透，
                             // 所以按光标是否在球圆内（或右键菜单矩形内、或正在按压拖拽）动态切换，
@@ -1638,7 +1648,7 @@ impl FloatBall {
             visible: false,
             placed: None,
             pressing: false,
-            last_click_at: None,
+            pending_click: None,
             press_started_at: None,
             press_double: false,
             press_cursor: (0, 0),
@@ -1808,6 +1818,10 @@ impl FloatBall {
             });
         }
         self.frame = frame.clone();
+        // 弹窗开合发生变化（例如期间被热键/托盘切换）：丢弃尚未结算的单击，避免延迟事件反向开关弹窗。
+        if prev.popup_open != frame.popup_open {
+            self.pending_click = None;
+        }
         #[cfg(windows)]
         crate::gpui_float::set_ball_hit_size(frame.size);
 
@@ -1815,7 +1829,7 @@ impl FloatBall {
             self.visible = false;
             self.placed = None;
             self.pressing = false;
-            self.last_click_at = None;
+            self.pending_click = None;
             self.cancel_press_session();
             self.hovered = false;
             self.menu_open = false;
@@ -1907,7 +1921,7 @@ impl FloatBall {
             return;
         }
         let now = Instant::now();
-        self.last_click_at = None;
+        self.pending_click = None;
         self.menu_open = true;
         self.menu_seen_at = now;
         let (mx, my, mw, mh) = crate::float_ball::ball_menu_rect_in_window(self.frame.size);
@@ -1966,12 +1980,29 @@ impl FloatBall {
         self.press_double = false;
     }
 
+    /// 双击窗口到期仍没有第二击：把挂起的单击结算为 `FloatBallClick`（呼出/收起剪贴板）。
+    /// 在 16ms 轮询里调用；`begin_press` 会兜底处理已过期但尚未轮询到的挂起单击。
+    fn flush_pending_click(&mut self, now: Instant) {
+        let ms = self.frame.double_click_ms;
+        let due = self
+            .pending_click
+            .as_ref()
+            .map(|p| !crate::float_ball::double_click_within(now.duration_since(p.at), ms))
+            .unwrap_or(false);
+        if due {
+            if let Some(p) = self.pending_click.take() {
+                let _ = self.evt_tx.send(AppEvt::FloatBallClick(p.ball.0, p.ball.1));
+            }
+        }
+    }
+
     /// 结算一次按压：点击 / 双击 / 拖动。
     ///
     /// 这是**唯一**发送悬浮球手势事件的地方：`on_mouse_up`（主路径，抬起立即结算，不依赖轮询
     /// 是否恰好采样到两击之间的松开）与拖动轮询的兜底（拖到别处松开、UP 送不到本窗）都走这里。
-    /// 双击判定必须发生在第二次按下时（`begin_press` 里按配置阈值算好存 `press_double`），
-    /// 这样第二次抬起结算为 `FloatBallDoubleClick` → 直达粘贴，不会变成单击把首击呼出的弹窗收起。
+    /// 单击抬起先挂起 `pending_click` 不呼出剪贴板；双击窗口内第二次按下在 `begin_press` 消费挂起项
+    /// 改判为双击，抬起直接发 `FloatBallDoubleClick` 直达粘贴，弹窗全程不出现；窗口到期仍无第二击
+    /// 才由 `flush_pending_click` 结算为 `FloatBallClick`。
     fn finish_press(&mut self, cx: &mut Context<Self>) {
         if !self.pressing {
             return;
@@ -2008,25 +2039,24 @@ impl FloatBall {
             // 清掉落位缓存，让逻辑层回发的最终落点帧走一次完整 Show：
             // 统一完成跨屏 DPI 同步、尺寸校正与最终落位。
             self.placed = None;
-            self.last_click_at = None;
+            self.pending_click = None;
         } else if double_click {
-            // 双击已消费，不回记；第三下点击重新从单击开始。
-            self.last_click_at = None;
+            // 双击已消费，挂起项在 begin_press 已取走。
+            self.pending_click = None;
         } else {
-            // 记「本次按下时刻」：下一次按下与本次按下的间隔才是双击节奏。
-            self.last_click_at = Some(started);
+            // 单击先挂起：等待 `double_click_ms` 看是否还有第二击；期间第二击则改判双击，
+            // 弹窗永远不会因第一下先出现再收起。
+            self.pending_click = Some(PendingClick { ball: click_ball, at: started });
         }
         self.press_t = self.press_t.retarget(now, 0.0, 200.0);
         self.kick_animation(cx);
         cx.notify();
-        let evt = if dragged {
-            AppEvt::FloatBallMoved(click_ball.0, click_ball.1)
+        if dragged {
+            let _ = self.evt_tx.send(AppEvt::FloatBallMoved(click_ball.0, click_ball.1));
         } else if double_click {
-            AppEvt::FloatBallDoubleClick
-        } else {
-            AppEvt::FloatBallClick(click_ball.0, click_ball.1)
-        };
-        let _ = self.evt_tx.send(evt);
+            let _ = self.evt_tx.send(AppEvt::FloatBallDoubleClick);
+        }
+        // 单击不在这里发送：等 `flush_pending_click` 在双击窗口到期后结算。
     }
 
     fn begin_press(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -2040,18 +2070,23 @@ impl FloatBall {
         }
         self.pressing = true;
         let now = Instant::now();
-        // 双击阈值走用户可配置的 `double_click_ms`，不再依赖系统 GetDoubleClickTime。
-        // 按下即消费上一次时间；本次若是单击，抬起时再重新记上。
-        let double_click = self
-            .last_click_at
-            .take()
-            .map(|t| {
-                crate::float_ball::double_click_within(
-                    now.duration_since(t),
+        // 双击阈值走用户可配置的 `double_click_ms`：消费挂起的上一击。
+        // 窗口内 = 双击（直接粘贴，第一击从未呼出弹窗）；已过期但轮询未结算则先补发那次单击。
+        let double_click = match self.pending_click.take() {
+            Some(p)
+                if crate::float_ball::double_click_within(
+                    now.duration_since(p.at),
                     self.frame.double_click_ms,
-                )
-            })
-            .unwrap_or(false);
+                ) =>
+            {
+                true
+            }
+            Some(p) => {
+                let _ = self.evt_tx.send(AppEvt::FloatBallClick(p.ball.0, p.ball.1));
+                false
+            }
+            None => false,
+        };
         let raw = self.raw;
         let size = self.frame.size;
         let (sx, sy) = crate::gpui_float::cursor_pos();
@@ -2468,7 +2503,7 @@ impl FloatBall {
                     if this.menu_open {
                         // 菜单开着时点球只收起菜单，不当成单击/拖拽起点。
                         this.close_menu(cx);
-                        this.last_click_at = None;
+                        this.pending_click = None;
                         return;
                     }
                     this.begin_press(window, cx);
@@ -2486,7 +2521,7 @@ impl FloatBall {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
-                    this.last_click_at = None;
+                    this.pending_click = None;
                     if this.menu_open {
                         this.close_menu(cx);
                     } else {

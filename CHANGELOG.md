@@ -4,7 +4,10 @@
 
 ## Unreleased
 
-- **修复设置页下拉选择器变成整行内联列表、撑开页面**：
+- **修复悬浮球双击粘贴时剪贴板弹窗仍会闪现再收起**：
+  - **问题**：旧实现第一击抬起即发送 `FloatBallClick` 呼出剪贴板，第二击才发送 `FloatBallDoubleClick` 粘贴并收起，双击时弹窗总会闪一下。
+  - **修复**：`gpui_floatball` 新增 `PendingClick` 挂起单击——抬起只记录球位置与按下时刻，不立即呼出；16ms 轮询 `flush_pending_click` 在 `double_click_ms` 到期仍无第二击才结算为 `FloatBallClick`。窗口内第二次按下在 `begin_press` 消费挂起项改判双击，抬起直接发送 `FloatBallDoubleClick` 直达粘贴，弹窗全程不出现（窗口到期但轮询未结算时先补发上次单击；隐藏、开菜单、右键、弹窗开合变化都会清理挂起项）。`paste_from_ball` 在弹窗未打开时直接以当前前台窗为目标粘贴。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 352 passed / 6 ignored；Release 部署后窗口消息实测：单击 150ms 时弹窗未弹出、超过阈值后正常弹出并可再次单击收起；快速双击全程弹窗可见性采样均为 false 且数据库最近使用条目 `last_used_ms` 前移（确认粘贴直达）；慢速两击（间隔超过阈值）按两次独立单击正常开→关。
   - **问题**：上一版把下拉候选直接画在当前设置行下方并占满整行宽度，展开时把后续设置项整体下推，看起来像内联列表而不是下拉菜单。
   - **修复**：`cfg_row_element` 的 Choice 行改为真正的锚定浮层——触发器固定宽 172px、`on_prepaint` 记录 bounds，展开后用 `deferred` + `gpui_kit::base::Positioner`（底部、右对齐、间距 6px、视口边距 8px、自动避让窗口边缘）绘制宽 204px 的圆角浮层菜单，带 1px 细边、柔和投影、当前项浅底 + ✓ 勾选，去掉「当前」尾标；浮层不占布局、不推动任何设置行，点击外部或再次点触发器收起，选候选按原路径即时落盘生效。
   - **验证**：`cargo test -p clipx-app --bin clipx` 352 passed / 6 ignored；Release 部署后真机窗口消息 + PrintWindow 实测：设置窗展开「悬浮环尺寸」显示右侧对齐浮层（小 / ✓ 标准 / 大），下方「环心显示内容预览」等行位置完全不动；选「大」即时落盘并更新触发器文字，再点开选「标准」还原；点浮层外部空白处可收起；关闭设置窗后 `style=0x04000000` 无穿透样式。

@@ -8876,8 +8876,8 @@ fn paste_list_item(
 }
 
 /// 双击悬浮球直达粘贴：普通模式贴最新一条；FIFO/LIFO 贴队首并出队。
-/// 双击的第一下通常已经把弹窗打开，这里先捕获/沿用自己的目标窗再贴，随后由
-/// `paste_list_item` 收起弹窗（钉住状态保留）。
+/// 双击不再由第一击呼出弹窗（浮窗侧把单击挂起等待双击窗口）；若弹窗此前已打开，
+/// 这里捕获目标窗后再由 `paste_list_item` 收起弹窗粘贴（钉住状态保留）。
 fn paste_from_ball(
     state: &mut State,
     deps: &LogicDeps,
@@ -8927,7 +8927,7 @@ fn paste_from_ball(
             state.foreground_at_show = crate::mac_win::frontmost_app_pid();
         }
     }
-    // 弹窗可能是双击第一下刚打开的：先收起再贴，避免闪现的列表与粘贴抢焦点。
+    // 弹窗此前若已打开：paste_list_item 会先收起再贴，避免列表与粘贴抢焦点。
     let was_queue_paste = queued.is_some();
     let pasted = paste_list_item(state, deps, clipboard, &item);
     if pasted && was_queue_paste {
