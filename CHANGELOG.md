@@ -2,17 +2,21 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
-## Unreleased
+## v0.10.48 — 2026-12-25
 
 - **修复悬浮球双击粘贴时剪贴板弹窗仍会闪现再收起**：
   - **问题**：旧实现第一击抬起即发送 `FloatBallClick` 呼出剪贴板，第二击才发送 `FloatBallDoubleClick` 粘贴并收起，双击时弹窗总会闪一下。
   - **修复**：`gpui_floatball` 新增 `PendingClick` 挂起单击——抬起只记录球位置与按下时刻，不立即呼出；16ms 轮询 `flush_pending_click` 在 `double_click_ms` 到期仍无第二击才结算为 `FloatBallClick`。窗口内第二次按下在 `begin_press` 消费挂起项改判双击，抬起直接发送 `FloatBallDoubleClick` 直达粘贴，弹窗全程不出现（窗口到期但轮询未结算时先补发上次单击；隐藏、开菜单、右键、弹窗开合变化都会清理挂起项）。`paste_from_ball` 在弹窗未打开时直接以当前前台窗为目标粘贴。
   - **验证**：`cargo test -p clipx-app --bin clipx` 352 passed / 6 ignored；Release 部署后窗口消息实测：单击 150ms 时弹窗未弹出、超过阈值后正常弹出并可再次单击收起；快速双击全程弹窗可见性采样均为 false 且数据库最近使用条目 `last_used_ms` 前移（确认粘贴直达）；慢速两击（间隔超过阈值）按两次独立单击正常开→关。
+
+- **修复设置页下拉选择器变成整行内联列表、撑开页面**：
   - **问题**：上一版把下拉候选直接画在当前设置行下方并占满整行宽度，展开时把后续设置项整体下推，看起来像内联列表而不是下拉菜单。
   - **修复**：`cfg_row_element` 的 Choice 行改为真正的锚定浮层——触发器固定宽 172px、`on_prepaint` 记录 bounds，展开后用 `deferred` + `gpui_kit::base::Positioner`（底部、右对齐、间距 6px、视口边距 8px、自动避让窗口边缘）绘制宽 204px 的圆角浮层菜单，带 1px 细边、柔和投影、当前项浅底 + ✓ 勾选，去掉「当前」尾标；浮层不占布局、不推动任何设置行，点击外部或再次点触发器收起，选候选按原路径即时落盘生效。
   - **验证**：`cargo test -p clipx-app --bin clipx` 352 passed / 6 ignored；Release 部署后真机窗口消息 + PrintWindow 实测：设置窗展开「悬浮环尺寸」显示右侧对齐浮层（小 / ✓ 标准 / 大），下方「环心显示内容预览」等行位置完全不动；选「大」即时落盘并更新触发器文字，再点开选「标准」还原；点浮层外部空白处可收起；关闭设置窗后 `style=0x04000000` 无穿透样式。
+
+- **修复设置窗无标题/点击穿透/不可拖拽关闭 + 设置项改下拉选择并重构分组排版**：
   - **设置窗根因与修复**：隐藏设置/密码库窗时误走 `hide_float`，对承载窗写入 `WS_EX_LAYERED | WS_EX_TRANSPARENT`，再次打开整窗点击穿透，无法点击、拖拽或点 × 关闭；同时 `gpui_popup` 里两个窗的 `TitlebarOptions.title` 为 `None`，任务栏只有图标没标题。现 `style_document` 显式清理 `WS_EX_LAYERED|WS_EX_TRANSPARENT` 并置 `WS_EX_TOPMOST|WS_EX_APPWINDOW`，新增 `hide_document`（Windows 只 `ShowWindow(SW_HIDE)`，不写穿透样式），设置窗/密码库窗隐藏改走它；补窗口标题「Clipx 设置」「Clipx 密码库」，设置窗尺寸调整为 860×640。
-  - **设置界面重构**：`CfgRow` 增加 `group` 子分组；`CfgKind::Choice` 改为 `{key, value, label, options}`，所有点击循环项（主题、面板键、弹窗位置、点击隐藏、粘贴方式、悬浮环尺寸、对话框跟随、快速查找打开/跟随、检索引擎、OCR 引擎）全部改为可展开候选列表的下拉选择器（当前项勾选并标注「当前」，点候选按原始值落盘、即时生效），不再「点一下换一档却不知道能切到啥」；`cfg_choice_apply(s, key, value)` 改为白名单按值写入并拒收非法值；右侧详情改为「模式色竖条 + 子分组标题 + 圆角分组卡片」，细化常规、剪贴板、记录与检索、文件夹跳转、快速查找、行内补全、密码库、OCR、预览窗格、空格预览、高级、关于各分区的分组与排版。
+  - **设置界面重构**：`CfgRow` 增加 `group` 子分组；`CfgKind::Choice` 改为 `{key, value, label, options}`，所有点击循环项（主题、面板键、弹窗位置、点击隐藏、粘贴方式、悬浮环尺寸、对话框跟随、快速查找打开/跟随、检索引擎、OCR 引擎）全部改为锚定浮层下拉选择器（当前项浅底 + ✓ 勾选，点候选按原始值落盘、即时生效，展开不推挤其它设置行），不再「点一下换一档却不知道能切到啥」；`cfg_choice_apply(s, key, value)` 改为白名单按值写入并拒收非法值；右侧详情改为「模式色竖条 + 子分组标题 + 圆角分组卡片」，细化常规、剪贴板、记录与检索、文件夹跳转、快速查找、行内补全、密码库、OCR、预览窗格、空格预览、高级、关于各分区的分组与排版。
   - **双击悬浮球回归根因与修复**：旧实现按下只置 `pressing = true`，依赖 16ms 拖动轮询采样到左键松开后才结算发事件；首击呼出弹窗期间主线程忙碌，轮询若没采到两击之间的松开，第二击按下会被并入第一按压，最终只发一次 `FloatBallClick` 把首击打开的弹窗收起。现球元素直接绑定 `on_mouse_up`，抬起立即走唯一结算出口 `finish_press(cx)`（按配置 `double_click_ms` 在第二次按下判定双击、单击记按下时刻、双击/拖动清空）；轮询只负责拖动挪窗 + 丢 UP 兜底；新按压遇到未结算的旧按压先结算旧按压，绝不吞第二击。
   - **验证**：`cargo test -p clipx-app --bin clipx` 352 passed / 6 ignored（`cfg_choice_sets_known_values_and_rejects_unknown` 覆盖按值落盘/非法值拒收，新增 `choice_rows_expose_all_candidates_and_groups_are_contiguous` 锁定候选表与分组连续性）；Release 部署后真机实测：设置窗 `ex=0x00240008`（无 `WS_EX_LAYERED|WS_EX_TRANSPARENT`，含 `WS_EX_APPWINDOW`）、标题「Clipx 设置」；右键菜单打开设置→拖标题栏整窗平移→点导航切到剪贴板/高级/关于均正常→点开「悬浮环尺寸」下拉显示 小/标准/大 且当前项勾选「当前」→选「大」`settings.json` 即时落盘、再选回「标准」还原→点 × 正常隐藏且无穿透样式；悬浮球慢速两击（间隔 700ms）严格开→关、快速双击（100ms）首击开弹窗第二击触发粘贴（当前桌面处于锁屏状态，剪贴板写入被系统拒绝，`paste.log` 记录一次单条粘贴尝试，真实粘贴落入目标窗待解锁后复验）。
 

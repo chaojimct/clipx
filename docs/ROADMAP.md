@@ -1,6 +1,6 @@
 # clipx 路线图
 
-> 状态：v2.4 · 2026-12-21 · 当前版本 **v0.10.47**（预览体验三合一：文件图片自动 OCR（schema v13）、多文件条目逐文件切换预览、文档/PDF 文字可选中复制；上一版 v0.10.46 为跨平台 PDF 页面预览，v0.10.45 为富文档原生预览版）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 状态：v2.4 · 2026-12-25 · 当前版本 **v0.10.48**（设置与悬浮球体验修复：设置窗无标题/点击穿透修复与分组排版、设置下拉改锚定浮层、悬浮球右键菜单/双击间隔可配置/弹窗跟随拖动/双击直达粘贴不闪窗；同版包含 PPT 幻灯片版式预览与大 PPTX 渐进秒开虚拟滚动；上一版 v0.10.47 为预览体验三合一）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 1. 当前状态
 
@@ -32,8 +32,9 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 | 富文档原生预览（2026-12-21，v0.10.45） | 迁入 FindX 抽库 `xdoc-model`/`xdoc-gpui`/`findx2-pinyin`；`PreviewFloat` 原生渲染 docx/xlsx/pptx/md，docx/md 虚拟滚动、xlsx 多表/选中格、docx 内嵌图片缓存；RTF/PDF 文本摘录保留；修复 Markdown 嵌套列表块顺序与编号 |
 | 跨平台 PDF 页面预览（2026-12-21，v0.10.46） | `xdoc-model` 的 `pdf` feature 从 pdfium 切换为纯 Rust `hayro =0.10.0`（MSRV 1.92），删除所有 pdfium 依赖；新增 `pdf::PdfDocument`/`PdfPage` 光栅与 CJK 系统字体回退、`examples/pdf_render`；`xdoc-gpui` 新增 `pdf_page_image`/`render_pdf_image`/`render_pdf_page`；`clipx-doc` 新增 `RichDoc::Pdf` 首页预热 + 文本摘录降级；`PreviewFloat` 原生 PDF 页面 + 上一页/下一页 + 错误重试；FindX 等其他调用方可直接复用 |
 | 预览体验三合一（2026-12-21，v0.10.47） | 文件条目内图片逐文件自动 OCR（schema v13 `file_ocr`，聚合参与搜索）；多文件条目缩略条/左右键逐文件切换与富预览；`SelectableStyledText` 让 docx/Markdown/pptx/xlsx/PDF 文本层可拖选/双击选词/复制选区，xlsx 预截断 + 格浮层 occlude，PDF 文本层 `PdfTextLine`/`extract_text_lines`，顶栏「复制选区」+ 全局 Ctrl+C 入库；同步 `xdoc-model`/`xdoc-gpui` 到 FindX |
-| PPT 幻灯片版式预览（Unreleased） | `xdoc-gpui` 新增 `render_pptx_deck`：按预览宽等比缩放幻灯片，渲染背景/母版装饰/绝对定位形状/图片（裁切/旋转/翻转，`ImageProvider::image_box`）/表格/组合/可选中文本，备注过滤模板占位符后置于卡片下方独立块；无 layout 的传统 `.ppt` 保留文字流回退；`xdoc-model` 备注解析跳过日期/页码/页眉页脚占位符 |
-| 大 PPTX 渐进秒开 + 虚拟滚动（Unreleased） | `xdoc-model::pptx::{parse_fast, FAST_PREVIEW_SLIDES}` 首屏只解析前 3 页（`Deck::truncated/total_slides`，30MB/93 页真实文件 debug 893ms→69ms）；`clipx-doc::pptx_full_preview` + `clipx-pptx-full` 后台线程补全完整 Deck 并原位替换；`xdoc-gpui::render_pptx_slide` + `gpui_kit::list` 虚拟滚动、未解析页占位卡片、右侧细滚动条；多文件切换条单行省略 + 可见项按剩余宽度加宽（上限 168px） |
+| PPT 幻灯片版式预览（2026-12-25，v0.10.48） | `xdoc-gpui` 新增 `render_pptx_deck`：按预览宽等比缩放幻灯片，渲染背景/母版装饰/绝对定位形状/图片（裁切/旋转/翻转，`ImageProvider::image_box`）/表格/组合/可选中文本，备注过滤模板占位符后置于卡片下方独立块；无 layout 的传统 `.ppt` 保留文字流回退；`xdoc-model` 备注解析跳过日期/页码/页眉页脚占位符 |
+| 大 PPTX 渐进秒开 + 虚拟滚动（2026-12-25，v0.10.48） | `xdoc-model::pptx::{parse_fast, FAST_PREVIEW_SLIDES}` 首屏只解析前 3 页（`Deck::truncated/total_slides`，30MB/93 页真实文件 debug 893ms→69ms）；`clipx-doc::pptx_full_preview` + `clipx-pptx-full` 后台线程补全完整 Deck 并原位替换；`xdoc-gpui::render_pptx_slide` + `gpui_kit::list` 虚拟滚动、未解析页占位卡片、右侧细滚动条；多文件切换条单行省略 + 可见项按剩余宽度加宽（上限 168px） |
+| 设置与悬浮球体验修复（2026-12-25，v0.10.48） | 修复设置窗无标题/点击穿透/不可拖拽关闭，设置页按子分组卡片重构、下拉选择器改锚定浮层不推挤页面；修复右键切换内容预览触发 UAC 闪退；悬浮球新增右键菜单、双击间隔阈值可配置、拖动时剪贴板弹窗跟随；双击悬浮球直达粘贴改为挂起单击等双击窗口，弹窗全程不闪现 |
 
 ## 3. 后续计划
 
