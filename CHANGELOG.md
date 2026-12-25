@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- **修复右键切换「内容预览」触发 UAC、同意后 Clipx 直接闪退**：
+  - **根因一（互斥体探测句柄泄漏）**：`ensure_single_instance` 在 `--restart` 等待旧实例退出时循环调用 `OpenMutexW`，返回的裸 `HANDLE` 从未 `CloseHandle`。新实例自己攥着探测句柄，旧实例退出后互斥体仍存在，一直等到 3s 超时返回「已在运行」并退出；旧实例此时已被 `request_quit()` 结束，于是提权重启/重启交接变成双实例全无。现每次探测后立即 `CloseHandle`，旧实例释放互斥体后新实例立刻接管。
+  - **根因二（无关设置也触发提权重启）**：`apply_live_settings` 每次设置保存都按 `run_as_admin` 做提权/降权重启；非提升实例（`--restart` 启动）下改任何设置（包括悬浮球右键「内容预览」）都会弹 UAC 并退出旧进程。现仅在用户显式切换「以管理员身份启动」（`CfgBool("admin")`）时调用 `reconcile_admin_elevation`，其他设置保存不再触发 UAC/重启。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 349 passed / 6 ignored；Release 部署后两进程仿真 `--restart` 接管：旧实例启动后拉起带 `--restart` 的新实例，结束旧实例，新实例存活并写入热键与托盘日志；锁屏下用窗口消息实测右键菜单点「内容预览」：`preview` True↔False 两次翻转均保持同一 PID（60104）、无 `consent.exe`（不弹 UAC）、不退出，同时把悬浮球位置恢复为用户原位置 `x=4426 y=834`、预览恢复开启。
+
 - **悬浮球新增右键菜单与双击直达粘贴，并修复快捷键切换模式后悬浮球不同步**：
   - **快捷键不同步根因**：全局热键注册失败或弹窗可见时由低级键盘钩子接管，钩子路径发的是 `AppEvt::Key(KeyEvt::BatchHotkey)`，`logic.rs` 里再递归转成 `AppEvt::BatchCycle` 执行；但外层帧刷新判定 `ball_event_relevant` 只认 `BatchCycle` 不认钩子 `Key(..)` 事件，导致模式已切换、悬浮球仍停在旧配色/旧队列状态。现把 `BatchHotkey / WinV / Toggle` 补进 `ball_event_relevant`，钩子路径切换模式或开关弹窗后同样立即重发悬浮球帧。
   - **右键菜单**：不新建窗口，直接在 `300×236` 透明承载窗内、球左侧绘制与悬停胶囊同语言的自绘菜单（圆角 12、97% 底色、1px 细边、无阴影）。内容：顶部标题「粘贴模式」；三行模式「普通模式 / FIFO 队列 / LIFO 队列」（模式色圆点 + 当前模式淡底高亮 + 右侧勾选）；分隔线；「内容预览」开关（勾选状态同步 `floating_ball_show_preview`）、「打开剪贴板 / 关闭剪贴板」（按弹窗开合态切换）、「设置…」；底部提示「双击悬浮球直接粘贴」。布局常量与矩形计算集中在 `float_ball.rs`（`ball_menu_rect_in_window`），三种球尺寸下均不遮球、不越窗。

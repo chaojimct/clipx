@@ -1604,6 +1604,7 @@ fn spawn_ocr(
 #[cfg(windows)]
 fn ensure_single_instance() -> bool {
     use windows::core::w;
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
     };
@@ -1615,8 +1616,14 @@ fn ensure_single_instance() -> bool {
         let restarting = std::env::args().any(|a| a == "--restart");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if restarting { 3 } else { 0 });
         loop {
-            if OpenMutexW(SYNCHRONIZE, false, w!("clipx-single-instance")).is_err() {
-                break;
+            // OpenMutexW 返回的是裸 HANDLE，不会自动关闭；必须每次探测后手动 CloseHandle。
+            // 以前这里漏关：旧实例退出后本进程自己攥着探测句柄，互斥体永远「还在」，
+            // --restart 新实例必等到 3s 超时把自己退掉，表现就是提权/重启后直接闪退。
+            match OpenMutexW(SYNCHRONIZE, false, w!("clipx-single-instance")) {
+                Err(_) => break,
+                Ok(handle) => {
+                    let _ = CloseHandle(handle);
+                }
             }
             if !restarting || std::time::Instant::now() >= deadline {
                 return false;

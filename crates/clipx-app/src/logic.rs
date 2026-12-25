@@ -4166,8 +4166,13 @@ fn handle(
                             false,
                         );
                     }
-                    if let Some(err) = apply_live_settings(state, deps) {
-                        notify_error(state, deps, err);
+                    // 只有「以管理员身份启动」这项设置变化才需要提权/降权重启。
+                    // 以前写在 apply_live_settings 里：任何设置（含悬浮球「内容预览」）
+                    // 一保存就把非提升实例拉 UAC 重启，配合互斥体探测句柄泄漏直接闪退。
+                    match apply_live_settings(state, deps) {
+                        Some(err) => notify_error(state, deps, err),
+                        None if key == "admin" => reconcile_admin_elevation(state),
+                        None => {}
                     }
                     // 图标藏起来后用户可能找不到入口：关掉那一刻就说清楚怎么呼出。
                     if key == "menubar" && !state.settings.show_menubar_icon {
@@ -13721,17 +13726,6 @@ fn apply_live_settings(
     crate::settings_win::set_last_mode(&s.batch_mode);
     sync_batch_watch(state);
     refresh_tray(state, deps);
-    let want = s.run_as_admin;
-    let have = crate::autostart::is_elevated();
-    if crate::autostart::should_auto_elevate() {
-        if want && !have {
-            if crate::autostart::restart_elevated() {
-                request_quit();
-            }
-        } else if !want && have && crate::autostart::restart_unelevated() {
-            request_quit();
-        }
-    }
     // 关密码库开关即时收尾（`s` 已无后续使用，免借用冲突）：
     // 钥匙按钮立即藏（探针下拍也会发隐藏，双保险），武装位清零
     // （免下次开窗误带自动填充），探针记忆丢弃（免残留 show 重发）。
@@ -13759,6 +13753,23 @@ fn apply_live_settings(
     // 开关/主题/队列相关的设置变化即时反映到 HUD（关掉就消失，换材质就换肤）。
     queue_hud_sync(state);
     None
+}
+
+/// 仅响应用户显式切换「以管理员身份启动」：把当前进程换成匹配权限的实例。
+/// 其他设置保存不触发 UAC，避免改个悬浮球预览也弹提权并重启。
+fn reconcile_admin_elevation(state: &State) {
+    let want = state.settings.run_as_admin;
+    let have = crate::autostart::is_elevated();
+    if !crate::autostart::should_auto_elevate() {
+        return;
+    }
+    if want && !have {
+        if crate::autostart::restart_elevated() {
+            request_quit();
+        }
+    } else if !want && have && crate::autostart::restart_unelevated() {
+        request_quit();
+    }
 }
 
 fn request_quit() {
