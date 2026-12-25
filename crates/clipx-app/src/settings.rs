@@ -390,9 +390,9 @@ pub struct Settings {
     /// 悬浮队列环尺寸档：Small / Medium / Large（对应设计 42 / 64 / 96 基准）。
     #[serde(default = "default_ball_size")]
     pub floating_ball_size: String,
-    /// 环心仅显示类型图标（不展示文本片段/域名/扩展名/缩略图，悬停也不展示摘要）。
+    /// 环心显示内容预览（图片缩略图/文本摘要/域名/色块等）；默认关，只展示粘贴类型（图片/文本/扩展名等）。
     #[serde(default)]
-    pub floating_ball_show_type: bool,
+    pub floating_ball_show_preview: bool,
     /// 自动更新：发现新版本即自动下载安装并重启（托盘菜单开关；默认关）。
     #[serde(default, alias = "AutoUpdate")]
     pub auto_update: bool,
@@ -725,7 +725,7 @@ impl Settings {
             floating_ball_x: None,
             floating_ball_y: None,
             floating_ball_size: default_ball_size(),
-            floating_ball_show_type: false,
+            floating_ball_show_preview: false,
             auto_update: false,
             system_notify: true,
             replace_win_v: false,

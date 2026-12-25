@@ -193,8 +193,8 @@ pub struct FloatBallFrame {
     /// Normal = 历史总条数；FIFO/LIFO = 待粘贴队列条数。
     pub count: usize,
     pub head: Option<BallHead>,
-    /// 设置：环心仅显示类型图标（悬停摘要也不再展示内容）。
-    pub show_type: bool,
+    /// 设置：环心显示内容预览（默认 false = 只展示粘贴类型；悬停胶囊始终展示当前内容预览）。
+    pub show_preview: bool,
     /// 剪贴板主面板是否展开（对应设计 `.is-live` 外圈强调环）。
     pub popup_open: bool,
     /// 动画触发序号：变化即重播；内容重复帧不会因 PartialEq 被吞掉。
@@ -217,7 +217,7 @@ impl Default for FloatBallFrame {
             mode: BallMode::Normal,
             count: 0,
             head: None,
-            show_type: false,
+            show_preview: false,
             popup_open: false,
             pulse_seq: 0,
             pulse_in: false,
@@ -287,7 +287,7 @@ pub fn frame_of(s: &crate::settings::Settings, dark: bool) -> FloatBallFrame {
         pos: s.floating_ball_x.zip(s.floating_ball_y),
         size: BallSize::from_setting(&s.floating_ball_size),
         mode: BallMode::from_setting(&s.batch_mode),
-        show_type: s.floating_ball_show_type,
+        show_preview: s.floating_ball_show_preview,
         ..Default::default()
     }
 }
@@ -681,18 +681,19 @@ mod tests {
         assert_eq!(f.pos, None);
         assert_eq!(f.size, BallSize::Medium);
         assert_eq!(f.mode, BallMode::Normal);
+        assert!(!f.show_preview, "默认环心展示粘贴类型，不开内容预览");
         s.floating_ball_enabled = true;
         s.floating_ball_x = Some(100);
         s.floating_ball_y = Some(200);
         s.floating_ball_size = "Large".to_string();
         s.batch_mode = "Fifo".to_string();
-        s.floating_ball_show_type = true;
+        s.floating_ball_show_preview = true;
         let f = frame_of(&s, false);
         assert!(f.show);
         assert_eq!(f.pos, Some((100, 200)));
         assert_eq!(f.size, BallSize::Large);
         assert_eq!(f.mode, BallMode::Fifo);
-        assert!(f.show_type);
+        assert!(f.show_preview);
         // 只记了一个坐标（手改配置）：视为未记录，走默认位置。
         s.floating_ball_y = None;
         assert_eq!(frame_of(&s, false).pos, None);

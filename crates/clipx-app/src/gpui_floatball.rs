@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use crate::float_ball::{
-    BallKind, BallMode, BallSize, FloatBallFrame, CAPSULE_GAP, CAPSULE_MAX_W,
+    BallHead, BallKind, BallMode, BallSize, FloatBallFrame, CAPSULE_GAP, CAPSULE_MAX_W,
 };
 use crate::gpui_popup::{hwnd_raw, paint, rgba_hex};
 use crate::logic::AppEvt;
@@ -258,11 +258,13 @@ fn icon_svg(name: &str, color: u32, alpha: f32) -> String {
 }
 
 fn icon_el(name: &str, color: u32, alpha: f32, size_px: f32) -> AnyElement {
-    let data = icon_svg(name, color, alpha);
+    // GPUI 的 svg().data(...) 是单色 alpha 蒙版：必须显式设置 text_color，否则根本不绘制。
+    let data = icon_svg(name, color, 1.0);
     svg()
         .data(data.as_bytes())
         .w(px(size_px))
         .h(px(size_px))
+        .text_color(col(color, alpha))
         .into_any_element()
 }
 
@@ -653,6 +655,77 @@ fn header_width(mode_name: &str, count: &str) -> f32 {
     6.0 + 6.0 + text_w(mode_name, 11.0) + 10.0 + text_w(count, 10.0)
 }
 
+/// 环心类型展示文案：文件取大写扩展名（最多 5 字符，无扩展名 = FILE），其余取类型名（图片/文本/…）。
+fn center_type_label(head: &BallHead) -> String {
+    if head.kind == BallKind::File {
+        let ext: String = head
+            .ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_uppercase()
+            .chars()
+            .take(5)
+            .collect();
+        if ext.is_empty() {
+            "FILE".to_string()
+        } else {
+            ext
+        }
+    } else {
+        head.kind.label().to_string()
+    }
+}
+
+/// 环心类型文字的像素大小：文件扩展名用等宽粗体并按字符数收敛，避免长扩展名顶出球心。
+fn center_type_fs(head: &BallHead, em_v: f32, normal_mix: f32, cs: f32) -> f32 {
+    if head.kind == BallKind::File {
+        let len = center_type_label(head).chars().count() as f32;
+        let shrink = 1.0 + 0.10 * (len - 4.0).max(0.0);
+        lerp(0.60, 0.68, normal_mix) * em_v * cs / shrink
+    } else {
+        lerp(0.54, 0.60, normal_mix) * em_v * cs
+    }
+}
+
+/// 默认环心：只展示「即将粘贴的类型」——线性图标 + 类型名（图片/文本/代码/链接/颜色），
+/// 文件展示扩展名（DOCX/PDF/…）。开启「环心显示内容预览」后才展示缩略图/摘要等具体内容。
+fn center_type_content(
+    head: &BallHead,
+    em_v: f32,
+    normal_mix: f32,
+    cs: f32,
+    dark: bool,
+) -> AnyElement {
+    let fg_c = fg(dark);
+    let fg2_c = fg2(dark);
+    if head.kind == BallKind::Empty {
+        let sz = lerp(1.7, 2.0, normal_mix) * em_v * cs;
+        return icon_el("clipboard", fg2_c, 1.0, sz);
+    }
+    let is_file = head.kind == BallKind::File;
+    let label = center_type_label(head);
+    let icon_sz = lerp(1.12, 1.52, normal_mix) * em_v * cs;
+    let fs = center_type_fs(head, em_v, normal_mix, cs).max(7.0 * cs);
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(0.14 * em_v * cs))
+        .child(icon_el(head.kind.icon(), fg2_c, 0.95, icon_sz))
+        .child(
+            div()
+                .font_family(if is_file { font_mono() } else { font_ui() })
+                .text_size(px(fs))
+                .font_weight(FontWeight(if is_file { 700.0 } else { 650.0 }))
+                .line_height(px(fs))
+                .text_color(paint(fg_c))
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .into_any_element()
+}
+
 /// 环心图片缩略图直径（含换头/点头缩放 cs）。
 fn center_image_diameter(em_v: f32, normal_mix: f32, cs: f32) -> f32 {
     lerp(1.8, 3.0, normal_mix) * em_v * cs
@@ -688,8 +761,8 @@ fn center_content(
         return icon_el("clipboard", fg2_c, 1.0, sz);
     };
     let icon_sz = lerp(1.78, 2.0, normal_mix) * em_v * cs;
-    if f.show_type {
-        return icon_el(head.kind.icon(), fg2_c, 1.0, icon_sz);
+    if !f.show_preview {
+        return center_type_content(head, em_v, normal_mix, cs, dark);
     }
     let small = f.size == BallSize::Small;
     match head.kind {
@@ -968,7 +1041,7 @@ fn capsule_el(
         Some(h) => format!("{} · {}", prefix, h.kind.label()),
     };
 
-    let (body, body_w, body_h, gap) = if let Some(h) = f.head.as_ref().filter(|_| !f.show_type) {
+    let (body, body_w, body_h, gap) = if let Some(h) = f.head.as_ref() {
         match h.kind {
             BallKind::Image => {
                 let eyebrow = format!("{} · 图片", prefix);
@@ -1955,7 +2028,7 @@ impl FloatBall {
         };
 
         // 环心
-        let center_image = !f.show_type
+        let center_image = f.show_preview
             && f.size != BallSize::Small
             && self.thumb_image.is_some()
             && f.head.as_ref().is_some_and(|h| h.kind == BallKind::Image);
@@ -2083,8 +2156,9 @@ impl Render for FloatBall {
 mod floatball_tests {
     use super::{
         arc_point, badge_text_for, badge_width_em_for_count, center_image_diameter,
-        center_preview_box, file_names, image_caption, queue_ring_targets, rollout_badge_text,
-        BallMode, BallSize, FloatBallFrame,
+        center_preview_box, center_type_fs, center_type_label, file_names, image_caption,
+        queue_ring_targets, rollout_badge_text, BallHead, BallKind, BallMode, BallSize,
+        FloatBallFrame,
     };
 
     #[test]
@@ -2145,6 +2219,38 @@ mod floatball_tests {
         let (names, n) = file_names("");
         assert!(names.is_empty());
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn center_type_shows_kind_name_or_file_extension() {
+        let file = |ext: &str| BallHead {
+            kind: BallKind::File,
+            ext: ext.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(center_type_label(&file("docx")), "DOCX");
+        assert_eq!(center_type_label(&file(".pdf")), "PDF");
+        assert_eq!(center_type_label(&file("  ")), "FILE");
+        assert_eq!(center_type_label(&file("abcdefg")), "ABCDE", "扩展名最多保留 5 字符");
+        assert_eq!(
+            center_type_label(&BallHead {
+                kind: BallKind::Image,
+                ..Default::default()
+            }),
+            "图片"
+        );
+        assert_eq!(
+            center_type_label(&BallHead {
+                kind: BallKind::Text,
+                ..Default::default()
+            }),
+            "文本"
+        );
+        // 长扩展名自动收字号，避免顶出球心。
+        let em = BallSize::Medium.em();
+        let fs4 = center_type_fs(&file("docx"), em, 1.0, 1.0);
+        let fs5 = center_type_fs(&file("xhtml"), em, 1.0, 1.0);
+        assert!(fs4 > fs5 && fs4 > 9.0 && fs5 > 8.0);
     }
 
     #[test]

@@ -278,10 +278,10 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
                     .to_string(),
             ),
             tg(
-                "环心仅显示类型",
-                "开 = 环心只显示内容类型图标，悬停也不再展示内容摘要",
-                "balltype",
-                s.floating_ball_show_type,
+                "环心显示内容预览",
+                "开 = 环心展示图片缩略图、文本摘要、域名、色块等内容预览；关（默认）只展示粘贴类型（图片/文本/代码/链接/颜色/文件扩展名）",
+                "ballpreview",
+                s.floating_ball_show_preview,
             ),
             tg(
                 "强制自绘通知",

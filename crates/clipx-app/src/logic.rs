@@ -2580,7 +2580,7 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "updates" => s.check_updates ^= true,
         "menubar" => s.show_menubar_icon ^= true,
         "floatball" => s.floating_ball_enabled ^= true,
-        "balltype" => s.floating_ball_show_type ^= true,
+        "ballpreview" => s.floating_ball_show_preview ^= true,
         // 强制自绘 = 关掉系统通知（同一个字段，两个入口说同一件事）。
         "force_app" => s.system_notify = !s.system_notify,
         "autoupdate" => s.auto_update ^= true,
@@ -17732,7 +17732,7 @@ mod tests {
             ("updates", |s| s.check_updates),
             ("menubar", |s| s.show_menubar_icon),
             ("floatball", |s| s.floating_ball_enabled),
-            ("balltype", |s| s.floating_ball_show_type),
+            ("ballpreview", |s| s.floating_ball_show_preview),
             ("force_app", |s| !s.system_notify),
             ("autoupdate", |s| s.auto_update),
             ("winv", |s| s.replace_win_v),
