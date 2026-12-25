@@ -653,6 +653,25 @@ fn header_width(mode_name: &str, count: &str) -> f32 {
     6.0 + 6.0 + text_w(mode_name, 11.0) + 10.0 + text_w(count, 10.0)
 }
 
+/// 环心图片缩略图直径（含换头/点头缩放 cs）。
+fn center_image_diameter(em_v: f32, normal_mix: f32, cs: f32) -> f32 {
+    lerp(1.8, 3.0, normal_mix) * em_v * cs
+}
+
+/// 环心预览容器尺寸。图片圆在普通态会放大到 3.0em，容器必须同步撑到至少同等边长，
+/// 否则 flex 行会把子项按默认 flex-shrink 压成 2.55em×2.4em 的椭圆/直边；
+/// 队列态仍保留原 2.3em×2.2em 槽位，避免模式标签位置跟着图片大小漂移。
+fn center_preview_box(em_v: f32, normal_mix: f32, image: bool) -> (f32, f32) {
+    let base_w = lerp(2.3, 2.55, normal_mix) * em_v;
+    let base_h = lerp(2.2, 2.4, normal_mix) * em_v;
+    if image {
+        let sz = center_image_diameter(em_v, normal_mix, 1.0);
+        (base_w.max(sz), base_h.max(sz))
+    } else {
+        (base_w, base_h)
+    }
+}
+
 fn center_content(
     f: &FloatBallFrame,
     em_v: f32,
@@ -678,12 +697,13 @@ fn center_content(
             if let Some(thumb_img) = thumb {
                 // 普通态没有模式标签占位，图片圆撑满内圈（3.0em ≈ 44.6u，距环内沿约 2.8u），
                 // 不再沿用旧的 2.2em 小圆浪费球心空间；队列态仍给下方模式标签留位。
-                let sz = lerp(1.8, 3.0, normal_mix) * em_v * cs;
+                let sz = center_image_diameter(em_v, normal_mix, cs);
                 let (tile_c, tile_a) = tile_bg(dark);
                 return div()
                     .relative()
                     .w(px(sz))
                     .h(px(sz))
+                    .flex_shrink_0()
                     .rounded(px(sz / 2.0))
                     .overflow_hidden()
                     .bg(col(tile_c, tile_a))
@@ -1935,8 +1955,11 @@ impl FloatBall {
         };
 
         // 环心
-        let pw = lerp(2.3, 2.55, normal_mix) * em_v;
-        let ph = lerp(2.2, 2.4, normal_mix) * em_v;
+        let center_image = !f.show_type
+            && f.size != BallSize::Small
+            && self.thumb_image.is_some()
+            && f.head.as_ref().is_some_and(|h| h.kind == BallKind::Image);
+        let (pw, ph) = center_preview_box(em_v, normal_mix, center_image);
         let dy_px = swap_dy_em * em_v;
         let center_el = center_content(
             &f,
@@ -2059,8 +2082,9 @@ impl Render for FloatBall {
 #[cfg(test)]
 mod floatball_tests {
     use super::{
-        arc_point, badge_text_for, badge_width_em_for_count, file_names, image_caption,
-        queue_ring_targets, rollout_badge_text, BallMode, BallSize, FloatBallFrame,
+        arc_point, badge_text_for, badge_width_em_for_count, center_image_diameter,
+        center_preview_box, file_names, image_caption, queue_ring_targets, rollout_badge_text,
+        BallMode, BallSize, FloatBallFrame,
     };
 
     #[test]
@@ -2121,6 +2145,34 @@ mod floatball_tests {
         let (names, n) = file_names("");
         assert!(names.is_empty());
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn center_image_preview_box_never_shrinks_circular_thumbnail() {
+        // 普通态图片圆直径 3.0em，预览容器至少要撑到同直径，防止 flex 默认 shrink 把圆压成椭圆/直边。
+        for size in [BallSize::Small, BallSize::Medium, BallSize::Large] {
+            let em = size.em();
+            for step in 0..=100 {
+                let mix = step as f32 / 100.0;
+                for cs in [0.9, 0.95, 1.0] {
+                    let (w, h) = center_preview_box(em, mix, true);
+                    let d = center_image_diameter(em, mix, cs);
+                    assert!(
+                        w + 1e-4 >= d && h + 1e-4 >= d,
+                        "预览容器 {w}×{h} 不得小于图片圆直径 {d}（size={size:?}, mix={mix}, cs={cs}）"
+                    );
+                }
+            }
+            // 普通态：容器为 3.0em 正方形（图片圆撑满内圈且居中）。
+            let (w, h) = center_preview_box(em, 1.0, true);
+            assert!((w - 3.0 * em).abs() < 1e-4 && (h - 3.0 * em).abs() < 1e-4);
+            // 队列态：保留原 2.3em×2.2em 槽位，模式标签位置不变。
+            let (qw, qh) = center_preview_box(em, 0.0, true);
+            assert!((qw - 2.3 * em).abs() < 1e-4 && (qh - 2.2 * em).abs() < 1e-4);
+            // 非图片内容保持原有文本排版宽度，不因图片分支被撑宽。
+            let (tw, th) = center_preview_box(em, 1.0, false);
+            assert!((tw - 2.55 * em).abs() < 1e-4 && (th - 2.4 * em).abs() < 1e-4);
+        }
     }
 
     #[test]

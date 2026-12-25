@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- **悬浮球环心图片圆恢复正圆且居中（修复裁切/位置异常）**：
+  - **根因**：普通态图片圆已放大到 `3.0em`（48px），但环心预览容器仍是旧文本尺寸 `2.55em × 2.4em`（40.8×38.4px）；GPUI 默认 `flex` 行布局会让子项按 `flex-shrink: 1` 在主轴上被压缩，实际图片容器被压成 `40.8 × 48`（200% 屏实测 82×96 物理像素）的椭圆/圆角矩形，半径按长边取 `sz/2` 后出现右侧/底部直边与偏位。
+  - **修复**：新增 `center_image_diameter` / `center_preview_box`，图片态预览容器随 `normal_mix` 撑到至少与图片圆等边长（普通态 `3.0em` 正方形；队列态保留原 2.3em×2.2em 槽位，模式标签位置不变），非图片文本/链接仍保持原 2.55em 排版宽度；图片圆容器补 `flex_shrink_0()` 禁止被父布局压缩。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 346 passed / 6 ignored（新增 `center_image_preview_box_never_shrinks_circular_thumbnail` 覆盖三档尺寸/过渡值/换头缩放）；Release 部署后在 200% 屏（600×472）复制四象限测试图实测 PrintWindow 放大，图片呈完整正圆、四象限交点位于球心、无直边/偏移，随后恢复剪贴板内容。
+
 - **悬浮队列环：修复拖拽时的系统强调色整窗边框 + 高 DPI 单击总被当成移动 + 跨 DPI 显示器拖拽样式错乱/裁剪**：
   - **金色边框根因**：`show_balloon` 把 `DWMWA_NCRENDERING_POLICY` 设成了 `1`（`DWMNCRP_ENABLED`，误当成关闭），且未关闭 Win11 圆角与系统边框色；悬浮球窗口一旦被激活（拖拽 `SetCapture` 等路径），DWM 就沿 300×236 透明承载窗画出系统强调色圆角框（用户截图采样为 `#FFB900`）。现改为 `DWMNCRP_DISABLED(2)` + `DWMWA_WINDOW_CORNER_PREFERENCE=DONOTROUND(1)` + `DWMWA_BORDER_COLOR=DWMWA_COLOR_NONE`，子类化 WndProc 同时吞掉 `WM_NCACTIVATE`/`WM_NCPAINT`，激活态下也不再出现整窗金色/灰色轮廓。
   - **单击总被当成拖动根因**：点击容差 `CLICK_SLOP_PX=3` 是物理像素，本机 200% 主屏上仅有 1.5 逻辑像素，正常单击轻微手抖即被判为拖动（抑制 `FloatBallClick`、只发 `FloatBallMoved`）。现改为 `CLICK_SLOP_DIP=4.0` 按按下时窗口 DPI 换算（100% 屏 4px、200% 屏 8px），点击/移动判定改用真实窗口位置 + 当前 DPI 反算球原点，不再用过期的按下坐标。
