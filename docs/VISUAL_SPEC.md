@@ -1,6 +1,6 @@
 # clipx 视觉规格（GPUI 现行）
 
-> 状态：v2.3 · 2026-12-25 · 对应 **v0.10.48**。
+> 状态：v2.3 · 2026-12-26 · 对应 **v0.10.49**。
 >
 > 单一视觉事实源。行为/键态以 [INTERACTIONS.md](INTERACTIONS.md) 为准；本文件定义外观、间距、动效与实现约束。设计语言延续 OpenDesign 定稿（浅/深、亚克力/液态玻璃、列表/平铺、三档密度），具体 token 以 `crates/clipx-app/src/gpui_popup.rs` 的 `Pal` 与常量实现为准。
 

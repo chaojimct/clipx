@@ -2,7 +2,7 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
-## Unreleased
+## v0.10.49 — 2026-12-26
 
 - **修复资源管理器预览窗格尺寸溢出 Explorer、拖动 Explorer 时窗格不跟随或延迟数秒**：
   - **尺寸不对（根因 → 修复）**：窗格浮窗选项里设置了 `window_min_size: 280×200`，GPUI 把它折成 `WM_GETMINMAXINFO` 的 `ptMinTrackSize`（再加窗口边框偏移，宽度下限约 294 逻辑 px，125% 下滑放下约 368 物理 px）；`DefWindowProc` 对 `SetWindowPos` 同样按该最小值钳制。Explorer 预览宿主子窗在 125% 缩放下实测仅约 274 逻辑 px（342 物理 px）宽，落位宽度被静默钳到下限，浮窗比预览子窗宽出约 20 逻辑 px、右缘溢出 Explorer 边界且列被裁。现 `pane_preview_options` 不再设置 `window_min_size`，浮窗矩形与预览子窗逐像素一致。

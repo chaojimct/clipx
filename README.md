@@ -2,7 +2,7 @@
 
 Windows 为主力的跨平台剪贴板管理器与输入增强工具：**Rust + GPUI（gpui-kit）原生渲染**，常驻系统托盘/菜单栏，热键呼出**不抢焦点**的浮窗，SQLite（WAL + FTS5）本地存储，支持拼音搜索、批量队列粘贴、行内补全、OCR、文件对话框跳转与密码库只读填充。Windows 功能最完整；macOS 已实现核心链路（AppKit/AX/CGEventTap/Vision/Spotlight/Touch ID）；Linux 目前为构建骨架。
 
-当前版本：**v0.10.48**（2026-12-25）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.10.49**（2026-12-26）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
