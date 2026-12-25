@@ -1529,6 +1529,8 @@ impl FloatBall {
         {
             crate::gpui_float::install_ball_hit_subclass(raw);
             crate::gpui_float::set_ball_hit_size(BallSize::Medium);
+            // 先默认整窗穿透：显示时 `show_balloon_at_ball` 会按光标位置立即重新同步。
+            crate::gpui_float::set_ball_click_through(raw, true);
         }
 
         cx.spawn(async move |this, cx| {
@@ -1569,9 +1571,13 @@ impl FloatBall {
                 let cont = this
                     .update(cx, |ui, cx| {
                         if !ui.visible {
+                            crate::gpui_float::set_ball_click_through(raw, true);
                             return true;
                         }
                         if let Some(hovered) = crate::gpui_float::cursor_over_ball(raw) {
+                            // 透明承载窗只有叠加 LAYERED|TRANSPARENT 才能跨进程放行点击；该样式会让整窗穿透，
+                            // 所以按光标是否在球圆内（或正在按压拖拽）动态切换，球圆外全部放行、球体内正常交互。
+                            crate::gpui_float::set_ball_click_through(raw, !hovered && !ui.pressing);
                             ui.set_hover(hovered, cx);
                         }
                         true

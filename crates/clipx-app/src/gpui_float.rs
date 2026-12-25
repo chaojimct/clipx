@@ -558,8 +558,56 @@ pub(crate) fn show_balloon_at_ball(
             0,
             SWP_NOACTIVATE | SWP_NOSIZE,
         );
+        // 初始按光标位置同步穿透态：光标不在球上时整窗透明穿透，避免透明承载区挡住桌面点击。
+        if let Some(over) = cursor_over_ball(raw) {
+            set_ball_click_through(raw, !over);
+        }
     }
 }
+
+/// 切换悬浮球承载窗的鼠标穿透态。
+///
+/// 仅靠 WM_NCHITTEST 返回 HTTRANSPARENT 无法把点击透传给其他进程的窗口（WindowFromPoint 仍会命中本窗），
+/// 而 DirectComposition 窗口还必须叠加 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 才会被系统命中测试跳过；
+/// 但这两个样式会让整窗（包括球体）都点击穿透，所以按全局光标位置动态切换：
+/// 光标不在球圆内（或窗口未激活显示）时开启整窗穿透，光标进入球圆/拖拽按压时恢复可点击。
+#[cfg(windows)]
+pub(crate) fn set_ball_click_through(raw: isize, through: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    if raw == 0 {
+        return;
+    }
+    let bits = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((cur & bits) == bits) == through {
+            return;
+        }
+        let next = if through {
+            cur | bits
+        } else {
+            cur & !bits
+        };
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_ball_click_through(_raw: isize, _through: bool) {}
 
 #[cfg(not(windows))]
 pub(crate) fn show_balloon_at_ball(
@@ -1328,6 +1376,8 @@ pub(crate) fn hide_float(raw: isize) {
     }
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    // 隐藏时恢复整窗穿透，避免下一次显示前残留可点击状态挡住下层窗口。
+    set_ball_click_through(raw, true);
     unsafe {
         let _ = ShowWindow(HWND(raw as *mut std::ffi::c_void), SW_HIDE);
     }
