@@ -244,6 +244,7 @@ fn icon_body(name: &str) -> &'static str {
         "link" => r##"<path d="M10.4 13.6a3.6 3.6 0 0 0 5.1 0l2.4-2.4a3.6 3.6 0 0 0-5.1-5.1L11.5 7.4"/><path d="M13.6 10.4a3.6 3.6 0 0 0-5.1 0L6.1 12.8a3.6 3.6 0 0 0 5.1 5.1l1.3-1.3"/>"##,
         "code" => r##"<path d="M9.2 8 5.2 12l4 4M14.8 8l4 4-4 4"/>"##,
         "swatch" => r##"<path d="M12 3.6a8.4 8.4 0 1 0 0 16.8c1.3 0 1.9-1 1.9-1.9 0-1.4-1.4-1.4-1.4-2.7 0-1 .8-1.7 1.8-1.7h1.4A4.4 4.4 0 0 0 20.4 9.7C20.4 6.2 16.6 3.6 12 3.6z"/><circle cx="8.4" cy="10.2" r="1.05" fill="currentColor" stroke="none"/><circle cx="12.2" cy="7.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="8.2" cy="14.2" r="1.05" fill="currentColor" stroke="none"/>"##,
+        "check" => r##"<path d="M5 12.5 9.5 17 19 7.5"/>"##,
         "file" => r##"<path d="M13.4 3.6H7.2A1.8 1.8 0 0 0 5.4 5.4v13.2a1.8 1.8 0 0 0 1.8 1.8h9.6a1.8 1.8 0 0 0 1.8-1.8V8.6z"/><path d="M13.4 3.6v5h5"/>"##,
         _ => "",
     }
@@ -1470,6 +1471,10 @@ pub struct FloatBall {
     /// 一次按下-松开会话进行中（防重复起轮询）。
     pressing: bool,
     hovered: bool,
+    /// 右键菜单打开中（绘制在球左侧透明承载区内）。
+    menu_open: bool,
+    /// 光标最近一次在球/菜单上的时间，用来判断离开后自动收起菜单。
+    menu_seen_at: Instant,
     raw: isize,
     evt_tx: mpsc::Sender<AppEvt>,
     thumb_image: Option<Arc<Image>>,
@@ -1576,9 +1581,25 @@ impl FloatBall {
                         }
                         if let Some(hovered) = crate::gpui_float::cursor_over_ball(raw) {
                             // 透明承载窗只有叠加 LAYERED|TRANSPARENT 才能跨进程放行点击；该样式会让整窗穿透，
-                            // 所以按光标是否在球圆内（或正在按压拖拽）动态切换，球圆外全部放行、球体内正常交互。
-                            crate::gpui_float::set_ball_click_through(raw, !hovered && !ui.pressing);
-                            ui.set_hover(hovered, cx);
+                            // 所以按光标是否在球圆内（或右键菜单矩形内、或正在按压拖拽）动态切换，
+                            // 其余透明区全部放行。
+                            let menu_inside =
+                                ui.menu_open && crate::gpui_float::cursor_in_ball_menu(raw);
+                            let interactive = hovered || menu_inside;
+                            crate::gpui_float::set_ball_click_through(raw, !interactive && !ui.pressing);
+                            if ui.menu_open {
+                                let now = Instant::now();
+                                if interactive {
+                                    ui.menu_seen_at = now;
+                                } else if now.duration_since(ui.menu_seen_at)
+                                    > Duration::from_millis(450)
+                                {
+                                    ui.close_menu(cx);
+                                }
+                                ui.set_hover(false, cx);
+                            } else {
+                                ui.set_hover(hovered, cx);
+                            }
                         }
                         true
                     })
@@ -1604,6 +1625,8 @@ impl FloatBall {
             placed: None,
             pressing: false,
             hovered: false,
+            menu_open: false,
+            menu_seen_at: Instant::now(),
             raw,
             evt_tx,
             thumb_image: None,
@@ -1739,7 +1762,7 @@ impl FloatBall {
     }
 
     fn update_capsule_target(&mut self, now: Instant) {
-        let target = if self.hovered && !self.frame.popup_open {
+        let target = if self.hovered && !self.frame.popup_open && !self.menu_open {
             1.0
         } else {
             0.0
@@ -1770,6 +1793,8 @@ impl FloatBall {
             self.placed = None;
             self.pressing = false;
             self.hovered = false;
+            self.menu_open = false;
+            crate::gpui_float::set_ball_menu_rect(None);
             self.hover_t = Tween::at(0.0);
             self.press_t = Tween::at(0.0);
             self.capsule_t = Tween::at(0.0);
@@ -1784,6 +1809,11 @@ impl FloatBall {
         let animate = was_visible;
         if animate {
             self.advance_anim(&prev, &frame, now);
+            if self.menu_open && prev.size != frame.size {
+                let (mx, my, mw, mh) =
+                    crate::float_ball::ball_menu_rect_in_window(frame.size);
+                crate::gpui_float::set_ball_menu_rect(Some((mx, my, mw, mh)));
+            }
         } else {
             self.reset_anim(&frame, now);
             self.hovered = false;
@@ -1829,6 +1859,8 @@ impl FloatBall {
     }
 
     fn set_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        // 右键菜单打开期间不弹悬停胶囊，避免和菜单抢位置。
+        let hovered = hovered && !self.menu_open;
         if self.hovered == hovered {
             return;
         }
@@ -1845,7 +1877,60 @@ impl FloatBall {
         cx.notify();
     }
 
-    fn begin_press(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn open_menu(&mut self, cx: &mut Context<Self>) {
+        if self.pressing || !self.visible {
+            return;
+        }
+        let now = Instant::now();
+        self.menu_open = true;
+        self.menu_seen_at = now;
+        let (mx, my, mw, mh) = crate::float_ball::ball_menu_rect_in_window(self.frame.size);
+        crate::gpui_float::set_ball_menu_rect(Some((mx, my, mw, mh)));
+        // 菜单要在无焦点承载窗里接住点击：立即关掉整窗穿透（后续轮询按光标在菜单内维持）。
+        crate::gpui_float::set_ball_click_through(self.raw, false);
+        self.hovered = false;
+        self.hover_t = Tween::at(0.0);
+        self.update_capsule_target(now);
+        self.kick_animation(cx);
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.menu_open {
+            return;
+        }
+        self.menu_open = false;
+        crate::gpui_float::set_ball_menu_rect(None);
+        let now = Instant::now();
+        self.update_capsule_target(now);
+        self.kick_animation(cx);
+        cx.notify();
+    }
+
+    fn menu_pick_mode(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        let _ = self.evt_tx.send(AppEvt::BatchSet(key.to_string()));
+    }
+
+    fn menu_toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        let _ = self.evt_tx.send(AppEvt::CfgBool("ballpreview".to_string()));
+    }
+
+    fn menu_toggle_popup(&mut self, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        let size = self.frame.size;
+        let (ox, oy) = crate::gpui_float::window_origin(self.raw);
+        let (bx, by) = crate::gpui_float::ball_origin_from_window(self.raw, ox, oy, size);
+        let _ = self.evt_tx.send(AppEvt::FloatBallClick(bx, by));
+    }
+
+    fn menu_open_settings(&mut self, cx: &mut Context<Self>) {
+        self.close_menu(cx);
+        let _ = self.evt_tx.send(AppEvt::OpenPlugin);
+    }
+
+    fn begin_press(&mut self, double_click: bool, window: &Window, cx: &mut Context<Self>) {
         if self.pressing || self.raw == 0 {
             return;
         }
@@ -1931,6 +2016,8 @@ impl FloatBall {
             });
             let evt = if dragged {
                 AppEvt::FloatBallMoved(release_ball.0, release_ball.1)
+            } else if double_click {
+                AppEvt::FloatBallDoubleClick
             } else {
                 AppEvt::FloatBallClick(click_ball.0, click_ball.1)
             };
@@ -1939,6 +2026,172 @@ impl FloatBall {
             }
         })
         .detach();
+    }
+
+    /// 右键菜单：画在悬浮球承载窗左侧的透明区（不新开窗口），风格与悬停胶囊一致。
+    fn context_menu(
+        &self,
+        f: &FloatBallFrame,
+        mode_rgb: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dark = f.dark;
+        let (mx, my, mw, mh) = crate::float_ball::ball_menu_rect_in_window(f.size);
+        let entity = cx.entity();
+        let bg = mock_bg(dark);
+        let (edge, edge_a) = widget_edge(dark);
+        let (hair, hair_a) = hair2(dark);
+        let hover_bg = if dark {
+            col(0xffffff, 0.07)
+        } else {
+            col(0x132030, 0.055)
+        };
+        let modes: [(&'static str, &'static str, BallMode); 3] = [
+            ("Off", "普通模式", BallMode::Normal),
+            ("Fifo", "FIFO 队列", BallMode::Fifo),
+            ("Lifo", "LIFO 队列", BallMode::Lifo),
+        ];
+
+        let mode_rows = modes.iter().enumerate().map(|(i, (key, label, mode))| {
+            let key = *key;
+            let mode = *mode;
+            let label = *label;
+            let active = f.mode == mode;
+            let mc = mode.color(f.accent);
+            let entity = entity.clone();
+            let mut row = div()
+                .id(("clipx-ball-mode", i))
+                .w_full()
+                .h(px(25.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .text_color(col(fg(dark), 0.92))
+                .hover(move |style| style.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    entity.update(cx, |this, cx| this.menu_pick_mode(key, cx));
+                    cx.stop_propagation();
+                });
+            if active {
+                row = row
+                    .bg(col(mc, if dark { 0.20 } else { 0.11 }))
+                    .text_color(col(mc, 1.0))
+                    .font_weight(FontWeight(600.0));
+            }
+            let mut row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(col(mc, if active { 1.0 } else { 0.72 })),
+                    )
+                    .child(label),
+            );
+            if active {
+                row = row.child(icon_el("check", mc, 1.0, 13.0));
+            }
+            row
+        });
+
+        let preview_on = f.show_preview;
+        let popup_open = f.popup_open;
+        let mut menu = div()
+            .id("clipx-ball-menu")
+            .absolute()
+            .left(px(mx))
+            .top(px(my))
+            .w(px(mw))
+            .h(px(mh))
+            .p(px(6.0))
+            .rounded(px(12.0))
+            .bg(col(bg, 0.97))
+            .border_1()
+            .border_color(col(hair, hair_a))
+            .flex()
+            .flex_col()
+            .font_family(font_ui())
+            .line_height(px(1.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(px(18.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight(600.0))
+                    .text_color(col(fg3(dark), 0.88))
+                    .child("粘贴模式"),
+            )
+            .children(mode_rows)
+            .child(
+                div()
+                    .h(px(1.0))
+                    .mx(px(4.0))
+                    .my(px(5.0))
+                    .bg(col(hair, hair_a)),
+            );
+
+        // 操作区：[内容预览] [打开/关闭剪贴板] [设置…]
+        let action_specs: [(&'static str, &'static str, bool); 3] = [
+            ("preview", "内容预览", preview_on),
+            (
+                "popup",
+                if popup_open { "关闭剪贴板" } else { "打开剪贴板" },
+                false,
+            ),
+            ("settings", "设置…", false),
+        ];
+        for (ai, (key, label, checked)) in action_specs.into_iter().enumerate() {
+            let entity = entity.clone();
+            let mut row = div()
+                .id(("clipx-ball-action", ai))
+                .w_full()
+                .h(px(25.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .text_color(col(fg(dark), 0.92))
+                .hover(move |style| style.bg(hover_bg))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    entity.update(cx, |this, cx| match key {
+                        "preview" => this.menu_toggle_preview(cx),
+                        "popup" => this.menu_toggle_popup(cx),
+                        _ => this.menu_open_settings(cx),
+                    });
+                    cx.stop_propagation();
+                });
+            if checked {
+                row = row.child(icon_el("check", mode_rgb, 0.95, 13.0));
+            }
+            menu = menu.child(row);
+        }
+        menu.child(
+            div()
+                .h(px(18.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.0))
+                .text_color(col(fg3(dark), 0.78))
+                .child("双击悬浮球直接粘贴"),
+        )
+        .into_any_element()
     }
 
     fn render_inner(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2098,9 +2351,25 @@ impl FloatBall {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.begin_press(window, cx);
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    if this.menu_open {
+                        // 菜单开着时点球只收起菜单，不当成单击/拖拽起点。
+                        this.close_menu(cx);
+                        return;
+                    }
+                    this.begin_press(event.click_count >= 2, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.menu_open {
+                        this.close_menu(cx);
+                    } else {
+                        this.open_menu(cx);
+                    }
                 }),
             )
             .child(
@@ -2144,7 +2413,11 @@ impl FloatBall {
             wrapper = wrapper.child(cap);
         }
 
-        div().size_full().child(wrapper).into_any_element()
+        let mut root = div().size_full().child(wrapper);
+        if self.menu_open {
+            root = root.child(self.context_menu(&f, mode_rgb, cx));
+        }
+        root.into_any_element()
     }
 }
 

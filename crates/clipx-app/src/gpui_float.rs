@@ -639,6 +639,34 @@ pub(crate) fn show_balloon(_raw: isize, _dark: bool, _x: i32, _y: i32, _w: f32, 
 #[cfg(windows)]
 static BALL_HIT_SIZE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
+/// 悬浮球右键菜单矩形（承载窗逻辑像素）。Some = 菜单打开，命中测试/穿透判断把这块
+/// 区域也当作可交互区；菜单收起后立即清空。用 Mutex 存 Option 比四个原子位好读。
+#[cfg(windows)]
+static BALL_MENU_RECT: std::sync::Mutex<Option<(f32, f32, f32, f32)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+pub(crate) fn set_ball_menu_rect(rect: Option<(f32, f32, f32, f32)>) {
+    if let Ok(mut g) = BALL_MENU_RECT.lock() {
+        *g = rect;
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_ball_menu_rect(_rect: Option<(f32, f32, f32, f32)>) {}
+
+/// 逻辑坐标点是否落在当前打开的右键菜单矩形内（窗口逻辑尺寸 300×236，按实际窗口缩放换算）。
+#[cfg(windows)]
+fn in_ball_menu_logical(lx: f32, ly: f32) -> bool {
+    match BALL_MENU_RECT.lock() {
+        Ok(g) => match *g {
+            Some((mx, my, mw, mh)) => lx >= mx && lx <= mx + mw && ly >= my && ly <= my + mh,
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
 /// 当前球尺寸档（命中测试换算圆半径用）。
 #[cfg(windows)]
 pub(crate) fn set_ball_hit_size(size: crate::float_ball::BallSize) {
@@ -718,6 +746,10 @@ pub(crate) fn install_ball_hit_subclass(raw: isize) {
                         let (cx, cy, r) = (bx + d / 2.0, by + d / 2.0, d / 2.0 + 1.0);
                         let (dx, dy) = (pt.x as f32 - cx, pt.y as f32 - cy);
                         if dx * dx + dy * dy <= r * r {
+                            return LRESULT(HTCLIENT as isize);
+                        }
+                        // 右键菜单打开时，菜单卡片所在矩形也要能接收点击（同样只在打开期间生效）。
+                        if in_ball_menu_logical(pt.x as f32 / sx, pt.y as f32 / sy) {
                             return LRESULT(HTCLIENT as isize);
                         }
                     }
@@ -1161,6 +1193,39 @@ pub(crate) fn clamp_ball_pos(x: i32, y: i32, _size: crate::float_ball::BallSize)
 #[cfg(not(windows))]
 pub(crate) fn cursor_over_ball(_raw: isize) -> Option<bool> {
     None
+}
+
+/// 轮询光标是否在已打开的右键菜单矩形内（用来维持非穿透并判断何时自动收起菜单）。
+#[cfg(windows)]
+pub(crate) fn cursor_in_ball_menu(raw: isize) -> bool {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let _ = ScreenToClient(hwnd, &mut pt);
+        let cw = rc.right.max(1) as f32;
+        let ch = rc.bottom.max(1) as f32;
+        let lx = pt.x as f32 * crate::float_ball::BALLOON_W / cw;
+        let ly = pt.y as f32 * crate::float_ball::BALLOON_H / ch;
+        in_ball_menu_logical(lx, ly)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn cursor_in_ball_menu(_raw: isize) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]

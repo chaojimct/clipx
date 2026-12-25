@@ -117,6 +117,8 @@ pub enum AppEvt {
     FloatBallClick(i32, i32),
     /// 悬浮球拖动结束的新落点（平台坐标口径见 `float_ball`），落盘记住。
     FloatBallMoved(i32, i32),
+    /// 双击桌面悬浮球：直接粘贴当前球心展示的条目（普通模式=最新一条；队列模式=队首并出队）。
+    FloatBallDoubleClick,
     /// Vault 自动填充热键（默认 Ctrl+Alt+L）：开 vault 快选 + 武装序列填充。
     VaultShow,
     /// 钥匙按钮探针回投（M2）：UIA 焦点落在登录输入框即 show + 锚点，否则 hide。
@@ -3139,6 +3141,9 @@ fn handle(
                 notify_error(state, deps, "悬浮球位置保存失败");
             }
             publish_float_ball(state, deps);
+        }
+        AppEvt::FloatBallDoubleClick => {
+            paste_from_ball(state, deps, clipboard);
         }
         AppEvt::VaultShow => {
             // 总开关关着：全局热键/钥匙按钮都不该走到这里（钩子侧已拒收，
@@ -8745,13 +8750,9 @@ fn do_paste(
     {
         return;
     }
-    let Some(item) = state.items.get(idx) else {
+    let Some(item) = state.items.get(idx).cloned() else {
         return;
     };
-    let target = {
-        state.foreground_at_show
-    };
-    let for_console = paste::is_console_target(target);
     // 密码库行：走秘密填充通道（现取现贴、剪贴板事后恢复），不走通用写回。
     // fill 内已按失败原因给准确定位，这里只负责弹出来（之前是无脑通用文案）。
     if matches!(item.id, ItemId::Ext("vault", _)) {
@@ -8777,6 +8778,22 @@ fn do_paste(
         );
         return;
     }
+    paste_list_item(state, deps, clipboard, &item);
+}
+
+/// 把指定条目写进剪贴板并模拟粘贴：普通列表回车 / 悬浮球双击共用同一套收尾
+/// （短语计数、触顶、隐藏弹窗、目标权限保护、卡住修饰键自愈）。
+/// 返回是否至少写剪贴板并尝试粘贴成功（失败时已给出可见提示）。
+fn paste_list_item(
+    state: &mut State,
+    deps: &LogicDeps,
+    clipboard: Option<&ClipboardContext>,
+    item: &ListItem,
+) -> bool {
+    let target = {
+        state.foreground_at_show
+    };
+    let for_console = paste::is_console_target(target);
     let (wrote, staged) =
         write_paste_clipboard(item, deps, clipboard, &state.settings, target, for_console);
     let item_id = item.id;
@@ -8793,7 +8810,7 @@ fn do_paste(
             "单条粘贴写剪贴板失败（条目数据缺失，或剪贴板被前台应用占用）",
         );
         notify_error(state, deps, "粘贴失败：剪贴板没写进去，请再试一次");
-        return;
+        return false;
     }
     // 短语被选用即记一次（与库内条目的 MarkUsed 对等）。
     bump_phrase_use(state, deps, item_id);
@@ -8829,10 +8846,71 @@ fn do_paste(
                 deps,
                 "目标窗口权限更高：内容已在剪贴板，请在目标窗口按 Ctrl+V",
             );
-            return;
+            return true;
         }
         let mode = paste::paste_mode_for_target(target, &state.settings.paste_mode);
         paste::send_paste(mode);
+    }
+    true
+}
+
+/// 双击悬浮球直达粘贴：普通模式贴最新一条；FIFO/LIFO 贴队首并出队。
+/// 双击的第一下通常已经把弹窗打开，这里先捕获/沿用自己的目标窗再贴，随后由
+/// `paste_list_item` 收起弹窗（钉住状态保留）。
+fn paste_from_ball(
+    state: &mut State,
+    deps: &LogicDeps,
+    clipboard: Option<&ClipboardContext>,
+) {
+    if state
+        .last_paste_at
+        .map(|t| t.elapsed() < Duration::from_millis(350))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let queue_mode = state.settings.batch_mode != "Off";
+    let mut queued: Option<ItemId> = None;
+    if queue_mode && !state.batch_queue.is_empty() {
+        let mode = state.settings.batch_mode.clone();
+        // 跳过队列中已经删掉的失效条目，找真正能贴的队首。
+        for id in consumption_queue_ids(&mode, &state.batch_queue) {
+            if item_by_id(state, deps, id).is_some() {
+                queued = Some(id);
+                break;
+            }
+        }
+    }
+    let item = if let Some(id) = queued {
+        item_by_id(state, deps, id)
+    } else {
+        // 普通模式，或队列模式但队列为空：贴最新一条，双击永远有可感知的结果。
+        deps.store
+            .get_latest_meta()
+            .map(|meta| ListItem {
+                id: ItemId::Db(meta.id),
+                meta,
+            })
+    };
+    let Some(item) = item else {
+        notify_error(state, deps, "没有可粘贴的内容");
+        return;
+    };
+    if !state.visible {
+        #[cfg(windows)]
+        {
+            state.foreground_at_show = crate::win_popup::foreground_hwnd();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            state.foreground_at_show = crate::mac_win::frontmost_app_pid();
+        }
+    }
+    // 弹窗可能是双击第一下刚打开的：先收起再贴，避免闪现的列表与粘贴抢焦点。
+    let was_queue_paste = queued.is_some();
+    let pasted = paste_list_item(state, deps, clipboard, &item);
+    if pasted && was_queue_paste {
+        dequeue_pasted_ids(state, deps, &[item.id]);
     }
 }
 
@@ -13754,6 +13832,13 @@ fn ball_event_relevant(evt: &AppEvt) -> bool {
                 | KeyEvt::BatchAdvance
                 | KeyEvt::CycleRelease
                 | KeyEvt::QuickNum(_)
+                // 键盘钩子接管路径（弹窗可见 / 全局热键注册冲突）发的是 Key(BatchHotkey)，
+                // 它在 handle 里递归转成 BatchCycle；外层事件同样必须触发悬浮球重发帧，
+                // 否则「快捷键切粘贴模式后悬浮按钮不同步」。
+                | KeyEvt::BatchHotkey
+                // 钩子路径的 Win+V / Toggle 直接开关弹窗，弹窗开合态也要同步给悬浮球。
+                | KeyEvt::WinV
+                | KeyEvt::Toggle
         )
     );
     paste_key
@@ -13776,6 +13861,7 @@ fn ball_event_relevant(evt: &AppEvt) -> bool {
             | AppEvt::Hide
             | AppEvt::FloatBallClick(..)
             | AppEvt::FloatBallMoved(..)
+            | AppEvt::FloatBallDoubleClick
             | AppEvt::TrayClear
             | AppEvt::CfgBool(_)
             | AppEvt::CfgChoice(_)
@@ -13795,6 +13881,7 @@ fn ball_motion_of(evt: &AppEvt) -> crate::float_ball::BallMotion {
         AppEvt::RowClicked(_)
         | AppEvt::RowDoubleClicked(_)
         | AppEvt::MiddlePreview(_)
+        | AppEvt::FloatBallDoubleClick
         | AppEvt::Key(
             KeyEvt::Enter
             | KeyEvt::CtrlEnter
@@ -18967,6 +19054,25 @@ mod tests {
         assert_eq!(preview.qr.len(), 1, "空格预览应携带二维码识别结果");
         assert_eq!(preview.qr[0].text, "https://example.com/clipx?q=1");
         assert!(preview.text.is_empty(), "纯二维码图片不应被当成富文档文本");
+    }
+
+    #[test]
+    fn float_ball_refreshes_on_hook_hotkeys_and_double_click() {
+        use crate::float_ball::BallMotion;
+        use crate::keyboard_hook::KeyEvt;
+        // 钩子路径发的是 Key(..)，必须触发悬浮球重发帧，否则快捷键切模式后球不同步。
+        for evt in [
+            AppEvt::Key(KeyEvt::BatchHotkey),
+            AppEvt::Key(KeyEvt::WinV),
+            AppEvt::Key(KeyEvt::Toggle),
+            AppEvt::FloatBallDoubleClick,
+        ] {
+            assert!(ball_event_relevant(&evt));
+        }
+        assert_eq!(
+            ball_motion_of(&AppEvt::FloatBallDoubleClick),
+            BallMotion::Paste
+        );
     }
 }
  

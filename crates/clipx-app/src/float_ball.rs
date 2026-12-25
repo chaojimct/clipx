@@ -28,6 +28,11 @@ pub const BALLOON_TOP_INSET: f32 = 104.0;
 /// 悬停胶囊宽/高（设计：min 150 / max 226，实测一行摘要时约 50 高）。
 pub const CAPSULE_MAX_W: f32 = 226.0;
 pub const CAPSULE_GAP: f32 = 12.0;
+/// 悬浮球右键菜单（绘制在 300×236 承载窗左侧透明区；打开时命中测试把它纳入响应区）。
+pub const BALL_MENU_W: f32 = 158.0;
+pub const BALL_MENU_H: f32 = 219.0;
+/// 菜单与球体之间的逻辑间隙。
+pub const BALL_MENU_GAP: f32 = 6.0;
 
 /// 按下到抬起允许的手抖位移（逻辑像素，按所在屏 DPI 换算成物理像素）。
 /// 旧版固定 3 物理像素：在 200% 屏上只有 1.5 逻辑像素，正常单击轻微抖动就会被判成拖动，
@@ -305,6 +310,16 @@ pub fn ball_rect_in_window(size: BallSize) -> (f32, f32, f32, f32) {
         d,
         d,
     )
+}
+
+/// 右键菜单在承载窗内的逻辑矩形 `(x, y, w, h)`：始终在球左侧、垂直居中并钳在窗内。
+/// 三种球尺寸下都不得与球体重叠，也不得超出 300×236 承载窗。
+pub fn ball_menu_rect_in_window(size: BallSize) -> (f32, f32, f32, f32) {
+    let (bx, by, d, _) = ball_rect_in_window(size);
+    let x = (bx - BALL_MENU_GAP - BALL_MENU_W).max(4.0);
+    let centered = by + d / 2.0 - BALL_MENU_H / 2.0;
+    let y = centered.clamp(4.0, (BALLOON_H - BALL_MENU_H - 4.0).max(4.0));
+    (x, y, BALL_MENU_W, BALL_MENU_H)
 }
 
 /// 像素内缩（物理像素）：给拖拽/点击/窗口落位换算。
@@ -764,5 +779,18 @@ mod tests {
         let n = compose(b.clone(), BallMotion::Paste, Some(&normal));
         assert_eq!(n.nod_seq, 1);
         assert_eq!(n.swap_seq, 0);
+    }
+
+    #[test]
+    fn ball_menu_rect_fits_and_never_covers_ball() {
+        for size in [BallSize::Small, BallSize::Medium, BallSize::Large] {
+            let (mx, my, mw, mh) = ball_menu_rect_in_window(size);
+            let (bx, by, d, _) = ball_rect_in_window(size);
+            assert!(mx >= 0.0 && my >= 0.0, "{size:?} menu out of window");
+            assert!(mx + mw <= BALLOON_W && my + mh <= BALLOON_H, "{size:?} menu out of window");
+            assert!(mx + mw <= bx - 4.0, "{size:?} menu overlaps ball");
+            assert!(mx + mw >= bx - 8.0, "{size:?} menu too far from ball");
+            let _ = (by, d);
+        }
     }
 }

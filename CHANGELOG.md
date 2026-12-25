@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+- **悬浮球新增右键菜单与双击直达粘贴，并修复快捷键切换模式后悬浮球不同步**：
+  - **快捷键不同步根因**：全局热键注册失败或弹窗可见时由低级键盘钩子接管，钩子路径发的是 `AppEvt::Key(KeyEvt::BatchHotkey)`，`logic.rs` 里再递归转成 `AppEvt::BatchCycle` 执行；但外层帧刷新判定 `ball_event_relevant` 只认 `BatchCycle` 不认钩子 `Key(..)` 事件，导致模式已切换、悬浮球仍停在旧配色/旧队列状态。现把 `BatchHotkey / WinV / Toggle` 补进 `ball_event_relevant`，钩子路径切换模式或开关弹窗后同样立即重发悬浮球帧。
+  - **右键菜单**：不新建窗口，直接在 `300×236` 透明承载窗内、球左侧绘制与悬停胶囊同语言的自绘菜单（圆角 12、97% 底色、1px 细边、无阴影）。内容：顶部标题「粘贴模式」；三行模式「普通模式 / FIFO 队列 / LIFO 队列」（模式色圆点 + 当前模式淡底高亮 + 右侧勾选）；分隔线；「内容预览」开关（勾选状态同步 `floating_ball_show_preview`）、「打开剪贴板 / 关闭剪贴板」（按弹窗开合态切换）、「设置…」；底部提示「双击悬浮球直接粘贴」。布局常量与矩形计算集中在 `float_ball.rs`（`ball_menu_rect_in_window`），三种球尺寸下均不遮球、不越窗。
+  - **菜单命中与收起**：`gpui_float.rs` 新增活动菜单矩形原子与 `cursor_in_ball_menu`，`WM_NCHITTEST` 在菜单打开期间把菜单矩形也视为可交互区；光标在球或菜单上时维持禁用整窗穿透，其余透明区仍完全放行点击。右键再次点击或左键点球收起菜单；选项点击后立即收起；光标离开球与菜单约 450ms 后自动收起；菜单打开时隐藏悬停胶囊，球尺寸变化时同步更新命中矩形，隐藏窗口时清理菜单状态。
+  - **双击直达粘贴**：新增 `AppEvt::FloatBallDoubleClick` 与 `paste_from_ball`；悬浮球 `begin_press` 按 `click_count >= 2` 在松手时直接发双击事件（不延迟单击，首击仍立即响应）。逻辑层抽出与列表回车共用的 `paste_list_item`：普通模式贴最新一条，FIFO/LIFO 贴队列消费顺序队首并出队，队列模式队列为空时回落贴最新一条；无内容提示「没有可粘贴的内容」，成功时同步收掉双击首击打开的弹窗并复用 350ms 防抖、目标窗恢复、卡修饰键自愈与高权限目标提示。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 349 passed / 6 ignored（新增 `ball_menu_rect_fits_and_never_covers_ball` 与 `float_ball_refreshes_on_hook_hotkeys_and_double_click`）；Release 部署后 PrintWindow 抓图确认右键菜单版式、三行模式全称、当前模式高亮与勾选、内容预览勾选同步；窗口消息实测点击模式行可切到 FIFO 并写盘、点击「内容预览」可翻转 `floating_ball_show_preview`、菜单项点击后立即收起；`WM_NCHITTEST` 实测菜单关闭时菜单区返回 `HTTRANSPARENT(-1)`、打开时返回 `HTCLIENT(1)`，球圆与透明区行为不变；光标离开后菜单自动收起。测试后已把用户原模式恢复为 `Off`、位置未动；因桌面处于锁屏，弹窗呼出/双击粘贴的真实鼠标闭环待在解锁桌面补一次手测。
+
 - **修复按住 Win 连点 V 无法切换下一条（Win+V 轮选被全局热键退化为开关）**：
   - **根因**：`replace_win_v` 打开时 `register_all` 会先注册 `Win+V` 全局热键，注册成功分支又调用 `set_replace_win_v(false)` 关掉低级键盘钩子。钩子退出后 Win+V 只剩热键 `AppEvt::Toggle` 语义（开→关→开），不再有「同一轮按住 Win 期间重复 V = 切下一条、松开 Win = 粘贴并隐藏」的轮选行为；注册失败时才回退钩子拦截，所以早期现场正常、配置生效后反而回归。
   - **修复**：注册成功分支不再关闭 `set_replace_win_v`，Win+V 继续由低级键盘钩子接管（吞掉按键并负责连点 `cycle_advance` / 松手 `cycle_release`），已注册的全局热键仅作钩子失效时的兜底；同步修正 `HotkeySet.replace_win_v` 与 `hotkeys_from_settings` 的注释说明。
