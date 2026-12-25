@@ -3815,11 +3815,9 @@ fn row_view(
                     // 鼠标点选：后续 Selection/Frame 不做 reveal 对齐，避免半行点击跳变。
                     this.note_pointer_pick(index);
                     this.send(AppEvt::PreviewTextFocus(false));
-                    if event.click_count >= 2 && !shift && !ctrl {
-                        this.send(AppEvt::RowDoubleClicked(index));
-                    } else {
-                        this.send(AppEvt::RowClickMod { idx: index, shift, ctrl });
-                    }
+                    // 单击/双击统一交给逻辑层按配置的「双击间隔阈值」判定，避免系统
+                    // GetDoubleClickTime 固定阈值盖过用户设置。
+                    this.send(AppEvt::RowClickMod { idx: index, shift, ctrl });
                 });
                 // 吃掉这一下。玻璃窗命中测试若落到标题区，不拦的话 DefWindowProc 会开始拖窗，第二次按下到不了行。
                 cx.stop_propagation();
@@ -8049,11 +8047,9 @@ fn tile_view(
                     // 鼠标点选：后续 Selection/Frame 不做 reveal 对齐，避免半行点击跳变。
                     this.note_pointer_pick(index);
                     this.send(AppEvt::PreviewTextFocus(false));
-                    if event.click_count >= 2 && !shift && !ctrl {
-                        this.send(AppEvt::RowDoubleClicked(index));
-                    } else {
-                        this.send(AppEvt::RowClickMod { idx: index, shift, ctrl });
-                    }
+                    // 单击/双击统一交给逻辑层按配置的「双击间隔阈值」判定，避免系统
+                    // GetDoubleClickTime 固定阈值盖过用户设置。
+                    this.send(AppEvt::RowClickMod { idx: index, shift, ctrl });
                 });
                 cx.stop_propagation();
             }
@@ -10680,6 +10676,87 @@ fn queue_drag_move(raw: isize, x: i32, y: i32, preview: isize, pw: f32, ph: f32)
         if preview != 0 {
             place_preview_beside(raw, preview, pw, ph);
         }
+    }
+}
+
+/// 悬浮球开始拖动时，如果剪贴板主弹窗可见，返回 (球起点, 弹窗左上角)
+/// 作为跟随基准；弹窗不可见则 None。
+pub(crate) fn popup_follow_base(
+    ball_x: i32,
+    ball_y: i32,
+) -> Option<((i32, i32), (i32, i32))> {
+    #[cfg(windows)]
+    unsafe {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, IsWindow, IsWindowVisible,
+        };
+        let raw = crate::mouse_hook::POPUP_HWND.load(Ordering::SeqCst);
+        if raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return None;
+        }
+        Some(((ball_x, ball_y), (rc.left, rc.top)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ball_x, ball_y);
+        None
+    }
+}
+
+/// 悬浮球拖动 worker 调用的弹窗跟随：把主弹窗（及可见预览）同步挪到跟随目标。
+pub(crate) fn queue_popup_follow_move(x: i32, y: i32) {
+    #[cfg(windows)]
+    unsafe {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, IsWindow, IsWindowVisible,
+        };
+        let raw = crate::mouse_hook::POPUP_HWND.load(Ordering::SeqCst);
+        if raw == 0 {
+            return;
+        }
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let (work, _) = crate::win_popup::monitor_work_and_dpi(x + w / 2, y + h / 2);
+        let (cx, cy) = crate::float_ball::clamp_popup_follow_pos(x, y, w, h, work);
+        let preview_raw = crate::mouse_hook::PREVIEW_HWND.load(Ordering::SeqCst);
+        let (preview, pw) = if preview_raw != 0 {
+            let ph = HWND(preview_raw as *mut std::ffi::c_void);
+            if IsWindow(Some(ph)).as_bool() && IsWindowVisible(ph).as_bool() {
+                (
+                    preview_raw,
+                    f32::from_bits(PREVIEW_LOGICAL_W.load(Ordering::SeqCst)),
+                )
+            } else {
+                (0, 0.0)
+            }
+        } else {
+            (0, 0.0)
+        };
+        queue_drag_move(raw, cx, cy, preview, pw, 0.0);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
     }
 }
 

@@ -1402,19 +1402,28 @@ pub(crate) fn queue_window_move(_raw: isize, _x: i32, _y: i32) {}
 
 /// 悬浮球拖动排队：worker 按球目标原点先同步窗口 DPI 再落位（跨不同 DPI 显示器拖动时
 /// 球会随目标屏缩放，并继续保持光标钉在球的同一抓取点）。仍只保留最新一条。
+/// `popup` 为剪贴板主弹窗的跟随目标左上角（物理像素）；弹窗可见时与球逐帧同步平移。
 #[cfg(windows)]
-pub(crate) fn queue_ball_drag_move(raw: isize, target: DragBallTarget, size: crate::float_ball::BallSize) {
+pub(crate) fn queue_ball_drag_move(
+    raw: isize,
+    target: DragBallTarget,
+    size: crate::float_ball::BallSize,
+    popup: Option<(i32, i32)>,
+) {
     use std::sync::mpsc;
     use std::sync::OnceLock;
-    static TX: OnceLock<
-        mpsc::Sender<(isize, DragBallTarget, crate::float_ball::BallSize)>,
-    > = OnceLock::new();
+    type Msg = (isize, DragBallTarget, crate::float_ball::BallSize, Option<(i32, i32)>);
+    static TX: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(isize, DragBallTarget, crate::float_ball::BallSize)>();
+        let (tx, rx) = mpsc::channel::<Msg>();
         std::thread::Builder::new()
             .name("clipx-ball-drag-move".into())
             .spawn(move || {
-                while let Ok((raw, t, size)) = rx.recv() {
+                while let Ok((raw, t, size, popup)) = rx.recv() {
+                    // 弹窗跟球同帧移动：先投递弹窗（异步消息，只保留最新帧），再挪球窗。
+                    if let Some((px, py)) = popup {
+                        crate::gpui_popup::queue_popup_follow_move(px, py);
+                    }
                     apply_ball_window_scaled(
                         raw, t.bx, t.by, size, t.sx, t.sy, t.dpi, t.work, true,
                     );
@@ -1423,7 +1432,7 @@ pub(crate) fn queue_ball_drag_move(raw: isize, target: DragBallTarget, size: cra
             .ok();
         tx
     });
-    let _ = tx.send((raw, target, size));
+    let _ = tx.send((raw, target, size, popup));
 }
 
 #[cfg(not(windows))]
@@ -1431,6 +1440,7 @@ pub(crate) fn queue_ball_drag_move(
     _raw: isize,
     _target: DragBallTarget,
     _size: crate::float_ball::BallSize,
+    _popup: Option<(i32, i32)>,
 ) {
 }
 

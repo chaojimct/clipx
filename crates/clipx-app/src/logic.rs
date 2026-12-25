@@ -2636,6 +2636,7 @@ fn cfg_text_apply(settings: &mut crate::settings::Settings, key: &str, text: &st
         "max_images" => t.parse::<i64>().map(|v| s.max_image_items = v).is_ok(),
         "preview" => t.parse::<i64>().map(|v| s.preview_max_lines = v).is_ok(),
         "pageitems" => t.parse::<i64>().map(|v| s.popup_page_items = v).is_ok(),
+        "dblms" => t.parse::<i64>().map(|v| s.double_click_ms = v).is_ok(),
         "width" => t.parse::<f64>().map(|v| s.popup_width = v).is_ok(),
         "maxheight" => t.parse::<f64>().map(|v| s.popup_max_height = v).is_ok(),
         "delay" => match t.parse::<i64>() {
@@ -3029,9 +3030,7 @@ fn handle_row_click(
                 .last_click_at
                 .map(|t| {
                     t.elapsed()
-                        < Duration::from_millis(
-                            crate::win_popup::double_click_interval_ms(),
-                        )
+                        <= Duration::from_millis(state.settings.double_click_interval_ms())
                 })
                 .unwrap_or(false);
         if shift {
@@ -17816,6 +17815,22 @@ mod tests {
 
     // 注：主密码 take/clear 纪律由 WinState.vault_pw_is_ephemeral 单测锁定；
     // 统一窗口复用同一份存储（旧窗已删，唯一写者是插件窗），三处 clear 不再需要复述。
+
+    #[test]
+    fn cfg_text_dblms_parses_clamps_and_rejects_garbage() {
+        let mut s = crate::settings::Settings::default();
+        assert!(cfg_text_apply(&mut s, "dblms", "800"));
+        assert_eq!(s.double_click_ms, 800);
+        assert_eq!(s.double_click_interval_ms(), 800);
+        // 越界由 normalize 收敛到 150~1000。
+        assert!(cfg_text_apply(&mut s, "dblms", "20"));
+        assert_eq!(s.double_click_ms, 150);
+        assert!(cfg_text_apply(&mut s, "dblms", "9999"));
+        assert_eq!(s.double_click_ms, 1000);
+        // 非法文本不改动原值。
+        assert!(!cfg_text_apply(&mut s, "dblms", "abc"));
+        assert_eq!(s.double_click_ms, 1000);
+    }
 
     #[test]
     fn cfg_bool_flips_every_registered_key() {

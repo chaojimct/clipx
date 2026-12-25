@@ -202,6 +202,8 @@ pub struct FloatBallFrame {
     pub show_preview: bool,
     /// 剪贴板主面板是否展开（对应设计 `.is-live` 外圈强调环）。
     pub popup_open: bool,
+    /// 双击判定阈值（毫秒；列表与悬浮球共用同一配置）。
+    pub double_click_ms: u64,
     /// 动画触发序号：变化即重播；内容重复帧不会因 PartialEq 被吞掉。
     pub pulse_seq: u64,
     pub pulse_in: bool,
@@ -224,6 +226,7 @@ impl Default for FloatBallFrame {
             head: None,
             show_preview: false,
             popup_open: false,
+            double_click_ms: crate::settings::DEFAULT_DOUBLE_CLICK_MS as u64,
             pulse_seq: 0,
             pulse_in: false,
             swap_seq: 0,
@@ -293,12 +296,43 @@ pub fn frame_of(s: &crate::settings::Settings, dark: bool) -> FloatBallFrame {
         size: BallSize::from_setting(&s.floating_ball_size),
         mode: BallMode::from_setting(&s.batch_mode),
         show_preview: s.floating_ball_show_preview,
+        double_click_ms: s.double_click_interval_ms(),
         ..Default::default()
     }
 }
 
 pub fn ball_diameter(s: &crate::settings::Settings) -> f32 {
     BallSize::from_setting(&s.floating_ball_size).diameter()
+}
+
+/// 两次点击间隔是否落在配置的双击阈值内（毫秒）。
+pub fn double_click_within(elapsed: std::time::Duration, threshold_ms: u64) -> bool {
+    elapsed <= std::time::Duration::from_millis(threshold_ms.max(1))
+}
+
+/// 悬浮球拖动时，剪贴板主弹窗保持与球的相对位置一起平移。
+pub fn popup_follow_pos(
+    base_ball: (i32, i32),
+    base_popup: (i32, i32),
+    ball: (i32, i32),
+) -> (i32, i32) {
+    (
+        base_popup.0 + (ball.0 - base_ball.0),
+        base_popup.1 + (ball.1 - base_ball.1),
+    )
+}
+
+/// 跟随时把弹窗左上角钳在工作区内，避免拖到屏幕边缘后弹窗跑出可见范围。
+pub fn clamp_popup_follow_pos(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    work: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let max_x = (work.2 - w).max(work.0);
+    let max_y = (work.3 - h).max(work.1);
+    (x.clamp(work.0, max_x), y.clamp(work.1, max_y))
 }
 
 /// 球在承载窗内的逻辑矩形 `(x, y, w, h)`。
@@ -689,6 +723,33 @@ mod tests {
     }
 
     #[test]
+    fn popup_follows_ball_keeping_relative_offset_and_clamps_to_work_area() {
+        let base_ball = (1000, 500);
+        let base_popup = (500, 520);
+        // 球右下拖 (120, -30)，弹窗同步平移，保持原相对位置。
+        assert_eq!(
+            popup_follow_pos(base_ball, base_popup, (1120, 470)),
+            (620, 490)
+        );
+        // 拖到工作区边缘时，弹窗留在屏内。
+        let work = (0, 0, 1920, 1080);
+        assert_eq!(clamp_popup_follow_pos(-80, 1100, 420, 520, work), (0, 560));
+        assert_eq!(clamp_popup_follow_pos(1800, 900, 420, 520, work), (1500, 560));
+        // 弹窗比工作区还大时不 panic，贴左上角。
+        assert_eq!(clamp_popup_follow_pos(10, 10, 3000, 2000, work), (0, 0));
+    }
+
+    #[test]
+    fn double_click_threshold_accepts_boundary_and_rejects_beyond() {
+        let d = std::time::Duration::from_millis;
+        assert!(double_click_within(d(0), 500));
+        assert!(double_click_within(d(500), 500));
+        assert!(!double_click_within(d(501), 500));
+        assert!(double_click_within(d(120), 150));
+        assert!(!double_click_within(d(151), 150));
+    }
+
+    #[test]
     fn frame_follows_settings() {
         let mut s = crate::settings::Settings::default();
         let f = frame_of(&s, true);
@@ -703,12 +764,14 @@ mod tests {
         s.floating_ball_size = "Large".to_string();
         s.batch_mode = "Fifo".to_string();
         s.floating_ball_show_preview = true;
+        s.double_click_ms = 800;
         let f = frame_of(&s, false);
         assert!(f.show);
         assert_eq!(f.pos, Some((100, 200)));
         assert_eq!(f.size, BallSize::Large);
         assert_eq!(f.mode, BallMode::Fifo);
         assert!(f.show_preview);
+        assert_eq!(f.double_click_ms, 800);
         // 只记了一个坐标（手改配置）：视为未记录，走默认位置。
         s.floating_ball_y = None;
         assert_eq!(frame_of(&s, false).pos, None);

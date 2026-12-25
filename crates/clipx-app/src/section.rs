@@ -218,6 +218,13 @@ fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
             ch("点击外部隐藏", "", "hide", crate::settings_win::hide_label(s.hide_on_click_outside).to_string()),
             ch("粘贴模式", "终端目标自动改用 Shift+Insert", "paste", crate::settings_win::paste_label(&s.paste_mode).to_string()),
             tg("双击才粘贴", "开 = 单击仅选中", "dblclick", s.paste_double_click),
+            tx(
+                "双击间隔阈值",
+                "毫秒（150 ~ 1000）；列表与悬浮球判定双击的最大间隔",
+                "dblms",
+                s.double_click_ms.to_string(),
+                140,
+            ),
             tg("粘贴后置顶", "开 = 贴过的条目排到最上（对齐老版）", "touch", s.paste_touch_top),
             tg("模拟粘贴", "写回后向目标窗发送粘贴键", "simulate", s.paste_simulate),
             tg("粘贴到文件", "桌面/资源管理器无输入框时，文本图片落成时间戳文件再粘", "filepaste", s.paste_to_file_enabled),
@@ -1287,7 +1294,7 @@ mod tests {
             keys.extend(once);
         }
         // spot check：关键键必须存在。
-        for k in ["capture", "dblclick", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "fillauto", "vaultsearch", "typemode"] {
+        for k in ["capture", "dblclick", "dblms", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "fillauto", "vaultsearch", "typemode"] {
             assert!(keys.contains(k), "缺键：{k}");
         }
     }

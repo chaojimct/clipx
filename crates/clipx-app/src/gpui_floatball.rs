@@ -1470,6 +1470,8 @@ pub struct FloatBall {
     placed: Option<(i32, i32, u32)>,
     /// 一次按下-松开会话进行中（防重复起轮询）。
     pressing: bool,
+    /// 上一次「单击」抬起的时间：下一次按下是否算双击由配置的间隔阈值本地判定。
+    last_click_at: Option<Instant>,
     hovered: bool,
     /// 右键菜单打开中（绘制在球左侧透明承载区内）。
     menu_open: bool,
@@ -1624,6 +1626,7 @@ impl FloatBall {
             visible: false,
             placed: None,
             pressing: false,
+            last_click_at: None,
             hovered: false,
             menu_open: false,
             menu_seen_at: Instant::now(),
@@ -1792,6 +1795,7 @@ impl FloatBall {
             self.visible = false;
             self.placed = None;
             self.pressing = false;
+            self.last_click_at = None;
             self.hovered = false;
             self.menu_open = false;
             crate::gpui_float::set_ball_menu_rect(None);
@@ -1882,6 +1886,7 @@ impl FloatBall {
             return;
         }
         let now = Instant::now();
+        self.last_click_at = None;
         self.menu_open = true;
         self.menu_seen_at = now;
         let (mx, my, mw, mh) = crate::float_ball::ball_menu_rect_in_window(self.frame.size);
@@ -1930,12 +1935,24 @@ impl FloatBall {
         let _ = self.evt_tx.send(AppEvt::OpenPlugin);
     }
 
-    fn begin_press(&mut self, double_click: bool, window: &Window, cx: &mut Context<Self>) {
+    fn begin_press(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.pressing || self.raw == 0 {
             return;
         }
         self.pressing = true;
         let now = Instant::now();
+        // 双击阈值走用户可配置的 `double_click_ms`，不再依赖系统 GetDoubleClickTime。
+        // 按下即消费上一次时间；本次若是单击，抬起时再重新记上。
+        let double_click = self
+            .last_click_at
+            .take()
+            .map(|t| {
+                crate::float_ball::double_click_within(
+                    now.duration_since(t),
+                    self.frame.double_click_ms,
+                )
+            })
+            .unwrap_or(false);
         self.press_t = self.press_t.retarget(now, 1.0, 200.0);
         self.kick_animation(cx);
         cx.notify();
@@ -1950,6 +1967,8 @@ impl FloatBall {
         let press_scale = scale_x as f32;
         let (ball_x0, ball_y0) =
             crate::gpui_float::ball_origin_from_window(raw, ox, oy, size);
+        // 拖动时若剪贴板弹窗可见，记下球与弹窗的起点，后续每帧按相同位移一起挪。
+        let popup_base = crate::gpui_popup::popup_follow_base(ball_x0, ball_y0);
         let (grab_fx, grab_fy) = crate::float_ball::grab_fraction(
             ball_x0,
             ball_y0,
@@ -1985,7 +2004,14 @@ impl FloatBall {
                     last_ball = (target.bx, target.by);
                     if last_queued != Some(target) {
                         last_queued = Some(target);
-                        crate::gpui_float::queue_ball_drag_move(raw, target, size);
+                        let popup_target = popup_base.map(|(base_ball, base_popup)| {
+                            crate::float_ball::popup_follow_pos(
+                                base_ball,
+                                base_popup,
+                                (target.bx, target.by),
+                            )
+                        });
+                        crate::gpui_float::queue_ball_drag_move(raw, target, size, popup_target);
                     }
                 }
                 if !crate::gpui_float::left_button_down() {
@@ -2010,6 +2036,12 @@ impl FloatBall {
                     // 清掉落位缓存，让逻辑层回发的最终落点帧走一次完整 Show：
                     // 统一完成跨屏 DPI 同步、尺寸校正与最终落位。
                     ui.placed = None;
+                    ui.last_click_at = None;
+                } else if double_click {
+                    // 双击已消费，不回记；第三下点击重新从单击开始。
+                    ui.last_click_at = None;
+                } else {
+                    ui.last_click_at = Some(now);
                 }
                 ui.kick_animation(cx);
                 cx.notify();
@@ -2356,15 +2388,17 @@ impl FloatBall {
                     if this.menu_open {
                         // 菜单开着时点球只收起菜单，不当成单击/拖拽起点。
                         this.close_menu(cx);
+                        this.last_click_at = None;
                         return;
                     }
-                    this.begin_press(event.click_count >= 2, window, cx);
+                    this.begin_press(window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
+                    this.last_click_at = None;
                     if this.menu_open {
                         this.close_menu(cx);
                     } else {

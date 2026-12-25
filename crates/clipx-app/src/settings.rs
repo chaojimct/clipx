@@ -420,6 +420,9 @@ pub struct Settings {
     /// clipx 默认双击才粘贴（用户明确要求单击只选中）；WPF 默认是单击粘贴。
     #[serde(default = "default_true", alias = "PasteRequiresDoubleClick")]
     pub paste_double_click: bool,
+    /// 双击判定阈值（毫秒，150~1000）：列表行双击粘贴与悬浮球双击粘贴共用。
+    #[serde(default = "default_double_click_ms", alias = "DoubleClickIntervalMs")]
+    pub double_click_ms: i64,
     /// 粘贴后把该条时间刷新到现在（列表置顶）。WPF `TouchCopiedTime` 始终开启；
     /// clipx 做成开关，默认开以对齐老版，关掉则粘贴不改历史顺序。
     #[serde(default = "default_true", alias = "PasteMovesToTop")]
@@ -657,6 +660,12 @@ fn default_ctrlv() -> String {
 fn default_ctrl() -> String {
     "Ctrl".into()
 }
+pub const DOUBLE_CLICK_MS_MIN: i64 = 150;
+pub const DOUBLE_CLICK_MS_MAX: i64 = 1000;
+pub const DEFAULT_DOUBLE_CLICK_MS: i64 = 500;
+fn default_double_click_ms() -> i64 {
+    DEFAULT_DOUBLE_CLICK_MS
+}
 fn default_off() -> String {
     "Off".into()
 }
@@ -735,6 +744,7 @@ impl Settings {
             queue_hud_enabled: true,
             follow_anim_enabled: true,
             paste_double_click: true,
+            double_click_ms: default_double_click_ms(),
             paste_touch_top: true,
             clear_history_on_exit: false,
             image_ocr_enabled: true,
@@ -820,6 +830,12 @@ impl Settings {
         }
     }
 
+    /// 双击判定阈值（毫秒），已按允许范围钳制。
+    pub fn double_click_interval_ms(&self) -> u64 {
+        self.double_click_ms
+            .clamp(DOUBLE_CLICK_MS_MIN, DOUBLE_CLICK_MS_MAX) as u64
+    }
+
     /// 非法值归一（WPF `Normalize` 语义；保存前也会调）。
     pub fn normalize(&mut self) {
         self.max_items = self.max_items.clamp(10, MAX_ITEMS_HARD_CAP);
@@ -832,6 +848,7 @@ impl Settings {
             self.popup_height = finite_or(self.popup_height, 0.0).clamp(200.0, 900.0);
         }
         self.popup_page_items = self.popup_page_items.clamp(1, 50);
+        self.double_click_ms = self.double_click_ms.clamp(DOUBLE_CLICK_MS_MIN, DOUBLE_CLICK_MS_MAX);
         self.popup_opacity = finite_or(self.popup_opacity, 1.0).clamp(0.4, 1.0);
         self.filejump_show_delay_ms = self.filejump_show_delay_ms.min(10_000);
         self.filejump_recent_max = self.filejump_recent_max.clamp(1, 10);
@@ -936,6 +953,11 @@ impl Settings {
         if !(1..=50).contains(&self.popup_page_items) {
             errs.push("每次翻页条数须在 1~50".to_string());
         }
+        if !(DOUBLE_CLICK_MS_MIN..=DOUBLE_CLICK_MS_MAX).contains(&self.double_click_ms) {
+            errs.push(format!(
+                "双击间隔阈值须在 {DOUBLE_CLICK_MS_MIN}~{DOUBLE_CLICK_MS_MAX}"
+            ));
+        }
         if self.page_up == self.page_down {
             errs.push("向上/向下翻页快捷键不能完全相同".to_string());
         }
@@ -1009,6 +1031,8 @@ mod tests {
         assert!(!s.batch_pinned, "钉住默认关闭");
         assert!(s.paste_touch_top);
         assert_eq!(s.explorer_quickfind_follow_mode, "Mouse");
+        assert_eq!(s.double_click_ms, DEFAULT_DOUBLE_CLICK_MS);
+        assert_eq!(s.double_click_interval_ms(), 500);
     }
 
     #[test]
@@ -1019,8 +1043,13 @@ mod tests {
         s.popup_opacity = 2.0;
         s.page_down = s.page_up;
         s.explorer_quickfind_follow_mode = "Bogus".into();
+        s.double_click_ms = 10;
         s.normalize();
         assert_eq!(s.max_items, 10);
+        assert_eq!(s.double_click_ms, 150);
+        s.double_click_ms = 9999;
+        s.normalize();
+        assert_eq!(s.double_click_ms, 1000);
         assert_eq!(s.theme, "System");
         assert_eq!(s.popup_opacity, 1.0);
         assert_ne!(s.page_down, s.page_up);
@@ -1033,6 +1062,11 @@ mod tests {
         s.filejump_hotkey = s.hotkey;
         let errs = s.validate();
         assert!(errs.iter().any(|e| e.contains("跳转键")));
+        s.double_click_ms = 50;
+        assert!(s
+            .validate()
+            .iter()
+            .any(|e| e.contains("双击间隔阈值")));
     }
 
     #[test]
