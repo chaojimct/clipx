@@ -29,8 +29,10 @@ pub const BALLOON_TOP_INSET: f32 = 104.0;
 pub const CAPSULE_MAX_W: f32 = 226.0;
 pub const CAPSULE_GAP: f32 = 12.0;
 
-/// 按下到抬起的位移不超过该值（像素）算「点击」，否则是拖动。
-pub const CLICK_SLOP_PX: i32 = 3;
+/// 按下到抬起允许的手抖位移（逻辑像素，按所在屏 DPI 换算成物理像素）。
+/// 旧版固定 3 物理像素：在 200% 屏上只有 1.5 逻辑像素，正常单击轻微抖动就会被判成拖动，
+/// 表现为「点不出剪贴板、每次都在移动」。
+pub const CLICK_SLOP_DIP: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BallMode {
@@ -327,9 +329,59 @@ pub fn popup_x_beside_ball(ball_x: i32, ball_w: i32, popup_w: i32, mid_x: i32, g
     }
 }
 
-/// 按下 → 抬起的位移是否仍算点击（纯函数，单测覆盖）。
-pub fn is_click(dx: i32, dy: i32) -> bool {
-    dx.abs() <= CLICK_SLOP_PX && dy.abs() <= CLICK_SLOP_PX
+/// 点击容差（物理像素）：按所在屏缩放把 `CLICK_SLOP_DIP` 换算成物理像素，最小 3px。
+pub fn click_slop_px(scale: f32) -> i32 {
+    (CLICK_SLOP_DIP * scale.max(0.5)).round().max(3.0) as i32
+}
+
+/// 按下 → 抬起的位移是否仍算点击（缩放感知，点击判定必须用它）。
+pub fn is_click_scaled(dx: i32, dy: i32, scale: f32) -> bool {
+    let slop = click_slop_px(scale);
+    dx.abs() <= slop && dy.abs() <= slop
+}
+
+
+/// 按下点相对球心的归一化抓取位置：`(cursor - ball_center) / 球物理直径`。
+///
+/// 跨不同 DPI 屏拖动时球物理直径会变（如 100% ↔ 200%），用比例而不是像素记录抓取点，
+/// 球缩放后光标仍钉在球的同一点，不会突然跳半个球身。
+pub fn grab_fraction(
+    ball_x: i32,
+    ball_y: i32,
+    cursor_x: i32,
+    cursor_y: i32,
+    size: BallSize,
+    scale_x: f32,
+    scale_y: f32,
+) -> (f32, f32) {
+    let d = size.diameter();
+    let dw = d * scale_x.max(0.1);
+    let dh = d * scale_y.max(0.1);
+    let cx = ball_x as f32 + dw * 0.5;
+    let cy = ball_y as f32 + dh * 0.5;
+    (
+        (cursor_x as f32 - cx) / dw,
+        (cursor_y as f32 - cy) / dh,
+    )
+}
+
+/// 由光标位置 + 抓取比例反推球左上角（物理像素）。`scale_x/scale_y` 为光标所在屏 DPI 缩放。
+pub fn drag_ball_origin(
+    cursor_x: i32,
+    cursor_y: i32,
+    fx: f32,
+    fy: f32,
+    size: BallSize,
+    scale_x: f32,
+    scale_y: f32,
+) -> (i32, i32) {
+    let d = size.diameter();
+    let dw = d * scale_x.max(0.1);
+    let dh = d * scale_y.max(0.1);
+    // 球心 = 光标 - 抓取偏移；左上角 = 球心 - 半径。
+    let bx = cursor_x as f32 - fx * dw - dw * 0.5;
+    let by = cursor_y as f32 - fy * dh - dh * 0.5;
+    (bx.round() as i32, by.round() as i32)
 }
 
 // ---------------------------------------------------------------------------
@@ -577,11 +629,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn click_vs_drag_threshold() {
-        assert!(is_click(0, 0));
-        assert!(is_click(3, -3));
-        assert!(!is_click(4, 0));
-        assert!(!is_click(0, -10));
+    fn click_vs_drag_threshold_scales_with_dpi() {
+        // 100% 屏：4 物理像素容差。
+        assert!(is_click_scaled(0, 0, 1.0));
+        assert!(is_click_scaled(4, -4, 1.0));
+        assert!(!is_click_scaled(5, 0, 1.0));
+        // 200% 屏：容差 8 物理像素（仍是 4 逻辑像素），轻微手抖不再误判拖动。
+        assert!(is_click_scaled(6, -6, 2.0));
+        assert!(is_click_scaled(8, 0, 2.0));
+        assert!(!is_click_scaled(9, 0, 2.0));
+        assert!(!is_click_scaled(0, -20, 2.0));
+    }
+
+    #[test]
+    fn drag_keeps_cursor_on_same_ball_point_across_dpi() {
+        let size = BallSize::Medium;
+        let d = size.diameter();
+        let (bx0, by0) = (100, 200);
+        // 在 100% 屏按下距球心右下 0.25 球径的位置。
+        let (cx0, cy0) = (
+            (bx0 as f32 + d * 0.75).round() as i32,
+            (by0 as f32 + d * 0.25).round() as i32,
+        );
+        let (fx, fy) = grab_fraction(bx0, by0, cx0, cy0, size, 1.0, 1.0);
+        assert!((fx - 0.25).abs() < 0.01);
+        assert!((fy + 0.25).abs() < 0.01);
+        // 回到原屏原位置应还原球左上角。
+        let (bx, by) = drag_ball_origin(cx0, cy0, fx, fy, size, 1.0, 1.0);
+        assert_eq!((bx, by), (bx0, by0));
+        // 拖到 200% 屏（球物理直径翻倍）：同一光标像素仍钉在球的同一相对点。
+        let (cx1, cy1) = (1000, 800);
+        let (bx1, by1) = drag_ball_origin(cx1, cy1, fx, fy, size, 2.0, 2.0);
+        let d2 = d * 2.0;
+        let center = (bx1 as f32 + d2 / 2.0, by1 as f32 + d2 / 2.0);
+        assert!((cx1 as f32 - center.0 - fx * d2).abs() < 1.0);
+        assert!((cy1 as f32 - center.1 - fy * d2).abs() < 1.0);
     }
 
     #[test]

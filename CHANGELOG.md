@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- **悬浮队列环：修复拖拽时的系统强调色整窗边框 + 高 DPI 单击总被当成移动 + 跨 DPI 显示器拖拽样式错乱/裁剪**：
+  - **金色边框根因**：`show_balloon` 把 `DWMWA_NCRENDERING_POLICY` 设成了 `1`（`DWMNCRP_ENABLED`，误当成关闭），且未关闭 Win11 圆角与系统边框色；悬浮球窗口一旦被激活（拖拽 `SetCapture` 等路径），DWM 就沿 300×236 透明承载窗画出系统强调色圆角框（用户截图采样为 `#FFB900`）。现改为 `DWMNCRP_DISABLED(2)` + `DWMWA_WINDOW_CORNER_PREFERENCE=DONOTROUND(1)` + `DWMWA_BORDER_COLOR=DWMWA_COLOR_NONE`，子类化 WndProc 同时吞掉 `WM_NCACTIVATE`/`WM_NCPAINT`，激活态下也不再出现整窗金色/灰色轮廓。
+  - **单击总被当成拖动根因**：点击容差 `CLICK_SLOP_PX=3` 是物理像素，本机 200% 主屏上仅有 1.5 逻辑像素，正常单击轻微手抖即被判为拖动（抑制 `FloatBallClick`、只发 `FloatBallMoved`）。现改为 `CLICK_SLOP_DIP=4.0` 按按下时窗口 DPI 换算（100% 屏 4px、200% 屏 8px），点击/移动判定改用真实窗口位置 + 当前 DPI 反算球原点，不再用过期的按下坐标。
+  - **跨 DPI 错乱根因**：旧版全链路用「窗口左上角」探测显示器 DPI 来定窗口尺寸，但跨在两块不同 DPI 屏上时窗口 DPI 由主体/球心决定，左上角与球心可能分属不同屏，导致 GPUI 按 1x 渲染而窗口被改成 2x（或反向：窗口 300×236 裁掉 600×472 渲染的右半边）；同时拖拽锚点固定为按下时窗口左上角，跨屏缩放后光标在球上的抓取点会跳变，松手又用滞后的 `last` 反算落点。现新增 `ball_placement`（按球心迭代取目标屏缩放）、`force_window_dpi`（先整窗挪进目标屏内部触发 `WM_DPICHANGED`，再移回最终位置并校正 `300×236 × scale` 物理尺寸）、`apply` 检测窗口 DPI 与目标屏不一致时重新落位；拖拽改为按光标所在屏缩放 + 归一化抓取比例 `grab_fraction`/`drag_ball_origin` 逐帧重算球原点，worker 按目标屏 DPI 同步落位；松手清空 `placed` 缓存，由逻辑层回发最终落点帧走完整 Show 统一收口。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 345 passed / 6 ignored（新增 `click_vs_drag_threshold_scales_with_dpi`、`drag_keeps_cursor_on_same_ball_point_across_dpi`）。真机 Release 部署后用真实鼠标输入回归：100%↔200% 拖拽全程窗口在 `300×236@dpi96` 与 `600×472@dpi192` 间正确切换，PrintWindow 抓图球体完整无裁剪；200% 屏按下后抖动 6px 松开正常打开剪贴板且悬浮窗位置不变；临时激活悬浮窗后桌面实拍逐像素扫描边框带金色像素 0；拖拽停在 DPI 边界线上松手后仍为 `300×236@dpi96` 且球体完整可见。
+
 - **悬浮球普通态图片圆放大**：普通模式没有模式标签占位，环心图片圆的直径由 `2.2em`（约 35px）放大到 `3.0em`（约 48px，占球内圈直径约 86%），距内环沿留约 2.8u 呼吸间隙，不再浪费球心空间；队列态仍保持 `1.8em` 给下方 FIFO/LIFO 标签留位。`cargo test -p clipx-app --bin clipx` 344 passed / 6 ignored，Release 部署后 PrintWindow 抓图确认放大后的图片圆完整、不压内环。
 
 - **桌面悬浮剪贴板队列环（按 OpenDesign `floating-icons.html` 1:1 还原）**：

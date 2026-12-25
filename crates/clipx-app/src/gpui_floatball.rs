@@ -14,14 +14,18 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use crate::float_ball::{
-    BallKind, BallMode, BallSize, FloatBallFrame, BALLOON_H, BALLOON_W, CAPSULE_GAP,
-    CAPSULE_MAX_W,
+    BallKind, BallMode, BallSize, FloatBallFrame, CAPSULE_GAP, CAPSULE_MAX_W,
 };
 use crate::gpui_popup::{hwnd_raw, paint, rgba_hex};
 use crate::logic::AppEvt;
 
 enum BallOp {
-    Show { dark: bool, x: i32, y: i32 },
+    Show {
+        dark: bool,
+        ball_x: i32,
+        ball_y: i32,
+        size: BallSize,
+    },
     Hide,
 }
 
@@ -1368,7 +1372,8 @@ pub struct FloatBall {
     frame: FloatBallFrame,
     visible: bool,
     /// 当前落位（承载窗左上角，物理像素）：同位置的重复帧不再挪窗。
-    placed: Option<(i32, i32)>,
+    /// 已落位记录 `(窗口左上角 x, y, 目标 DPI)`：位置或 DPI 任一不匹配都重新落位。
+    placed: Option<(i32, i32, u32)>,
     /// 一次按下-松开会话进行中（防重复起轮询）。
     pressing: bool,
     hovered: bool,
@@ -1450,8 +1455,8 @@ impl FloatBall {
                 });
                 for op in ops {
                     match op {
-                        BallOp::Show { dark, x, y } => {
-                            crate::gpui_float::show_balloon(raw, dark, x, y, BALLOON_W, BALLOON_H);
+                        BallOp::Show { dark, ball_x, ball_y, size } => {
+                            crate::gpui_float::show_balloon_at_ball(raw, dark, ball_x, ball_y, size);
                         }
                         BallOp::Hide => crate::gpui_float::hide_float(raw),
                     }
@@ -1703,14 +1708,19 @@ impl FloatBall {
             None => crate::gpui_float::default_ball_pos(d),
         };
         let (wx, wy) = crate::gpui_float::ball_window_pos(bx, by, frame.size);
+        let target_dpi = crate::gpui_float::ball_target_dpi(bx, by, frame.size);
+        let key = (wx, wy, target_dpi);
+        // 窗口当前 DPI 与球所在屏不一致时（例如跨屏拖完后系统滞后/旧状态）也要重新落位修正。
+        let dpi_mismatch = target_dpi != 0 && crate::gpui_float::window_dpi(self.raw) != target_dpi;
         let size_changed = prev.size != frame.size;
-        if !was_visible || self.placed != Some((wx, wy)) || size_changed {
+        if !was_visible || self.placed != Some(key) || size_changed || dpi_mismatch {
             self.visible = true;
-            self.placed = Some((wx, wy));
+            self.placed = Some(key);
             ops.push(BallOp::Show {
                 dark: frame.dark,
-                x: wx,
-                y: wy,
+                ball_x: bx,
+                ball_y: by,
+                size: frame.size,
             });
         } else {
             self.visible = true;
@@ -1750,13 +1760,29 @@ impl FloatBall {
         let size = self.frame.size;
         let (sx, sy) = crate::gpui_float::cursor_pos();
         let (ox, oy) = crate::gpui_float::window_origin(raw);
+        // 按下时以窗口实际 DPI 还原球在窗内的像素位置，记录「光标在球上的相对抓取点」
+        // （相对球径的比例）。跨 DPI 屏拖动时球物理直径会变，按比例抓取才不会跳球。
+        let (scale_x, scale_y) = crate::gpui_float::window_scale(raw);
+        let press_scale = scale_x as f32;
+        let (ball_x0, ball_y0) =
+            crate::gpui_float::ball_origin_from_window(raw, ox, oy, size);
+        let (grab_fx, grab_fy) = crate::float_ball::grab_fraction(
+            ball_x0,
+            ball_y0,
+            sx,
+            sy,
+            size,
+            scale_x as f32,
+            scale_y as f32,
+        );
         // mac：窗口服务器原生拖动（跟手）；其余平台下面的轮询里逐帧挪窗。
         #[cfg(target_os = "macos")]
         crate::mac_win::begin_native_drag(raw, 0);
         let _ = window;
         let evt_tx = self.evt_tx.clone();
         cx.spawn(async move |this, cx| {
-            let mut last = (ox, oy);
+            let mut last_ball = (ball_x0, ball_y0);
+            let mut last_queued: Option<crate::gpui_float::DragBallTarget> = None;
             let mut dragged = false;
             loop {
                 cx.background_executor()
@@ -1764,37 +1790,50 @@ impl FloatBall {
                     .await;
                 let (cx_, cy_) = crate::gpui_float::cursor_pos();
                 let (dx, dy) = (cx_ - sx, cy_ - sy);
-                if !crate::float_ball::is_click(dx, dy) {
+                // 点击容差是逻辑像素，按按下时所在屏 DPI 换算，避免高 DPI 屏上轻微手抖被判拖动。
+                if !crate::float_ball::is_click_scaled(dx, dy, press_scale) {
                     dragged = true;
                 }
-                if !cfg!(target_os = "macos") && dragged && (ox + dx, oy + dy) != last {
-                    last = (ox + dx, oy + dy);
-                    crate::gpui_float::queue_window_move(raw, last.0, last.1);
+                if !cfg!(target_os = "macos") && dragged {
+                    let target = crate::gpui_float::drag_ball_target_at_cursor(
+                        cx_, cy_, grab_fx, grab_fy, size,
+                    );
+                    last_ball = (target.bx, target.by);
+                    if last_queued != Some(target) {
+                        last_queued = Some(target);
+                        crate::gpui_float::queue_ball_drag_move(raw, target, size);
+                    }
                 }
                 if !crate::gpui_float::left_button_down() {
                     break;
                 }
             }
             if cfg!(target_os = "macos") {
-                last = crate::gpui_float::window_origin(raw);
-                dragged = dragged || !crate::float_ball::is_click(last.0 - ox, last.1 - oy);
+                let (wox, woy) = crate::gpui_float::window_origin(raw);
+                last_ball = crate::gpui_float::ball_origin_from_window(raw, wox, woy, size);
+                dragged = dragged
+                    || !crate::float_ball::is_click_scaled(wox - ox, woy - oy, press_scale);
             }
+            // 点击：用实际窗口位置 + 窗口当前 DPI 反算球原点，不用过期的按下时坐标。
+            let (wox, woy) = crate::gpui_float::window_origin(raw);
+            let click_ball = crate::gpui_float::ball_origin_from_window(raw, wox, woy, size);
+            let release_ball = last_ball;
             let _ = this.update(cx, |ui, cx| {
                 let now = Instant::now();
                 ui.pressing = false;
                 ui.press_t = ui.press_t.retarget(now, 0.0, 200.0);
                 if dragged {
-                    ui.placed = Some(last);
+                    // 清掉落位缓存，让逻辑层回发的最终落点帧走一次完整 Show：
+                    // 统一完成跨屏 DPI 同步、尺寸校正与最终落位。
+                    ui.placed = None;
                 }
                 ui.kick_animation(cx);
                 cx.notify();
             });
             let evt = if dragged {
-                let (bx, by) = crate::gpui_float::ball_origin_from_window(last.0, last.1, size);
-                AppEvt::FloatBallMoved(bx, by)
+                AppEvt::FloatBallMoved(release_ball.0, release_ball.1)
             } else {
-                let (bx, by) = crate::gpui_float::ball_origin_from_window(ox, oy, size);
-                AppEvt::FloatBallClick(bx, by)
+                AppEvt::FloatBallClick(click_ball.0, click_ball.1)
             };
             if evt_tx.send(evt).is_err() {
                 eprintln!("悬浮球：事件发送失败（逻辑线程已退出）");
