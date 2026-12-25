@@ -3743,7 +3743,11 @@ fn handle(
             }
             if let KeyEvt::SpacePreviewOpen { frame } = &k {
                 let frame = *frame;
+                // explorer_shell 仅 Windows 编译；其他平台没有资源管理器选中采集，按「未选中」处理并收起预览。
+                #[cfg(windows)]
                 let files = crate::explorer_shell::selected_files_for_frame(frame);
+                #[cfg(not(windows))]
+                let files: Vec<String> = Vec::new();
                 let path = files
                     .into_iter()
                     .find(|p| std::path::Path::new(p).is_file());
@@ -8924,7 +8928,7 @@ fn paste_from_ball(
         }
         #[cfg(target_os = "macos")]
         {
-            state.foreground_at_show = crate::mac_win::frontmost_app_pid();
+            state.foreground_at_show = crate::mac_win::frontmost_pid();
         }
     }
     // 弹窗此前若已打开：paste_list_item 会先收起再贴，避免列表与粘贴抢焦点。

@@ -4,6 +4,9 @@
 
 ## v0.10.48 — 2026-12-25
 
+- **修复 macOS / Linux 发布构建失败**：
+  - `logic.rs` 中资源管理器空格预览调用 `explorer_shell::selected_files_for_frame`（该模块仅 Windows 编译）未做平台条件编译，非 Windows 平台改成空选中列表并按未选中收起预览；macOS 的 `foreground_at_show` 初始化改调实际存在的 `mac_win::frontmost_pid()`（原引用不存在的 `frontmost_app_pid`）。
+
 - **修复悬浮球双击粘贴时剪贴板弹窗仍会闪现再收起**：
   - **问题**：旧实现第一击抬起即发送 `FloatBallClick` 呼出剪贴板，第二击才发送 `FloatBallDoubleClick` 粘贴并收起，双击时弹窗总会闪一下。
   - **修复**：`gpui_floatball` 新增 `PendingClick` 挂起单击——抬起只记录球位置与按下时刻，不立即呼出；16ms 轮询 `flush_pending_click` 在 `double_click_ms` 到期仍无第二击才结算为 `FloatBallClick`。窗口内第二次按下在 `begin_press` 消费挂起项改判双击，抬起直接发送 `FloatBallDoubleClick` 直达粘贴，弹窗全程不出现（窗口到期但轮询未结算时先补发上次单击；隐藏、开菜单、右键、弹窗开合变化都会清理挂起项）。`paste_from_ball` 在弹窗未打开时直接以当前前台窗为目标粘贴。
