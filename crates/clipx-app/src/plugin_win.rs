@@ -161,6 +161,7 @@ mod tests {
         CfgRow {
             label: "L",
             help: "H",
+            group: "",
             kind: CfgKind::Toggle { key, on: true },
         }
     }

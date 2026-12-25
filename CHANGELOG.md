@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- **修复设置窗无标题/点击穿透/不可拖拽关闭 + 设置项改下拉选择并重构分组排版 + 修复悬浮球双击粘贴变开关**：
+  - **设置窗根因与修复**：隐藏设置/密码库窗时误走 `hide_float`，对承载窗写入 `WS_EX_LAYERED | WS_EX_TRANSPARENT`，再次打开整窗点击穿透，无法点击、拖拽或点 × 关闭；同时 `gpui_popup` 里两个窗的 `TitlebarOptions.title` 为 `None`，任务栏只有图标没标题。现 `style_document` 显式清理 `WS_EX_LAYERED|WS_EX_TRANSPARENT` 并置 `WS_EX_TOPMOST|WS_EX_APPWINDOW`，新增 `hide_document`（Windows 只 `ShowWindow(SW_HIDE)`，不写穿透样式），设置窗/密码库窗隐藏改走它；补窗口标题「Clipx 设置」「Clipx 密码库」，设置窗尺寸调整为 860×640。
+  - **设置界面重构**：`CfgRow` 增加 `group` 子分组；`CfgKind::Choice` 改为 `{key, value, label, options}`，所有点击循环项（主题、面板键、弹窗位置、点击隐藏、粘贴方式、悬浮环尺寸、对话框跟随、快速查找打开/跟随、检索引擎、OCR 引擎）全部改为可展开候选列表的下拉选择器（当前项勾选并标注「当前」，点候选按原始值落盘、即时生效），不再「点一下换一档却不知道能切到啥」；`cfg_choice_apply(s, key, value)` 改为白名单按值写入并拒收非法值；右侧详情改为「模式色竖条 + 子分组标题 + 圆角分组卡片」，细化常规、剪贴板、记录与检索、文件夹跳转、快速查找、行内补全、密码库、OCR、预览窗格、空格预览、高级、关于各分区的分组与排版。
+  - **双击悬浮球回归根因与修复**：旧实现按下只置 `pressing = true`，依赖 16ms 拖动轮询采样到左键松开后才结算发事件；首击呼出弹窗期间主线程忙碌，轮询若没采到两击之间的松开，第二击按下会被并入第一按压，最终只发一次 `FloatBallClick` 把首击打开的弹窗收起。现球元素直接绑定 `on_mouse_up`，抬起立即走唯一结算出口 `finish_press(cx)`（按配置 `double_click_ms` 在第二次按下判定双击、单击记按下时刻、双击/拖动清空）；轮询只负责拖动挪窗 + 丢 UP 兜底；新按压遇到未结算的旧按压先结算旧按压，绝不吞第二击。
+  - **验证**：`cargo test -p clipx-app --bin clipx` 352 passed / 6 ignored（`cfg_choice_sets_known_values_and_rejects_unknown` 覆盖按值落盘/非法值拒收，新增 `choice_rows_expose_all_candidates_and_groups_are_contiguous` 锁定候选表与分组连续性）；Release 部署后真机实测：设置窗 `ex=0x00240008`（无 `WS_EX_LAYERED|WS_EX_TRANSPARENT`，含 `WS_EX_APPWINDOW`）、标题「Clipx 设置」；右键菜单打开设置→拖标题栏整窗平移→点导航切到剪贴板/高级/关于均正常→点开「悬浮环尺寸」下拉显示 小/标准/大 且当前项勾选「当前」→选「大」`settings.json` 即时落盘、再选回「标准」还原→点 × 正常隐藏且无穿透样式；悬浮球慢速两击（间隔 700ms）严格开→关、快速双击（100ms）首击开弹窗第二击触发粘贴（当前桌面处于锁屏状态，剪贴板写入被系统拒绝，`paste.log` 记录一次单条粘贴尝试，真实粘贴落入目标窗待解锁后复验）。
+
 - **双击间隔阈值可配置 + 剪贴板弹窗跟随悬浮球拖动**：
   - **双击间隔阈值**：新增设置 `double_click_ms`（设置 → 剪贴板 → 「双击间隔阈值」，150~1000ms，默认 500ms）；列表行双击粘贴（`handle_row_click`）与悬浮球双击直达粘贴（`gpui_floatball`）共用同一配置，不再依赖系统固定 `GetDoubleClickTime`。GPUI 列表行点击统一交逻辑层判定单击/双击，避免系统阈值覆盖用户配置；悬浮球改为本地记录上一次单击抬起时间，按下时按配置阈值判定双击，拖动/右键菜单会清空待双击状态。
   - **弹窗跟随**：剪贴板主弹窗可见时，拖动悬浮球会在每帧移动球的同时，按拖动起点记录的「球→弹窗」相对位置一起平移主弹窗（并联动已展开的预览窗），按目标屏工作区钳制避免滑出屏幕；拖动结束弹窗停在跟随后的位置保持打开（不会因拖动关闭或跳回旧锚点）。

@@ -46,6 +46,8 @@ pub struct SettingsWindow {
     /// 打开时以哪一点所在显示器为落点（剪贴板弹窗中心；None = 本窗所在屏）。
     anchor: Option<(i32, i32)>,
     drag_origin: Option<(i32, i32, i32, i32)>,
+    /// 当前展开的下拉选择行 key（None = 都收起）。展开列表渲染在该行下方卡片内。
+    open_choice: Option<String>,
 }
 
 impl SettingsWindow {
@@ -132,14 +134,15 @@ impl SettingsWindow {
                     match op {
                         Op::Show { dark, glass, scale, anchor } => crate::gpui_float::show_document(
                             raw,
-                            780.0,
-                            620.0,
+                            860.0,
+                            640.0,
                             dark,
                             glass,
                             scale,
                             anchor,
                         ),
-                        Op::Hide => crate::gpui_float::hide_float(raw),
+                        // 文档窗用 hide_document：只收窗，不写悬浮球整窗穿透样式（否则再打开无法操作）。
+                        Op::Hide => crate::gpui_float::hide_document(raw),
                     }
                 }
             }
@@ -184,6 +187,7 @@ impl SettingsWindow {
             glass: false,
             anchor: None,
             drag_origin: None,
+            open_choice: None,
         }
     }
 
@@ -199,7 +203,27 @@ impl SettingsWindow {
         let show = show && !self.visible;
         self.dark = snap.dark;
         self.glass = snap.glass;
-        self.selected = clamp_selected(&snap, selected);
+        let next_selected = clamp_selected(&snap, selected);
+        if next_selected != self.selected {
+            // 切走设置组时收起下拉，避免残留展开态落到新页面上。
+            self.open_choice = None;
+        }
+        self.selected = next_selected;
+        // 下拉 key 在当前组不存在（行被阶段门控隐藏）时也收起。
+        if let Some(open_key) = self.open_choice.clone() {
+            let still_there = snap
+                .sections
+                .get(self.selected)
+                .map(|sec| {
+                    sec.rows.iter().any(|r| {
+                        matches!(&r.kind, CfgKind::Choice { key, .. } if *key == open_key)
+                    })
+                })
+                .unwrap_or(false);
+            if !still_there {
+                self.open_choice = None;
+            }
+        }
         // 文本行：建/同步输入框（值不同才写，避免光标跳）。
         if let Some(sec) = snap.sections.get(self.selected) {
             let rows: Vec<(String, String, i32)> = sec
@@ -289,6 +313,7 @@ impl SettingsWindow {
             return;
         }
         self.visible = false;
+        self.open_choice = None;
         ops.push(Op::Hide);
         cx.notify();
     }
@@ -314,6 +339,337 @@ impl SettingsWindow {
 
     fn pal(&self) -> Pal {
         Pal::new(self.dark, "Off", 0x139493, self.glass)
+    }
+
+    /// 单行配置的渲染：左侧标签 + 说明，右侧控件；下拉选择展开时在行下方列出全部候选项。
+    fn cfg_row_element(
+        &self,
+        ri: usize,
+        is_last: bool,
+        row: &crate::section::CfgRow,
+        pal: Pal,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let surface = paint(pal.surface);
+        let text = paint(pal.text);
+        let secondary = paint(pal.secondary);
+        let muted = paint(pal.muted);
+        let accent = paint(pal.mode);
+        let border = rgba_hex(pal.border, if pal.dark { 0x66 } else { 0x88 });
+        let hair = rgba_hex(pal.separator, if pal.dark { 0xB0 } else { 0xCC });
+        let danger = paint(pal.danger);
+
+        let wrap = |inner: Div| -> Div {
+            div()
+                .w_full()
+                .when(!is_last, |d| d.border_b_1().border_color(hair))
+                .px(px(14.))
+                .py(px(10.))
+                .child(inner)
+        };
+
+        match &row.kind {
+            CfgKind::Info { text: t, warn } => {
+                return wrap(
+                    div()
+                        .w_full()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(if *warn { danger } else { secondary })
+                        .child(t.clone()),
+                )
+                .into_any_element();
+            }
+            CfgKind::Progress { value } => {
+                let v = *value;
+                return wrap(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(6.))
+                                .rounded(px(3.))
+                                .bg(rgba_hex(pal.border, 0xAA))
+                                .child(
+                                    div()
+                                        .h(px(6.))
+                                        .rounded(px(3.))
+                                        .w(px(if v < 0. { 140. } else { 140.0 * v.clamp(0., 1.) }))
+                                        .bg(accent),
+                                ),
+                        )
+                        .when(v >= 0., |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(secondary)
+                                    .child(format!("{}%", (v * 100.0).round() as i32)),
+                            )
+                        }),
+                )
+                .into_any_element();
+            }
+            _ => {}
+        }
+
+        let mut left = div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.));
+        if !row.label.is_empty() {
+            left = left.child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text)
+                    .child(row.label),
+            );
+        }
+        if !row.help.is_empty() {
+            left = left.child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(muted)
+                    .child(row.help),
+            );
+        }
+
+        let mut right = div().flex_shrink_0().flex().items_center().gap(px(8.));
+        let mut extra: Option<AnyElement> = None;
+
+        match &row.kind {
+            CfgKind::Toggle { key, on } => {
+                let tx = self.evt_tx.clone();
+                let k = key.to_string();
+                let on = *on;
+                right = right.child(
+                    div()
+                        .id(("tg", ri))
+                        .w(px(38.))
+                        .h(px(20.))
+                        .rounded(px(10.))
+                        .bg(if on { accent } else { rgba_hex(pal.border, 0xAA) })
+                        .relative()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .left(px(if on { 20. } else { 2. }))
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded(px(8.))
+                                .bg(if on { paint(0xFFFFFF) } else { paint(pal.card) }),
+                        )
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = tx.send(AppEvt::CfgBool(k.clone()));
+                            cx.stop_propagation();
+                        }),
+                );
+            }
+            CfgKind::Text { key, width, .. } => {
+                if let Some(input) = self.inputs.get(*key).cloned() {
+                    right = right.child(
+                        div()
+                            .w(px(*width as f32 + 16.))
+                            .h(px(30.))
+                            .rounded(px(6.))
+                            .bg(surface)
+                            .border_1()
+                            .border_color(border)
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .child(Input::new(&input).appearance(false).h_full().w_full()),
+                    );
+                }
+            }
+            CfgKind::Choice { key, value, label, options } => {
+                let open = self.open_choice.as_deref() == Some(*key);
+                let k = key.to_string();
+                right = right.child(
+                    div()
+                        .id(("sel", ri))
+                        .h(px(30.))
+                        .min_w(px(150.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if open { accent } else { border })
+                        .bg(surface)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
+                        .text_size(px(12.))
+                        .text_color(text)
+                        .child(div().child(label.clone()))
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(muted)
+                                .child(if open { "▴" } else { "▾" }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_choice = if this.open_choice.as_deref()
+                                    == Some(k.as_str())
+                                {
+                                    None
+                                } else {
+                                    Some(k.clone())
+                                };
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                );
+                if open {
+                    // 候选列表直接展开在该行下方：全部候选项 + 当前勾选都一眼可见，
+                    // 不再「点一下切一档，不知道下一档是什么」。
+                    let mut list = div().w_full().flex().flex_col().gap(px(2.)).pt(px(2.));
+                    for (oi, (v, l)) in options.iter().enumerate() {
+                        let cur = v == value;
+                        let tx2 = self.evt_tx.clone();
+                        let k2 = key.to_string();
+                        let v2 = v.clone();
+                        list = list.child(
+                            div()
+                                .id(("opt", (ri as u64) * 1000 + oi as u64))
+                                .h(px(30.))
+                                .w_full()
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .when(cur, |d| d.bg(rgba_hex(pal.mode, 0x1A)))
+                                .when(!cur, |d| d.hover(|s| s.bg(rgba_hex(pal.mode, 0x10))))
+                                .text_size(px(12.))
+                                .text_color(if cur { accent } else { text })
+                                .child(
+                                    div()
+                                        .w(px(12.))
+                                        .text_size(px(11.))
+                                        .text_color(accent)
+                                        .child(if cur { "✓" } else { "" }),
+                                )
+                                .child(div().flex_1().child(l.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(muted)
+                                        .child(if cur { "当前" } else { "" }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open_choice = None;
+                                        let _ = tx2.send(AppEvt::CfgChoice(
+                                            k2.clone(),
+                                            v2.clone(),
+                                        ));
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                    }
+                    extra = Some(list.into_any_element());
+                }
+            }
+            CfgKind::Action { key, label, danger: d, enabled } => {
+                let tx = self.evt_tx.clone();
+                let k = key.to_string();
+                let en = *enabled;
+                let d = *d;
+                right = right.child(
+                    div()
+                        .h(px(30.))
+                        .px(px(12.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if d { rgba_hex(pal.danger, 0x88) } else { border })
+                        .bg(surface)
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(if !en { muted } else if d { danger } else { text })
+                        .when(en, |this| {
+                            this.cursor_pointer().hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
+                        })
+                        .child(label.clone())
+                        .when(en, |this| {
+                            this.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = tx.send(AppEvt::CfgAction(k.clone()));
+                                cx.stop_propagation();
+                            })
+                        }),
+                );
+            }
+            CfgKind::Record { slot, label, recording } => {
+                let tx = self.evt_tx.clone();
+                let s = *slot;
+                let rec = *recording;
+                right = right.child(
+                    div()
+                        .h(px(30.))
+                        .px(px(12.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if rec { accent } else { border })
+                        .bg(if rec { rgba_hex(pal.mode, 0x1E) } else { surface })
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(if rec { accent } else { text })
+                        .child(if rec {
+                            "按下快捷键… Esc 取消".to_string()
+                        } else {
+                            label.clone()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = tx.send(AppEvt::CfgRecord(s));
+                            cx.stop_propagation();
+                        }),
+                );
+            }
+            CfgKind::Slider { value, .. } => {
+                let v = *value;
+                right = right
+                    .child(div().w(px(190.)).child(Slider::new(&self.opacity)))
+                    .child(
+                        div()
+                            .w(px(42.))
+                            .text_size(px(12.))
+                            .text_color(secondary)
+                            .child(format!("{}%", (v * 100.0).round() as i32)),
+                    );
+            }
+            _ => {}
+        }
+
+        let top = div()
+            .w_full()
+            .flex()
+            .items_start()
+            .gap(px(16.))
+            .child(left)
+            .child(right);
+        let mut body = div().w_full().flex().flex_col().gap(px(6.)).child(top);
+        if let Some(list) = extra {
+            // 候选列表与左列文案对齐（缩进 0，行满宽），在卡片内自然撑开，不被窗口裁剪。
+            body = body.child(div().w_full().pl(px(2.)).child(list));
+        }
+        wrap(body).into_any_element()
     }
 }
 
@@ -384,10 +740,15 @@ impl Render for SettingsWindow {
                             .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
                             .text_color(text).child(sec.name),
                     )
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let _ = tx.send(AppEvt::PluginSelect(idx));
-                        cx.stop_propagation();
-                    }),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_choice = None;
+                            let _ = tx.send(AppEvt::PluginSelect(idx));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
             );
         }
         nav = nav.child(div().flex_1()).child(
@@ -395,167 +756,81 @@ impl Render for SettingsWindow {
                 .child(format!("共 {} 项", self.snap.sections.len())),
         );
 
-        // ---- 右详情 ----
-        let mut detail = div().flex().flex_col().gap(px(8.)).p(px(14.)).w_full();
+        // ---- 右详情：标题 + 分组卡片（每组小标题 + 圆角卡片，行内左右两列） ----
+        let mut detail = div().flex().flex_col().gap(px(14.)).p(px(18.)).w_full();
         if let Some(sec) = self.snap.sections.get(selected) {
-            detail = detail
-                .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(text).child(sec.name))
-                .child(div().text_size(px(12.)).text_color(muted).child(sec.note));
+            detail = detail.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .pb(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .line_height(px(26.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(text)
+                            .child(sec.name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(muted)
+                            .child(sec.note),
+                    ),
+            );
 
-            for (ri, row) in sec.rows.iter().enumerate() {
-                match &row.kind {
-                    CfgKind::Info { text: t, warn } => {
-                        detail = detail.child(
-                            div().w_full().px(px(2.)).text_size(px(12.))
-                                .text_color(if *warn { danger } else { secondary })
-                                .child(t.clone()),
-                        );
-                    }
-                    _ => {
-                        let mut line = div().w_full().flex().items_start().gap(px(12.));
-                        // 左列：label + help
-                        let mut left = div().w(px(170.)).flex_shrink_0().flex().flex_col().gap(px(1.));
-                        if !row.label.is_empty() {
-                            left = left.child(
-                                div().h(px(18.)).line_height(px(18.)).text_size(px(12.5))
-                                    .text_color(text).child(row.label),
-                            );
-                        }
-                        if !row.help.is_empty() {
-                            left = left.child(
-                                div().text_size(px(10.5)).text_color(muted).child(row.help),
-                            );
-                        }
-                        line = line.child(left);
-
-                        let mut right = div().flex_1().min_w(px(0.)).flex().items_center().gap(px(8.));
-                        match &row.kind {
-                            CfgKind::Toggle { key, on } => {
-                                let tx = self.evt_tx.clone();
-                                let k = key.to_string();
-                                let on = *on;
-                                right = right.child(
-                                    div()
-                                        .id(("tg", ri))
-                                        .w(px(38.)).h(px(20.)).rounded(px(10.))
-                                        .bg(if on { accent } else { rgba_hex(pal.border, 0xAA) })
-                                        .relative().cursor_pointer()
-                                        .child(
-                                            div().absolute().top(px(2.))
-                                                .left(px(if on { 20. } else { 2. }))
-                                                .w(px(16.)).h(px(16.)).rounded(px(8.))
-                                                .bg(if on { paint(0xFFFFFF) } else { paint(pal.card) }),
-                                        )
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            let _ = tx.send(AppEvt::CfgBool(k.clone()));
-                                            cx.stop_propagation();
-                                        }),
-                                );
-                            }
-                            CfgKind::Text { key, width, .. } => {
-                                if let Some(input) = self.inputs.get(*key).cloned() {
-                                    right = right.child(
-                                        div().w(px(*width as f32 + 16.)).h(px(30.)).rounded(px(6.))
-                                            .bg(surface)
-                                            .border_1()
-                                            .border_color(border)
-                                            .px(px(8.))
-                                            .flex()
-                                            .items_center()
-                                            .child(
-                                                Input::new(&input)
-                                                    .appearance(false)
-                                                    .h_full()
-                                                    .w_full(),
-                                            ),
-                                    );
-                                }
-                            }
-                            CfgKind::Choice { key, label } => {
-                                let tx = self.evt_tx.clone();
-                                let k = key.to_string();
-                                right = right.child(
-                                    div().h(px(28.)).px(px(12.)).rounded(px(6.))
-                                        .border_1().border_color(border).bg(surface)
-                                        .flex().items_center().gap(px(6.)).cursor_pointer()
-                                        .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
-                                        .text_size(px(12.)).text_color(text)
-                                        .child(label.clone())
-                                        .child(div().text_size(px(10.)).text_color(muted).child("▸"))
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            let _ = tx.send(AppEvt::CfgChoice(k.clone()));
-                                            cx.stop_propagation();
-                                        }),
-                                );
-                            }
-                            CfgKind::Action { key, label, danger: d, enabled } => {
-                                let tx = self.evt_tx.clone();
-                                let k = key.to_string();
-                                let en = *enabled;
-                                let d = *d;
-                                right = right.child(
-                                    div().h(px(28.)).px(px(12.)).rounded(px(6.))
-                                        .border_1()
-                                        .border_color(if d { rgba_hex(pal.danger, 0x88) } else { border })
-                                        .bg(surface)
-                                        .flex().items_center().text_size(px(12.))
-                                        .text_color(if !en { muted } else if d { danger } else { text })
-                                        .when(en, |this| this.cursor_pointer().hover(|s| s.bg(rgba_hex(pal.mode, 0x14))))
-                                        .child(label.clone())
-                                        .when(en, |this| {
-                                            this.on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                let _ = tx.send(AppEvt::CfgAction(k.clone()));
-                                                cx.stop_propagation();
-                                            })
-                                        }),
-                                );
-                            }
-                            CfgKind::Record { slot, label, recording } => {
-                                let tx = self.evt_tx.clone();
-                                let s = *slot;
-                                let rec = *recording;
-                                right = right.child(
-                                    div().h(px(28.)).px(px(12.)).rounded(px(6.))
-                                        .border_1()
-                                        .border_color(if rec { accent } else { border })
-                                        .bg(if rec { rgba_hex(pal.mode, 0x1E) } else { surface })
-                                        .flex().items_center().text_size(px(12.))
-                                        .text_color(if rec { accent } else { text })
-                                        .child(if rec { "按下快捷键… Esc 取消".to_string() } else { label.clone() })
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            let _ = tx.send(AppEvt::CfgRecord(s));
-                                            cx.stop_propagation();
-                                        }),
-                                );
-                            }
-                            CfgKind::Slider { value, .. } => {
-                                let v = *value;
-                                right = right
-                                    .child(div().w(px(160.)).child(Slider::new(&self.opacity)))
-                                    .child(
-                                        div().w(px(40.)).text_size(px(12.)).text_color(secondary)
-                                            .child(format!("{}%", (v * 100.0).round() as i32)),
-                                    );
-                            }
-                            CfgKind::Progress { value } => {
-                                let v = *value;
-                                right = right.child(
-                                    div().flex_1().h(px(6.)).rounded(px(3.))
-                                        .bg(rgba_hex(pal.border, 0xAA))
-                                        .child(
-                                            div().h(px(6.)).rounded(px(3.))
-                                                .w(px(if v < 0. { 160. } else { 160.0 * v.clamp(0., 1.) }))
-                                                .bg(accent),
-                                        ),
-                                );
-                            }
-                            _ => {}
-                        }
-                        line = line.child(right);
-                        detail = detail.child(line);
-                    }
+            let rows = &sec.rows;
+            let mut start = 0usize;
+            while start < rows.len() {
+                let group = rows[start].group;
+                let mut end = start + 1;
+                while end < rows.len() && rows[end].group == group {
+                    end += 1;
                 }
+                if !group.is_empty() {
+                    detail = detail.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .pt(px(2.))
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(12.))
+                                    .rounded(px(1.5))
+                                    .bg(rgba_hex(pal.mode, 0xB0)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(secondary)
+                                    .child(group),
+                            ),
+                    );
+                }
+                let mut group_card = div()
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(page)
+                    .border_1()
+                    .border_color(border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col();
+                for ri in start..end {
+                    let is_last = ri + 1 == end;
+                    group_card = group_card
+                        .child(self.cfg_row_element(ri, is_last, &rows[ri], pal, cx));
+                }
+                detail = detail.child(group_card);
+                start = end;
             }
 
             // ---- 关联拓展包 ----

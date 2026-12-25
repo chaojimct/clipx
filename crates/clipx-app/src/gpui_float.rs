@@ -885,8 +885,8 @@ pub(crate) fn style_document(raw: isize, dark: bool, glass: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
         GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
-        WS_THICKFRAME,
+        SWP_NOSIZE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
     };
     if raw == 0 {
         return;
@@ -901,8 +901,12 @@ pub(crate) fn style_document(raw: isize, dark: bool, glass: bool) {
             | WS_MAXIMIZEBOX.0) as i32;
         let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !drop);
         // 设置/密码库窗永远压在最上层：从剪贴板点进来时不能被别的窗口盖住。
+        // 同时必须清掉悬浮球承载窗遗留的 LAYERED|TRANSPARENT（`hide_float` 会写入穿透样式）：
+        // 否则设置窗整窗点击穿透，既不能点、也不能拖、更不能关，任务栏按钮还会没有标题。
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST.0 as isize);
+        let clear = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+        let want = (WS_EX_TOPMOST.0 | WS_EX_APPWINDOW.0) as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !clear) | want);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -1465,3 +1469,23 @@ pub(crate) fn hide_float(raw: isize) {
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn hide_float(_raw: isize) {}
+
+/// 设置/密码库等文档窗的隐藏：只收窗，绝不写入悬浮球那套整窗穿透样式。
+/// （旧实现误用 `hide_float`：隐藏时给承载窗写 LAYERED|TRANSPARENT，下次 `show_document`
+/// 又不清理，导致设置窗一打开就整窗点击穿透、点不了拖不了关不掉。）
+#[cfg(windows)]
+pub(crate) fn hide_document(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let _ = ShowWindow(HWND(raw as *mut std::ffi::c_void), SW_HIDE);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_document(raw: isize) {
+    hide_float(raw);
+}

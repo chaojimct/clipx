@@ -991,11 +991,11 @@ fn run_loop(
             // ---- 统一设置窗：常驻隐藏，按需显示 ----
             let settings_options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(
-                    size(px(780.), px(620.)),
+                    size(px(860.), px(640.)),
                     cx,
                 )),
                 titlebar: Some(TitlebarOptions {
-                    title: None,
+                    title: Some("Clipx 设置".into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
@@ -1024,7 +1024,7 @@ fn run_loop(
                     cx,
                 )),
                 titlebar: Some(TitlebarOptions {
-                    title: None,
+                    title: Some("Clipx 密码库".into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),

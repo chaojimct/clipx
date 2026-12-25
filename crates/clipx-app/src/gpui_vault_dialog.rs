@@ -143,7 +143,7 @@ impl VaultDialogFloat {
                         Op::Resize { h } => {
                             crate::gpui_float::resize_document(raw, W, h);
                         }
-                        Op::Hide => crate::gpui_float::hide_float(raw),
+                        Op::Hide => crate::gpui_float::hide_document(raw),
                     }
                 }
                 if let Some(f) = focus_after {

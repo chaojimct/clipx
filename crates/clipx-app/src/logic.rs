@@ -358,8 +358,8 @@ pub enum AppEvt {
     CfgBool(String),
     /// 统一配置行：文本（每键尝试解析，合法即落盘；非法静默忽略，框留原文）。
     CfgText(String, String),
-    /// 统一配置行：循环选项（点一次进一档，即时落盘）。
-    CfgChoice(String),
+    /// 统一配置行：下拉选项（key, 选中的原始值；即时落盘，主题等走同一套扇出）。
+    CfgChoice(String, String),
     /// 统一配置行：动作按钮（导出/导入/探测/更新…，复用现成臂）。
     CfgAction(String),
     /// 统一配置行：快捷键录制槽（slot 沿用 SLOT_*，后端复用 WinState）。
@@ -2720,47 +2720,64 @@ fn cfg_text_apply(settings: &mut crate::settings::Settings, key: &str, text: &st
     true
 }
 
-/// 统一配置行循环选项（旧 handle_cycle 口径，写 live；主题即时预览走扇出）。
-fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
-    fn cycle(s: &str, opts: &[&str]) -> String {
-        let i = opts.iter().position(|o| *o == s).unwrap_or(0);
-        opts[(i + 1) % opts.len()].to_string()
+/// 按下拉选中的原始值写配置（带白名单校验，非法值一律拒收；主题等即时预览走同一扇出）。
+fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str, value: &str) -> bool {
+    fn one_of<'a>(value: &str, opts: &'a [&'a str]) -> Option<&'a str> {
+        opts.iter().copied().find(|o| *o == value)
     }
     match key {
-        "theme" => s.theme = cycle(&s.theme, &["System", "Dark", "Light"]),
+        "theme" => match one_of(value, &["System", "Dark", "Light"]) {
+            Some(v) => s.theme = v.to_string(),
+            None => return false,
+        },
         "ballsize" => {
-            s.floating_ball_size = cycle(
-                &s.floating_ball_size,
-                &[
-                    crate::float_ball::BallSize::Small.key(),
-                    crate::float_ball::BallSize::Medium.key(),
-                    crate::float_ball::BallSize::Large.key(),
-                ],
-            )
-        }
-        "pos" => s.popup_position = cycle(&s.popup_position, &["Caret", "Mouse"]),
-        "hide" => s.hide_on_click_outside ^= true,
-        "paste" => s.paste_mode = cycle(&s.paste_mode, &["CtrlV", "ShiftInsert"]),
-        "panel" => s.panel_key = cycle(&s.panel_key, &["Ctrl", "Alt", "Win", "CapsLock"]),
-        "follow" => s.filejump_follow_mode = cycle(&s.filejump_follow_mode, &["Dialog", "Mouse"]),
-        "engine" => {
-            s.filejump_search_engine =
-                cycle(&s.filejump_search_engine, crate::settings::SEARCH_ENGINES)
-        }
-        "qfopen" => {
-            s.explorer_quickfind_open_mode =
-                cycle(&s.explorer_quickfind_open_mode, &["Explorer", "DirectOpen"])
-        }
-        "qffollow" => {
-            s.explorer_quickfind_follow_mode =
-                cycle(&s.explorer_quickfind_follow_mode, &["Mouse", "Explorer"])
-        }
-        "ocrengine" => {
-            s.ocr_engine = cycle(&s.ocr_engine, crate::settings::ocr_engine_options());
-            if !["auto", "media", "rapid"].contains(&s.ocr_engine.as_str()) {
-                s.ocr_engine = "auto".to_string();
+            let keys = [
+                crate::float_ball::BallSize::Small.key(),
+                crate::float_ball::BallSize::Medium.key(),
+                crate::float_ball::BallSize::Large.key(),
+            ];
+            match one_of(value, &keys) {
+                Some(v) => s.floating_ball_size = v.to_string(),
+                None => return false,
             }
         }
+        "pos" => match one_of(value, &["Caret", "Mouse"]) {
+            Some(v) => s.popup_position = v.to_string(),
+            None => return false,
+        },
+        "hide" => match value {
+            "true" => s.hide_on_click_outside = true,
+            "false" => s.hide_on_click_outside = false,
+            _ => return false,
+        },
+        "paste" => match one_of(value, &["CtrlV", "ShiftInsert"]) {
+            Some(v) => s.paste_mode = v.to_string(),
+            None => return false,
+        },
+        "panel" => match one_of(value, &["Ctrl", "Alt", "Win", "CapsLock"]) {
+            Some(v) => s.panel_key = v.to_string(),
+            None => return false,
+        },
+        "follow" => match one_of(value, &["Dialog", "Mouse"]) {
+            Some(v) => s.filejump_follow_mode = v.to_string(),
+            None => return false,
+        },
+        "engine" => match one_of(value, crate::settings::SEARCH_ENGINES) {
+            Some(v) => s.filejump_search_engine = v.to_string(),
+            None => return false,
+        },
+        "qfopen" => match one_of(value, &["Explorer", "DirectOpen"]) {
+            Some(v) => s.explorer_quickfind_open_mode = v.to_string(),
+            None => return false,
+        },
+        "qffollow" => match one_of(value, &["Mouse", "Explorer"]) {
+            Some(v) => s.explorer_quickfind_follow_mode = v.to_string(),
+            None => return false,
+        },
+        "ocrengine" => match one_of(value, crate::settings::ocr_engine_options()) {
+            Some(v) => s.ocr_engine = v.to_string(),
+            None => return false,
+        },
         _ => return false,
     }
     true
@@ -4208,8 +4225,8 @@ fn handle(
                 }
             }
         }
-        AppEvt::CfgChoice(key) => {
-            if cfg_choice_apply(&mut state.settings, &key) {
+        AppEvt::CfgChoice(key, value) => {
+            if cfg_choice_apply(&mut state.settings, &key, &value) {
                 if crate::settings::save(&deps.settings_path, &state.settings).is_err() {
                     notify_error(state, deps, "设置保存失败");
                 } else {
@@ -13874,7 +13891,7 @@ fn ball_event_relevant(evt: &AppEvt) -> bool {
             | AppEvt::FloatBallDoubleClick
             | AppEvt::TrayClear
             | AppEvt::CfgBool(_)
-            | AppEvt::CfgChoice(_)
+            | AppEvt::CfgChoice(..)
             | AppEvt::AppearancePref { .. }
             | AppEvt::WpfImported { .. }
             | AppEvt::SysHistoryBackfilled { .. }
@@ -17963,24 +17980,32 @@ mod tests {
     }
 
     #[test]
-    fn cfg_choice_cycles_and_wraps() {
+    fn cfg_choice_sets_known_values_and_rejects_unknown() {
         let mut s = crate::settings::Settings::default();
-        // theme 三档循环不断（System→Dark→Light→System…）。
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..4 {
-            assert!(cfg_choice_apply(&mut s, "theme"));
-            seen.insert(s.theme.clone());
-        }
-        assert_eq!(seen.len(), 3);
-        // hide 是二态翻转。
-        let before = s.hide_on_click_outside;
-        assert!(cfg_choice_apply(&mut s, "hide"));
-        assert_eq!(s.hide_on_click_outside, !before);
-        // 非法现值回正（旧 handle_cycle 口径）。
-        s.ocr_engine = "???".to_string();
-        assert!(cfg_choice_apply(&mut s, "ocrengine"));
-        assert!(["auto", "media", "rapid"].contains(&s.ocr_engine.as_str()));
-        assert!(!cfg_choice_apply(&mut s, "nope"));
+        // 下拉按原始值写入（不再点击循环）。
+        assert!(cfg_choice_apply(&mut s, "theme", "Dark"));
+        assert_eq!(s.theme, "Dark");
+        assert!(cfg_choice_apply(&mut s, "theme", "Light"));
+        assert_eq!(s.theme, "Light");
+        assert!(cfg_choice_apply(&mut s, "theme", "System"));
+        assert_eq!(s.theme, "System");
+        // 白名单之外的值拒收，原值不动。
+        assert!(!cfg_choice_apply(&mut s, "theme", "Blue"));
+        assert_eq!(s.theme, "System");
+        assert!(cfg_choice_apply(&mut s, "hide", "true"));
+        assert!(s.hide_on_click_outside);
+        assert!(cfg_choice_apply(&mut s, "hide", "false"));
+        assert!(!s.hide_on_click_outside);
+        assert!(!cfg_choice_apply(&mut s, "hide", "maybe"));
+        assert!(!s.hide_on_click_outside);
+        assert!(cfg_choice_apply(&mut s, "ballsize", "Large"));
+        assert_eq!(s.floating_ball_size, "Large");
+        assert!(!cfg_choice_apply(&mut s, "ballsize", "Huge"));
+        assert!(cfg_choice_apply(&mut s, "ocrengine", "media"));
+        assert_eq!(s.ocr_engine, "media");
+        assert!(!cfg_choice_apply(&mut s, "ocrengine", "???"));
+        assert_eq!(s.ocr_engine, "media");
+        assert!(!cfg_choice_apply(&mut s, "nope", "x"));
     }
 
     #[test]

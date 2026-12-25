@@ -8,6 +8,7 @@
 //! 收得到 mouseUp）：按下后起 16ms 轮询，直到全局左键松开，再按窗口位移判「点击」还是
 //! 「拖动结束」。动画全部用单调时钟 + 16ms tick（非激活窗上 `with_animation` 会冻住）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -1470,8 +1471,19 @@ pub struct FloatBall {
     placed: Option<(i32, i32, u32)>,
     /// 一次按下-松开会话进行中（防重复起轮询）。
     pressing: bool,
-    /// 上一次「单击」抬起的时间：下一次按下是否算双击由配置的间隔阈值本地判定。
+    /// 上一次「单击」按下的时间：下一次按下是否算双击由配置的间隔阈值本地判定。
     last_click_at: Option<Instant>,
+    /// 当前这次按压的起点信息：抬起（`on_mouse_up` 或轮询兜底）时据此结算点击/双击/拖动。
+    press_started_at: Option<Instant>,
+    press_double: bool,
+    press_cursor: (i32, i32),
+    press_scale: f32,
+    press_size: BallSize,
+    press_win_origin: (i32, i32),
+    /// 本次按压是否已越过点击容差（由拖动轮询写入；拖动又拖回原处也算拖动）。
+    press_moved: Option<Arc<AtomicBool>>,
+    /// 本次按压会话是否仍有效：抬起结算或隐藏/菜单打开后置 false，旧轮询不得再结算。
+    press_alive: Option<Arc<AtomicBool>>,
     hovered: bool,
     /// 右键菜单打开中（绘制在球左侧透明承载区内）。
     menu_open: bool,
@@ -1627,6 +1639,14 @@ impl FloatBall {
             placed: None,
             pressing: false,
             last_click_at: None,
+            press_started_at: None,
+            press_double: false,
+            press_cursor: (0, 0),
+            press_scale: 1.0,
+            press_size: BallSize::Medium,
+            press_win_origin: (0, 0),
+            press_moved: None,
+            press_alive: None,
             hovered: false,
             menu_open: false,
             menu_seen_at: Instant::now(),
@@ -1796,6 +1816,7 @@ impl FloatBall {
             self.placed = None;
             self.pressing = false;
             self.last_click_at = None;
+            self.cancel_press_session();
             self.hovered = false;
             self.menu_open = false;
             crate::gpui_float::set_ball_menu_rect(None);
@@ -1935,9 +1956,87 @@ impl FloatBall {
         let _ = self.evt_tx.send(AppEvt::OpenPlugin);
     }
 
-    fn begin_press(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.pressing || self.raw == 0 {
+    /// 结束一次未完成的按压会话（隐藏/开菜单/新按压顶掉旧按压时调用），旧轮询不会再结算。
+    fn cancel_press_session(&mut self) {
+        if let Some(alive) = self.press_alive.take() {
+            alive.store(false, Ordering::SeqCst);
+        }
+        self.press_moved = None;
+        self.press_started_at = None;
+        self.press_double = false;
+    }
+
+    /// 结算一次按压：点击 / 双击 / 拖动。
+    ///
+    /// 这是**唯一**发送悬浮球手势事件的地方：`on_mouse_up`（主路径，抬起立即结算，不依赖轮询
+    /// 是否恰好采样到两击之间的松开）与拖动轮询的兜底（拖到别处松开、UP 送不到本窗）都走这里。
+    /// 双击判定必须发生在第二次按下时（`begin_press` 里按配置阈值算好存 `press_double`），
+    /// 这样第二次抬起结算为 `FloatBallDoubleClick` → 直达粘贴，不会变成单击把首击呼出的弹窗收起。
+    fn finish_press(&mut self, cx: &mut Context<Self>) {
+        if !self.pressing {
             return;
+        }
+        let now = Instant::now();
+        let started = self.press_started_at.take().unwrap_or(now);
+        let double_click = self.press_double;
+        let size = self.press_size;
+        let scale = self.press_scale;
+        let (sx, sy) = self.press_cursor;
+        let (_pox, _poy) = self.press_win_origin;
+        let moved = self
+            .press_moved
+            .take()
+            .map(|m| m.load(Ordering::SeqCst))
+            .unwrap_or(false);
+        if let Some(alive) = self.press_alive.take() {
+            alive.store(false, Ordering::SeqCst);
+        }
+        self.pressing = false;
+        self.press_double = false;
+        let raw = self.raw;
+        let (wox, woy) = crate::gpui_float::window_origin(raw);
+        let (cur_x, cur_y) = crate::gpui_float::cursor_pos();
+        let click_ball = crate::gpui_float::ball_origin_from_window(raw, wox, woy, size);
+        // 抬起时再兜底看一次位移/窗口位移：即使拖动轮询没写入 press_moved，也按拖动处理。
+        let mut dragged = moved || !crate::float_ball::is_click_scaled(cur_x - sx, cur_y - sy, scale);
+        #[cfg(target_os = "macos")]
+        {
+            dragged = dragged
+                || !crate::float_ball::is_click_scaled(wox - _pox, woy - _poy, scale);
+        }
+        if dragged {
+            // 清掉落位缓存，让逻辑层回发的最终落点帧走一次完整 Show：
+            // 统一完成跨屏 DPI 同步、尺寸校正与最终落位。
+            self.placed = None;
+            self.last_click_at = None;
+        } else if double_click {
+            // 双击已消费，不回记；第三下点击重新从单击开始。
+            self.last_click_at = None;
+        } else {
+            // 记「本次按下时刻」：下一次按下与本次按下的间隔才是双击节奏。
+            self.last_click_at = Some(started);
+        }
+        self.press_t = self.press_t.retarget(now, 0.0, 200.0);
+        self.kick_animation(cx);
+        cx.notify();
+        let evt = if dragged {
+            AppEvt::FloatBallMoved(click_ball.0, click_ball.1)
+        } else if double_click {
+            AppEvt::FloatBallDoubleClick
+        } else {
+            AppEvt::FloatBallClick(click_ball.0, click_ball.1)
+        };
+        let _ = self.evt_tx.send(evt);
+    }
+
+    fn begin_press(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.raw == 0 {
+            return;
+        }
+        // 上一次按压的抬起事件没送到时（极快双击/丢 UP）：先把旧按压按当前状态结掉，
+        // 绝不能直接 return 把这次按下吞掉——否则第一下呼出的弹窗会被合并后的单次结算收起。
+        if self.pressing {
+            self.finish_press(cx);
         }
         self.pressing = true;
         let now = Instant::now();
@@ -1953,10 +2052,6 @@ impl FloatBall {
                 )
             })
             .unwrap_or(false);
-        self.press_t = self.press_t.retarget(now, 1.0, 200.0);
-        self.kick_animation(cx);
-        cx.notify();
-
         let raw = self.raw;
         let size = self.frame.size;
         let (sx, sy) = crate::gpui_float::cursor_pos();
@@ -1978,30 +2073,43 @@ impl FloatBall {
             scale_x as f32,
             scale_y as f32,
         );
-        // mac：窗口服务器原生拖动（跟手）；其余平台下面的轮询里逐帧挪窗。
+        self.press_started_at = Some(now);
+        self.press_double = double_click;
+        self.press_cursor = (sx, sy);
+        self.press_scale = press_scale;
+        self.press_size = size;
+        self.press_win_origin = (ox, oy);
+        let moved_flag = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        self.press_moved = Some(moved_flag.clone());
+        self.press_alive = Some(alive.clone());
+        self.press_t = self.press_t.retarget(now, 1.0, 200.0);
+        self.kick_animation(cx);
+        cx.notify();
+        // mac：窗口服务器原生拖动（跟手）；其余平台下面的轮询里逐帧挪窗 + 兜底结算。
         #[cfg(target_os = "macos")]
         crate::mac_win::begin_native_drag(raw, 0);
         let _ = window;
         let evt_tx = self.evt_tx.clone();
         cx.spawn(async move |this, cx| {
-            let mut last_ball = (ball_x0, ball_y0);
             let mut last_queued: Option<crate::gpui_float::DragBallTarget> = None;
-            let mut dragged = false;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
+                if !alive.load(Ordering::SeqCst) {
+                    return;
+                }
                 let (cx_, cy_) = crate::gpui_float::cursor_pos();
                 let (dx, dy) = (cx_ - sx, cy_ - sy);
                 // 点击容差是逻辑像素，按按下时所在屏 DPI 换算，避免高 DPI 屏上轻微手抖被判拖动。
                 if !crate::float_ball::is_click_scaled(dx, dy, press_scale) {
-                    dragged = true;
+                    moved_flag.store(true, Ordering::SeqCst);
                 }
-                if !cfg!(target_os = "macos") && dragged {
+                if !cfg!(target_os = "macos") && moved_flag.load(Ordering::SeqCst) {
                     let target = crate::gpui_float::drag_ball_target_at_cursor(
                         cx_, cy_, grab_fx, grab_fy, size,
                     );
-                    last_ball = (target.bx, target.by);
                     if last_queued != Some(target) {
                         last_queued = Some(target);
                         let popup_target = popup_base.map(|(base_ball, base_popup)| {
@@ -2018,44 +2126,16 @@ impl FloatBall {
                     break;
                 }
             }
-            if cfg!(target_os = "macos") {
-                let (wox, woy) = crate::gpui_float::window_origin(raw);
-                last_ball = crate::gpui_float::ball_origin_from_window(raw, wox, woy, size);
-                dragged = dragged
-                    || !crate::float_ball::is_click_scaled(wox - ox, woy - oy, press_scale);
+            if !alive.load(Ordering::SeqCst) {
+                return;
             }
-            // 点击：用实际窗口位置 + 窗口当前 DPI 反算球原点，不用过期的按下时坐标。
-            let (wox, woy) = crate::gpui_float::window_origin(raw);
-            let click_ball = crate::gpui_float::ball_origin_from_window(raw, wox, woy, size);
-            let release_ball = last_ball;
+            // 兜底：抬起送不到本窗（例如拖到别的窗口上松手）时，轮询发现左键已松开后结算。
+            let _ = evt_tx;
             let _ = this.update(cx, |ui, cx| {
-                let now = Instant::now();
-                ui.pressing = false;
-                ui.press_t = ui.press_t.retarget(now, 0.0, 200.0);
-                if dragged {
-                    // 清掉落位缓存，让逻辑层回发的最终落点帧走一次完整 Show：
-                    // 统一完成跨屏 DPI 同步、尺寸校正与最终落位。
-                    ui.placed = None;
-                    ui.last_click_at = None;
-                } else if double_click {
-                    // 双击已消费，不回记；第三下点击重新从单击开始。
-                    ui.last_click_at = None;
-                } else {
-                    ui.last_click_at = Some(now);
+                if ui.pressing && alive.load(Ordering::SeqCst) {
+                    ui.finish_press(cx);
                 }
-                ui.kick_animation(cx);
-                cx.notify();
             });
-            let evt = if dragged {
-                AppEvt::FloatBallMoved(release_ball.0, release_ball.1)
-            } else if double_click {
-                AppEvt::FloatBallDoubleClick
-            } else {
-                AppEvt::FloatBallClick(click_ball.0, click_ball.1)
-            };
-            if evt_tx.send(evt).is_err() {
-                eprintln!("悬浮球：事件发送失败（逻辑线程已退出）");
-            }
         })
         .detach();
     }
@@ -2392,6 +2472,14 @@ impl FloatBall {
                         return;
                     }
                     this.begin_press(window, cx);
+                }),
+            )
+            // 抬起立即结算：不依赖 16ms 轮询是否恰好采样到两击之间的松开。
+            // （轮询只负责拖动挪窗与「拖到别处松手」的兜底，见 begin_press/finish_press。）
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_press(cx);
                 }),
             )
             .on_mouse_down(

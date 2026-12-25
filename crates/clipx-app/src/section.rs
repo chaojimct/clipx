@@ -18,10 +18,12 @@ use crate::settings_win::WinState;
 #[allow(dead_code)]
 pub const DEFERRED: &[&str] = &[];
 
-/// 通用配置行（Slint 侧按 kind 分支渲染，见 plugin.slint）。
+/// 通用配置行（GPUI 设置窗按 kind 分支渲染）。
 pub struct CfgRow {
     pub label: &'static str,
     pub help: &'static str,
+    /// 详情页内的子分组标题（同一标题的连续行收进同一张卡片；空串表示沿用上一组）。
+    pub group: &'static str,
     pub kind: CfgKind,
 }
 
@@ -29,7 +31,14 @@ pub struct CfgRow {
 pub enum CfgKind {
     Toggle { key: &'static str, on: bool },
     Text { key: &'static str, value: String, width: i32 },
-    Choice { key: &'static str, label: String },
+    /// 下拉选择：`value` 是原始配置值，`label` 是当前值展示文案，`options` 是全部候选 (值, 文案)。
+    /// 点开必须能看清所有候选（旧版点击循环切换不知道下一档是什么，已废弃）。
+    Choice {
+        key: &'static str,
+        value: String,
+        label: String,
+        options: Vec<(String, String)>,
+    },
     Action {
         key: &'static str,
         label: String,
@@ -100,10 +109,19 @@ pub fn sections(
     ]
 }
 
+/// 给一组连续行打上子分组标题（渲染为小标题 + 卡片；同组行连续）。
+fn with_group(group: &'static str, mut rows: Vec<CfgRow>) -> Vec<CfgRow> {
+    for r in &mut rows {
+        r.group = group;
+    }
+    rows
+}
+
 fn tg(label: &'static str, help: &'static str, key: &'static str, on: bool) -> CfgRow {
     CfgRow {
         label,
         help,
+        group: "",
         kind: CfgKind::Toggle { key, on },
     }
 }
@@ -118,17 +136,37 @@ fn tx(
     CfgRow {
         label,
         help,
+        group: "",
         kind: CfgKind::Text { key, value, width },
     }
 }
 
-fn ch(label: &'static str, help: &'static str, key: &'static str, label_text: String) -> CfgRow {
+/// 下拉选择行：`value` 当前原始值，`options` 为全部候选 (值, 展示文案)；当前文案由候选表反查。
+fn ch(
+    label: &'static str,
+    help: &'static str,
+    key: &'static str,
+    value: &str,
+    options: &[(&str, &str)],
+) -> CfgRow {
+    let opts: Vec<(String, String)> = options
+        .iter()
+        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .collect();
+    let label_text = opts
+        .iter()
+        .find(|(v, _)| v == value)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_else(|| value.to_string());
     CfgRow {
         label,
         help,
+        group: "",
         kind: CfgKind::Choice {
             key,
+            value: value.to_string(),
             label: label_text,
+            options: opts,
         },
     }
 }
@@ -148,6 +186,7 @@ fn act_en(
     CfgRow {
         label,
         help,
+        group: "",
         kind: CfgKind::Action {
             key,
             label: btn,
@@ -161,6 +200,7 @@ fn info(text: String) -> CfgRow {
     CfgRow {
         label: "",
         help: "",
+        group: "",
         kind: CfgKind::Info { text, warn: false },
     }
 }
@@ -179,6 +219,7 @@ fn rec(label: &'static str, slot: i32, s: &Settings, win: &WinState) -> CfgRow {
     CfgRow {
         label,
         help: "",
+        group: "",
         kind: CfgKind::Record {
             slot,
             label: label_text,
@@ -187,25 +228,40 @@ fn rec(label: &'static str, slot: i32, s: &Settings, win: &WinState) -> CfgRow {
     }
 }
 
+const O_THEME: &[(&str, &str)] = &[("System", "跟随系统"), ("Dark", "暗色"), ("Light", "亮色")];
+const O_PANEL: &[(&str, &str)] = &[("Ctrl", "Ctrl"), ("Alt", "Alt"), ("Win", "Win"), ("CapsLock", "CapsLock")];
+const O_POS: &[(&str, &str)] = &[("Caret", "光标处"), ("Mouse", "鼠标处")];
+const O_HIDE: &[(&str, &str)] = &[("true", "任意点击隐藏"), ("false", "仅切换应用隐藏")];
+const O_PASTE: &[(&str, &str)] = &[("CtrlV", "Ctrl+V"), ("ShiftInsert", "Shift+Insert")];
+const O_BALLSIZE: &[(&str, &str)] = &[("Small", "小"), ("Medium", "标准"), ("Large", "大")];
+const O_FOLLOW: &[(&str, &str)] = &[("Dialog", "跟随对话框"), ("Mouse", "跟随鼠标")];
+const O_QF_OPEN: &[(&str, &str)] = &[("Explorer", "从资源管理器打开"), ("DirectOpen", "直接打开")];
+const O_QF_FOLLOW: &[(&str, &str)] = &[("Mouse", "跟随鼠标"), ("Explorer", "跟随资源管理器")];
+const O_ENGINE: &[(&str, &str)] = &[("Everything", "Everything"), ("FindX", "FindX")];
+
 fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
-    SectionInfo {
-        id: "clipboard",
-        name: "剪贴板",
-        note: "呼出、外观与粘贴行为。",
-        pack: None,
-        rows: vec![
+    let mut rows: Vec<CfgRow> = Vec::new();
+    rows.extend(with_group(
+        "采集与呼出",
+        vec![
             info("主面板：Ctrl+` 呼出 · ↑↓ 选择 · Enter 粘贴 · Space 预览 / 检索态分词 · Del 删除 · Ctrl+P 置顶 · Tab 切换模式。托盘图标左键单击 = 显示 / 隐藏。".to_string()),
             tg("剪贴板历史采集", "关则停新入库（托盘暂停/继续同效）", "capture", !crate::policy::is_capture_paused()),
             rec("呼出快捷键", crate::settings_win::SLOT_MAIN, s, win),
             rec("批量模式切换", crate::settings_win::SLOT_BATCH, s, win),
             rec("向上翻页", crate::settings_win::SLOT_PGUP, s, win),
             rec("向下翻页", crate::settings_win::SLOT_PGDN, s, win),
-            ch("面板主键", "数字快贴 / 短语过滤", "panel", s.panel_key.clone()),
+            ch("面板主键", "数字快贴 / 短语过滤", "panel", &s.panel_key, O_PANEL),
             tx("每次翻页条数", "1 ~ 50", "pageitems", s.popup_page_items.to_string(), 140),
-            ch("外观主题", "", "theme", crate::settings_win::theme_label(&s.theme).to_string()),
+        ],
+    ));
+    rows.extend(with_group(
+        "外观",
+        vec![
+            ch("外观主题", "", "theme", &s.theme, O_THEME),
             CfgRow {
                 label: "不透明度",
                 help: "",
+                group: "",
                 kind: CfgKind::Slider {
                     key: "opacity",
                     value: s.popup_opacity as f32,
@@ -214,9 +270,20 @@ fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
             tx("面板宽度", "280 ~ 1200", "width", num_f(s.popup_width), 140),
             tx("面板最大高度", "200 ~ 900", "maxheight", num_f(s.popup_max_height), 140),
             tx("预览行数", "1 ~ 10", "preview", s.preview_max_lines.to_string(), 140),
-            ch("弹出位置", "", "pos", crate::settings_win::pos_label(&s.popup_position).to_string()),
-            ch("点击外部隐藏", "", "hide", crate::settings_win::hide_label(s.hide_on_click_outside).to_string()),
-            ch("粘贴模式", "终端目标自动改用 Shift+Insert", "paste", crate::settings_win::paste_label(&s.paste_mode).to_string()),
+            ch("弹出位置", "", "pos", &s.popup_position, O_POS),
+        ],
+    ));
+    rows.extend(with_group(
+        "粘贴行为",
+        vec![
+            ch(
+                "点击外部隐藏",
+                "",
+                "hide",
+                if s.hide_on_click_outside { "true" } else { "false" },
+                O_HIDE,
+            ),
+            ch("粘贴模式", "终端目标自动改用 Shift+Insert", "paste", &s.paste_mode, O_PASTE),
             tg("双击才粘贴", "开 = 单击仅选中", "dblclick", s.paste_double_click),
             tx(
                 "双击间隔阈值",
@@ -229,6 +296,11 @@ fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
             tg("模拟粘贴", "写回后向目标窗发送粘贴键", "simulate", s.paste_simulate),
             tg("粘贴到文件", "桌面/资源管理器无输入框时，文本图片落成时间戳文件再粘", "filepaste", s.paste_to_file_enabled),
             tg("替换系统 Win+V", "", "winv", s.replace_win_v),
+        ],
+    ));
+    rows.extend(with_group(
+        "批量队列",
+        vec![
             tg("文本批量合并粘贴", "相邻纯文本合一段；关则逐条", "merge", s.batch_merge_text),
             tg("队列贴完后回普通模式", "", "autooff", s.batch_auto_off_when_empty),
             tg(
@@ -244,6 +316,13 @@ fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
                 s.follow_anim_enabled,
             ),
         ],
+    ));
+    SectionInfo {
+        id: "clipboard",
+        name: "剪贴板",
+        note: "呼出、外观与粘贴行为。",
+        pack: None,
+        rows,
         phrases: false,
         group: NavGroup::Settings,
         dot: "",
@@ -251,20 +330,33 @@ fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
 }
 
 fn search_section(s: &Settings) -> SectionInfo {
+    let mut rows: Vec<CfgRow> = Vec::new();
+    rows.extend(with_group(
+        "记录容量与保留",
+        vec![
+            tx("最大记录数", "10 ~ 100000", "max_items", s.max_items.to_string(), 140),
+            tx("最大图片条数", "0 = 不限制，上限 5000", "max_images", s.max_image_items.to_string(), 140),
+            tx("单图体积上限", "字节", "imgbytes", s.max_image_bytes.to_string(), 160),
+            tx("历史保留天数", "0 = 不限制；超期条目下次启动清理", "retention", s.retention_days.to_string(), 140),
+        ],
+    ));
+    rows.extend(with_group(
+        "不记录过滤",
+        vec![
+            tx("不记录标题含", "空格/逗号分隔多词；命中即整条丢弃", "ignoretitle", s.ignore_title_keywords.join(" "), 200),
+            tx("不记录内容含", "仅文本；空格/逗号分隔多词", "ignorecontent", s.ignore_content_keywords.join(" "), 200),
+        ],
+    ));
+    rows.extend(with_group(
+        "搜索",
+        vec![tg("全文深搜", "开则扫正文与 OCR", "deep", s.deep_search)],
+    ));
     SectionInfo {
         id: "search",
         name: "记录与检索",
         note: "存多少、怎么找、快捷短语。",
         pack: None,
-        rows: vec![
-            tx("最大记录数", "10 ~ 100000", "max_items", s.max_items.to_string(), 140),
-            tx("最大图片条数", "0 = 不限制，上限 5000", "max_images", s.max_image_items.to_string(), 140),
-            tx("单图体积上限", "字节", "imgbytes", s.max_image_bytes.to_string(), 160),
-            tx("历史保留天数", "0 = 不限制；超期条目下次启动清理", "retention", s.retention_days.to_string(), 140),
-            tx("不记录标题含", "空格/逗号分隔多词；命中即整条丢弃", "ignoretitle", s.ignore_title_keywords.join(" "), 200),
-            tx("不记录内容含", "仅文本；空格/逗号分隔多词", "ignorecontent", s.ignore_content_keywords.join(" "), 200),
-            tg("全文深搜", "开则扫正文与 OCR", "deep", s.deep_search),
-        ],
+        rows,
         phrases: true,
         group: NavGroup::Settings,
         dot: "",
@@ -272,40 +364,61 @@ fn search_section(s: &Settings) -> SectionInfo {
 }
 
 fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) -> SectionInfo {
-    #[allow(unused_mut)]
-    let mut rows = vec![
-            tg("开机自启动", "", "startup", s.run_at_startup),
-            tg("显示悬浮球", "桌面常驻队列环，可拖到任意位置，点一下呼出剪贴板", "floatball", s.floating_ball_enabled),
-            ch(
-                "悬浮环尺寸",
-                "小 / 标准 / 大，对应设计 42 / 64 / 96 基准",
-                "ballsize",
-                crate::float_ball::BallSize::from_setting(&s.floating_ball_size)
-                    .label()
-                    .to_string(),
-            ),
-            tg(
-                "环心显示内容预览",
-                "开 = 环心展示图片缩略图、文本摘要、域名、色块等内容预览；关（默认）只展示粘贴类型（图片/文本/代码/链接/颜色/文件扩展名）",
-                "ballpreview",
-                s.floating_ball_show_preview,
-            ),
-            tg(
-                "强制自绘通知",
-                "忽略系统通知，始终用应用内提示条（右下角、跟随所在屏）",
-                "force_app",
-                !s.system_notify,
-            ),
-            tg("以管理员身份启动", "每次启动弹 UAC", "admin", s.run_as_admin),
+    let mut startup = vec![
+        tg("开机自启动", "", "startup", s.run_at_startup),
+        tg("显示悬浮球", "桌面常驻队列环，可拖到任意位置，点一下呼出剪贴板", "floatball", s.floating_ball_enabled),
+        ch(
+            "悬浮环尺寸",
+            "小 / 标准 / 大，对应设计 42 / 64 / 96 基准",
+            "ballsize",
+            crate::float_ball::BallSize::from_setting(&s.floating_ball_size).key(),
+            O_BALLSIZE,
+        ),
+        tg(
+            "环心显示内容预览",
+            "开 = 环心展示图片缩略图、文本摘要、域名、色块等内容预览；关（默认）只展示粘贴类型（图片/文本/代码/链接/颜色/文件扩展名）",
+            "ballpreview",
+            s.floating_ball_show_preview,
+        ),
+        tg(
+            "强制自绘通知",
+            "忽略系统通知，始终用应用内提示条（右下角、跟随所在屏）",
+            "force_app",
+            !s.system_notify,
+        ),
+        tg("以管理员身份启动", "每次启动弹 UAC", "admin", s.run_as_admin),
+    ];
+    // macOS 菜单栏图标显隐（Windows 托盘不提供此开关）。
+    #[cfg(target_os = "macos")]
+    startup.insert(
+        1,
+        tg(
+            "显示菜单栏图标",
+            "关闭后图标隐藏，用热键呼出剪贴板，设置在窗口右上「更多」菜单里",
+            "menubar",
+            s.show_menubar_icon,
+        ),
+    );
+    let mut rows: Vec<CfgRow> = Vec::new();
+    rows.extend(with_group("启动与悬浮球", startup));
+    rows.extend(with_group(
+        "数据与维护",
+        vec![
             info("导出文件是历史库的完整副本，可在另一台机器上用「导入历史」合并回来（按内容去重）。".to_string()),
             act("导出历史", "", "export", "导出历史…".to_string()),
             act("导入历史", "", "import", "导入历史…".to_string()),
             act("数据目录", "", "opendata", "打开数据目录".to_string()),
             tg("退出时清空历史", "仅清历史，短语保留", "clearexit", s.clear_history_on_exit),
+        ],
+    ));
+    rows.extend(with_group(
+        "危险操作",
+        vec![
             info("下面的操作不可撤销。清空只影响历史记录，快捷短语会保留。".to_string()),
             CfgRow {
                 label: "历史记录",
                 help: "两段确认，防误触",
+                group: "",
                 kind: CfgKind::Action {
                     key: "clear",
                     label: if clear_armed {
@@ -320,6 +433,7 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
             CfgRow {
                 label: "非固定历史",
                 help: "只清理未固定的，置顶保留",
+                group: "",
                 kind: CfgKind::Action {
                     key: "clear_unpinned",
                     label: if clear_unpinned_armed {
@@ -331,18 +445,8 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
                     enabled: true,
                 },
             },
-        ];
-    // macOS 菜单栏图标显隐（Windows 托盘不提供此开关）。
-    #[cfg(target_os = "macos")]
-    rows.insert(
-        1,
-        tg(
-            "显示菜单栏图标",
-            "关闭后图标隐藏，用热键呼出剪贴板，设置在窗口右上「更多」菜单里",
-            "menubar",
-            s.show_menubar_icon,
-        ),
-    );
+        ],
+    ));
     SectionInfo {
         id: "regular",
         name: "常规",
@@ -356,7 +460,8 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
 }
 
 fn fj_plugin(s: &Settings, win: &WinState) -> SectionInfo {
-    let mut rows = vec![
+    let mut rows: Vec<CfgRow> = Vec::new();
+    let mut base = vec![
         tg("启用跳转", "关则不检测对话框", "fj", s.filejump_enabled),
         rec("跳转快捷键", crate::settings_win::SLOT_FJ, s, win),
         tx("列表延时", "0~10000 ms，延时内再按直跳预选项", "delay", s.filejump_show_delay_ms.to_string(), 140),
@@ -365,51 +470,71 @@ fn fj_plugin(s: &Settings, win: &WinState) -> SectionInfo {
         tg("切回时自动同步路径", "", "autosync", s.filejump_auto_sync),
     ];
     if !s.filejump_auto_popup {
-        rows.push(ch(
+        base.push(ch(
             "跳转列表跟随",
             "",
             "follow",
-            crate::settings_win::follow_label(&s.filejump_follow_mode).to_string(),
+            &s.filejump_follow_mode,
+            O_FOLLOW,
         ));
     }
-    rows.push(tg("Shell 注入跳转", "关则只模拟地址栏；WPS 恒不注入", "inject", s.filejump_shell_inject));
-    rows.push(tg("全盘搜索补充", "当前目录优先，再补全盘命中", "evsearch", s.filejump_everything_search));
-    rows.push(ch(
-        "全盘搜索索引",
-        "都没运行则用内置目录递归（深度 3）",
-        "engine",
-        crate::settings_win::engine_label(&s.filejump_search_engine).to_string(),
+    rows.extend(with_group("基础", base));
+    rows.extend(with_group(
+        "跳转与搜索",
+        vec![
+            tg("Shell 注入跳转", "关则只模拟地址栏；WPS 恒不注入", "inject", s.filejump_shell_inject),
+            tg("全盘搜索补充", "当前目录优先，再补全盘命中", "evsearch", s.filejump_everything_search),
+            ch(
+                "全盘搜索索引",
+                "都没运行则用内置目录递归（深度 3）",
+                "engine",
+                &s.filejump_search_engine,
+                O_ENGINE,
+            ),
+            CfgRow {
+                label: "",
+                help: "",
+                group: "",
+                kind: CfgKind::Info {
+                    text: crate::settings_win::engine_status(&s.filejump_search_engine),
+                    warn: false,
+                },
+            },
+        ],
     ));
-    rows.push(CfgRow {
-        label: "",
-        help: "",
-        kind: CfgKind::Info {
-            text: crate::settings_win::engine_status(&s.filejump_search_engine),
-            warn: false,
-        },
-    });
-    rows.push(tx("常用路径最大数量", "1 ~ 10", "recentmax", s.filejump_recent_max.to_string(), 140));
-    rows.push(tx("自动加入常用阈值", "确认 N 次后入库", "addmin", s.filejump_auto_add_min.to_string(), 140));
-    rows.push(info("内置识别不到的「打开 / 保存」窗口，按类名 + 进程名匹配。点「探测文件对话框」抓当前前台窗口，再把结果填进来。".to_string()));
-    rows.push(act("探测文件对话框", "", "probe", "探测文件对话框".to_string()));
-    rows.push(act("导入合并", "", "custom-import", "导入（合并）".to_string()));
-    rows.push(act("导出全部", "", "custom-export", "导出全部".to_string()));
-    rows.push(tx(
-        "导入文件路径",
-        "",
-        "custom-path",
-        win.custom_import_path().to_string(),
-        200,
+    rows.extend(with_group(
+        "常用路径",
+        vec![
+            tx("常用路径最大数量", "1 ~ 10", "recentmax", s.filejump_recent_max.to_string(), 140),
+            tx("自动加入常用阈值", "确认 N 次后入库", "addmin", s.filejump_auto_add_min.to_string(), 140),
+        ],
     ));
-    rows.push(info(format!("存储文件：{}", win.custom_store_path().display())));
-    rows.push(CfgRow {
-        label: "",
-        help: "",
-        kind: CfgKind::Info {
-            text: "窗口列表（删完即时生效）：".to_string(),
-            warn: false,
-        },
-    });
+    rows.extend(with_group(
+        "自定义对话框",
+        vec![
+            info("内置识别不到的「打开 / 保存」窗口，按类名 + 进程名匹配。点「探测文件对话框」抓当前前台窗口，再把结果填进来。".to_string()),
+            act("探测文件对话框", "", "probe", "探测文件对话框".to_string()),
+            act("导入合并", "", "custom-import", "导入（合并）".to_string()),
+            act("导出全部", "", "custom-export", "导出全部".to_string()),
+            tx(
+                "导入文件路径",
+                "",
+                "custom-path",
+                win.custom_import_path().to_string(),
+                200,
+            ),
+            info(format!("存储文件：{}", win.custom_store_path().display())),
+            CfgRow {
+                label: "",
+                help: "",
+                group: "",
+                kind: CfgKind::Info {
+                    text: "窗口列表（删完即时生效）：".to_string(),
+                    warn: false,
+                },
+            },
+        ],
+    ));
     SectionInfo {
         id: "filejump",
         name: "文件夹跳转",
@@ -423,17 +548,21 @@ fn fj_plugin(s: &Settings, win: &WinState) -> SectionInfo {
 }
 
 fn qf_plugin(s: &Settings) -> SectionInfo {
+    let rows = with_group(
+        "快速查找",
+        vec![
+            tg("启用快速查找", "关则资源管理器内打字无反应", "qf", s.explorer_everything_quickfind_enabled),
+            ch("弹窗跟随", "", "qffollow", &s.explorer_quickfind_follow_mode, O_QF_FOLLOW),
+            ch("选中操作", "", "qfopen", &s.explorer_quickfind_open_mode, O_QF_OPEN),
+            tx("筛选最大条数", "1 ~ 2000", "qfmax", s.explorer_everything_quickfind_max_results.to_string(), 140),
+        ],
+    );
     SectionInfo {
         id: "qf",
         name: "资源管理器快速查找",
         note: "资源管理器内键入即搜（Everything / FindX）。",
         pack: None,
-        rows: vec![
-            tg("启用快速查找", "关则资源管理器内打字无反应", "qf", s.explorer_everything_quickfind_enabled),
-            ch("弹窗跟随", "", "qffollow", crate::settings_win::qffollow_label(&s.explorer_quickfind_follow_mode).to_string()),
-            ch("选中操作", "", "qfopen", crate::settings_win::qfopen_label(&s.explorer_quickfind_open_mode).to_string()),
-            tx("筛选最大条数", "1 ~ 2000", "qfmax", s.explorer_everything_quickfind_max_results.to_string(), 140),
-        ],
+        rows,
         phrases: false,
         group: NavGroup::Plugins,
         dot: if s.explorer_everything_quickfind_enabled { "ok" } else { "off" },
@@ -441,17 +570,21 @@ fn qf_plugin(s: &Settings) -> SectionInfo {
 }
 
 fn inline_plugin(s: &Settings) -> SectionInfo {
-    SectionInfo {
-        id: "inline",
-        name: "行内补全",
-        note: "任意应用打字时跟随补全（实验性）。",
-        pack: None,
-        rows: vec![
+    let rows = with_group(
+        "行内补全",
+        vec![
             tg("启用行内补全", "收藏优先，其次常用；默认关", "inline", s.inline_enabled),
             tx("触发长度", "2 ~ 8 个字符", "inlinemin", s.inline_min_len.to_string(), 140),
             tx("候选条数", "1 ~ 20（超过 8 条开窗滚动）", "inlinemax", s.inline_max_items.to_string(), 140),
             tg("终端里也启用", "默认开；TUI 全屏程序里捣乱就关", "inlineterm", s.inline_in_terminal),
         ],
+    );
+    SectionInfo {
+        id: "inline",
+        name: "行内补全",
+        note: "任意应用打字时跟随补全（实验性）。",
+        pack: None,
+        rows,
         phrases: false,
         group: NavGroup::Plugins,
         dot: if s.inline_enabled { "ok" } else { "off" },
@@ -459,9 +592,24 @@ fn inline_plugin(s: &Settings) -> SectionInfo {
 }
 
 fn ocr_plugin(s: &Settings, win: &WinState, settings_path: &std::path::Path) -> SectionInfo {
+    // 候选随构建能力收敛（未编入 ocr-rapid 时不给一个切了必回退的「高精度拓展包」）。
+    let ocr_opts: Vec<(&str, &str)> = crate::settings::ocr_engine_options()
+        .iter()
+        .map(|k| match *k {
+            "media" => ("media", "系统引擎"),
+            "rapid" => ("rapid", "高精度拓展包"),
+            _ => ("auto", "自动"),
+        })
+        .collect();
     let mut rows = vec![
         tg("图片文字识别", "关后停新图 OCR，旧结果保留", "ocr", s.image_ocr_enabled),
-        ch("OCR 引擎", "自动=有精度引擎用精度引擎；切换需重启", "ocrengine", crate::settings_win::ocr_engine_label(&s.ocr_engine).to_string()),
+        ch(
+            "OCR 引擎",
+            "自动=有精度引擎用精度引擎；切换需重启",
+            "ocrengine",
+            &s.ocr_engine,
+            &ocr_opts,
+        ),
     ];
     #[cfg(feature = "ocr-rapid")]
     let models_ready = clipx_ocr::rapid::models_ready(&crate::ocr_pack::models_dir(settings_path));
@@ -480,6 +628,7 @@ fn ocr_plugin(s: &Settings, win: &WinState, settings_path: &std::path::Path) -> 
         rows.push(CfgRow {
             label: "",
             help: "",
+            group: "",
             kind: CfgKind::Info { text, warn },
         });
     }
@@ -488,7 +637,7 @@ fn ocr_plugin(s: &Settings, win: &WinState, settings_path: &std::path::Path) -> 
         name: "OCR 拓展",
         note: "截图图中文字可搜；精度引擎模型随标准构建，下载后需重启生效。",
         pack: Some("ocr-models"),
-        rows,
+        rows: with_group("图片文字识别", rows),
         phrases: false,
         group: NavGroup::Plugins,
         dot: if s.image_ocr_enabled { "ok" } else { "off" },
@@ -509,6 +658,7 @@ fn shell_preview_plugin(s: &Settings) -> SectionInfo {
             rows.push(CfgRow {
                 label: "",
                 help: "",
+                group: "",
                 kind: CfgKind::Info {
                     text: "缺少 clipx_preview_handler.dll，插件未生效；请重新安装完整版本。".into(),
                     warn: true,
@@ -518,6 +668,7 @@ fn shell_preview_plugin(s: &Settings) -> SectionInfo {
             rows.push(CfgRow {
                 label: "",
                 help: "",
+                group: "",
                 kind: CfgKind::Info {
                     text: "尚未完成注册：请尝试关闭后重新开启此插件。".into(),
                     warn: true,
@@ -550,7 +701,7 @@ fn shell_preview_plugin(s: &Settings) -> SectionInfo {
         name: "预览窗格",
         note: "把 Clipx 的文档/图片预览能力注册为系统 IPreviewHandler，资源管理器预览窗格与预览按钮直接生效。",
         pack: None,
-        rows,
+        rows: with_group("预览窗格", rows),
         phrases: false,
         group: NavGroup::Plugins,
         dot,
@@ -571,6 +722,7 @@ fn space_preview_plugin(s: &Settings) -> SectionInfo {
             rows.push(CfgRow {
                 label: "",
                 help: "",
+                group: "",
                 kind: CfgKind::Info {
                     text: format!(
                         "检测到冲突：{conflict}。空格键可能被双方同时响应，建议在对方设置中关闭空格预览或关闭本插件。"
@@ -582,6 +734,7 @@ fn space_preview_plugin(s: &Settings) -> SectionInfo {
             rows.push(CfgRow {
                 label: "",
                 help: "",
+                group: "",
                 kind: CfgKind::Info {
                     text: format!(
                         "潜在冲突：{potential}。若两者同时响应空格，请在对方设置里关闭空格预览。"
@@ -615,7 +768,7 @@ fn space_preview_plugin(s: &Settings) -> SectionInfo {
         name: "空格预览",
         note: "Quick Look 式资源管理器空格浮窗预览；可检测 PowerToys Peek / QuickLook / Seer 等空格预览冲突软件并提醒。",
         pack: None,
-        rows,
+        rows: with_group("空格预览", rows),
         phrases: false,
         group: NavGroup::Plugins,
         dot,
@@ -668,6 +821,7 @@ fn progress_row(v: f32) -> CfgRow {
     CfgRow {
         label: "",
         help: "",
+        group: "",
         kind: CfgKind::Progress { value: v },
     }
 }
@@ -692,30 +846,34 @@ fn vault_plugin(
     // 行按就绪阶段门控（用户旅程：装 CLI → 登录 → 解锁 → 用）：
     // 每阶段只显示该阶段有意义的东西，主 CTA 永远在状态行下面。
     use crate::ux_status::VaultStage as VS;
-    let mut rows = vec![tg(
-        "启用密码库",
-        "关则热键/钥匙按钮/`bw ` 搜索与后台探活全停",
-        "vault",
-        s.vault_enabled,
-    )];
+    let mut rows: Vec<CfgRow> = with_group(
+        "密码库",
+        vec![tg(
+            "启用密码库",
+            "关则热键/钥匙按钮/`bw ` 搜索与后台探活全停",
+            "vault",
+            s.vault_enabled,
+        )],
+    );
+    let mut play: Vec<CfgRow> = Vec::new();
     if !s.vault_enabled {
-        rows.push(info("已关闭：开启后此处按状态展示登录 / 解锁入口。".into()));
+        play.push(info("已关闭：开启后此处按状态展示登录 / 解锁入口。".into()));
     } else {
         match vault_stage_effective(s, win, settings_path) {
             VS::NoCli => {
-                rows.push(info(
+                play.push(info(
                     "未安装 Bitwarden CLI——下载后即可登录使用（官方 OSS 包，SHA256 校验）。".into(),
                 ));
                 let p = win.bw_dl_progress();
                 if p >= 0.0 {
-                    rows.push(progress_row(p));
-                    rows.push(info(format!(
+                    play.push(progress_row(p));
+                    play.push(info(format!(
                         "正在下载… {}%",
                         (p.clamp(0.0, 1.0) * 100.0) as i32
                     )));
                 } else {
-                    rows.push(progress_row(-1.0));
-                    rows.push(act_en(
+                    play.push(progress_row(-1.0));
+                    play.push(act_en(
                         "下载 Bitwarden CLI",
                         "约 40MB；进度见右下角提示条与本页，完成后自动启用",
                         "vault-dl-cli",
@@ -723,13 +881,13 @@ fn vault_plugin(
                         true,
                     ));
                 }
-                rows.push(info(
+                play.push(info(
                     "已自行安装？把 bw 所在目录加进 PATH，或展开高级配置填 CLI 路径。".into(),
                 ));
             }
             VS::LoggedOut => {
-                rows.push(info(format!("当前：{vault_status}")));
-                rows.push(act_en(
+                play.push(info(format!("当前：{vault_status}")));
+                play.push(act_en(
                     "登录",
                     "弹窗输入邮箱与主密码，支持二次验证码；自建服务器在弹窗里配",
                     "vault-login",
@@ -738,22 +896,22 @@ fn vault_plugin(
                 ));
             }
             VS::Locked => {
-                rows.push(info(format!("当前：{vault_status}")));
-                rows.push(act_en(
+                play.push(info(format!("当前：{vault_status}")));
+                play.push(act_en(
                     "解锁",
                     concat!("弹窗输主密码；「记住此设备」开着可用 ", crate::hello::hello_name!()),
                     "vault-unlock",
                     busy_label(busy, "解锁"),
                     !busy,
                 ));
-                rows.push(act_en(
+                play.push(act_en(
                     "同步",
                     "手动拉取远端更新（登录成功会自动同步一次）",
                     "vault-sync",
                     busy_label(busy, "同步"),
                     !busy,
                 ));
-                rows.push(act_en(
+                play.push(act_en(
                     "登出",
                     "清除 bw 登录态与内存会话",
                     "vault-logout",
@@ -762,22 +920,22 @@ fn vault_plugin(
                 ));
             }
             VS::Unlocked => {
-                rows.push(info(format!("当前：{vault_status}")));
-                rows.push(act_en(
+                play.push(info(format!("当前：{vault_status}")));
+                play.push(act_en(
                     "锁定",
                     "丢弃内存会话并锁库（daemon 一并锁）",
                     "vault-lock",
                     busy_label(busy, "锁定"),
                     !busy,
                 ));
-                rows.push(act_en(
+                play.push(act_en(
                     "同步",
                     "手动拉取远端更新",
                     "vault-sync",
                     busy_label(busy, "同步"),
                     !busy,
                 ));
-                rows.push(act_en(
+                play.push(act_en(
                     "登出",
                     "清除 bw 登录态与内存会话",
                     "vault-logout",
@@ -789,10 +947,13 @@ fn vault_plugin(
         }
         // 常驻结果行：失败原文/成功播报，不只靠 4.5 秒 toast。
         if !msg.is_empty() {
-            rows.push(info(format!("上次操作：{msg}")));
+            play.push(info(format!("上次操作：{msg}")));
         }
+    }
+    rows.extend(with_group("状态与操作", play));
+    if s.vault_enabled {
         // 高级配置（低频：服务器/账号/CLI 路径/热键/记住设备/逐字）默认折叠。
-        rows.push(act(
+        let mut adv = vec![act(
             "高级配置",
             "服务器 / 账号邮箱 / CLI 路径 / 自动填充热键 / 记住设备 / 逐字模式",
             "vault-adv",
@@ -801,62 +962,63 @@ fn vault_plugin(
             } else {
                 "展开".to_string()
             },
-        ));
+        )];
         if win.vault_adv_open() {
-            rows.push(tx(
+            adv.push(tx(
                 "服务器地址",
                 "空=官方；自建 Vaultwarden 填 URL（登录弹窗里也可改）",
                 "vault-server",
                 s.vault_server.clone(),
                 240,
             ));
-            rows.push(tx(
+            adv.push(tx(
                 "账号邮箱",
                 "登录弹窗预填用；主密码永不保存",
                 "vault-email",
                 s.vault_email.clone(),
                 200,
             ));
-            rows.push(tx(
+            adv.push(tx(
                 "CLI 路径",
                 "默认 bw（内建包就绪自动跟随）；改完即时重建会话",
                 "vault-exe",
                 s.vault_exe.clone(),
                 240,
             ));
-            rows.push(tg(
+            adv.push(tg(
                 "记住此设备",
                 concat!("解锁成功后记会话（", crate::hello::hello_store!(), "）；之后解锁可走 ", crate::hello::hello_name!()),
                 "hello",
                 s.vault_hello_remember,
             ));
-            rows.push(tg(
+            adv.push(tg(
                 "贴框自动弹出",
                 "焦点落在账号/密码框时自动贴框弹出候选（Bitwarden 插件形态）；关则只留钥匙按钮手动入口",
                 "fillauto",
                 s.vault_fill_auto,
             ));
-            rows.push(tg(
+            adv.push(tg(
                 "主窗检索",
                 "`bw ` 前缀 + 非输入框热键的大窗快选；关掉后只走填充窗与行内",
                 "vaultsearch",
                 s.vault_search,
             ));
-            rows.push(tx(
+            adv.push(tx(
                 "自定义匹配词",
                 "空格分隔；命中标题/进程/条目/URI 即强匹配（中文名遇英文页时填一次）",
                 "vault-matchwords",
                 s.vault_match_words.clone(),
                 240,
             ));
-            rows.push(rec("自动填充热键", crate::settings_win::SLOT_VAULT, s, win));
-            rows.push(tg(
+            adv.push(rec("自动填充热键", crate::settings_win::SLOT_VAULT, s, win));
+            adv.push(tg(
                 "逐字打出",
                 "序列不用剪贴板（RDP/禁粘贴框开；TOTP 续拷仍走剪贴板）",
                 "typemode",
                 s.vault_type_mode,
             ));
         }
+        rows.extend(with_group("高级配置", adv));
     }
     SectionInfo {
         id: "vault",
@@ -875,21 +1037,34 @@ fn vault_plugin(
 }
 
 fn advanced_section(s: &Settings, win: &WinState) -> SectionInfo {
-    SectionInfo {
-        id: "advanced",
-        name: "高级",
-        note: "按键穿透与掩码（含排除名单与规则列表）。",
-        pack: None,
-        rows: vec![
-            tg("按键穿透", "面板开时把键交给外部钩子", "pt", s.passthrough_enabled),
+    let mut rows: Vec<CfgRow> = Vec::new();
+    rows.extend(with_group(
+        "按键穿透",
+        vec![tg("按键穿透", "面板开时把键交给外部钩子", "pt", s.passthrough_enabled)],
+    ));
+    rows.extend(with_group(
+        "穿透哪些修饰键",
+        vec![
             tg("穿透 Caps", "", "mask-caps", s.passthrough_mask & crate::settings::MOD_CAPS != 0),
             tg("穿透 Shift", "", "mask-shift", s.passthrough_mask & crate::settings::MOD_SHIFT != 0),
             tg("穿透 Ctrl", "", "mask-ctrl", s.passthrough_mask & crate::settings::MOD_CONTROL != 0),
             tg("穿透 Alt", "", "mask-alt", s.passthrough_mask & crate::settings::MOD_ALT != 0),
             tg("穿透 Win", "", "mask-win", s.passthrough_mask & crate::settings::MOD_WIN != 0),
+        ],
+    ));
+    rows.extend(with_group(
+        "面板内按键与规则录制",
+        vec![
             tg("保留面板导航键", "", "keepkeys", s.passthrough_keep_panel_keys),
             rec("穿透规则录制", crate::settings_win::SLOT_RULE, s, win),
         ],
+    ));
+    SectionInfo {
+        id: "advanced",
+        name: "高级",
+        note: "按键穿透与掩码（含排除名单与规则列表）。",
+        pack: None,
+        rows,
         phrases: false,
         group: NavGroup::Settings,
         dot: "",
@@ -907,14 +1082,21 @@ fn about_section(
         .to_string_lossy()
         .into_owned();
     let busy = win.update_busy();
-    let mut rows = vec![
-        info("Rust + GPUI 写成的 Windows 剪贴板管理器，支持文本/图片/文件历史、批量队列、行内补全与 OCR；老数据可在首次启动时自动导入。".to_string()),
-        info(format!("当前版本：{}", crate::ux_status::version_label(env!("CARGO_PKG_VERSION")))),
-        info(format!("构建：{}", crate::settings_win::build_label())),
-        info(format!("数据目录：{data_dir}")),
+    let mut rows: Vec<CfgRow> = Vec::new();
+    rows.extend(with_group(
+        "版本信息",
+        vec![
+            info("Rust + GPUI 写成的 Windows 剪贴板管理器，支持文本/图片/文件历史、批量队列、行内补全与 OCR；老数据可在首次启动时自动导入。".to_string()),
+            info(format!("当前版本：{}", crate::ux_status::version_label(env!("CARGO_PKG_VERSION")))),
+            info(format!("构建：{}", crate::settings_win::build_label())),
+            info(format!("数据目录：{data_dir}")),
+        ],
+    ));
+    let mut update: Vec<CfgRow> = vec![
         CfgRow {
             label: "",
             help: "",
+            group: "",
             kind: CfgKind::Info {
                 text: if win.update_status().is_empty() {
                     "更新：尚未检查".to_string()
@@ -926,17 +1108,19 @@ fn about_section(
         },
     ];
     if busy {
-        rows.push(CfgRow {
+        update.push(CfgRow {
             label: "",
             help: "",
+            group: "",
             kind: CfgKind::Progress {
                 value: win.update_progress(),
             },
         });
     }
-    rows.push(CfgRow {
+    update.push(CfgRow {
         label: "检查更新",
         help: "",
+        group: "",
         kind: CfgKind::Action {
             key: "check",
             label: if busy { "更新中…".to_string() } else { "检查更新".to_string() },
@@ -945,11 +1129,12 @@ fn about_section(
         },
     });
     if win.update_available() && !busy {
-        rows.push(act("下载并安装", "", "install", "下载并安装".to_string()));
+        update.push(act("下载并安装", "", "install", "下载并安装".to_string()));
     }
-    rows.push(CfgRow {
+    update.push(CfgRow {
         label: "下载页",
         help: "",
+        group: "",
         kind: CfgKind::Action {
             key: "releases",
             label: "下载页".to_string(),
@@ -957,15 +1142,16 @@ fn about_section(
             enabled: !busy,
         },
     });
-    rows.push(act("项目主页", "", "repo", "项目主页".to_string()));
-    rows.push(tg("启动时自动检查更新", "", "updates", s.check_updates));
-    rows.push(tg(
+    update.push(act("项目主页", "", "repo", "项目主页".to_string()));
+    update.push(tg("启动时自动检查更新", "", "updates", s.check_updates));
+    update.push(tg(
         "发现新版本时自动下载并安装",
         "",
         "autoupdate",
         s.auto_update,
     ));
-    rows.push(info("关闭自动安装时，发现新版本会提示你，点上方「下载并安装」才执行。".to_string()));
+    update.push(info("关闭自动安装时，发现新版本会提示你，点上方「下载并安装」才执行。".to_string()));
+    rows.extend(with_group("更新与下载", update));
     SectionInfo {
         id: "about",
         name: "关于",
@@ -1355,6 +1541,41 @@ mod tests {
         assert!(ver.contains(v), "关于页版本应含 cargo 版本：{ver} / {v}");
         if v.contains('-') {
             assert!(ver.contains("开发版") && ver.contains("非正式发版"), "{ver}");
+        }
+    }
+
+    #[test]
+    fn choice_rows_expose_all_candidates_and_groups_are_contiguous() {
+        // 设置页下拉改造回归锁：每行都有子分组标题、同组连续；每个 Choice 至少两档候选，
+        // 且当前 label 必须能在候选表里查到（下拉里当前项高亮/勾选靠它）。
+        for sec in secs() {
+            let mut seen = std::collections::HashSet::<&'static str>::new();
+            let mut prev = "";
+            for r in &sec.rows {
+                assert!(!r.group.is_empty(), "{} 存在未分组行：{}", sec.id, r.label);
+                if r.group != prev {
+                    assert!(
+                        seen.insert(r.group),
+                        "{} 的子分组 {} 不连续",
+                        sec.id,
+                        r.group
+                    );
+                    prev = r.group;
+                }
+                if let CfgKind::Choice {
+                    key,
+                    value,
+                    label,
+                    options,
+                } = &r.kind
+                {
+                    assert!(options.len() >= 2, "{key} 候选少于两档");
+                    assert!(
+                        options.iter().any(|(v, l)| v == value && l == label),
+                        "{key} 当前值 {value:?}/{label:?} 不在候选表"
+                    );
+                }
+            }
         }
     }
 
