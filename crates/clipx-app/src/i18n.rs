@@ -1354,6 +1354,23 @@ const EN_POPUP: &[(&str, &str)] = &[
     ("正在获取网页概述…", "Fetching page summary…"),
     ("PDF 位图数据无效", "Invalid PDF bitmap data"),
     ("全部", "All"),
+    // ---- v0.13.x 队列引导步改版：改为「两种特殊模式介绍 + 一键试用」 ----
+    ("平时保持普通模式即可，无需任何设置；需要一次按顺序连贴多条时，再临时切到 FIFO 或 LIFO，贴完自动回到普通模式。", "Normal mode is all you need day to day — nothing to configure. When you want to paste several items in order, switch to FIFO or LIFO for a moment; it returns to Normal once the queue is done."),
+    ("默认：普通模式", "Default: Normal mode"),
+    ("选一条贴一条，不影响日常使用；下面两种是给「一次要贴好几条」准备的可选模式", "Day to day: pick one, paste one. The two modes below are optional, for pasting several in a row"),
+    ("当前已开启：{m}", "Currently active: {m}"),
+    ("FIFO · 先进先出", "FIFO · First In, First Out"),
+    ("例：依次复制「姓名 / 电话 / 地址」，再按顺序连贴三次。", "e.g. copy Name / Phone / Address in turn, then paste three times in that order."),
+    ("LIFO · 后进先出", "LIFO · Last In, First Out"),
+    ("例：临时复制了几条地址，从最新那条开始往回贴。", "e.g. you copied a few addresses; paste from the newest one backwards."),
+    ("试用中：{m} 已开启并放入 {n} 条示例。按 Enter 逐条贴、Ctrl+Enter 一次贴完；点「结束试用」回到普通模式。", "Trying {m}: {n} samples queued. Enter pastes next, Ctrl+Enter pastes all; “End trial” → Normal."),
+    ("试用中：{m} 已开启（剪贴板暂无记录，无示例）。复制几条后 Alt+点击 入队试试，或点「结束试用」返回普通模式。", "Trying {m} (clipboard empty). Copy a few items and Alt+Click to enqueue, or click “End trial”."),
+    ("结束试用", "End trial"),
+    ("试用一下", "Try it"),
+    ("正常使用完全不用管它；想一次连续贴多条时再切过来：Alt+点击条目即可入队或出队，FIFO 取最早加入的一条，LIFO 取最新加入的一条，队首变化时自动预写回剪贴板。", "You never need to touch it for everyday use. When you want to paste several items in a row, switch over: Alt+Click an item to enqueue or dequeue it; FIFO takes the earliest added item and LIFO the latest, and the next item is pre-written to the clipboard whenever the head changes."),
+    ("Alt+/ 循环切换 普通 → LIFO → FIFO，或在面板顶栏点模式标签；右键悬浮球也能切模式；双击条目始终直接粘贴、不入队", "Alt+/ cycles Normal → LIFO → FIFO, or click the mode chips in the panel header; the floating ball's right-click menu switches modes too; double-clicking an item always pastes directly without enqueuing"),
+    ("Enter 粘贴下一条并出队 · Ctrl+Enter（或 Ctrl+Shift+V）按顺序一次贴完全部 · 贴完（开启自动回普通时）自动回到普通模式", "Enter pastes the next item and dequeues it · Ctrl+Enter (or Ctrl+Shift+V) pastes the whole queue in order · once empty it returns to Normal automatically (when that option is on)"),
+    ("点上面任一模式的「试用一下」：自动切到该模式并放入 3 条示例，到任意窗口连续按 Enter 体验；点「结束试用」或离开本步即恢复普通模式", "Click “Try it” on either mode above: clipx switches to that mode and queues 3 sample items — press Enter repeatedly in any window to try it; click “End trial” or leave this step to return to Normal mode"),
 ];
 
 #[cfg(test)]

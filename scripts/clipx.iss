@@ -1,6 +1,6 @@
 ; clipx Inno Setup（便携 Data/ 与 exe 同级）
 ; 先 cargo build -p clipx-app --release，再：
-;   iscc /DAppVersion=0.13.0 /DPublishDir=..\target\release scripts\clipx.iss
+;   iscc /DAppVersion=0.13.1 /DPublishDir=..\target\release scripts\clipx.iss
 ; AppVersion 可以带 SemVer 预发布后缀（开发树用 -dev，非正式发版）。
 ; Windows 文件版本（VersionInfoVersion）只能是 x.y.z.w 数字。
 

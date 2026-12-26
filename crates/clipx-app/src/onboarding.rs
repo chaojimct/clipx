@@ -147,6 +147,10 @@ pub struct OnboardingSnapshot {
     pub ball_preview: bool,
     /// 当前批量队列模式：Off / Fifo / Lifo。
     pub batch_mode: String,
+    /// 队列试用状态：空 = 未在试用；"Fifo" / "Lifo" = 引导页内正在试用该模式。
+    pub queue_trial: String,
+    /// 当前批量队列剩余条数（试用提示展示用）。
+    pub batch_queue_len: usize,
     /// 队列清空后是否自动回普通模式。
     pub batch_auto_off: bool,
     /// 相邻纯文本是否合并为一段批量粘贴。
@@ -335,6 +339,8 @@ mod tests {
             ball_size: "Medium".into(),
             ball_preview: true,
             batch_mode: "Off".into(),
+            queue_trial: String::new(),
+            batch_queue_len: 0,
             batch_auto_off: true,
             batch_merge: false,
             queue_hud: true,
@@ -382,6 +388,8 @@ mod tests {
             ball_size: "Medium".into(),
             ball_preview: true,
             batch_mode: "Off".into(),
+            queue_trial: String::new(),
+            batch_queue_len: 0,
             batch_auto_off: true,
             batch_merge: false,
             queue_hud: true,

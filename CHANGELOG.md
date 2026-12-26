@@ -2,6 +2,16 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.13.1 — 2026-12-26
+
+- **引导页「FIFO / LIFO 队列」步骤改为「两种特殊模式介绍 + 一键试用」，不再让用户当场做三选一**：日常就是普通模式，无需任何设置，这一步只负责讲清 FIFO 与 LIFO 并在用户好奇时给一个安全的试用入口。
+  - **文案与结构**（`gpui_onboarding.rs`）：顶部说明「平时保持普通模式即可，无需任何设置；需要一次按顺序连贴多条时，再临时切到 FIFO 或 LIFO，贴完自动回到普通模式」；下方一条「默认：普通模式」安心条（运行时已处于队列模式且不在试用中时显示「当前已开启：FIFO / LIFO」）；接着是两张并排介绍卡 **FIFO · 先进先出** / **LIFO · 后进先出**，各带一句原理与生活化举例，右上角「试用一下」小按钮；原先的三选一单选行（`mode_option`）整体移除。底部「队列怎么用」卡改写为「正常使用完全不用管它；想一次连续贴多条时再切过来：Alt+点击入队/出队、FIFO 取最早、LIFO 取最新、Alt+/ 循环切换、Enter 贴下一条、Ctrl+Enter 一次贴完」，并给出快速试用指引；「贴完自动回普通 / 文本批量合并 / 队列状态浮窗」三个开关保留。
+  - **试用会话可回滚**（`logic.rs` / `onboarding.rs`）：`State` 新增 `onb_trial_mode` / `onb_trial_prev` / `onb_trial_injected`，新增事件 `AppEvt::OnbQueueTry(mode)` 与 `AppEvt::OnbQueueStop`。点「试用一下」会记住试用前的模式、切到对应队列模式并复用 `demo_queue_for` 放入最多 3 条示例（不覆盖用户已有队列；剪贴板为空则如实提示）；试用中卡片高亮并出现横幅，实时显示剩余示例条数与 `Enter` / `Ctrl+Enter` 用法，带「结束试用」按钮。点「结束试用」、点击另一模式试用、或在本步点「下一步 / 上一步 / 完成引导」时都会调用 `onb_queue_trial_stop()`：恢复试用前模式、清掉引导注入的示例队列、落盘设置并同步托盘与队列浮窗。贴完三条后（`batch_auto_off_when_empty`）自动回到普通模式，试用横幅随之消失。快照新增 `queue_trial` / `batch_queue_len`。
+  - **三语**：新增 / 改写 16 条引导文案全部进 `EN_ONBOARDING`（繁中沿用词表 + 字表转换），英文界面同步验证。
+  - **自检参数**：`--onb-demo <first|upgrade|manual>[:step]` 增加可选 `@fifo` / `@lifo` 后缀（如 `--onb-demo first:2@fifo`），会先真实触发一次「试用一下」并多停留几秒，用于回归与实拍试用态。
+  - **文档与官网**：`README.md` 与 `site/`（中英双语 `shots.0bd`）中「当场在 普通 / LIFO / FIFO 中三选一」改写为「默认保持普通模式；介绍两种特殊模式并可一键试用，结束或离开即恢复」；官网中英文引导第 3 步实拍与组图 `shot-onboarding-floatball.webp`、`shot-onboarding-i18n.webp` 重拍替换（旧图为三选一单选框）；版本号统一升至 v0.13.1。
+- **验证**：`cargo check -p clipx-app --bin clipx` 通过；`cargo test -p clipx-app --bin clipx --locked -- --test-threads=1` → 368 passed / 0 failed / 6 ignored；`cargo build --release --bin clipx` 通过；本机部署 v0.13.1；隔离实拍核验中文 / 英文新队列步骤（默认普通模式安心条 + 两张介绍卡 + 「试用一下」），并核验试用后卡片高亮、横幅显示剩余示例数与返回普通模式的恢复行为。
+
 ## v0.13.0 — 2026-12-26
 
 - **全界面多语言（简体中文 / 繁體中文 / English）补全**：

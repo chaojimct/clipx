@@ -1011,9 +1011,14 @@ fn main() -> Result<()> {
                 //   顺序讲究：先 Toggle 显示弹窗（否则 refresh 不跑、列表是空的），
                 //   等首刷完成再注入模式——注入会自己触发一次 refresh。
                 if let Some(spec) = onb_demo {
+                    let trial_shot = spec.contains('@');
                     let _ = tx.send(AppEvt::OnbDemo(spec));
                     std::thread::sleep(std::time::Duration::from_millis(1200));
                     std::thread::sleep(std::time::Duration::from_millis(300));
+                    if trial_shot {
+                        // 试用态要等模式切换 + 队列注入 + 快照回推跑到，多留几秒供抓拍。
+                        std::thread::sleep(std::time::Duration::from_millis(3500));
+                    }
                     crate::quit();
                     return;
                 }

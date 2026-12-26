@@ -129,6 +129,8 @@ impl OnboardingWindow {
                 ball_size: "Medium".into(),
                 ball_preview: true,
                 batch_mode: "Off".into(),
+                queue_trial: String::new(),
+                batch_queue_len: 0,
                 batch_auto_off: true,
                 batch_merge: false,
                 queue_hud: true,
@@ -307,44 +309,165 @@ impl OnboardingWindow {
             Step::Queue => {
                 let mut col = Self::head(
                     t("批量队列：FIFO / LIFO 两种特殊模式"),
-                    t("一次整理多条、按顺序连续粘贴。Alt+/ 循环切换 普通 → LIFO → FIFO，顶栏与悬浮球徽标实时显示剩余条数。"),
+                    t("平时保持普通模式即可，无需任何设置；需要一次按顺序连贴多条时，再临时切到 FIFO 或 LIFO，贴完自动回到普通模式。"),
                     text,
                     secondary,
                 );
-                let mode = snap.batch_mode.as_str();
-                let opts: [(&str, &str, &str, &str); 3] = [
-                    ("Off", t("普通模式"), t("选一条贴一条，一次只贴当前条目。"), "Off"),
-                    ("Lifo", t("LIFO 队列 · 后进先出"), t("最后加入的最先贴：连续复制几条后，从最近的一条开始往前贴。"), "LIFO"),
-                    ("Fifo", t("FIFO 队列 · 先进先出"), t("最早加入的最先贴：按加入顺序挨个贴完，适合整理好的一组内容。"), "FIFO"),
-                ];
-                for (val, title_l, desc_l, cap) in opts {
-                    let tx = self.evt_tx.clone();
-                    let v = val.to_string();
-                    let selected = mode == val;
-                    col = col.child(mode_option(
-                        title_l,
-                        desc_l,
-                        cap,
-                        selected,
-                        accent,
-                        text,
-                        secondary,
-                        border,
-                        pal,
-                        move |cx| {
-                            let _ = tx.send(AppEvt::CfgChoice("batch".into(), v.clone()));
-                            cx.stop_propagation();
-                        },
-                    ));
+                // 「默认就是普通模式」安心条：不逼用户做选择，只说明这两种模式是可选增强。
+                // 注意保持单行 row（标题 + 说明 + 可选状态），不要在这里嵌套 w_full 子列，
+                // 否则父级 flex 列会按内容撑宽导致整页横向溢出（英文文案已缩短到一行内）。
+                col = col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(rgba_hex(pal.border, 0x66))
+                        .bg(rgba_hex(pal.mode, 0x10))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent)
+                                .child(t("默认：普通模式")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .text_color(secondary)
+                                .child(t("选一条贴一条，不影响日常使用；下面两种是给「一次要贴好几条」准备的可选模式")),
+                        )
+                        .when(
+                            snap.batch_mode != "Off" && snap.queue_trial.is_empty(),
+                            |this| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(accent)
+                                        .child(
+                                            tf("当前已开启：{m}").replace(
+                                                "{m}",
+                                                if snap.batch_mode == "Fifo" { "FIFO" } else { "LIFO" },
+                                            ),
+                                        ),
+                                )
+                            },
+                        ),
+                );
+                let trial = snap.queue_trial.as_str();
+                let fifo_trying = trial == "Fifo";
+                let lifo_trying = trial == "Lifo";
+                let tx_fifo = self.evt_tx.clone();
+                let tx_lifo = self.evt_tx.clone();
+                col = col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_stretch()
+                        .gap(px(10.))
+                        .child(queue_mode_intro(
+                            t("FIFO · 先进先出"),
+                            "FIFO",
+                            t("最早加入的最先贴：按加入顺序挨个贴完，适合整理好的一组内容。"),
+                            t("例：依次复制「姓名 / 电话 / 地址」，再按顺序连贴三次。"),
+                            fifo_trying,
+                            accent,
+                            text,
+                            secondary,
+                            border,
+                            pal,
+                            move |cx| {
+                                let _ = tx_fifo.send(if fifo_trying {
+                                    AppEvt::OnbQueueStop
+                                } else {
+                                    AppEvt::OnbQueueTry("Fifo".into())
+                                });
+                                cx.stop_propagation();
+                            },
+                        ))
+                        .child(queue_mode_intro(
+                            t("LIFO · 后进先出"),
+                            "LIFO",
+                            t("最后加入的最先贴：连续复制几条后，从最近的一条开始往前贴。"),
+                            t("例：临时复制了几条地址，从最新那条开始往回贴。"),
+                            lifo_trying,
+                            accent,
+                            text,
+                            secondary,
+                            border,
+                            pal,
+                            move |cx| {
+                                let _ = tx_lifo.send(if lifo_trying {
+                                    AppEvt::OnbQueueStop
+                                } else {
+                                    AppEvt::OnbQueueTry("Lifo".into())
+                                });
+                                cx.stop_propagation();
+                            },
+                        )),
+                );
+                if !trial.is_empty() {
+                    let mode_label = if trial == "Fifo" { "FIFO" } else { "LIFO" };
+                    let rest = snap.batch_queue_len;
+                    let msg = if rest > 0 {
+                        tf("试用中：{m} 已开启并放入 {n} 条示例。按 Enter 逐条贴、Ctrl+Enter 一次贴完；点「结束试用」回到普通模式。")
+                            .replace("{m}", mode_label)
+                            .replace("{n}", &rest.to_string())
+                    } else {
+                        tf("试用中：{m} 已开启（剪贴板暂无记录，无示例）。复制几条后 Alt+点击 入队试试，或点「结束试用」返回普通模式。")
+                            .replace("{m}", mode_label)
+                    };
+                    let tx_stop = self.evt_tx.clone();
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(accent)
+                            .bg(rgba_hex(pal.mode, 0x1E))
+                            .child(div().flex_1().text_size(px(11.5)).text_color(text).child(msg))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .h(px(24.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(accent)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .text_color(accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba_hex(pal.mode, 0x20)))
+                                    .child(t("结束试用"))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = tx_stop.send(AppEvt::OnbQueueStop);
+                                        cx.stop_propagation();
+                                    }),
+                            ),
+                    );
                 }
                 col = col
                     .child(self.guide_card(
                         pal,
                         t("队列怎么用"),
-                        t("队列模式下 Alt+点击条目即可入队或出队；FIFO 取最早加入的一条，LIFO 取最新加入的一条，队首变化时自动预写回剪贴板。"),
-                        t("Alt+/ 循环切换模式，或在面板顶栏点模式标签；双击条目始终直接粘贴、不入队"),
-                        t("Enter 粘贴下一条并出队 · Ctrl+Enter（或 Ctrl+Shift+V）按顺序一次贴完全部 · 右键悬浮球也能切模式"),
-                        t("切到 FIFO 或 LIFO，Alt+点击 3 条内容入队，看悬浮球数字徽标变化，再到目标窗口连续按 Enter"),
+                        t("正常使用完全不用管它；想一次连续贴多条时再切过来：Alt+点击条目即可入队或出队，FIFO 取最早加入的一条，LIFO 取最新加入的一条，队首变化时自动预写回剪贴板。"),
+                        t("Alt+/ 循环切换 普通 → LIFO → FIFO，或在面板顶栏点模式标签；右键悬浮球也能切模式；双击条目始终直接粘贴、不入队"),
+                        t("Enter 粘贴下一条并出队 · Ctrl+Enter（或 Ctrl+Shift+V）按顺序一次贴完全部 · 贴完（开启自动回普通时）自动回到普通模式"),
+                        t("点上面任一模式的「试用一下」：自动切到该模式并放入 3 条示例，到任意窗口连续按 Enter 体验；点「结束试用」或离开本步即恢复普通模式"),
                     ))
                     .child(self.toggle_row(
                         pal,
@@ -1380,12 +1503,15 @@ fn primary_btn(label: &str, on_click: impl Fn(&mut gpui::App) + 'static) -> Div 
         .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
 }
 
-/// 带说明的选项行（队列模式三选）：单选圆点 + 标题/说明 + 右侧缩写键帽。
-fn mode_option(
+/// 队列模式介绍卡（FIFO / LIFO）：标题 + 模式徽标 + 「试用一下 / 结束试用」按钮 + 说明 + 适用示例。
+/// 只做介绍与可选试用，不要求用户在此处选择日常模式（默认保持普通模式）。
+#[allow(clippy::too_many_arguments)]
+fn queue_mode_intro(
     label: &str,
-    desc: &str,
     keycap: &str,
-    selected: bool,
+    desc: &str,
+    example: &str,
+    trying: bool,
     accent: gpui::Hsla,
     text: gpui::Hsla,
     secondary: gpui::Hsla,
@@ -1394,58 +1520,68 @@ fn mode_option(
     on_click: impl Fn(&mut gpui::App) + 'static,
 ) -> Div {
     div()
-        .w_full()
+        .flex_1()
+        .min_w(px(0.))
         .flex()
-        .items_center()
-        .gap(px(12.))
-        .px(px(14.))
-        .py(px(10.))
+        .flex_col()
+        .gap(px(6.))
+        .p(px(13.))
         .rounded(px(10.))
         .border_1()
-        .border_color(if selected { accent } else { border })
-        .bg(if selected { rgba_hex(pal.mode, 0x1E) } else { paint(pal.surface) })
-        .cursor_pointer()
+        .border_color(if trying { accent } else { border })
+        .bg(if trying { rgba_hex(pal.mode, 0x1E) } else { paint(pal.surface) })
         .child(
             div()
-                .w(px(16.))
-                .h(px(16.))
-                .flex_shrink_0()
-                .rounded_full()
-                .border_1()
-                .border_color(if selected { accent } else { border })
                 .flex()
                 .items_center()
-                .justify_center()
-                .when(selected, |this| this.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(accent))),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
+                .gap(px(7.))
                 .child(
                     div()
                         .text_size(px(13.))
-                        .text_color(if selected { accent } else { text })
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if trying { accent } else { text })
                         .child(label.to_string()),
                 )
-                .child(div().text_size(px(11.5)).text_color(secondary).child(desc.to_string())),
+                .child(
+                    div()
+                        .h(px(19.))
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(secondary)
+                        .child(keycap.to_string()),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(if trying { accent } else { border })
+                        .bg(if trying { rgba_hex(pal.mode, 0x28) } else { paint(pal.surface) })
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if trying { accent } else { text })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba_hex(pal.mode, 0x22)))
+                        .child(if trying { t("结束试用") } else { t("试用一下") })
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx)),
+                ),
         )
+        .child(div().text_size(px(11.5)).text_color(secondary).child(desc.to_string()))
         .child(
             div()
-                .flex_shrink_0()
-                .h(px(22.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(border)
-                .flex()
-                .items_center()
-                .text_size(px(10.5))
-                .text_color(if selected { accent } else { secondary })
-                .child(keycap.to_string()),
+                .text_size(px(11.5))
+                .text_color(secondary)
+                .child(example.to_string()),
         )
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
 }

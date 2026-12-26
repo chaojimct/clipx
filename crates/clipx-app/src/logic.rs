@@ -274,6 +274,11 @@ pub enum AppEvt {
     /// 且都依赖「模式已切 + 队列非空」这个状态。不注入就只能靠连按热键手操，
     /// 拍不稳也无法回归。生产路径不会发这个事件。
     BatchDemo(String),
+    /// 引导页队列试用：切到指定队列模式（"Fifo" / "Lifo"）并放入最多 3 条示例，
+    /// 供用户当场体验 Enter 逐条贴 / Ctrl+Enter 整队贴；离开引导或点「结束试用」自动还原。
+    OnbQueueTry(String),
+    /// 结束引导页队列试用：恢复试用前的模式并清掉引导注入的示例条目。
+    OnbQueueStop,
     /// UI 自检专用：打开引导页并落到指定步骤（`--onb-demo <first|upgrade|manual>[:step]`），
     /// 用于实拍各步骤（含中/英文界面）。生产路径不会发这个事件。
     OnbDemo(String),
@@ -2172,6 +2177,13 @@ struct State {
     /// 新手引导当前模式（None = 未打开）与步骤下标（会话态，不落盘）。
     onboarding_mode: Option<crate::onboarding::Mode>,
     onboarding_step: usize,
+    /// 引导页队列「试用」会话态：空 = 未试用；"Fifo" / "Lifo" = 正在试用该模式。
+    /// 离开引导、结束试用或切到另一个试用模式时自动还原，避免把试用态留给用户。
+    onb_trial_mode: String,
+    /// 试用前的批量队列模式（结束试用时还原）。
+    onb_trial_prev: String,
+    /// 试用示例条目是否由引导注入（结束时清空，不污染用户原有队列）。
+    onb_trial_injected: bool,
     /// 短语编辑器选中行（统一窗口侧）。
     plugin_phrase_index: usize,
     /// 统一窗口清空历史两段确认武装位。
@@ -2366,6 +2378,9 @@ impl State {
             plugin_open: false,
             onboarding_mode: None,
             onboarding_step: 0,
+            onb_trial_mode: String::new(),
+            onb_trial_prev: String::new(),
+            onb_trial_injected: false,
             plugin_phrase_index: 0,
             plugin_clear_armed: false,
             plugin_clear_unpinned_armed: false,
@@ -3006,6 +3021,12 @@ fn onboarding_snapshot(state: &State) -> crate::onboarding::OnboardingSnapshot {
         ball_size: s.floating_ball_size.clone(),
         ball_preview: s.floating_ball_show_preview,
         batch_mode: s.batch_mode.clone(),
+        queue_trial: if !state.onb_trial_mode.is_empty() && state.settings.batch_mode == state.onb_trial_mode {
+            state.onb_trial_mode.clone()
+        } else {
+            String::new()
+        },
+        batch_queue_len: state.batch_queue.len(),
         batch_auto_off: s.batch_auto_off_when_empty,
         batch_merge: s.batch_merge_text,
         queue_hud: s.queue_hud_enabled,
@@ -3053,8 +3074,69 @@ fn startup_onboarding(state: &mut State, deps: &LogicDeps, settings_existed: boo
     }
 }
 
+/// 引导页「试用一下」：真实切到该队列模式并放入最多 3 条示例。
+/// 只切模式不覆盖用户已有队列；试用态在结束试用 / 离开引导时完整还原。
+fn onb_queue_trial_start(state: &mut State, deps: &LogicDeps, which: &str) {
+    let target = match which {
+        "Fifo" | "FIFO" | "fifo" => Some("Fifo"),
+        "Lifo" | "LIFO" | "lifo" => Some("Lifo"),
+        _ => None,
+    };
+    let Some(mode) = target else { return };
+    if !state.onb_trial_mode.is_empty() && state.onb_trial_mode != mode {
+        // 从另一个试用模式切过来：先还原，再重新记录还原点。
+        onb_queue_trial_stop(state, deps);
+    }
+    if state.onb_trial_mode.is_empty() {
+        state.onb_trial_prev = state.settings.batch_mode.clone();
+        state.onb_trial_mode = mode.to_string();
+    }
+    state.settings.batch_mode = mode.to_string();
+    if state.batch_queue.is_empty() {
+        let demo = demo_queue_for(mode, &state.items);
+        if !demo.is_empty() {
+            state.batch_queue = demo;
+            state.onb_trial_injected = true;
+        }
+    }
+    let _ = crate::settings::save(&deps.settings_path, &state.settings);
+    crate::settings_win::set_last_mode(mode);
+    sync_batch_watch(state);
+    refresh_tray(state, deps);
+    refresh(state, deps, true);
+    queue_hud_sync(state);
+}
+
+/// 结束引导页队列试用：恢复试用前的模式，清掉引导注入的示例条目，落盘并刷新界面。
+/// 未在试用时是空操作，可安全地在离开引导 / 切换步骤 / 点「结束试用」时重复调用。
+fn onb_queue_trial_stop(state: &mut State, deps: &LogicDeps) {
+    if state.onb_trial_mode.is_empty() {
+        return;
+    }
+    state.onb_trial_mode.clear();
+    let prev = std::mem::take(&mut state.onb_trial_prev);
+    state.settings.batch_mode = if prev.is_empty() {
+        "Off".to_string()
+    } else {
+        prev
+    };
+    if std::mem::take(&mut state.onb_trial_injected) {
+        state.batch_queue.clear();
+    }
+    let _ = crate::settings::save(&deps.settings_path, &state.settings);
+    crate::settings_win::set_last_mode(&state.settings.batch_mode);
+    sync_batch_watch(state);
+    refresh_tray(state, deps);
+    if state.visible {
+        push_ui(state);
+    }
+    queue_hud_sync(state);
+}
+
 /// 引导结束（完成 / 跳过 / 关窗）：把当前版本记进 `onboarding_version` 并落盘。
 fn finish_onboarding(state: &mut State, deps: &LogicDeps) {
+    // 带着队列试用离开引导：先还原普通模式并清掉示例，不把试用态留给用户。
+    onb_queue_trial_stop(state, deps);
     state.onboarding_mode = None;
     state.onboarding_step = 0;
     if state.settings.onboarding_version != crate::onboarding::APP_VERSION {
@@ -3070,8 +3152,14 @@ fn onboarding_action(state: &mut State, deps: &LogicDeps, action: &str) {
     let Some(mode) = state.onboarding_mode else {
         return;
     };
+    // 离开「队列」步骤（下一步 / 上一步）时结束试用，回到进入前的模式。
+    let on_queue_step = crate::onboarding::steps(mode).get(state.onboarding_step)
+        == Some(&crate::onboarding::Step::Queue);
     match crate::onboarding::parse_nav(action) {
         Some(Nav::Next) => {
+            if on_queue_step {
+                onb_queue_trial_stop(state, deps);
+            }
             let total = crate::onboarding::steps(mode).len();
             if state.onboarding_step + 1 >= total {
                 finish_onboarding(state, deps);
@@ -3081,6 +3169,9 @@ fn onboarding_action(state: &mut State, deps: &LogicDeps, action: &str) {
             }
         }
         Some(Nav::Back) => {
+            if on_queue_step {
+                onb_queue_trial_stop(state, deps);
+            }
             state.onboarding_step = state.onboarding_step.saturating_sub(1);
             crate::onboarding::push(onboarding_snapshot(state));
         }
@@ -5019,17 +5110,37 @@ fn handle(
             refresh_tray(state, deps);
             refresh(state, deps, true);
         }
+        AppEvt::OnbQueueTry(which) => {
+            // 引导页「试用一下」：真实切到该队列模式并放入最多 3 条示例；
+            // 只切模式不覆盖用户已有队列；试用态在结束试用 / 离开引导时完整还原。
+            onb_queue_trial_start(state, deps, &which);
+            push_onboarding(state);
+        }
+        AppEvt::OnbQueueStop => {
+            onb_queue_trial_stop(state, deps);
+            refresh(state, deps, true);
+            push_onboarding(state);
+        }
         AppEvt::OnbDemo(spec) => {
-            // 仅 UI 自检：直接打开引导页并跳到指定步骤。
+            // 仅 UI 自检：直接打开引导页并跳到指定步骤（拍完即退）。
+            // 可选 `@fifo` / `@lifo` 后缀先点一次「试用一下」（如 `first:2@fifo`），用于抓拍试用态。
             let mut parts = spec.splitn(2, ':');
             let mode = match parts.next().unwrap_or("upgrade") {
                 "first" => crate::onboarding::Mode::FirstRun,
                 "manual" => crate::onboarding::Mode::Manual,
                 _ => crate::onboarding::Mode::Upgrade,
             };
-            let step: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let seg = parts.next().unwrap_or("0");
+            let (step, trial) = match seg.split_once('@') {
+                Some((a, b)) => (a.parse().ok().unwrap_or(0), Some(b.to_string())),
+                None => (seg.parse().ok().unwrap_or(0), None),
+            };
             open_onboarding(state, deps, mode);
             state.onboarding_step = step;
+            if let Some(which) = trial {
+                refresh(state, deps, true);
+                onb_queue_trial_start(state, deps, &which);
+            }
             crate::onboarding::push(onboarding_snapshot(state));
         }
         AppEvt::UpdateProgress {
