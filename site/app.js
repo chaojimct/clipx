@@ -8,6 +8,7 @@
       "meta.title": "clipx — 快、轻、悦目的原生剪贴板与输入增强工具",
       "meta.desc": "clipx 是一个快、轻、悦目的原生剪贴板管理器与输入增强工具：Rust + GPUI 原生渲染，呼出不抢焦点，SQLite 本地存储，支持拼音搜索、批量队列、图片 OCR、富文档预览、文件夹快速跳转、文件快搜、资源管理器预览窗格替代与空格预览、密码库只读填充。",
       "nav.features": "特性",
+      "nav.shots": "截图",
       "nav.enhance": "增强",
       "nav.interaction": "交互",
       "nav.shortcuts": "快捷键",
@@ -21,6 +22,7 @@
       "hero.meta1": "纯本地 · 无账号 · 无云同步",
       "hero.meta2": "Rust + GPUI 原生渲染",
       "hero.meta3": "SQLite + FTS5 本地存储",
+      "hero.imgalt": "clipx v0.12.0 深色主题真实界面：主面板与 Markdown 富文档预览",
       "mock.search": "jianTieBan",
       "mock.row1m": "终端 · 12 秒前",
       "mock.row2m": "浏览器 · 3 分钟前",
@@ -47,6 +49,27 @@
       "chips.3d": "Rust + GPUI，无 Electron / WebView",
       "chips.4t": "多语言",
       "chips.4d": "简体中文 · 繁體中文 · English",
+      "shots.tag": "界面预览 · REAL SCREENSHOTS",
+      "shots.h2": "真机实拍，所见即所得",
+      "shots.p": "以下全部取自 v0.12.0 正式版在 Windows 上的真实界面（简体中文 · 深色主题 · 亚克力材质），未做任何界面重绘；点击任意一张可放大查看。",
+      "shots.1t": "主面板 + 图片预览与文字识别（OCR）",
+      "shots.1d": "原图色彩还原，底部标明识别行数；截图、复制的图片与文件条目里的图片自动 OCR 入库，既能被搜索命中，也能在图上选词、框选复制。",
+      "shots.1alt": "主面板与图片预览、OCR 界面实拍",
+      "shots.2t": "即打即搜 + 富文档原生预览",
+      "shots.2d": "全拼、首字母、模糊音与路径都能命中并高亮；右侧原生渲染 Markdown 表格与标题层级，正文可拖选、双击选词并直接复制。",
+      "shots.2alt": "搜索命中高亮与 Markdown 富文档独立预览实拍",
+      "shots.3t": "引导页 · 输入增强五件套",
+      "shots.3d": "文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 逐项讲清「如何触发 / 如何操作 / 快速试用」，每项带启用开关，切换即时生效并保存。",
+      "shots.3alt": "升级引导「输入增强五件套」上下两屏实拍",
+      "shots.4t": "引导页 · 升级亮点与呼出快捷键",
+      "shots.4d": "先看本版新功能，再选呼出热键（Alt+` 或 Ctrl+`）并决定是否接管 Win+V；全流程 6 步覆盖关键配置，随时可跳过。",
+      "shots.4alt": "升级引导「版本亮点」与「选择呼出快捷键」实拍",
+      "shots.5t": "设置 · 插件逐项可控",
+      "shots.5d": "12 个分组集中在一个设置窗：OCR 精度引擎模型按需下载、离线可用；预览窗格注册为系统 IPreviewHandler，覆盖 74 种格式，可一键恢复。",
+      "shots.5alt": "设置窗口「OCR 拓展」与「预览窗格」实拍",
+      "shots.6t": "引导页 · 一切就绪",
+      "shots.6d": "收尾给出当前配置摘要（呼出键、粘贴方式、外观与输入增强 5 / 5 项已启用），可直达设置或立即开始；之后也能从托盘右键「新手引导」随时重看。",
+      "shots.6alt": "引导完成页「一切就绪」实拍",
       "feat.tag": "核心能力",
       "feat.h2": "一个面板，装下你的整个剪贴板",
       "feat.p": "从「刚复制过什么」到「把十条内容按顺序贴进表单」，clipx 把高频输入动作都做顺了。",
@@ -195,6 +218,7 @@
       "meta.title": "clipx — a fast, light, native clipboard manager & input enhancer",
       "meta.desc": "clipx is a fast, lightweight native clipboard manager and input enhancer built with Rust + GPUI. A focus-stealing-free popup, fuzzy pinyin search, batch queues, OCR, rich document previews, folder quick-jump, quick file find, preview-pane replacement and Space quick look — all stored locally.",
       "nav.features": "Features",
+      "nav.shots": "Screenshots",
       "nav.enhance": "Enhance",
       "nav.interaction": "Interaction",
       "nav.shortcuts": "Shortcuts",
@@ -208,6 +232,7 @@
       "hero.meta1": "Local-first · no account · no cloud",
       "hero.meta2": "Rust + GPUI native rendering",
       "hero.meta3": "SQLite + FTS5 storage",
+      "hero.imgalt": "clipx v0.12.0 dark theme: main panel with a Markdown document preview",
       "mock.search": "jiantieban",
       "mock.row1m": "Terminal · 12s ago",
       "mock.row2m": "Browser · 3m ago",
@@ -234,6 +259,27 @@
       "chips.3d": "Rust + GPUI, no Electron / WebView",
       "chips.4t": "Multilingual",
       "chips.4d": "简体中文 · 繁體中文 · English",
+      "shots.tag": "SCREENSHOTS · REAL UI",
+      "shots.h2": "Real captures, straight from the app",
+      "shots.p": "Every image below is a genuine capture of v0.12.0 on Windows (Simplified Chinese UI, dark theme, acrylic material) — nothing redrawn. Click any shot to zoom in.",
+      "shots.1t": "Main panel + image preview & OCR",
+      "shots.1d": "True-colour image preview with the recognised line count in the footer; screenshots, copied images and images inside file entries are OCR-indexed automatically — searchable, with word picking and drag-to-copy on the image.",
+      "shots.1alt": "Main panel with image preview and OCR",
+      "shots.2t": "Filter as you type + native rich-document preview",
+      "shots.2d": "Full pinyin, initials, fuzzy sounds and paths all match and highlight; Markdown tables and headings render natively on the right with selectable, copyable text.",
+      "shots.2alt": "Search matches highlighted next to a standalone Markdown preview",
+      "shots.3t": "Onboarding · Five input enhancers",
+      "shots.3d": "Folder quick-jump, quick file find, preview-pane replacement, space quick-look and OCR each explain how to trigger, operate and try them — with an inline switch that applies and saves instantly.",
+      "shots.3alt": "Onboarding step with the five input enhancers, top and bottom screens",
+      "shots.4t": "Onboarding · What's new & summon hotkey",
+      "shots.4d": "See what's new in this release, pick a summon hotkey (Alt+` or Ctrl+`), and opt into Win+V takeover; six steps cover the key settings and can be skipped anytime.",
+      "shots.4alt": "Onboarding steps for what's new and choosing the summon hotkey",
+      "shots.5t": "Settings · Granular plugin controls",
+      "shots.5d": "Twelve sections in one settings window: OCR precision models download on demand and work offline; the preview pane registers as a system IPreviewHandler covering 74 formats, restorable in one click.",
+      "shots.5alt": "Settings window showing the OCR extension and preview pane sections",
+      "shots.6t": "Onboarding · All set",
+      "shots.6d": "A closing summary of your choices (hotkey, paste mode, appearance and 5/5 enhancers enabled) with shortcuts to settings or start; replay anytime from the tray menu.",
+      "shots.6alt": "Onboarding finish screen: all set",
       "feat.tag": "Capabilities",
       "feat.h2": "One panel for your entire clipboard",
       "feat.p": "From “what did I just copy?” to pasting ten items into a form in order — clipx makes everyday input work feel effortless.",
@@ -407,6 +453,12 @@
       if (val == null) return;
       el.textContent = val.replace("{ver}", state.version);
     });
+    document.querySelectorAll("[data-i18n-alt]").forEach(function (el) {
+      var key = el.getAttribute("data-i18n-alt");
+      var val = d[key];
+      if (val == null) val = I18N.zh[key];
+      if (val != null) el.setAttribute("alt", val.replace("{ver}", state.version));
+    });
     var titleEl = document.querySelector('meta[name="description"]');
     if (titleEl && d["meta.desc"]) titleEl.setAttribute("content", d["meta.desc"]);
     if (d["meta.title"]) document.title = d["meta.title"];
@@ -468,6 +520,49 @@
       idx = (idx + 1) % rows.length;
       rows[idx].classList.add("active");
     }, 2200);
+  }
+
+  /* ---------------- screenshot lightbox ---------------- */
+  function initLightbox() {
+    var box = document.getElementById("lightbox");
+    if (!box) return;
+    var img = box.querySelector(".lightbox-img");
+    var closeBtn = box.querySelector(".lightbox-close");
+    var lastFocus = null;
+    var hideTimer = null;
+    function open(src, alt) {
+      if (!src) return;
+      if (hideTimer) { window.clearTimeout(hideTimer); hideTimer = null; }
+      lastFocus = document.activeElement;
+      img.src = src;
+      img.alt = alt || "";
+      box.hidden = false;
+      document.body.classList.add("no-scroll");
+      window.requestAnimationFrame(function () { box.classList.add("open"); });
+      if (closeBtn) closeBtn.focus();
+    }
+    function close() {
+      if (box.hidden) return;
+      box.classList.remove("open");
+      document.body.classList.remove("no-scroll");
+      hideTimer = window.setTimeout(function () {
+        box.hidden = true;
+        img.removeAttribute("src");
+        hideTimer = null;
+      }, 220);
+      if (lastFocus && lastFocus.focus) lastFocus.focus();
+    }
+    document.querySelectorAll(".shot-media").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var thumb = btn.querySelector("img");
+        open(btn.getAttribute("data-shot"), thumb ? thumb.getAttribute("alt") : "");
+      });
+    });
+    if (closeBtn) closeBtn.addEventListener("click", close);
+    box.addEventListener("click", function (e) { if (e.target === box) close(); });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" || e.key === "Esc") close();
+    });
   }
 
   /* ---------------- keypad demo ---------------- */
@@ -547,7 +642,7 @@
     initLang();
     initReveal();
     initCards();
-    initMockup();
+    initLightbox();
     initKeypad();
     initLatestRelease();
   });

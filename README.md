@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="site/assets/banner.svg" alt="clipx — 快、轻、悦目的原生剪贴板与输入增强工具" width="100%" />
+<img src="site/assets/shots/hero-main.webp" alt="clipx v0.12.0 深色主题真实界面：主面板与 Markdown 富文档预览（产品设计稿）" width="100%" />
 
 <br/>
 
@@ -31,6 +31,34 @@ Windows 为主力平台（完整能力），macOS 核心链路可用，Linux 构
 | 📚 | **不只能存文本** | 文本 / 富文本 / 图片 / 文件列表全采集；Office、Markdown、PDF、ODF 原生渲染预览，图片 OCR 与二维码识别、文字可拖选复制 |
 | 🧩 | **输入增强五件套** | **文件夹快速跳转**（`Ctrl+G`）、**文件快搜**（FindX / Everything / Spotlight）、**预览窗格替代**（`IPreviewHandler`）、**空格预览**（Quick Look 式）、**图片 OCR**；再加批量队列（FIFO / LIFO）、行内补全、光标定位与密码库只读填充 |
 | 🌍 | **多语言 & 引导** | 简体中文 / 繁體中文 / English（可跟随系统），首次安装与升级后都有一步步的功能引导与关键配置选择；「输入增强五件套」逐项说明触发 / 操作 / 试用并带启用开关 |
+
+---
+
+## 📸 界面预览
+
+> 以下均为 **v0.12.0 正式版在 Windows 上的真实界面实拍**（简体中文 · 深色主题 · 亚克力材质），未做界面重绘；官网另有[完整画廊，支持点击放大](https://chaojimct.github.io/clipx/#shots)。
+
+<p align="center">
+  <img src="site/assets/shots/shot-image-ocr.webp" alt="主面板 + 图片预览与文字识别（OCR）" width="100%" />
+</p>
+
+**主面板 + 图片预览与文字识别（OCR）**：原图色彩还原，底部标明识别行数；截图、复制的图片与文件条目里的图片自动 OCR 入库，既能被搜索命中，也能在图上选词、框选复制。
+
+| 即打即搜 + 富文档原生预览 | 引导页 · 输入增强五件套 |
+|---|---|
+| <img src="site/assets/shots/shot-search-doc.webp" alt="搜索命中高亮与 Markdown 富文档独立预览" width="100%" /> | <img src="site/assets/shots/shot-onboarding-enh.webp" alt="升级引导「输入增强五件套」上下两屏" width="100%" /> |
+| 全拼、首字母、模糊音与路径都能命中并高亮；右侧原生渲染 Markdown 表格与标题层级，正文可拖选、双击选词并直接复制。 | **文件夹快速跳转、文件快搜、预览窗格替代、空格预览、OCR** 逐项讲清「如何触发 / 如何操作 / 快速试用」，每项带启用开关，切换即时生效并保存。 |
+
+| 引导页 · 升级亮点与呼出快捷键 | 设置 · 插件逐项可控 |
+|---|---|
+| <img src="site/assets/shots/shot-onboarding-start.webp" alt="升级亮点与选择呼出快捷键" width="100%" /> | <img src="site/assets/shots/shot-settings.webp" alt="设置窗口：OCR 拓展与预览窗格" width="100%" /> |
+| 升级后先看本版新功能，再选呼出热键（Alt+` / Ctrl+`）并决定是否接管 Win+V；6 步覆盖关键配置，随时可跳过。 | 12 个分组集中在一个设置窗：OCR 精度引擎模型按需下载、离线可用；预览窗格注册为系统 IPreviewHandler，覆盖 74 种格式、可一键恢复。 |
+
+<p align="center">
+  <img src="site/assets/shots/shot-onboarding-done.webp" alt="引导完成页「一切就绪」：输入增强 5 / 5 项已启用" width="100%" />
+</p>
+
+**引导完成 · 一切就绪**：收尾给出当前配置摘要（呼出键、粘贴方式、外观与输入增强 5 / 5 项已启用），可直达设置或立即开始；之后也能从托盘右键「新手引导」随时重看。
 
 ---
 

@@ -8,7 +8,16 @@
 <meta property="og:title" content="clipx — 快、轻、悦目的原生剪贴板与输入增强工具" />
 <meta property="og:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：不抢焦点的呼出面板、拼音搜索、批量队列、OCR、文件夹快速跳转、文件快搜、预览窗格替代与空格预览。" />
 <meta property="og:type" content="website" />
-<meta property="og:image" content="assets/banner.svg" />
+<meta property="og:url" content="https://chaojimct.github.io/clipx/" />
+<meta property="og:image" content="https://chaojimct.github.io/clipx/assets/shots/og-cover.png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="clipx — 剪贴板，快人一步。深色主题真实界面：主面板与 Markdown 富文档预览" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="clipx — 快、轻、悦目的原生剪贴板与输入增强工具" />
+<meta name="twitter:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：不抢焦点的呼出面板、拼音搜索、批量队列、OCR、文件夹快速跳转、文件快搜、预览窗格替代与空格预览。" />
+<meta name="twitter:image" content="https://chaojimct.github.io/clipx/assets/shots/og-cover.png" />
+<meta name="theme-color" content="#060b14" />
 <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
 <link rel="stylesheet" href="styles.css" />
 </head>
@@ -24,7 +33,8 @@
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#features" data-i18n="nav.features">特性</a>
-      <a href="#enhance" class="hide-md" data-i18n="nav.enhance">增强</a>
+      <a href="#shots" data-i18n="nav.shots">截图</a>
+      <a href="#enhance" data-i18n="nav.enhance">增强</a>
       <a href="#interaction" class="hide-md" data-i18n="nav.interaction">交互</a>
       <a href="#shortcuts" data-i18n="nav.shortcuts">快捷键</a>
       <a href="#download" data-i18n="nav.download">下载</a>
@@ -46,7 +56,7 @@
   <!-- ======== HERO ======== -->
   <section class="hero" style="padding-top:64px">
     <div class="wrap hero-grid">
-      <div>
+      <div class="hero-copy">
         <span class="eyebrow"><i class="dot"></i><b>v0.12.0</b><span data-i18n="hero.eyebrow">Windows · macOS · Linux · 开源 MIT</span></span>
         <h1><span data-i18n="hero.h1a">剪贴板，</span><span class="grad" data-i18n="hero.h1b">快人一步。</span></h1>
         <p class="lead" data-i18n="hero.lead">一个快、轻、悦目的原生剪贴板管理器与输入增强工具。热键呼出不抢焦点，拼音模糊搜索即刻命中，批量队列、文档预览、图片 OCR 一应俱全——全部数据留在本机。</p>
@@ -66,92 +76,11 @@
         </div>
       </div>
 
-      <!-- App mockup -->
-      <div class="mockup" aria-hidden="true">
-        <div class="mockup-glow"></div>
-        <div class="window">
-          <div class="win-bar">
-            <div class="win-dots"><i></i><i></i><i></i></div>
-            <div class="win-search">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-              <span data-i18n="mock.search">jianbban</span>
-              <i class="caret"></i>
-            </div>
-          </div>
-          <div class="win-body">
-            <div class="win-list">
-              <div class="row active" data-row="0">
-                <span class="badge" style="background:#5eead4">&lt;/&gt;</span>
-                <div class="txt">
-                  <div class="t1">cargo build --release -p clipx-app --bin clipx</div>
-                  <div class="t2" data-i18n="mock.row1m">终端 · 12 秒前</div>
-                </div>
-                <span class="mark">✓</span>
-              </div>
-              <div class="row" data-row="1">
-                <span class="badge" style="background:#38bdf8">URL</span>
-                <div class="txt">
-                  <div class="t1">https://github.com/chaojimct/clipx</div>
-                  <div class="t2" data-i18n="mock.row2m">浏览器 · 3 分钟前</div>
-                </div>
-                <span class="mark">✓</span>
-              </div>
-              <div class="row" data-row="2">
-                <span class="badge" style="background:#a78bfa">PNG</span>
-                <div class="txt">
-                  <div class="t1" data-i18n="mock.row3t">设计稿截图.png</div>
-                  <div class="t2" data-i18n="mock.row3m">图片 · 2560×1440 · OCR 可搜索</div>
-                </div>
-                <span class="mark">✓</span>
-              </div>
-              <div class="row" data-row="3">
-                <span class="badge" style="background:#f472b6">DOC</span>
-                <div class="txt">
-                  <div class="t1" data-i18n="mock.row4t">季度复盘纪要.docx</div>
-                  <div class="t2" data-i18n="mock.row4m">文档 · 原生渲染 · 文字可选中</div>
-                </div>
-                <span class="mark">✓</span>
-              </div>
-              <div class="row" data-row="4">
-                <span class="badge" style="background:#fbbf24">TXT</span>
-                <div class="txt">
-                  <div class="t1">SELECT id, payload FROM clips ORDER BY last_used_ms DESC</div>
-                  <div class="t2" data-i18n="mock.row5m">编辑器 · 5 分钟前</div>
-                </div>
-                <span class="mark">✓</span>
-              </div>
-            </div>
-            <div class="win-preview">
-              <div class="pv-head"><span data-i18n="mock.pvhead">预览 · 文本</span><span class="pv-pill" data-i18n="mock.pvpill">置顶</span></div>
-              <div class="pv-line hl w70"></div>
-              <div class="pv-line w85"></div>
-              <div class="pv-line w55"></div>
-              <div class="pv-line w40"></div>
-              <div class="pv-block">
-                <div class="pv-keys">
-                  <span>Enter</span><span data-i18n="mock.k2">Ctrl+Enter 全部粘贴</span>
-                </div>
-                <div class="pv-keys">
-                  <span data-i18n="mock.k3">Tab 预览</span><span data-i18n="mock.k4">Ctrl+C 复制</span>
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="win-foot">
-            <span><b>↑ ↓</b> <span data-i18n="mock.f1">选择</span></span>
-            <span><b>Enter</b> <span data-i18n="mock.f2">粘贴</span></span>
-            <span><b>Alt + `</b> <span data-i18n="mock.f3">呼出 / 隐藏</span></span>
-            <span><b>Alt + /</b> <span data-i18n="mock.f4">队列模式</span></span>
-          </div>
-        </div>
-        <div class="float-keys">
-          <kbd>Alt</kbd><span>+</span><kbd>`</kbd>
-          <span class="arrow">→</span>
-          <kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd>
-          <span class="arrow">→</span>
-          <span data-i18n="keys.release">松开即粘贴</span>
-        </div>
-      </div>
+      <!-- Real screenshot (v0.12.0, dark theme) -->
+      <figure class="hero-shot">
+        <img src="assets/shots/hero-main.webp" width="1600" height="1000" fetchpriority="high" decoding="async"
+             alt="clipx v0.12.0 dark theme: main panel with Markdown document preview" data-i18n-alt="hero.imgalt" />
+      </figure>
     </div>
 
     <div class="wrap">
@@ -172,6 +101,86 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
           <div><b data-i18n="chips.4t">多语言</b><span data-i18n="chips.4d">简体中文 · 繁體中文 · English</span></div>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======== SCREENSHOTS ======== -->
+  <section id="shots">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div class="sec-tag" data-i18n="shots.tag">界面预览 · REAL SCREENSHOTS</div>
+        <h2 data-i18n="shots.h2">真机实拍，所见即所得</h2>
+        <p data-i18n="shots.p">以下全部取自 v0.12.0 正式版在 Windows 上的真实界面（简体中文 · 深色主题 · 亚克力材质），未做任何界面重绘；点击任意一张可放大查看。</p>
+      </div>
+      <div class="shots-grid">
+
+        <figure class="shot wide reveal">
+          <button class="shot-media" type="button" data-shot="assets/shots/shot-image-ocr.webp" aria-label="Zoom: Image preview &amp; OCR">
+            <img src="assets/shots/shot-image-ocr.webp" width="1600" height="1000" loading="lazy" decoding="async"
+                 alt="图片预览与 OCR 界面实拍" data-i18n-alt="shots.1alt" />
+          </button>
+          <figcaption>
+            <b data-i18n="shots.1t">主面板 + 图片预览与文字识别（OCR）</b>
+            <span data-i18n="shots.1d">原图色彩还原，底部标明识别行数；截图、复制的图片与文件条目里的图片自动 OCR 入库，既能被搜索命中，也能在图上选词、框选复制。</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot reveal">
+          <button class="shot-media" type="button" data-shot="assets/shots/shot-search-doc.webp" aria-label="Zoom: Instant search &amp; rich document preview">
+            <img src="assets/shots/shot-search-doc.webp" width="1600" height="1000" loading="lazy" decoding="async"
+                 alt="即时搜索与富文档预览界面实拍" data-i18n-alt="shots.2alt" />
+          </button>
+          <figcaption>
+            <b data-i18n="shots.2t">即打即搜 + 富文档原生预览</b>
+            <span data-i18n="shots.2d">全拼、首字母、模糊音与路径都能命中并高亮；右侧原生渲染 Markdown 表格与标题层级，正文可拖选、双击选词并直接复制。</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot reveal">
+          <button class="shot-media" type="button" data-shot="assets/shots/shot-onboarding-enh.webp" aria-label="Zoom: Onboarding — five input enhancers">
+            <img src="assets/shots/shot-onboarding-enh.webp" width="1600" height="1000" loading="lazy" decoding="async"
+                 alt="升级引导「输入增强五件套」实拍" data-i18n-alt="shots.3alt" />
+          </button>
+          <figcaption>
+            <b data-i18n="shots.3t">引导页 · 输入增强五件套</b>
+            <span data-i18n="shots.3d">文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 逐项讲清「如何触发 / 如何操作 / 快速试用」，每项带启用开关，切换即时生效并保存。</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot reveal">
+          <button class="shot-media" type="button" data-shot="assets/shots/shot-onboarding-start.webp" aria-label="Zoom: Onboarding — what's new &amp; hotkey">
+            <img src="assets/shots/shot-onboarding-start.webp" width="1600" height="1000" loading="lazy" decoding="async"
+                 alt="升级引导「版本亮点」与「选择呼出快捷键」实拍" data-i18n-alt="shots.4alt" />
+          </button>
+          <figcaption>
+            <b data-i18n="shots.4t">引导页 · 升级亮点与呼出快捷键</b>
+            <span data-i18n="shots.4d">先看本版新功能，再选呼出热键（Alt+` 或 Ctrl+`）并决定是否接管 Win+V；全流程 6 步覆盖关键配置，随时可跳过。</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot reveal">
+          <button class="shot-media" type="button" data-shot="assets/shots/shot-settings.webp" aria-label="Zoom: Settings — OCR and preview pane">
+            <img src="assets/shots/shot-settings.webp" width="1600" height="1000" loading="lazy" decoding="async"
+                 alt="设置窗口「OCR 拓展」与「预览窗格」实拍" data-i18n-alt="shots.5alt" />
+          </button>
+          <figcaption>
+            <b data-i18n="shots.5t">设置 · 插件逐项可控</b>
+            <span data-i18n="shots.5d">12 个分组集中在一个设置窗：OCR 精度引擎模型按需下载、离线可用；预览窗格注册为系统 IPreviewHandler，覆盖 74 种格式，可一键恢复。</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot wide reveal">
+          <button class="shot-media" type="button" data-shot="assets/shots/shot-onboarding-done.webp" aria-label="Zoom: Onboarding — all set">
+            <img src="assets/shots/shot-onboarding-done.webp" width="1600" height="1000" loading="lazy" decoding="async"
+                 alt="引导完成页「一切就绪」实拍" data-i18n-alt="shots.6alt" />
+          </button>
+          <figcaption>
+            <b data-i18n="shots.6t">引导页 · 一切就绪</b>
+            <span data-i18n="shots.6d">收尾给出当前配置摘要（呼出键、粘贴方式、外观与输入增强 5 / 5 项已启用），可直达设置或立即开始；之后也能从托盘右键「新手引导」随时重看。</span>
+          </figcaption>
+        </figure>
+
       </div>
     </div>
   </section>
@@ -539,6 +548,11 @@
     </div>
   </div>
 </footer>
+
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Screenshot preview">
+  <button class="lightbox-close" type="button" aria-label="Close preview">×</button>
+  <img class="lightbox-img" alt="" />
+</div>
 
 <script src="app.js"></script>
 </body>
