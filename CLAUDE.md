@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-- 当前版本：**v0.10.49**（2026-12-26）。主力平台 Windows 10/11 x64，Rust 2021 + **GPUI（gpui-kit 0.9.1）** + SQLite（WAL + FTS5，schema **v13**）。
+- 当前版本：**v0.10.50**（2026-12-26）。主力平台 Windows 10/11 x64，Rust 2021 + **GPUI（gpui-kit 0.9.1）** + SQLite（WAL + FTS5，schema **v13**）。
 - 平台：Windows 完整；**macOS 核心支持已落地**（AppKit/GPUI 无焦点浮层与菜单栏、CGEventTap 键鼠、AX 光标与文件跳转、Vision OCR、Spotlight、Touch ID/钥匙串快速解锁、Cmd+V/AX 直填、登录项自启、ad-hoc dmg）；Linux 仅构建骨架。
 - 15 个 crate：`clipx-core` / `clipx-store` / `clipx-monitor` / `clipx-ocr` / `clipx-doc` / `xdoc-model` / `xdoc-gpui` / `findx2-pinyin` / `clipx-everything` / `clipx-filejump` / `clipx-jump` / `clipx-tsf` / `clipx-host` / `clipx-vault` / `clipx-app`。
 - 近期能力线：分页 + 搜索下推、融合排序 / 拼音 v2、OCR 词框选复制 + RapidOCR / Vision、文件条目内图片逐文件 OCR（schema v13 `file_ocr`）、富文档原生预览（xdoc-model/xdoc-gpui：docx/xlsx/pptx 绝对坐标幻灯片版式与可选中文本/md/odf/msg/csv + PDF 页面预览与文本层；RTF 文本）、多文件条目缩略条逐文件切换预览、docx/md/pptx/xlsx/PDF 文本可选区与「复制选区」、密码库只读填充（Windows Hello / Touch ID）、行内补全、TSF 真光标（x64/x86 信标）/ macOS AX、队列 HUD 独立锚点 + 行内卡片贴右、只读选区锚点、浮窗平滑跟随动画、macOS 核心支持。

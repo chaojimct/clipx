@@ -1,6 +1,6 @@
 # clipx 路线图
 
-> 状态：v2.4 · 2026-12-26 · 当前版本 **v0.10.49**（资源管理器预览窗格修复：浮窗尺寸与预览子窗逐像素一致、不再溢出 Explorer 右边界；修复 SetWindowPos 自引用 no-op 导致的拖动不跟随/延迟数秒，并加 ≈200ms 心跳比对实际矩形与 z-order 自愈；上一版 v0.10.48 为设置与悬浮球体验修复）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 状态：v2.4 · 2026-12-26 · 当前版本 **v0.10.50**（按住功能键 + 方向键导航：面板呼出后按住功能键点 `↑/↓` 上下选择、`←/→` 左右翻页，松开功能键直接粘贴当前条并关窗；带功能键的方向键全部吞掉不穿透（含 Win+↑/↓/←/→ 贴靠/最大化与 Alt+←/→ 前进后退），并修复 Win+V 呼出时 `set_visible(true)` 误清 `WIN_CYCLE_NAV` 导致的 Win 方向键穿透；上一版 v0.10.49 为资源管理器预览窗格跟随修复）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 1. 当前状态
 
@@ -36,6 +36,7 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 | 大 PPTX 渐进秒开 + 虚拟滚动（2026-12-25，v0.10.48） | `xdoc-model::pptx::{parse_fast, FAST_PREVIEW_SLIDES}` 首屏只解析前 3 页（`Deck::truncated/total_slides`，30MB/93 页真实文件 debug 893ms→69ms）；`clipx-doc::pptx_full_preview` + `clipx-pptx-full` 后台线程补全完整 Deck 并原位替换；`xdoc-gpui::render_pptx_slide` + `gpui_kit::list` 虚拟滚动、未解析页占位卡片、右侧细滚动条；多文件切换条单行省略 + 可见项按剩余宽度加宽（上限 168px） |
 | 设置与悬浮球体验修复（2026-12-25，v0.10.48） | 修复设置窗无标题/点击穿透/不可拖拽关闭，设置页按子分组卡片重构、下拉选择器改锚定浮层不推挤页面；修复右键切换内容预览触发 UAC 闪退；悬浮球新增右键菜单、双击间隔阈值可配置、拖动时剪贴板弹窗跟随；双击悬浮球直达粘贴改为挂起单击等双击窗口，弹窗全程不闪现 |
 | 资源管理器预览窗格跟随修复（2026-12-26，v0.10.49） | 窗格浮窗去掉 `window_min_size`（GPUI 折成 `WM_GETMINMAXINFO` 最小跟踪尺寸会钳制 `SetWindowPos`），浮窗与 Explorer 预览子窗逐像素一致、不再溢出 Explorer 右边界；`set_pane_z_above_owner` 在已紧贴 owner 正上方时改用 `SWP_NOZORDER`（原先拿 `GW_HWNDPREV(owner)`＝窗格自己当 `hWndInsertAfter` 是静默 no-op，移动/缩放全丢 → 拖 Explorer 不跟随、延迟数秒）；`spawn_pane_watcher` 每 ≈200ms 心跳复报 `PanePlace`，GPUI 侧比对窗口实际矩形与 z-order（点一下 Explorer 会把窗格压到预览宿主窗后面）并强制重新落位 |
+| 按住功能键 + 方向键导航（2026-12-26，v0.10.50） | 面板呼出后按住功能键（Alt+` 的 Alt / 默认 Ctrl+` 的 Ctrl / Win+V 的 Win）：`↑/↓` 上下选择、`←/→` 左右翻页（多文件预览逐文件切换，否则滚一屏），导航即算「轮选过」，松开功能键直接粘贴当前条并关窗；`keymap::Flags.summon_mod_held` + `route` 第 6 段、`gesture::cycle_nav`、`KeyEvt::CycleStep/CyclePage`、`logic::{cycle_step,cycle_page}`；Win 接管新增 `WIN_CYCLE_NAV` 会话位，置位期间方向键转面板导航 + `WIN_CONSUMED_KEYS` 成对吞掉，不合成 Win 组合；修复 `set_visible(true)` 误清 `WIN_CYCLE_NAV` 导致 Win 方向键仍穿透，补真实时序回归用例与全局态测试锁 |
 
 ## 3. 后续计划
 

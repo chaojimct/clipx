@@ -2,7 +2,7 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
-## Unreleased
+## v0.10.50 — 2026-12-26
 
 - **修复按住 Win 时方向键仍穿透（Win+↑/↓/←/→ 仍会贴靠 / 最大化 / 最小化）**：
   - **根因**：`set_visible()` 的公共段（每次显隐都会执行）里清零了 `WIN_CYCLE_NAV`。Win+V 呼出时钩子在 V↓ 现场刚把这个「方向键归面板」会话位置起来，逻辑线程紧接着的 `show_popup → set_visible(true)` 立刻又把它清掉；之后按 `Win+↑/↓/←/→` 时 `intercept_win_v` 的导航分支不再命中，落回 `win_take_action` 的 `SwallowAsChord` → 合成完整 `Win+方向键` 注入系统 → 贴靠 / 最大化 / 最小化生效。
