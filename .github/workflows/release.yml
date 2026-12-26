@@ -44,8 +44,10 @@ jobs:
       - name: 使用官方 crates.io 源（国内镜像在 GitHub runner 上偶发 502，CI 不走它）
         shell: bash
         run: |
-          sed -i '/^[[:space:]]*replace-with[[:space:]]*=/d' .cargo/config.toml
-          ! grep -q 'replace-with' .cargo/config.toml
+          # 注意：macOS runner 是 BSD sed，`sed -i 'expr' file` 不兼容；用 grep + mv 保持三平台一致。
+          grep -vE '^[[:space:]]*replace-with[[:space:]]*=' .cargo/config.toml > .cargo/config.toml.tmp || true
+          mv .cargo/config.toml.tmp .cargo/config.toml
+          ! grep -qE '^[[:space:]]*replace-with[[:space:]]*=' .cargo/config.toml
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -187,8 +189,10 @@ jobs:
       - name: 使用官方 crates.io 源（国内镜像在 GitHub runner 上偶发 502，CI 不走它）
         shell: bash
         run: |
-          sed -i '/^[[:space:]]*replace-with[[:space:]]*=/d' .cargo/config.toml
-          ! grep -q 'replace-with' .cargo/config.toml
+          # 注意：macOS runner 是 BSD sed，`sed -i 'expr' file` 不兼容；用 grep + mv 保持三平台一致。
+          grep -vE '^[[:space:]]*replace-with[[:space:]]*=' .cargo/config.toml > .cargo/config.toml.tmp || true
+          mv .cargo/config.toml.tmp .cargo/config.toml
+          ! grep -qE '^[[:space:]]*replace-with[[:space:]]*=' .cargo/config.toml
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -226,8 +230,10 @@ jobs:
       - name: 使用官方 crates.io 源（国内镜像在 GitHub runner 上偶发 502，CI 不走它）
         shell: bash
         run: |
-          sed -i '/^[[:space:]]*replace-with[[:space:]]*=/d' .cargo/config.toml
-          ! grep -q 'replace-with' .cargo/config.toml
+          # 注意：macOS runner 是 BSD sed，`sed -i 'expr' file` 不兼容；用 grep + mv 保持三平台一致。
+          grep -vE '^[[:space:]]*replace-with[[:space:]]*=' .cargo/config.toml > .cargo/config.toml.tmp || true
+          mv .cargo/config.toml.tmp .cargo/config.toml
+          ! grep -qE '^[[:space:]]*replace-with[[:space:]]*=' .cargo/config.toml
 
       - name: Linux 系统依赖
         run: |
