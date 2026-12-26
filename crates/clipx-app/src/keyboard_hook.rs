@@ -366,6 +366,12 @@ static WIN_CONSUMED_KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) };
 /// ② 面板已可见时新按下 Win 开始接管（与 Alt 呼出后重新按住 Alt 同效）。
 /// 清除：Win↑ 结束接管、单按 Win 归还、接管过期/关闭替换、面板隐藏（会话结束）。
 static WIN_CYCLE_NAV: AtomicBool = AtomicBool::new(false);
+/// 串行化「会改全局会话态（VISIBLE / WIN_TAKEN / WIN_CYCLE_NAV / 修饰键账本）」的单测。
+/// 这类用例的状态机断言依赖「当前确实处于隐藏 / 接管中」这类全局前提，并行跑会互相踩
+/// （2026-12-26：`win_v_show_then_...` 在过滤跑通过、全量并行跑时被 alt 可见性用例
+/// 并发 `set_visible(true)` 顶掉了「隐藏态」前提）。
+#[cfg(test)]
+pub(crate) static GLOBAL_SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 弹窗钉住或点外不关时，Explorer 前台按键放行。
 #[allow(dead_code)]
 static EXPLORER_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
@@ -1347,8 +1353,6 @@ pub fn set_visible(v: bool) {
     // 隐藏 = 会话结束，修饰键记账复位到“已松开”（下次呼出从新会话起算）。
     CYCLE_ARMED.store(false, Ordering::SeqCst);
     CYCLE_COMBO_MOD.store(0, Ordering::SeqCst);
-    // Win 接管的「方向键归面板导航」会话位同理：面板一隐藏就作废。
-    WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
     if !v {
         CYCLE_MOD_RELEASED.store(true, Ordering::SeqCst);
         // 卡住的记账不能留给下一次呼出（丢了 keyup 的兜底；一般由 heal 负责）。
@@ -1356,6 +1360,12 @@ pub fn set_visible(v: bool) {
         ALT_TAKEN.store(false, Ordering::SeqCst);
         clear_all_mod_latches();
         set_edit_mode(0);
+        // Win 接管的「方向键归面板导航」会话位：**只在隐藏（会话结束）时**作废。
+        // 绝不能在显示时清：Win+V 呼出那一发 V 在钩子里刚把这位置起来，逻辑线程
+        // 紧接着的 `show_popup → set_visible(true)` 若把它清掉，之后的
+        // `Win+↑/↓/←/→` 就会落回 `win_take_action` 的 `SwallowAsChord`，合成出真的
+        // `Win+方向键` 注入系统 → 贴靠 / 最大化 / 最小化穿透（2026-12-26 现场）。
+        WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
     }
 }
 
@@ -2499,6 +2509,9 @@ mod platform {
         #[test]
         fn win_cycle_nav_arrows_become_panel_nav_not_win_chord() {
             use crate::keyboard_hook::{evt_channel, CYCLE_ARMED, REPLACE_WIN_V, WIN_CYCLE_NAV};
+            let _g = crate::keyboard_hook::GLOBAL_SESSION_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let rx = evt_channel();
             REPLACE_WIN_V.store(true, Ordering::SeqCst);
             WIN_TAKEN.store(true, Ordering::SeqCst);
@@ -2544,6 +2557,86 @@ mod platform {
             WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
             CYCLE_ARMED.store(false, Ordering::SeqCst);
             REPLACE_WIN_V.store(false, Ordering::SeqCst);
+        }
+
+        /// 端到端状态机回归（2026-12-26 现场「Win 按住 ↑/↓ 仍穿透」）：
+        /// 按真实时序走一遍 `Win↓ → V↓ → V↑ → (逻辑线程) set_visible(true) → ↓↓ → Win↑`，
+        /// 全程只经过真实入口 `intercept_win_v` 与 `set_visible`。
+        /// 旧实现把 `WIN_CYCLE_NAV` 清零写在 `set_visible` 的公共段里，显示面板那一步
+        /// 就把钩子在 V↓ 现场刚置的位清掉了，`↓` 于是落回 `SwallowAsChord` → 合成真
+        /// `Win+↓` 注入系统（贴靠/最大化/最小化）。本用例锁死这条时序。
+        #[test]
+        fn win_v_show_then_arrows_navigate_and_win_release_pastes() {
+            use crate::keyboard_hook::{
+                evt_channel, is_visible, set_visible, CYCLE_ARMED, REPLACE_WIN_V, WIN_CYCLE_NAV,
+            };
+            let _g = crate::keyboard_hook::GLOBAL_SESSION_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let rx = evt_channel();
+            let prev_vis = is_visible();
+            set_visible(false); // 基线：面板隐藏（真实手势起点）
+            REPLACE_WIN_V.store(true, Ordering::SeqCst);
+            WIN_TAKEN.store(false, Ordering::SeqCst);
+            WIN_USED.store(false, Ordering::SeqCst);
+            WIN_TAKEN_AT.store(0, Ordering::SeqCst);
+            WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
+            CYCLE_ARMED.store(false, Ordering::SeqCst);
+
+            // ① Win↓：开启接管（隐藏态 → 方向键导航位先不置）。
+            assert!(unsafe { super::intercept_win_v(&kb(0x5B), true, false) });
+            assert!(WIN_TAKEN.load(Ordering::SeqCst));
+            assert!(!WIN_CYCLE_NAV.load(Ordering::SeqCst), "隐藏态 Win↓ 不置导航位");
+
+            // ② V↓：本轮 Win+V 呼出面板 → 方向键导航位当场置位，投递 WinV。
+            assert!(unsafe { super::intercept_win_v(&kb(0x56), true, false) });
+            assert!(
+                WIN_CYCLE_NAV.load(Ordering::SeqCst),
+                "Win+V 呼出那一发 V 必须置位方向键导航会话"
+            );
+            assert_eq!(rx.try_recv().ok(), Some(KeyEvt::WinV));
+
+            // ③ V↑：成对吞掉（不再投递）。
+            assert!(unsafe { super::intercept_win_v(&kb(0x56), false, true) });
+            assert!(rx.try_recv().is_err());
+
+            // ④ 逻辑线程收到 WinV → show_popup → set_visible(true)：
+            //    不得清掉刚置位的 WIN_CYCLE_NAV（旧实现就是在这里丢的）。
+            set_visible(true);
+            assert!(
+                WIN_CYCLE_NAV.load(Ordering::SeqCst),
+                "set_visible(true) 不能清掉 WIN_CYCLE_NAV"
+            );
+            assert!(WIN_TAKEN.load(Ordering::SeqCst), "显示面板不得动 Win 接管闩");
+
+            // ⑤ Win 还按着，连按 ↓↓：每次都被吞 + 发 CycleStep(1)，并武装松手粘贴。
+            for _ in 0..2 {
+                let k = kb(0x28);
+                assert!(unsafe { super::intercept_win_v(&k, true, false) });
+                assert!(WIN_CONSUMED_KEYS[0x28].load(Ordering::SeqCst));
+                assert!(unsafe { super::intercept_win_v(&k, false, true) });
+                assert_eq!(rx.try_recv().ok(), Some(KeyEvt::CycleStep(1)));
+            }
+            assert!(CYCLE_ARMED.load(Ordering::SeqCst), "导航即武装松手粘贴");
+
+            // ⑥ Win↑：清零接管/导航位，发 CycleRelease（逻辑层据此粘贴并关窗）。
+            assert!(unsafe { super::intercept_win_v(&kb(0x5B), false, true) });
+            assert!(!WIN_TAKEN.load(Ordering::SeqCst));
+            assert!(!WIN_CYCLE_NAV.load(Ordering::SeqCst), "Win↑ 结束导航会话");
+            assert_eq!(rx.try_recv().ok(), Some(KeyEvt::CycleRelease));
+
+            // 恢复全局状态，避免污染并行测试。
+            set_visible(false);
+            set_visible(prev_vis);
+            WIN_TAKEN.store(false, Ordering::SeqCst);
+            WIN_USED.store(false, Ordering::SeqCst);
+            WIN_TAKEN_AT.store(0, Ordering::SeqCst);
+            WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
+            CYCLE_ARMED.store(false, Ordering::SeqCst);
+            REPLACE_WIN_V.store(false, Ordering::SeqCst);
+            for k in [0x28u32, 0x56, 0x5B] {
+                WIN_CONSUMED_KEYS[k as usize].store(false, Ordering::SeqCst);
+            }
         }
     }
 
@@ -4373,6 +4466,9 @@ fn translate(vk: u32, scan: u32) -> Option<KeyEvt> {
         /// （Alt+` 等）仍匹配（用户实测路径，2026-10-09）。
         #[test]
         fn alt_armed_does_not_survive_visibility_transition() {
+            let _g = crate::keyboard_hook::GLOBAL_SESSION_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             crate::keyboard_hook::set_visible(true);
             // 弹窗可见时的裸 Alt↓：吞 + 置 armed（Ctrl/Win 未按，测试环境恒真）。
             assert!(handle_alt_down(0x12, false));
@@ -4851,6 +4947,7 @@ mod tests {
 
     #[test]
     fn click_ctrl_ignores_held_key_until_release_after_arm() {
+        let _g = GLOBAL_SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         note_modifier(0x11, true, false);
         arm_click_modifiers();
         assert!(!click_ctrl());
@@ -4872,6 +4969,7 @@ mod tests {
     #[test]
     fn show_keeps_modifier_latch_so_held_alt_still_counts() {
         use crate::settings::MOD_ALT;
+        let _g = GLOBAL_SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = CLIP_MOD.swap(MOD_ALT, Ordering::SeqCst);
         set_visible(false);
         // 按住 Alt 呼出：Alt↓ 已经记进账，show 不许把它抹掉。
@@ -4893,6 +4991,7 @@ mod tests {
     #[test]
     fn injected_alt_up_still_clears_latch_without_relatch() {
         use crate::settings::MOD_ALT;
+        let _g = GLOBAL_SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = CLIP_MOD.swap(MOD_ALT, Ordering::SeqCst);
         ALT_HELD.store(false, Ordering::SeqCst);
         note_modifier(0x12, true, false);
@@ -4940,6 +5039,7 @@ mod tests {
     #[test]
     fn hide_drops_latches_for_next_session() {
         use crate::settings::MOD_ALT;
+        let _g = GLOBAL_SESSION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = CLIP_MOD.swap(MOD_ALT, Ordering::SeqCst);
         set_visible(true);
         ALT_HELD.store(true, Ordering::SeqCst);
