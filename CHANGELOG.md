@@ -11,6 +11,7 @@
   - **摘要与联动**：`OnboardingSnapshot` 新增 5 个增强开关字段（`filejump_enabled` / `quickfind_enabled` / `preview_pane_enabled` / `space_preview_enabled` / `ocr_enabled`）与 `enhancers_enabled()` 计数；完成页摘要新增「输入增强：N / 5 项已启用」；欢迎页亮点加入「输入增强五件套」一条；升级页亮点改为介绍本版增强引导、当场开关与多语言。
   - **三语**：`i18n.rs` 的 `EN_ONBOARDING` 补齐全部新增文案的英文翻译（繁中沿用词表 + 字表转换）；`onboarding.rs` 单测更新步骤断言（首次 7 步 / 升级 6 步，`Enhancers` 位于 `Features` 与 `Appearance` 之间）并新增 `enhancers_enabled_counts_the_five_toggles`。
 - **修复**：升级亮点卡片在英文 / 繁體中文界面下长句不换行、向右溢出的问题——亮点行正文容器补 `flex_1().min_w(px(0.))`（与增强卡、核心功能卡一致），完成页摘要行同样补全自适应宽度，三语界面均可正常折行。
+- **CI / 发布**：GitHub Actions（CI 与 Release 三平台构建任务）在 Checkout 后剥离 `.cargo/config.toml` 的国内镜像 `replace-with`，改走官方 crates.io 源，避免 rsproxy.cn 偶发 502 导致发布构建下载依赖失败（本地开发仍沿用原镜像配置）。
 - **版本与文档**：版本号 0.12.0（Cargo.toml / Cargo.lock / Inno Setup / release 工作流默认值 / 官网静态资源名 / 文档状态头）；README「国际化与引导」补充输入增强引导说明；官网「多语言与新手引导」卡片与下载区文案同步提到引导页可逐项了解并开关输入增强；ROADMAP 记录本里程碑。
 - **验证**：`cargo check -p clipx-app --bin clipx --locked` 0 error；`cargo test -p clipx-app --bin clipx --locked` 368 passed / 0 failed / 6 ignored；Release 构建并部署本机，真实启动实拍核验引导页「输入增强五件套」步骤（简体中文 / English / 繁體中文）顶部与滚屏渲染、开关即时落盘并回推界面（空格预览 开 → 关 → 开）、语言 chips 切换，以及「开始使用」写入 `onboarding_version: 0.12.0`。
 

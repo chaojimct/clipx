@@ -28,6 +28,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: 使用官方 crates.io 源（国内镜像在 GitHub runner 上偶发 502，CI 不走它）
+        shell: bash
+        run: |
+          sed -i '/^[[:space:]]*replace-with[[:space:]]*=/d' .cargo/config.toml
+          ! grep -q 'replace-with' .cargo/config.toml
+
       - name: Linux 系统依赖（Slint fontconfig + 托盘 GTK）
         if: runner.os == 'Linux'
         run: |
@@ -119,6 +125,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: 使用官方 crates.io 源（国内镜像在 GitHub runner 上偶发 502，CI 不走它）
+        shell: bash
+        run: |
+          sed -i '/^[[:space:]]*replace-with[[:space:]]*=/d' .cargo/config.toml
+          ! grep -q 'replace-with' .cargo/config.toml
 
       - name: Linux 系统依赖
         run: |
