@@ -30,6 +30,10 @@ pub enum Step {
     Welcome,
     /// 更新亮点（仅升级模式）。
     WhatsNew,
+    /// 全局悬浮球：桌面常驻队列环，启用开关 + 尺寸 + 环心预览 + 触发/操作/试用说明。
+    FloatingBall,
+    /// 批量队列：普通 / FIFO / LIFO 两种特殊队列模式，当场切换 + 用法与试用说明。
+    Queue,
     /// 呼出热键预设 + 是否接管 Win+V。
     Hotkey,
     /// 粘贴方式：粘贴键 / 双击才粘贴 / 模拟粘贴 / 粘贴后置顶。
@@ -47,6 +51,8 @@ pub enum Step {
 
 const FIRST_RUN_STEPS: &[Step] = &[
     Step::Welcome,
+    Step::FloatingBall,
+    Step::Queue,
     Step::Hotkey,
     Step::Paste,
     Step::Features,
@@ -57,6 +63,8 @@ const FIRST_RUN_STEPS: &[Step] = &[
 
 const UPGRADE_STEPS: &[Step] = &[
     Step::WhatsNew,
+    Step::FloatingBall,
+    Step::Queue,
     Step::Hotkey,
     Step::Paste,
     Step::Enhancers,
@@ -133,6 +141,18 @@ pub struct OnboardingSnapshot {
     pub paste_touch_top: bool,
     pub theme: String,
     pub floating_ball: bool,
+    /// 悬浮球尺寸键：Small / Medium / Large。
+    pub ball_size: String,
+    /// 悬浮球环心是否显示内容预览。
+    pub ball_preview: bool,
+    /// 当前批量队列模式：Off / Fifo / Lifo。
+    pub batch_mode: String,
+    /// 队列清空后是否自动回普通模式。
+    pub batch_auto_off: bool,
+    /// 相邻纯文本是否合并为一段批量粘贴。
+    pub batch_merge: bool,
+    /// 是否显示插入点旁的队列状态浮窗。
+    pub queue_hud: bool,
     pub run_at_startup: bool,
     pub check_updates: bool,
     // ---- 输入增强五件套实时开关（与 `Settings` 同源；引导内直接切换）----
@@ -265,8 +285,11 @@ mod tests {
     #[test]
     fn steps_and_navigation() {
         let first = steps(Mode::FirstRun);
-        assert_eq!(first.len(), 7);
+        assert_eq!(first.len(), 9);
         assert_eq!(first[0], Step::Welcome);
+        // 全局悬浮球 + 队列模式紧跟欢迎页，放在非常靠前的位置。
+        assert_eq!(first[1], Step::FloatingBall);
+        assert_eq!(first[2], Step::Queue);
         assert_eq!(*first.last().unwrap(), Step::Done);
         assert_eq!(steps(Mode::Manual), first);
         assert!(first.contains(&Step::Enhancers));
@@ -275,9 +298,17 @@ mod tests {
             > first.iter().position(|s| *s == Step::Features).unwrap());
         assert!(first.iter().position(|s| *s == Step::Enhancers).unwrap()
             < first.iter().position(|s| *s == Step::Appearance).unwrap());
+        assert!(first.iter().position(|s| *s == Step::FloatingBall).unwrap()
+            < first.iter().position(|s| *s == Step::Hotkey).unwrap());
+        assert!(first.iter().position(|s| *s == Step::Queue).unwrap()
+            < first.iter().position(|s| *s == Step::Hotkey).unwrap());
 
         let up = steps(Mode::Upgrade);
+        assert_eq!(up.len(), 8);
         assert_eq!(up[0], Step::WhatsNew);
+        // 升级引导同样把悬浮球、队列模式排在最前（紧跟版本亮点）。
+        assert_eq!(up[1], Step::FloatingBall);
+        assert_eq!(up[2], Step::Queue);
         assert_eq!(*up.last().unwrap(), Step::Done);
         assert!(up.contains(&Step::Hotkey) && up.contains(&Step::Paste) && up.contains(&Step::Appearance));
         assert!(up.contains(&Step::Enhancers));
@@ -301,6 +332,12 @@ mod tests {
             paste_touch_top: true,
             theme: "System".into(),
             floating_ball: false,
+            ball_size: "Medium".into(),
+            ball_preview: true,
+            batch_mode: "Off".into(),
+            batch_auto_off: true,
+            batch_merge: false,
+            queue_hud: true,
             run_at_startup: false,
             check_updates: true,
             filejump_enabled: true,
@@ -342,6 +379,12 @@ mod tests {
             paste_touch_top: false,
             theme: "System".into(),
             floating_ball: false,
+            ball_size: "Medium".into(),
+            ball_preview: true,
+            batch_mode: "Off".into(),
+            batch_auto_off: true,
+            batch_merge: false,
+            queue_hud: true,
             run_at_startup: false,
             check_updates: true,
             filejump_enabled: true,

@@ -10,6 +10,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use crate::i18n::{f1, f2, t, tf};
+
 /// 窗口滑入动画的代次。每次 Show / Hide 都 +1，后台动画线程发现代次变了就退出，
 /// 避免快速连按 Alt+` 时上一轮动画还在挪已经隐藏的窗口。
 static SLIDE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1237,7 +1239,7 @@ impl Popup {
         preview_entity: Entity<PreviewFloat>,
         preview_window: AnyWindowHandle,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("搜索")));
         cx.subscribe(&search, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let value = this.search.read(cx).value().to_string();
@@ -1248,7 +1250,7 @@ impl Popup {
             }
         })
         .detach();
-        let phrase = cx.new(|cx| InputState::new(window, cx).placeholder("短语"));
+        let phrase = cx.new(|cx| InputState::new(window, cx).placeholder(t("短语")));
         let text = cx.new(|cx| TextareaState::new(window, cx));
         let phrase_open = Rc::new(Cell::new(false));
         let text_open = Rc::new(Cell::new(false));
@@ -1481,11 +1483,11 @@ impl Popup {
             self.frame.selected,
         );
         if logic::parse_clipboard_color(&self.frame.preview_text).is_some() {
-            kind_label = "颜色".into();
+            kind_label = t("颜色").to_string();
         } else if self.frame.link_active {
-            kind_label = "链接".into();
+            kind_label = t("链接").to_string();
         } else if self.frame.preview_mono && kind == 0 {
-            kind_label = "代码".into();
+            kind_label = t("代码").to_string();
         }
         let has_ocr = !self.frame.preview_ocr_lines.is_empty();
         let actions = preview_actions_for(kind, pinned, has_ocr);
@@ -2383,9 +2385,9 @@ impl Render for Popup {
                 .text_size(px(13.))
                 .text_color(ink_muted(pal))
                 .child(if self.frame.search_active {
-                    "没有匹配"
+                    t("没有匹配")
                 } else {
-                    "剪贴板还是空的"
+                    t("剪贴板还是空的")
                 })
                 .into_any_element()
         } else if tile {
@@ -2746,7 +2748,7 @@ impl Popup {
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink(pal))
-                            .child("剪贴板"),
+                            .child(t("剪贴板")),
                     )
                     .child(
                         div()
@@ -2856,7 +2858,7 @@ impl Popup {
                                 rgba_hex(pal.border, if pal.dark { 0x40 } else { 0x66 })
                             })
                             .hover(|style| style.bg(paint(pal.hover)))
-                            .child(filter)
+                            .child(localize_filter_label(&filter))
                             .child(
                                 div()
                                     .text_size(px(9.))
@@ -3058,21 +3060,21 @@ impl Popup {
                         div()
                             .text_size(px(10.))
                             .text_color(ink_muted(pal))
-                            .child("选择"),
+                            .child(t("选择")),
                     )
                     .child(kbd_chip("↵", pal))
                     .child(
                         div()
                             .text_size(px(10.))
                             .text_color(ink_muted(pal))
-                            .child("粘贴"),
+                            .child(t("粘贴")),
                     )
-                    .child(kbd_chip("空格", pal))
+                    .child(kbd_chip(t("空格"), pal))
                     .child(
                         div()
                             .text_size(px(10.))
                             .text_color(ink_muted(pal))
-                            .child("预览"),
+                            .child(t("预览")),
                     ),
             )
             .child(
@@ -3153,13 +3155,13 @@ impl Popup {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ink(pal))
-                                    .child("类型"),
+                                    .child(t("类型")),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.))
                                     .text_color(ink_muted(pal))
-                                    .child("筛选"),
+                                    .child(t("筛选")),
                             ),
                     )
                     .children(rows.iter().enumerate().map(|(i, (key, label, icon))| {
@@ -3201,7 +3203,7 @@ impl Popup {
                                     } else {
                                         ink(pal)
                                     })
-                                    .child(*label),
+                                    .child(t(*label)),
                             )
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 entity.update(cx, |this, cx| {
@@ -3219,10 +3221,10 @@ impl Popup {
         let pal = self.pal();
         let entity = cx.entity();
         let items: &[(&str, &str, bool)] = &[
-            ("settings", "设置", false),
-            ("about", "关于剪贴板", false),
-            ("help", "快捷键", false),
-            ("clear", "清除未固定", true),
+            ("settings", t("设置"), false),
+            ("about", t("关于剪贴板"), false),
+            ("help", t("快捷键"), false),
+            ("clear", t("清除未固定"), true),
         ];
         div()
             .absolute()
@@ -3309,13 +3311,13 @@ impl Popup {
         let layout = self.frame.ui_layout.clone();
         let density = self.frame.ui_density.clone();
         let accent = self.frame.ui_accent;
-        const ACCENTS: &[(u32, &str)] = &[
-            (0x139493, "青绿"),
-            (0x0F6CBD, "雾蓝"),
-            (0x7C5CFC, "靛紫"),
-            (0xE11D48, "玫红"),
-            (0xD97706, "琥珀"),
-            (0x059669, "翠绿"),
+        let accents: &[(u32, &str)] = &[
+            (0x139493, t("青绿")),
+            (0x0F6CBD, t("雾蓝")),
+            (0x7C5CFC, t("靛紫")),
+            (0xE11D48, t("玫红")),
+            (0xD97706, t("琥珀")),
+            (0x059669, t("翠绿")),
         ];
         div()
             .absolute()
@@ -3355,13 +3357,13 @@ impl Popup {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ink(pal))
-                                    .child("外观"),
+                                    .child(t("外观")),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.))
                                     .text_color(ink_muted(pal))
-                                    .child("本机"),
+                                    .child(t("本机")),
                             ),
                     )
 
@@ -3410,14 +3412,14 @@ impl Popup {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(ink_muted(pal))
-                                    .child("主题色"),
+                                    .child(t("主题色")),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(6.))
-                                    .children(ACCENTS.iter().enumerate().map(|(i, (color, _label))| {
+                                    .children(accents.iter().enumerate().map(|(i, (color, _label))| {
                                         let on = *color == accent;
                                         let color = *color;
                                         let entity = entity.clone();
@@ -3465,7 +3467,7 @@ impl Popup {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(ink_muted(pal))
-                                            .child("透明度"),
+                                            .child(t("透明度")),
                                     )
                                     .child(
                                         div()
@@ -3478,7 +3480,7 @@ impl Popup {
                             .child(
                                 Slider::new(&self.opacity_slider)
                                     .horizontal()
-                                    .accessibility_label("弹窗透明度")
+                                    .accessibility_label(t("弹窗透明度"))
                                     .w_full()
                                     .h(px(22.)),
                             )
@@ -3486,7 +3488,7 @@ impl Popup {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(ink_muted(pal))
-                                    .child("40% – 100%，拖动即时预览"),
+                                    .child(t("40% – 100%，拖动即时预览")),
                             )
                     })
                     .child(
@@ -3494,7 +3496,7 @@ impl Popup {
                             .text_size(px(10.))
                             .text_color(ink_muted(pal))
                             .whitespace_normal()
-                            .child("主题、材质、布局和密度互相独立，可自由组合；主题色默认青绿 #139493。"),
+                            .child(t("主题、材质、布局和密度互相独立，可自由组合；主题色默认青绿 #139493。")),
                     ),
             )
     }
@@ -3541,14 +3543,14 @@ impl Popup {
                         div()
                             .text_size(px(13.))
                             .text_color(ink(pal))
-                            .child("快捷键"),
+                            .child(t("快捷键")),
                     )
                     .children(HELP_LINES.iter().map(|line| {
                         div()
                             .text_size(px(12.))
                             .text_color(ink_secondary(pal))
                             .whitespace_normal()
-                            .child(*line)
+                            .child(t(*line))
                     })),
             )
             .with_animation(
@@ -3563,8 +3565,8 @@ impl Popup {
         let entity = cx.entity();
         overlay_card(
             pal,
-            "编辑文本",
-            "Ctrl+Enter 保存",
+            t("编辑文本"),
+            t("Ctrl+Enter 保存"),
             div().flex_1().min_h(px(0.)).child(
                 Textarea::new(&self.text).h(px(220.)).appearance(true),
             ),
@@ -3590,8 +3592,8 @@ impl Popup {
         let preview = self.frame.phrase_edit_preview.clone();
         overlay_card(
             pal,
-            "设为短语",
-            "Enter 保存",
+            t("设为短语"),
+            t("Enter 保存"),
             div().flex().flex_col().gap(px(8.)).child(
                 div()
                     .text_size(px(12.))
@@ -3975,7 +3977,7 @@ fn row_view(
                                             &row.hit_pre,
                                             &row.hit,
                                             &row.hit_post,
-                                            &row.preview,
+                                            &localize_preview(row.kind, &row.preview),
                                             13.,
                                             title,
                                             pal,
@@ -4000,7 +4002,7 @@ fn row_view(
                                                 .text_ellipsis()
                                                 .text_size(px(11.))
                                                 .text_color(sub_color)
-                                                .child(row.sub.clone()),
+                                                .child(localize_sub(&row.sub)),
                                         )
                                         .when(!row.time_ago.is_empty(), |this| {
                                             this.child(
@@ -4009,7 +4011,7 @@ fn row_view(
                                                     .text_size(px(10.))
                                                     // secondary 比 muted 深一档，透底时仍可读。
                                                     .text_color(ink_secondary(pal))
-                                                    .child(row.time_ago.clone()),
+                                                    .child(localize_time_ago(&row.time_ago)),
                                             )
                                         }),
                                 ),
@@ -4134,7 +4136,7 @@ fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAct
             }
             out.push(PreviewAction {
                 action: "saveimg",
-                label: "另存",
+                label: t("另存"),
                 icon_only: false,
                 danger: false,
                 primary: false,
@@ -4152,14 +4154,14 @@ fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAct
             }
             out.push(PreviewAction {
                 action: "openfile",
-                label: "打开",
+                label: t("打开"),
                 icon_only: false,
                 danger: false,
                 primary: false,
             });
             out.push(PreviewAction {
                 action: "copypath",
-                label: "路径",
+                label: t("路径"),
                 icon_only: false,
                 danger: false,
                 primary: false,
@@ -4168,7 +4170,7 @@ fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAct
         4 => {
             out.push(PreviewAction {
                 action: "phrase",
-                label: "改短语",
+                label: t("改短语"),
                 icon_only: false,
                 danger: false,
                 primary: false,
@@ -4177,7 +4179,7 @@ fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAct
         _ => {
             out.push(PreviewAction {
                 action: "edit",
-                label: "编辑",
+                label: t("编辑"),
                 icon_only: false,
                 danger: false,
                 primary: false,
@@ -4186,7 +4188,7 @@ fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAct
     }
     out.push(PreviewAction {
         action: "copy",
-        label: "复制",
+        label: t("复制"),
         icon_only: true,
         danger: false,
         primary: false,
@@ -4194,7 +4196,7 @@ fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAct
     if kind != 4 {
         out.push(PreviewAction {
             action: "pin",
-            label: if pinned { "取消" } else { "置顶" },
+            label: if pinned { t("取消") } else { t("置顶") },
             icon_only: true,
             danger: false,
             primary: false,
@@ -4202,7 +4204,7 @@ fn preview_actions_for(kind: i32, pinned: bool, has_ocr: bool) -> Vec<PreviewAct
     }
     out.push(PreviewAction {
         action: "delete",
-        label: "删除",
+        label: t("删除"),
         icon_only: true,
         danger: true,
         primary: false,
@@ -4420,7 +4422,7 @@ fn pptx_placeholder_slide(
                 .pb(px(4.))
                 .text_xs()
                 .text_color(theme.text_tertiary)
-                .child(format!("第 {} 页 / 共 {} 页", idx + 1, total)),
+                .child(f2("第 {} 页 / 共 {} 页", idx + 1, total)),
         )
         .child(
             div()
@@ -4439,13 +4441,13 @@ fn pptx_placeholder_slide(
                     div()
                         .text_size(px(12.))
                         .text_color(theme.text_secondary)
-                        .child(format!("第 {} 页", idx + 1)),
+                        .child(f1("第 {} 页", idx + 1)),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(theme.text_tertiary)
-                        .child("正在后台加载…"),
+                        .child(t("正在后台加载…")),
                 ),
         )
         .into_any_element()
@@ -5108,7 +5110,7 @@ impl PreviewFloat {
                                 page_w: raster.width,
                                 page_h: raster.height,
                             })
-                            .ok_or_else(|| "PDF 位图数据无效".to_string())
+                            .ok_or_else(|| t("PDF 位图数据无效").to_string())
                     } else {
                         p.doc
                             .render_page(page, xdoc_model::pdf::DEFAULT_MAX_EDGE)
@@ -5120,7 +5122,7 @@ impl PreviewFloat {
                                         page_w,
                                         page_h,
                                     })
-                                    .ok_or_else(|| "PDF 位图数据无效".to_string())
+                                    .ok_or_else(|| t("PDF 位图数据无效").to_string())
                             })
                     };
                     self.doc_pdf_cache = Some(PdfRenderCache { src, page, result });
@@ -5173,11 +5175,11 @@ impl PreviewFloat {
                         };
                     let prev = nav_btn(
                         "clipx-pdf-prev",
-                        "‹ 上一页",
+                        t("‹ 上一页"),
                         page > 0,
                         page.saturating_sub(1),
                     );
-                    let next = nav_btn("clipx-pdf-next", "下一页 ›", page + 1 < count, page + 1);
+                    let next = nav_btn("clipx-pdf-next", t("下一页 ›"), page + 1 < count, page + 1);
                     root = root.child(
                         div()
                             .flex()
@@ -5193,7 +5195,7 @@ impl PreviewFloat {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(ink_secondary(pal))
-                                    .child(format!("第 {} / {} 页", page + 1, count)),
+                                    .child(f2("第 {} / {} 页", page + 1, count)),
                             )
                             .child(next),
                     );
@@ -5401,7 +5403,7 @@ impl PreviewFloat {
                             .text_size(px(11.))
                             .text_color(paint(pal.accent_ink))
                             .hover(|s| s.bg(rgba_hex(pal.mode, 0x3A)))
-                            .child("重试")
+                            .child(t("重试"))
                             .on_click(move |_, _, cx| {
                                 ent.update(cx, |this, cx| {
                                     this.doc_pdf_cache = None;
@@ -5421,7 +5423,7 @@ impl PreviewFloat {
                                 .gap(px(2.))
                                 .text_size(px(12.))
                                 .text_color(ink_secondary(pal))
-                                .child("PDF 页面渲染失败")
+                                .child(t("PDF 页面渲染失败"))
                                 .child(
                                     div()
                                         .text_size(px(11.))
@@ -5431,7 +5433,7 @@ impl PreviewFloat {
                                 .child(retry),
                         )
                     }
-                    None => body.child("PDF 页面不可用"),
+                    None => body.child(t("PDF 页面不可用")),
                 };
                 root.child(body).into_any_element()
             }
@@ -5514,7 +5516,7 @@ impl PreviewFloat {
                         .p(px(14.))
                         .text_size(px(13.))
                         .text_color(ink_muted(pal))
-                        .child("工作簿没有可显示的工作表")
+                        .child(t("工作簿没有可显示的工作表"))
                         .into_any_element();
                 }
                 let idx = self.doc_sheet_idx.min(wb.sheets.len() - 1);
@@ -5845,9 +5847,9 @@ impl PreviewFloat {
                     .unwrap_or_else(|| f.path.clone());
                 self.meta_source = name;
                 self.meta_time = if dock.is_some() {
-                    "资源管理器预览".to_string()
+                    t("资源管理器预览").to_string()
                 } else {
-                    "空格快速预览 · Esc 关闭".to_string()
+                    t("空格快速预览 · Esc 关闭").to_string()
                 };
                 self.meta_detail = f.info.clone();
                 self.actions = Vec::new();
@@ -6250,7 +6252,7 @@ impl Render for PreviewFloat {
         let img_w = self.img_w;
         let img_h = self.img_h;
         let kind_label = if self.kind_label.is_empty() {
-            "条目".into()
+            t("条目").to_string()
         } else {
             self.kind_label.clone()
         };
@@ -6421,7 +6423,7 @@ impl Render for PreviewFloat {
                                         let right = if size_text.is_empty() {
                                             kind_label.clone()
                                         } else {
-                                            format!("{kind_label} · 大小 {size_text}")
+                                            format!("{kind_label} · {}", localize_size(&size_text))
                                         };
                                         this.child(
                                             div()
@@ -6449,7 +6451,7 @@ impl Render for PreviewFloat {
                                                     .whitespace_nowrap()
                                                     .text_size(px(10.))
                                                     .text_color(ink_muted(pal))
-                                                    .child("Esc 关闭"),
+                                                    .child(t("Esc 关闭")),
                                             )
                                         })
                                     })
@@ -6459,7 +6461,7 @@ impl Render for PreviewFloat {
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(ink_muted(pal))
-                                                .child("预览"),
+                                                .child(t("预览")),
                                         )
                                         .child(
                                             div()
@@ -6481,9 +6483,9 @@ impl Render for PreviewFloat {
                                         let entity = entity.clone();
                                         let ocr_copy = sel_on;
                                         let copy_label = if ocr_copy || (pdf_active && pdf_has_sel) || window_has_sel {
-                                            "复制选区"
+                                            t("复制选区")
                                         } else {
-                                            "复制文字"
+                                            t("复制文字")
                                         };
                                         this.child(
                                             div()
@@ -6748,7 +6750,7 @@ impl Render for PreviewFloat {
                                                                 .text_size(px(10.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(ink_secondary(pal))
-                                                                .child(format!("大小 {size_text}")),
+                                                                .child(localize_size(&size_text)),
                                                         )
                                                     }),
                                             ),
@@ -6936,14 +6938,14 @@ fn preview_meta_from_rows(
     selected: i32,
 ) -> (String, String, String, bool, i32) {
     let Some(row) = rows.iter().find(|r| r.idx == selected) else {
-        return ("条目".into(), String::new(), String::new(), false, 0);
+        return (t("条目").to_string(), String::new(), String::new(), false, 0);
     };
     let kind_label = match row.kind {
-        1 => "图片",
-        2 => "文件",
-        3 => "富文本",
-        4 => "短语",
-        _ => "文本",
+        1 => t("图片"),
+        2 => t("文件"),
+        3 => t("富文本"),
+        4 => t("短语"),
+        _ => t("文本"),
     }
     .to_string();
     let pinned = row.sub.contains("已置顶");
@@ -7107,7 +7109,7 @@ fn preview_color_body(text: &str, pal: Pal, tx: mpsc::Sender<AppEvt>) -> AnyElem
                                 .hover(|style| style.border_color(paint(pal.accent_ink)))
                                 .text_size(px(10.))
                                 .text_color(ink_secondary(pal))
-                                .child("复制")
+                                .child(t("复制"))
                                 .on_mouse_down(MouseButton::Left, move |_, _, _| {
                                     let _ = tx.send(AppEvt::CopyPlain(copy_v.clone()));
                                 }),
@@ -7747,18 +7749,18 @@ fn space_kind_label(
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if has_image {
-        return "图片".into();
+        return t("图片").to_string();
     }
     match doc {
-        Some(clipx_doc::RichDoc::Docx(_)) => "Word 文档".into(),
+        Some(clipx_doc::RichDoc::Docx(_)) => t("Word 文档").to_string(),
         Some(clipx_doc::RichDoc::Markdown(_)) => "Markdown".into(),
-        Some(clipx_doc::RichDoc::Pdf(_)) => "PDF 文档".into(),
+        Some(clipx_doc::RichDoc::Pdf(_)) => t("PDF 文档").to_string(),
         Some(clipx_doc::RichDoc::Pptx(_)) => "PowerPoint".into(),
-        Some(clipx_doc::RichDoc::Xlsx(_)) => "Excel 表格".into(),
+        Some(clipx_doc::RichDoc::Xlsx(_)) => t("Excel 表格").to_string(),
         None => match ext.as_str() {
             "txt" | "log" | "json" | "xml" | "toml" | "yaml" | "yml" | "ini" | "rs" | "py"
-            | "js" | "ts" | "tsx" | "jsx" | "css" | "html" | "md" | "csv" | "tsv" => "文本".into(),
-            _ => "文件".into(),
+            | "js" | "ts" | "tsx" | "jsx" | "css" | "html" | "md" | "csv" | "tsv" => t("文本").to_string(),
+            _ => t("文件").to_string(),
         },
     }
 }
@@ -7787,35 +7789,35 @@ fn menu_icon(action: &str) -> IconName {
 fn menu_caption(action: &str, label: &str) -> String {
     let stripped = strip_leading_symbols(label);
     match action {
-        "paste" => "粘贴".into(),
-        "copy" => "复制到剪贴板".into(),
-        "copyuser" => "复制账号".into(),
-        "ocr" => "粘贴文字（OCR）".into(),
-        "ocrcopy" => "复制文字（OCR）".into(),
-        "file" => "作为文件粘贴".into(),
-        "json" => "粘贴为 JSON 文件".into(),
-        "edit" => "编辑文本".into(),
+        "paste" => t("粘贴").to_string(),
+        "copy" => t("复制到剪贴板").to_string(),
+        "copyuser" => t("复制账号").to_string(),
+        "ocr" => t("粘贴文字（OCR）").to_string(),
+        "ocrcopy" => t("复制文字（OCR）").to_string(),
+        "file" => t("作为文件粘贴").to_string(),
+        "json" => t("粘贴为 JSON 文件").to_string(),
+        "edit" => t("编辑文本").to_string(),
         "pin" => {
             if stripped.contains("取消") {
-                "取消置顶".into()
+                t("取消置顶").to_string()
             } else {
-                "置顶".into()
+                t("置顶").to_string()
             }
         }
-        "saveimg" => "图片另存为".into(),
-        "copypath" => "复制路径".into(),
-        "openfile" => "打开文件".into(),
-        "revealfile" => "在文件管理器中定位".into(),
+        "saveimg" => t("图片另存为").to_string(),
+        "copypath" => t("复制路径").to_string(),
+        "openfile" => t("打开文件").to_string(),
+        "revealfile" => t("在文件管理器中定位").to_string(),
         "phrase" => {
             if stripped.contains("修改") {
-                "修改快捷短语".into()
+                t("修改快捷短语").to_string()
             } else {
-                "设为快捷短语".into()
+                t("设为快捷短语").to_string()
             }
         }
-        "delete" => "删除".into(),
-        "batchall" => "批量粘贴".into(),
-        "source" => stripped,
+        "delete" => t("删除").to_string(),
+        "batchall" => t("批量粘贴").to_string(),
+        "source" => { if let Some(rest) = stripped.strip_prefix("只看来自 ") { format!("{} {}", t("只看来自"), rest) } else { stripped } }
         _ => stripped,
     }
 }
@@ -7980,7 +7982,7 @@ fn pref_group(
             div()
                 .text_size(px(11.))
                 .text_color(ink_muted(pal))
-                .child(label),
+                .child(t(label)),
         )
         .child(
             div()
@@ -8015,7 +8017,7 @@ fn pref_group(
                                 style.bg(paint(pal.hover))
                             }
                         })
-                        .child(*text)
+                        .child(t(*text))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             entity.update(cx, |this, _| {
                                 this.send(AppEvt::AppearancePref {
@@ -8177,7 +8179,7 @@ fn tile_view(
                                 .text_ellipsis()
                                 .text_size(px(12.))
                                 .text_color(paint(pal.text))
-                                .child(row.preview.clone()),
+                                .child(localize_preview(row.kind, &row.preview)),
                         )
                         .child(hotkey_badge(&badge, selected, pal)),
                 )
@@ -8188,7 +8190,7 @@ fn tile_view(
                         .overflow_hidden()
                         .text_size(px(11.))
                         .text_color(paint(pal.secondary))
-                        .child(row.sub.clone()),
+                        .child(localize_sub(&row.sub)),
                 )
                 .child(
                     div()
@@ -8199,13 +8201,71 @@ fn tile_view(
                             div()
                                 .text_size(px(10.))
                                 .text_color(ink_secondary(pal))
-                                .child(row.time_ago.clone()),
+                                .child(localize_time_ago(&row.time_ago)),
                         )
                         .when(row.sub.contains("已置顶"), |this| {
                             this.child(mark(IconName::Pin, paint(pal.accent_ink), 11.))
                         }),
                 ),
         )
+}
+
+/// 列表行副标题本地化：逻辑层用中文规范标记（已置顶 / 正文命中 / N 个文件），展示前按当前语言翻译。
+fn localize_sub(sub: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in sub.split(" · ") {
+        let part = raw.trim();
+        if part.is_empty() { continue; }
+        let loc = if part == "已置顶" {
+            t("已置顶").to_string()
+        } else if part == "正文命中" {
+            t("正文命中").to_string()
+        } else if part == "短语" {
+            t("短语").to_string()
+        } else if let Some(n) = part.strip_suffix(" 个文件").and_then(|s| s.parse::<usize>().ok()) {
+            f1("{} 个文件", n)
+        } else {
+            part.to_string()
+        };
+        out.push(loc);
+    }
+    out.join(" · ")
+}
+
+/// 相对时间本地化：clipx-core 返回的中文（刚刚 / N分钟前 / N小时前）在展示层翻译。
+fn localize_time_ago(s: &str) -> String {
+    if s.is_empty() { return String::new(); }
+    if s == "刚刚" { return t("刚刚").to_string(); }
+    if let Some(n) = s.strip_suffix("分钟前") { return f1("{} 分钟前", n); }
+    if let Some(n) = s.strip_suffix("小时前") { return f1("{} 小时前", n); }
+    s.to_string()
+}
+
+/// 图片条目 preview 由核心层写成「图片 W×H」或「图片」，展示前按当前语言替换前缀。
+fn localize_preview(kind: i32, preview: &str) -> String {
+    if kind == 1 {
+        if preview == "图片" {
+            return t("图片").to_string();
+        }
+        if let Some(dims) = preview.strip_prefix("图片 ") {
+            return tf("图片 {dims}").replace("{dims}", dims);
+        }
+    }
+    preview.to_string()
+}
+
+/// 顶栏筛选按钮文案：logic 层 filter_label 用中文规范值（全部 / 短语 / 来源 · xx …），展示层翻译。
+fn localize_filter_label(s: &str) -> String {
+    if s.is_empty() { return String::new(); }
+    if let Some(rest) = s.strip_prefix("来源 · ") {
+        return format!("{} · {}", t("来源"), rest);
+    }
+    tf(s)
+}
+
+/// 预览标题的「大小 xx」片段本地化。
+fn localize_size(size_text: &str) -> String {
+    tf("大小 {size_text}").replace("{size_text}", size_text)
 }
 
 fn footer_page_label(
@@ -8223,7 +8283,7 @@ fn footer_page_label(
     let page = (first_visible.max(0) / page_items) + 1;
     let pages = ((total + page_items - 1) / page_items).max(1);
     let sel = (selected + 1).clamp(1, total);
-    format!("第 {page}/{pages} 页 · {sel}/{total}")
+    tf("第 {page}/{pages} 页 · {sel}/{total}").replace("{page}", &page.to_string()).replace("{pages}", &pages.to_string()).replace("{sel}", &sel.to_string()).replace("{total}", &total.to_string())
 }
 
 /// 底栏密码库快捷钮。锁定空心「解锁」、已解锁实心「已解锁」；忙时换 busy 文案。
@@ -8237,15 +8297,15 @@ fn vault_chip(
 ) -> impl IntoElement {
     let text = if busy {
         if busy_label.is_empty() {
-            "处理中…".to_string()
+            t("处理中…").to_string()
         } else {
             format!("{busy_label}…")
         }
     } else if label.is_empty() {
         if unlocked {
-            "已解锁".into()
+            t("已解锁").to_string()
         } else {
-            "解锁".into()
+            t("解锁").to_string()
         }
     } else {
         label.to_string()
@@ -8399,7 +8459,7 @@ fn mode_switch(
     let ink = mode_ink(main, pal.dark);
     let soft_a: u8 = if pal.dark { 0x30 } else { 0x1F };
     let line_a: u8 = if pal.dark { 0x66 } else { 0x47 };
-    let labels: &[(&str, &str)] = &[("普通", "Off"), ("FIFO", "Fifo"), ("LIFO", "Lifo")];
+    let labels: &[(&str, &str)] = &[(t("普通"), "Off"), ("FIFO", "Fifo"), ("LIFO", "Lifo")];
     div()
         .id("clipx-mode-switch")
         .relative()
@@ -8605,7 +8665,7 @@ fn overlay_card<E: IntoElement>(
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(chip("clipx-edit-cancel", "取消".into(), false, pal, cancel))
+                        .child(chip("clipx-edit-cancel", t("取消").to_string(), false, pal, cancel))
                         .child(chip("clipx-edit-save", save_label.into(), true, pal, save)),
                 ),
         )
@@ -8805,7 +8865,7 @@ fn preview_image_ocr_viewport(
                             .cursor_pointer()
                             .text_size(px(11.))
                             .text_color(paint(0xF9FAFB))
-                            .child("复制")
+                            .child(t("复制"))
                             .on_mouse_down(MouseButton::Left, {
                                 let entity = entity.clone();
                                 let words_c = words.clone();
@@ -8845,7 +8905,7 @@ fn preview_image_ocr_viewport(
                             .cursor_pointer()
                             .text_size(px(11.))
                             .text_color(paint(0xF9FAFB))
-                            .child("搜索")
+                            .child(t("搜索"))
                             .on_mouse_down(MouseButton::Left, {
                                 let entity = entity.clone();
                                 let words_s = words.clone();
@@ -8934,7 +8994,7 @@ fn preview_image_ocr_viewport(
                         .bg(rgba_hex(0x22C55E, 0x33))
                         .text_size(px(10.))
                         .text_color(rgba_hex(0x22C55E, 0xFF))
-                        .child("二维码"),
+                        .child(t("二维码")),
                 )
                 .child(
                     div()
@@ -8956,7 +9016,7 @@ fn preview_image_ocr_viewport(
                         .text_size(px(11.))
                         .text_color(fg)
                         .hover(|s| s.bg(rgba_hex(0xFFFFFF, 0x18)))
-                        .child("复制")
+                        .child(t("复制"))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let _ = tx_copy.send(AppEvt::CopyPlain(text_copy.clone()));
                             cx.stop_propagation();
@@ -8974,7 +9034,7 @@ fn preview_image_ocr_viewport(
                         .text_size(px(11.))
                         .text_color(rgba_hex(0x60A5FA, 0xFF))
                         .hover(|s| s.bg(rgba_hex(0xFFFFFF, 0x18)))
-                        .child("打开")
+                        .child(t("打开"))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let _ = tx_open.send(AppEvt::OpenUrl(url.clone()));
                             cx.stop_propagation();
@@ -8988,7 +9048,7 @@ fn preview_image_ocr_viewport(
                 div()
                     .text_size(px(10.5))
                     .text_color(rgba_hex(0x94A3B8, 0xFF))
-                    .child(format!("另有 {} 个二维码", qr_codes.len() - 4)),
+                    .child(f1("另有 {} 个二维码", qr_codes.len() - 4)),
             );
         }
         Some(panel)
@@ -9315,7 +9375,7 @@ fn preview_link_body(
     let heading = if !title.is_empty() {
         title
     } else if loading {
-        "正在获取网页概述…".into()
+        t("正在获取网页概述…").to_string()
     } else {
         display_url.clone()
     };
@@ -9413,7 +9473,7 @@ fn preview_link_body(
             div()
                 .text_size(px(12.))
                 .text_color(ink_muted(pal))
-                .child("拉取标题与概述中…"),
+                .child(t("拉取标题与概述中…")),
         );
     }
 
@@ -9432,7 +9492,7 @@ fn preview_link_body(
                     .bg(rgba_hex(pal.mode, 0x33))
                     .text_size(px(11.))
                     .text_color(paint(pal.accent_ink))
-                    .child("复制链接")
+                    .child(t("复制链接"))
                     .on_mouse_down(MouseButton::Left, move |_, _, _| {
                         let _ = tx.send(AppEvt::CopyPlain(copy_url.clone()));
                     }),
@@ -11203,7 +11263,7 @@ enum ToastOp {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(paint(pal.muted))
-                                    .child("现在"),
+                                    .child(t("现在")),
                             ),
                     )
                     .child(

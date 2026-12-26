@@ -477,7 +477,7 @@ impl Render for FileJumpFloat {
                                 .items_center()
                                 .text_size(px(11.))
                                 .text_color(ink_muted(pal))
-                                .child("没有匹配的文件夹"),
+                                .child(crate::i18n::t("没有匹配的文件夹")),
                         )
                     })
                     .children(rows)
@@ -557,7 +557,7 @@ impl Render for FileJumpFloat {
                                             });
                                             cx.stop_propagation();
                                         })
-                                        .child(if is_fav { "取消收藏" } else { "收藏" }),
+                                        .child(if is_fav { crate::i18n::t("取消收藏") } else { crate::i18n::t("收藏") }),
                                 )
                                 .child(
                                     div().h(px(30.)).px(px(10.)).rounded(px(6.))
@@ -572,7 +572,7 @@ impl Render for FileJumpFloat {
                                             });
                                             cx.stop_propagation();
                                         })
-                                        .child("复制路径"),
+                                        .child(crate::i18n::t("复制路径")),
                                 ),
                         ),
                 )

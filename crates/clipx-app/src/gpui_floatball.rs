@@ -19,6 +19,7 @@ use crate::float_ball::{
 };
 use crate::gpui_popup::{hwnd_raw, paint, rgba_hex};
 use crate::logic::AppEvt;
+use crate::i18n::{f1, f2, t};
 
 enum BallOp {
     Show {
@@ -591,18 +592,18 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// 悬停摘要的语义前缀：普通态提示「即将粘贴」，队列态提示「下一个」。
 fn capsule_prefix(f: &FloatBallFrame) -> &'static str {
     if f.mode == BallMode::Normal {
-        "即将粘贴"
+        t("即将粘贴")
     } else {
-        "下一个"
+        t("下一个")
     }
 }
 
 /// 图片条目的标题本来就是「图片 1752×965」，展示时去掉重复的类型词，只留尺寸。
 fn image_caption(title: &str) -> String {
-    let t = title.trim();
-    let rest = t.strip_prefix("图片").map(str::trim).unwrap_or(t);
+    let raw = title.trim();
+    let rest = raw.strip_prefix("图片").map(str::trim).unwrap_or(raw);
     if rest.is_empty() {
-        "图片".to_string()
+        t("图片").to_string()
     } else {
         rest.to_string()
     }
@@ -1018,8 +1019,8 @@ fn capsule_el(
 
     let mode_name = f.mode.label().to_string();
     let count = match f.mode {
-        BallMode::Normal => format!("共 {} 条", f.count),
-        _ => format!("{} 项待粘贴", f.count),
+        BallMode::Normal => f1("共 {} 条", f.count),
+        _ => f1("{} 项待粘贴", f.count),
     };
     let prefix = capsule_prefix(f);
     let header_w = header_width(&mode_name, &count);
@@ -1035,9 +1036,9 @@ fn capsule_el(
     let simple_line = || match &f.head {
         None => {
             if f.mode == BallMode::Normal {
-                "暂无记录".to_string()
+                t("暂无记录").to_string()
             } else {
-                "队列为空".to_string()
+                t("队列为空").to_string()
             }
         }
         Some(h) => format!("{} · {}", prefix, h.kind.label()),
@@ -1046,7 +1047,7 @@ fn capsule_el(
     let (body, body_w, body_h, gap) = if let Some(h) = f.head.as_ref() {
         match h.kind {
             BallKind::Image => {
-                let eyebrow = format!("{} · 图片", prefix);
+                let eyebrow = format!("{} · {}", prefix, t("图片"));
                 let caption = truncate_chars(&image_caption(&h.title), 14);
                 let info_w = text_w(&eyebrow, eyebrow_fs)
                     .max(text_w(&caption, 11.0))
@@ -1141,20 +1142,20 @@ fn capsule_el(
                 (body, 68.0 + 10.0 + info_w, 46.0, 5.0)
             }
             BallKind::File => {
-                let eyebrow = format!("{} · 文件", prefix);
+                let eyebrow = format!("{} · {}", prefix, t("文件"));
                 let (names, n) = file_names(&h.title);
                 let first = truncate_chars(
-                    names.first().map(String::as_str).unwrap_or("文件"),
+                    names.first().map(String::as_str).unwrap_or(t("文件")),
                     18,
                 );
                 let second = if names.len() >= 2 {
                     if n == 2 {
                         truncate_chars(&names[1], 18)
                     } else {
-                        format!("{} 等 {} 个文件", truncate_chars(&names[1], 12), n)
+                        f2("{} 等 {} 个文件", truncate_chars(&names[1], 12), n)
                     }
                 } else if n > 1 {
-                    format!("共 {} 个文件", n)
+                    f1("共 {} 个文件", n)
                 } else {
                     String::new()
                 };
@@ -1250,7 +1251,7 @@ fn capsule_el(
                 (body, 46.0 + 10.0 + info_w, 48.0, 5.0)
             }
             BallKind::Color => {
-                let eyebrow = format!("{} · 颜色", prefix);
+                let eyebrow = format!("{} · {}", prefix, t("颜色"));
                 let main = truncate_chars(&h.title, 16);
                 let main_w = text_w(&main, 11.0) + 14.0 + 6.0;
                 let info_w = text_w(&eyebrow, eyebrow_fs).max(main_w).clamp(70.0, 204.0);
@@ -2194,9 +2195,9 @@ impl FloatBall {
             col(0x132030, 0.055)
         };
         let modes: [(&'static str, &'static str, BallMode); 3] = [
-            ("Off", "普通模式", BallMode::Normal),
-            ("Fifo", "FIFO 队列", BallMode::Fifo),
-            ("Lifo", "LIFO 队列", BallMode::Lifo),
+            ("Off", t("普通模式"), BallMode::Normal),
+            ("Fifo", t("FIFO 队列"), BallMode::Fifo),
+            ("Lifo", t("LIFO 队列"), BallMode::Lifo),
         ];
 
         let mode_rows = modes.iter().enumerate().map(|(i, (key, label, mode))| {
@@ -2278,7 +2279,7 @@ impl FloatBall {
                     .text_size(px(11.0))
                     .font_weight(FontWeight(600.0))
                     .text_color(col(fg3(dark), 0.88))
-                    .child("粘贴模式"),
+                    .child(t("粘贴模式")),
             )
             .children(mode_rows)
             .child(
@@ -2291,13 +2292,13 @@ impl FloatBall {
 
         // 操作区：[内容预览] [打开/关闭剪贴板] [设置…]
         let action_specs: [(&'static str, &'static str, bool); 3] = [
-            ("preview", "内容预览", preview_on),
+            ("preview", t("内容预览"), preview_on),
             (
                 "popup",
-                if popup_open { "关闭剪贴板" } else { "打开剪贴板" },
+                if popup_open { t("关闭剪贴板") } else { t("打开剪贴板") },
                 false,
             ),
-            ("settings", "设置…", false),
+            ("settings", t("设置…"), false),
         ];
         for (ai, (key, label, checked)) in action_specs.into_iter().enumerate() {
             let entity = entity.clone();
@@ -2336,7 +2337,7 @@ impl FloatBall {
                 .justify_center()
                 .text_size(px(10.0))
                 .text_color(col(fg3(dark), 0.78))
-                .child("双击悬浮球直接粘贴"),
+                .child(t("双击悬浮球直接粘贴")),
         )
         .into_any_element()
     }

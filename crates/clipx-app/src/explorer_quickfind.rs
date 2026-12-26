@@ -335,13 +335,13 @@ fn start(
     state.started = false;
     state.frame = frame;
     state.folder.clear();
-    state.folder_display = "定位中…".to_string();
+    state.folder_display = crate::i18n::t("定位中…").to_string();
     state.typing.clear();
     state.typing.push(ch);
     state.items.clear();
     state.selected = 0;
     state.count_label.clear();
-    state.hint_label = "正在定位当前文件夹…".to_string();
+    state.hint_label = crate::i18n::t("正在定位当前文件夹…").to_string();
     let gen = bump_gen(state);
     push_ui(state, true);
 
@@ -382,7 +382,7 @@ pub fn apply_folder(
         None => {
             // 非常规文件夹（读取失败/虚拟位置）→ 全盘检索
             state.folder.clear();
-            state.folder_display = "全盘".to_string();
+            state.folder_display = crate::i18n::t("全盘").to_string();
         }
     }
     push_ui(state, false);
@@ -565,9 +565,9 @@ fn run_query(
     let plain_list = |items: Vec<ResultItem>| {
         let rows = from_full_paths(items, folder, needle);
         if rows.is_empty() {
-            (rows, String::new(), "无匹配项".to_string())
+            (rows, String::new(), crate::i18n::t("无匹配项").to_string())
         } else {
-            let count = format!("{} 项", rows.len());
+            let count = crate::i18n::f1("{} 项", rows.len());
             (rows, count, DEFAULT_HINT.to_string())
         }
     };
@@ -583,7 +583,7 @@ fn run_query(
                 let (rows, count, hint) = plain_list(r.items);
                 post(rows, count, hint);
             }
-            Err(_) => post(Vec::new(), String::new(), "无匹配项".to_string()),
+            Err(_) => post(Vec::new(), String::new(), crate::i18n::t("无匹配项").to_string()),
         }
         return;
     }
@@ -609,7 +609,7 @@ fn run_query(
             let global = not_in_folder(r.items, folder);
             let (rows, n_global) = from_scoped_and_global(local, global, folder, needle, max);
             if rows.is_empty() {
-                post(Vec::new(), String::new(), "无匹配项".to_string());
+                post(Vec::new(), String::new(), crate::i18n::t("无匹配项").to_string());
             } else {
                 let n = rows.len();
                 post(rows, qf_count_label(n, n_global), DEFAULT_HINT.to_string());
@@ -625,7 +625,7 @@ fn run_query(
         let rows = from_full_paths(fs.clone(), folder, needle);
         post(
             rows,
-            format!("{} 项", fs.len()),
+            crate::i18n::f1("{} 项", fs.len()),
             DEFAULT_HINT.to_string(),
         );
     }
@@ -651,7 +651,7 @@ fn run_query(
         let (rows, n_global) = from_scoped_and_global(fs, global, folder, needle, max);
         if rows.is_empty() {
             if !ok {
-                post(Vec::new(), String::new(), "无匹配项".to_string());
+                post(Vec::new(), String::new(), crate::i18n::t("无匹配项").to_string());
             }
         } else {
             let n = rows.len();
@@ -665,7 +665,7 @@ fn run_query(
     if !p1.is_empty() {
         let n = p1.len();
         let rows = from_full_paths(p1.clone(), folder, needle);
-        post(rows, format!("{n} 项"), DEFAULT_HINT.to_string());
+        post(rows, crate::i18n::f1("{} 项", n), DEFAULT_HINT.to_string());
     }
     if stale() {
         return;
@@ -686,7 +686,7 @@ fn run_query(
     if ok_local && !local.is_empty() {
         let n = local.len();
         let rows = from_full_paths(local.clone(), folder, needle);
-        post(rows, format!("{n} 项"), DEFAULT_HINT.to_string());
+        post(rows, crate::i18n::f1("{} 项", n), DEFAULT_HINT.to_string());
     }
     if stale() {
         return;
@@ -707,30 +707,30 @@ fn run_query(
 
     match (ok_local, q3_ok) {
         (false, false) => {
-            post(Vec::new(), String::new(), "无匹配项".to_string());
+            post(Vec::new(), String::new(), crate::i18n::t("无匹配项").to_string());
         }
         (false, true) => {
             let (rows, _) = from_scoped_and_global(Vec::new(), global, folder, needle, max);
             if rows.is_empty() {
-                post(Vec::new(), String::new(), "无匹配项".to_string());
+                post(Vec::new(), String::new(), crate::i18n::t("无匹配项").to_string());
             } else {
                 let n = rows.len();
-                post(rows, format!("{n} 项（全盘）"), DEFAULT_HINT.to_string());
+                post(rows, crate::i18n::f1("{} 项（全盘）", n), DEFAULT_HINT.to_string());
             }
         }
         (true, false) => {
             let rows = from_full_paths(local, folder, needle);
             if rows.is_empty() {
-                post(Vec::new(), String::new(), "无匹配项".to_string());
+                post(Vec::new(), String::new(), crate::i18n::t("无匹配项").to_string());
             } else {
                 let n = rows.len();
-                post(rows, format!("{n} 项"), DEFAULT_HINT.to_string());
+                post(rows, crate::i18n::f1("{} 项", n), DEFAULT_HINT.to_string());
             }
         }
         (true, true) => {
             let (rows, n_global) = from_scoped_and_global(local, global, folder, needle, max);
             if rows.is_empty() {
-                post(Vec::new(), String::new(), "无匹配项".to_string());
+                post(Vec::new(), String::new(), crate::i18n::t("无匹配项").to_string());
             } else {
                 let n = rows.len();
                 post(rows, qf_count_label(n, n_global), DEFAULT_HINT.to_string());
@@ -741,14 +741,14 @@ fn run_query(
 
 fn qf_count_label(total: usize, n_global: usize) -> String {
     if n_global > 0 {
-        format!(
+        crate::i18n::f3(
             "共 {} 项（当前路径 {} · 全盘 {}）",
             total,
             total - n_global,
             n_global
         )
     } else {
-        format!("{total} 项")
+        crate::i18n::f1("{} 项", total)
     }
 }
 

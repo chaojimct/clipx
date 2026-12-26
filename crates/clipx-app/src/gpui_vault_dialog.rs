@@ -316,18 +316,18 @@ impl Render for VaultDialogFloat {
         let unlock = !login;
 
         let title = if unlock {
-            "解锁密码库"
+            crate::i18n::t("解锁密码库")
         } else if self.step == 2 {
-            "登录 · 二次验证"
+            crate::i18n::t("登录 · 二次验证")
         } else {
-            "登录 Bitwarden"
+            crate::i18n::t("登录 Bitwarden")
         };
         let desc = if unlock {
-            "输入主密码解锁；关闭窗口即清空，不保存。"
+            crate::i18n::t("输入主密码解锁；关闭窗口即清空，不保存。")
         } else if self.step == 2 {
-            "账号开启了二次验证，输入验证码完成登录。"
+            crate::i18n::t("账号开启了二次验证，输入验证码完成登录。")
         } else {
-            "主密码只进内存、永不保存；自建服务器（Vaultwarden）可在下方填地址。"
+            crate::i18n::t("主密码只进内存、永不保存；自建服务器（Vaultwarden）可在下方填地址。")
         };
 
         let mut body = div().w_full().flex().flex_col().gap(px(8.));
@@ -340,21 +340,21 @@ impl Render for VaultDialogFloat {
 
         if login && self.step == 1 {
             body = body
-                .child(section("账号", muted))
-                .child(field_row("邮箱", self.email.clone()))
-                .child(field_row("主密码", self.pw.clone()));
+                .child(section(crate::i18n::t("账号"), muted))
+                .child(field_row(crate::i18n::t("邮箱"), self.email.clone()))
+                .child(field_row(crate::i18n::t("主密码"), self.pw.clone()));
             let tx = self.evt_tx.clone();
             let open = self.show_server;
             body = body.child(
                 div().w_full().flex().items_center().gap(px(10.))
-                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child("自建服务器"))
+                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child(crate::i18n::t("自建服务器")))
                     .child(
                         div().h(px(26.)).px(px(12.)).rounded(px(6.)).border_1()
                             .border_color(if open { accent } else { border })
                             .bg(if open { rgba_hex(pal.mode, 0x1E) } else { paint(pal.surface) })
                             .flex().items_center().text_size(px(12.))
                             .text_color(if open { accent } else { text }).cursor_pointer()
-                            .child(if open { "收起地址" } else { "展开填地址" })
+                            .child(if open { crate::i18n::t("收起地址") } else { crate::i18n::t("展开填地址") })
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let _ = tx.send(AppEvt::VaultDialogAction("server".into()));
                                 cx.stop_propagation();
@@ -362,19 +362,19 @@ impl Render for VaultDialogFloat {
                     ),
             );
             if self.show_server {
-                body = body.child(field_row("服务器地址", self.server.clone()));
+                body = body.child(field_row(crate::i18n::t("服务器地址"), self.server.clone()));
             }
         }
 
         if login && self.step == 2 {
-            body = body.child(section("验证方式", muted)).child({
+            body = body.child(section(crate::i18n::t("验证方式"), muted)).child({
                 let tx0 = self.evt_tx.clone();
                 let tx1 = self.evt_tx.clone();
                 let m = self.method;
-                div().w_full().flex().items_center().gap(px(8.)).child(chip("验证器 App", m == 0, accent, text, border, pal, move |cx| {
+                div().w_full().flex().items_center().gap(px(8.)).child(chip(crate::i18n::t("验证器 App"), m == 0, accent, text, border, pal, move |cx| {
                     let _ = tx0.send(AppEvt::VaultDialogField("method".into(), "0".into()));
                     cx.stop_propagation();
-                })).child(chip("邮箱", m == 1, accent, text, border, pal, move |cx| {
+                })).child(chip(crate::i18n::t("邮箱"), m == 1, accent, text, border, pal, move |cx| {
                     let _ = tx1.send(AppEvt::VaultDialogField("method".into(), "1".into()));
                     cx.stop_propagation();
                 }))
@@ -383,12 +383,12 @@ impl Render for VaultDialogFloat {
                 let tx = self.evt_tx.clone();
                 let email_method = self.method == 1;
                 div().w_full().flex().items_center().gap(px(10.))
-                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child("验证码"))
+                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child(crate::i18n::t("验证码")))
                     .child(field_box(&self.code, pal))
                     .when(email_method, |this| this.child(
                         div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
                             .border_color(border).bg(paint(pal.surface)).flex().items_center()
-                            .text_size(px(12.)).text_color(text).cursor_pointer().child("发送验证码")
+                            .text_size(px(12.)).text_color(text).cursor_pointer().child(crate::i18n::t("发送验证码"))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let _ = tx.send(AppEvt::VaultDialogAction("send-email".into()));
                                 cx.stop_propagation();
@@ -398,11 +398,11 @@ impl Render for VaultDialogFloat {
         }
 
         if unlock {
-            body = body.child(section("解锁", muted)).child({
+            body = body.child(section(crate::i18n::t("解锁"), muted)).child({
                 let tx = self.evt_tx.clone();
                 let hello = self.hello_available;
                 div().w_full().flex().items_center().gap(px(10.))
-                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child("主密码"))
+                    .child(div().w(px(76.)).text_size(px(12.)).text_color(text).child(crate::i18n::t("主密码")))
                     .child(field_box(&self.pw, pal))
                     .when(hello, |this| this.child(
                         div().h(px(28.)).px(px(10.)).rounded(px(6.)).border_1()
@@ -428,7 +428,7 @@ impl Render for VaultDialogFloat {
             body = body.child(
                 div().h(px(26.)).px(px(10.)).rounded(px(6.)).border_1().border_color(border)
                     .bg(paint(pal.surface)).flex().items_center().text_size(px(12.)).text_color(text)
-                    .cursor_pointer().child("还没登录？改为登录 →")
+                    .cursor_pointer().child(crate::i18n::t("还没登录？改为登录 →"))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = tx.send(AppEvt::VaultDialogAction("switch".into()));
                         cx.stop_propagation();
@@ -438,13 +438,13 @@ impl Render for VaultDialogFloat {
 
         // 主按钮排
         let submit_label = if self.busy {
-            "请稍候…"
+            crate::i18n::t("请稍候…")
         } else if unlock {
-            "解锁"
+            crate::i18n::t("解锁")
         } else if self.step == 2 {
-            "继续"
+            crate::i18n::t("继续")
         } else {
-            "登录"
+            crate::i18n::t("登录")
         };
         let tx_submit = self.evt_tx.clone();
         let tx_cancel = self.evt_tx.clone();
@@ -453,7 +453,7 @@ impl Render for VaultDialogFloat {
         let mut buttons = div().w_full().flex().items_center().justify_end().gap(px(8.));
         if login && self.step == 2 {
             buttons = buttons.child(
-                small_btn("返回上一步", false, false, en, text, border, pal.surface, move |cx| {
+                small_btn(crate::i18n::t("返回上一步"), false, false, en, text, border, pal.surface, move |cx| {
                     let _ = tx_back.send(AppEvt::VaultDialogAction("back".into()));
                     cx.stop_propagation();
                 }),
@@ -464,7 +464,7 @@ impl Render for VaultDialogFloat {
                 let _ = tx_submit.send(AppEvt::VaultDialogAction("submit".into()));
                 cx.stop_propagation();
             }))
-            .child(small_btn("取消", false, false, en, text, border, pal.surface, move |cx| {
+            .child(small_btn(crate::i18n::t("取消"), false, false, en, text, border, pal.surface, move |cx| {
                 let _ = tx_cancel.send(AppEvt::VaultDialogClose);
                 cx.stop_propagation();
             }));

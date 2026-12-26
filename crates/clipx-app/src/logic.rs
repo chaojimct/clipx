@@ -274,6 +274,9 @@ pub enum AppEvt {
     /// 且都依赖「模式已切 + 队列非空」这个状态。不注入就只能靠连按热键手操，
     /// 拍不稳也无法回归。生产路径不会发这个事件。
     BatchDemo(String),
+    /// UI 自检专用：打开引导页并落到指定步骤（`--onb-demo <first|upgrade|manual>[:step]`），
+    /// 用于实拍各步骤（含中/英文界面）。生产路径不会发这个事件。
+    OnbDemo(String),
     /// 更新流程进度（阶段文字 + 可选 0..1 进度条）。
     ///
     /// `done = true` 表示这是流程的**终态**（成功收尾 / 失败 / 交由用户手动完成），
@@ -2796,6 +2799,11 @@ fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str, value: &str) -
             Some(v) => s.language = v.to_string(),
             None => return false,
         },
+        // 新手引导的队列模式：普通 / FIFO / LIFO（即时生效并刷新悬浮球、托盘与队列浮窗）。
+        "batch" => match one_of(value, &["Off", "Fifo", "Lifo"]) {
+            Some(v) => s.batch_mode = v.to_string(),
+            None => return false,
+        },
         // 新手引导的热键预设：Alt+` / Ctrl+`（只改主呼出键；其它热键不动）。
         "hotkey" => {
             let key = 0xC0u32; // VK_OEM_3（`~）
@@ -2837,7 +2845,7 @@ fn plugin_clear_flow(state: &mut State, deps: &LogicDeps) {
     state.queue_view = false;
     sync_batch_watch(state);
     query_programmatic(state, None);
-    notify(state, deps, format!("已清空 {n} 条历史（快捷短语保留）"));
+    notify(state, deps, crate::i18n::tf("已清空 {n} 条历史（快捷短语保留）").replace("{n}", &n.to_string()));
     push_plugin(state, deps);
 }
 
@@ -2858,11 +2866,7 @@ fn plugin_clear_unpinned_flow(state: &mut State, deps: &LogicDeps) {
     state.batch_queue.clear();
     sync_batch_watch(state);
     query_programmatic(state, None);
-    notify(
-        state,
-        deps,
-        format!("已清理 {n} 条非固定历史（已固定保留，快捷短语保留）"),
-    );
+    notify(state, deps, crate::i18n::tf("已清理 {n} 条非固定历史（已固定保留，快捷短语保留）").replace("{n}", &n.to_string()));
     push_plugin(state, deps);
 }
 
@@ -2881,7 +2885,7 @@ fn sync_recorded_hotkeys(state: &mut State, deps: &LogicDeps) {
 /// 更新安装启动（统一窗口「下载并安装」动作入口）。
 fn start_update_install(state: &mut State, deps: &LogicDeps) {
     // 进度条以「不确定」起步（0），拿到 Content-Length 后逐块推进。
-    toast(state, deps, "正在更新", "准备下载…", Some(0.0), false);
+    toast(state, deps, crate::i18n::t("正在更新"), crate::i18n::t("准备下载…"), Some(0.0), false);
     push_update_state(
         state,
         deps,
@@ -2999,6 +3003,12 @@ fn onboarding_snapshot(state: &State) -> crate::onboarding::OnboardingSnapshot {
         paste_touch_top: s.paste_touch_top,
         theme: s.theme.clone(),
         floating_ball: s.floating_ball_enabled,
+        ball_size: s.floating_ball_size.clone(),
+        ball_preview: s.floating_ball_show_preview,
+        batch_mode: s.batch_mode.clone(),
+        batch_auto_off: s.batch_auto_off_when_empty,
+        batch_merge: s.batch_merge_text,
+        queue_hud: s.queue_hud_enabled,
         run_at_startup: s.run_at_startup,
         check_updates: s.check_updates,
         filejump_enabled: s.filejump_enabled,
@@ -3644,7 +3654,7 @@ fn handle(
             refresh_tray(state, deps);
             refresh(state, deps, false);
             push_ui(state);
-            notify(state, deps, format!("已清空队列（{n} 项）"));
+            notify(state, deps, crate::i18n::tf("已清空队列（{n} 项）").replace("{n}", &n.to_string()));
             queue_hud_sync(state);
         }
         AppEvt::QueueHudOpen => {
@@ -4419,7 +4429,7 @@ fn handle(
                     .to_string_lossy()
                     .into_owned();
                 if !crate::update::open_url(&dir) {
-                    notify_error(state, deps, format!("打不开数据目录：{dir}"));
+                    notify_error(state, deps, crate::i18n::tf("打不开数据目录：{dir}").replace("{dir}", &dir.to_string()));
                 }
             }
             "probe" => tray_probe_dialog(state, deps),
@@ -4922,7 +4932,7 @@ fn handle(
             };
             deps.gate.arm();
             if paste::write_text(ctx, &text).is_ok() {
-                notify(state, deps, format!("已复制 {text}"));
+                notify(state, deps, crate::i18n::tf("已复制 {text}").replace("{text}", &text.to_string()));
             } else {
                 notify_error(state, deps, "复制失败");
             }
@@ -5009,6 +5019,19 @@ fn handle(
             refresh_tray(state, deps);
             refresh(state, deps, true);
         }
+        AppEvt::OnbDemo(spec) => {
+            // 仅 UI 自检：直接打开引导页并跳到指定步骤。
+            let mut parts = spec.splitn(2, ':');
+            let mode = match parts.next().unwrap_or("upgrade") {
+                "first" => crate::onboarding::Mode::FirstRun,
+                "manual" => crate::onboarding::Mode::Manual,
+                _ => crate::onboarding::Mode::Upgrade,
+            };
+            let step: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            open_onboarding(state, deps, mode);
+            state.onboarding_step = step;
+            crate::onboarding::push(onboarding_snapshot(state));
+        }
         AppEvt::UpdateProgress {
             text,
             progress,
@@ -5026,7 +5049,7 @@ fn handle(
                 false,
                 None,
             );
-            toast(state, deps, "正在更新", &text, progress, false);
+            toast(state, deps, crate::i18n::t("正在更新"), &text, progress, false);
             refresh_tray(state, deps);
         }
         AppEvt::PackNotice { id, text, warn } => {
@@ -5064,7 +5087,7 @@ fn handle(
                 false,
                 Some(false),
             );
-            notify(state, deps, format!("已是最新版本 {current}"));
+            notify(state, deps, crate::i18n::tf("已是最新版本 {current}").replace("{current}", &current.to_string()));
         }
         AppEvt::UpdateCheckFailed => {
             push_update_state(
@@ -5086,7 +5109,7 @@ fn handle(
         AppEvt::OpenUrl(url) => {
             // 交给系统默认浏览器；打不开就把链接留在提示条上，用户可手抄。
             if !crate::update::open_url(&url) {
-                notify_error(state, deps, format!("打不开链接：{url}"));
+                notify_error(state, deps, crate::i18n::tf("打不开链接：{url}").replace("{url}", &url.to_string()));
             }
         }
         // ===== 插件事件（Step 2b：按 id 路由，载荷分发进插件）=====
@@ -5189,11 +5212,7 @@ fn handle(
                     false,
                     Some(true),
                 );
-                notify(
-                    state,
-                    deps,
-                    format!("发现新版本 {tag}（当前 {cur}），开始自动更新…"),
-                );
+                notify(state, deps, crate::i18n::tf("发现新版本 {tag}（当前 {cur}），开始自动更新…").replace("{tag}", &tag.to_string()).replace("{cur}", &cur.to_string()));
                 crate::update::download_and_install(deps.evt_tx.clone(), Some(tag));
             } else {
                 // 按钮就在关于页「更新」区，不再是托盘（v0.10.6 瘦身后托盘已无此项）。
@@ -5206,11 +5225,7 @@ fn handle(
                     false,
                     Some(true),
                 );
-                notify(
-                    state,
-                    deps,
-                    format!("发现新版本 {tag}（当前 {cur}）· 设置「关于」页 → 下载并安装"),
-                );
+                notify(state, deps, crate::i18n::tf("发现新版本 {tag}（当前 {cur}）· 设置「关于」页 → 下载并安装").replace("{tag}", &tag.to_string()).replace("{cur}", &cur.to_string()));
             }
         }
         // 热键注册结果：失败必须说出来，否则用户只会看到「按了没反应」，
@@ -5221,14 +5236,7 @@ fn handle(
                 &format!("report ok={ok} failed={failed:?}"),
             );
             if !failed.is_empty() {
-                notify(
-                    state,
-                    deps,
-                    format!(
-                        "快捷键 {} 没能注册：多半已被其他程序占用，换一个再试",
-                        failed.join("、")
-                    ),
-                );
+                notify(state, deps, crate::i18n::f1("快捷键 {} 没能注册：多半已被其他程序占用，换一个再试", failed.join("、")));
             }
         }
         // WPF 版历史首启自动导入完成（后台线程回投）
@@ -5266,7 +5274,7 @@ fn handle(
             }
         }
         AppEvt::WpfImportFailed(e) => {
-            notify(state, deps, format!("WPF 历史导入失败：{e}"));
+            notify(state, deps, crate::i18n::tf("WPF 历史导入失败：{e}").replace("{e}", &e.to_string()));
         }
         AppEvt::SysHistoryBackfilled {
             inserted,
@@ -5277,7 +5285,7 @@ fn handle(
                 &format!("applied inserted={inserted} dup={skipped_dup}"),
             );
             if inserted > 0 {
-                notify(state, deps, format!("已从系统剪贴板历史补回 {inserted} 条"));
+                notify(state, deps, crate::i18n::tf("已从系统剪贴板历史补回 {inserted} 条").replace("{inserted}", &inserted.to_string()));
             }
             if state.visible {
                 refresh(state, deps, true);
@@ -9005,7 +9013,7 @@ fn paste_list_item(
     let item_id = item.id;
     if !staged.is_empty() {
         // 落盘是粘贴之外的副作用，必须可见（对齐"面向用户的动作必须落到可见反馈"）。
-        notify(state, deps, format!("已存为 {}，正在粘贴", staged.join("、")));
+        notify(state, deps, crate::i18n::f1("已存为 {}，正在粘贴", staged.join("、")));
     }
     if !wrote {
         // 这里过去是静默 return：用户只看到「按了没反应」，无从判断是写剪贴板失败
@@ -9189,7 +9197,7 @@ fn fill_vault_secret_item(
         FF2::Done => {
             drop(password);
             state.last_paste_at = Some(std::time::Instant::now());
-            notify(state, deps, format!("已填充 {} 的密码", cached.name));
+            notify(state, deps, crate::i18n::f1("已填充 {} 的密码", &cached.name));
             if cached.has_totp {
                 if let Ok(t) = vault_secret(state, "totp", &cached.id) {
                     deps.gate.arm();
@@ -9569,11 +9577,7 @@ fn autotype_tail(
         if let Ok(t) = vault_secret(state, "totp", &cached.id) {
             deps.gate.arm();
             if paste::write_text(ctx, t.as_str()).is_ok() {
-                notify(
-                    state,
-                    deps,
-                    format!("{done_word}，TOTP 已续拷（直接粘贴）"),
-                );
+                notify(state, deps, crate::i18n::tf("{done_word}，TOTP 已续拷（直接粘贴）").replace("{done_word}", &done_word.to_string()));
             } else {
                 notify(state, deps, done_word);
             }
@@ -9581,11 +9585,7 @@ fn autotype_tail(
             notify(state, deps, done_word);
         }
     } else if totp_done {
-        notify(
-            state,
-            deps,
-            format!("{done_word}，TOTP 已直接键入目标框"),
-        );
+        notify(state, deps, crate::i18n::tf("{done_word}，TOTP 已直接键入目标框").replace("{done_word}", &done_word.to_string()));
     } else {
         notify(state, deps, done_word);
     }
@@ -9651,7 +9651,7 @@ fn copy_vault_password(
     let password = match vault_secret(state, "password", &cached.id) {
         Ok(p) => p,
         Err(e) => {
-            notify_error(state, deps, format!("vault 取密码失败：{e}"));
+            notify_error(state, deps, crate::i18n::tf("vault 取密码失败：{e}").replace("{e}", &e.to_string()));
             return;
         }
     };
@@ -9713,7 +9713,7 @@ fn vault_fill_field(
             match crate::vault_inline::set_single_field(LF1::Username, &username) {
                 FF1::Done => {
                     state.last_paste_at = Some(std::time::Instant::now());
-                    notify(state, deps, format!("已填充 {} 的用户名", cached.name));
+                    notify(state, deps, crate::i18n::f1("已填充 {} 的用户名", &cached.name));
                     return;
                 }
                 FF1::Failed => {}
@@ -9748,7 +9748,7 @@ fn vault_fill_field(
                 std::thread::sleep(Duration::from_millis(30));
                 state.last_paste_at = Some(std::time::Instant::now());
                 paste::send_unicode_text(&username);
-                notify(state, deps, format!("已逐字填充 {} 的用户名", cached.name));
+                notify(state, deps, crate::i18n::f1("已逐字填充 {} 的用户名", &cached.name));
                 return;
             }
             let saved = ctx.get_text().ok();
@@ -9779,7 +9779,7 @@ fn vault_fill_field(
                 notify_error(state, deps, "用户名已填充，但剪贴板恢复失败（请手动复制）");
                 return;
             }
-            notify(state, deps, format!("已填充 {} 的用户名", cached.name));
+            notify(state, deps, crate::i18n::f1("已填充 {} 的用户名", &cached.name));
         }
         3 => {
             if !cached.has_totp {
@@ -9800,7 +9800,7 @@ fn vault_fill_field(
                     notify(state, deps, "TOTP 已复制，15 秒后自动清除（直接粘贴）");
                     spawn_clipboard_clear(deps.gate.clone(), t, 15);
                 }
-                Err(e) => notify_error(state, deps, format!("vault 取 TOTP 失败：{e}")),
+                Err(e) => notify_error(state, deps, crate::i18n::tf("vault 取 TOTP 失败：{e}").replace("{e}", &e.to_string())),
             }
         }
         _ => {}
@@ -9938,7 +9938,7 @@ fn stage_batch_head(
         ),
     );
     if !staged.is_empty() {
-        notify(state, deps, format!("已存为 {}，正在粘贴", staged.join("、")));
+        notify(state, deps, crate::i18n::f1("已存为 {}，正在粘贴", staged.join("、")));
     }
 }
 
@@ -10019,7 +10019,7 @@ fn paste_queue_all(
     );
     if paste_ordered(state, deps, clipboard, &entries, count > 1) {
         dequeue_pasted_ids(state, deps, &pasted_ids);
-        notify(state, deps, format!("已按顺序粘贴并出队 {count} 条"));
+        notify(state, deps, crate::i18n::tf("已按顺序粘贴并出队 {count} 条").replace("{count}", &count.to_string()));
     } else {
         #[cfg(windows)]
         crate::win_popup::write_data_log(
@@ -10082,7 +10082,7 @@ fn batch_advance(
                 bump_phrase_use(state, deps, head);
             }
             if !staged.is_empty() {
-                notify(state, deps, format!("已存为 {}，正在粘贴", staged.join("、")));
+                notify(state, deps, crate::i18n::f1("已存为 {}，正在粘贴", staged.join("、")));
             }
         }
     }
@@ -12079,11 +12079,11 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         search_active: !state.query.is_empty(),
         search_text: state.query.clone(),
         query_sel: state.query_sel,
-        search_count: format!("{} 条结果", state.items.len()),
+        search_count: crate::i18n::f1("{} 条结果", state.items.len()),
         vault_label: if vault_is_unlocked(state) {
-            "已解锁".into()
+            crate::i18n::t("已解锁").to_string()
         } else {
-            "解锁".into()
+            crate::i18n::t("解锁").to_string()
         },
         vault_unlocked: vault_is_unlocked(state),
         vault_busy: state.vault_busy,
@@ -12101,9 +12101,9 @@ fn ui_bundle(state: &mut State) -> UiBundle {
                     state.items.iter().filter(|it| it.meta.pinned).count()
                 };
                 if pinned > 0 {
-                    format!("共 {n} 项 · 固定 {pinned} 项")
+                    crate::i18n::f2("共 {} 项 · 固定 {} 项", n, pinned)
                 } else {
-                    format!("共 {n} 项")
+                    crate::i18n::f1("共 {} 项", n)
                 }
             }
         },
@@ -12326,7 +12326,7 @@ fn build_rows(
                 let (names, n) = clipx_core::files_list_parts(&meta.preview);
                 preview_src = names;
                 if n > 1 {
-                    let tag = format!("{n} 个文件");
+                    let tag = crate::i18n::f1("{} 个文件", n);
                     sub = if sub.is_empty() {
                         tag
                     } else {
@@ -14123,7 +14123,8 @@ pub(crate) fn theme_glass(s: &crate::settings::Settings) -> bool {
 }
 
 fn notify(state: &mut State, deps: &LogicDeps, msg: impl Into<String>) {
-    let msg = msg.into();
+    let raw: String = msg.into();
+    let msg = crate::i18n::tf(&raw);
     state.notice = msg.clone();
     toast(state, deps, "clipx", &msg, None, false);
     refresh_tray(state, deps);
@@ -14131,9 +14132,10 @@ fn notify(state: &mut State, deps: &LogicDeps, msg: impl Into<String>) {
 
 /// 失败提示：走**错误展示位**（红框）+ 危险色提示条 —— 用户不该把「导出失败」当成功。
 fn notify_error(state: &mut State, deps: &LogicDeps, msg: impl Into<String>) {
-    let msg = msg.into();
+    let raw: String = msg.into();
+    let msg = crate::i18n::tf(&raw);
     state.notice = msg.clone();
-    toast(state, deps, "操作失败", &msg, None, true);
+    toast(state, deps, crate::i18n::t("操作失败"), &msg, None, true);
     refresh_tray(state, deps);
 }
 
@@ -14414,7 +14416,7 @@ fn tray_clear_flow(
     if state.visible {
         push_ui(state);
     }
-    notify(state, deps, format!("已清空 {n} 条历史记录"));
+    notify(state, deps, crate::i18n::tf("已清空 {n} 条历史记录").replace("{n}", &n.to_string()));
 }
 
 /// 短语被选用：使用计数 +1 并落盘（短语组内排序 + 融合排序的 freq 段都读它）。
@@ -16869,7 +16871,7 @@ fn save_image_to_temp(
             deps.gate.arm();
             let _ = paste::write_text(ctx, &path.to_string_lossy());
         }
-        notify(state, deps, format!("已保存：{}", path.display()));
+        notify(state, deps, crate::i18n::f1("已保存：{}", path.display()));
     }
 }
 
@@ -17079,11 +17081,7 @@ fn tray_probe_dialog(state: &mut State, deps: &LogicDeps) {
         });
         let _ = store.save(&path);
         clipx_filejump::custom::set_runtime_rules(store.rules);
-        notify(
-            state,
-            deps,
-            format!("已添加规则：{class} + {proc} 「{title}」"),
-        );
+        notify(state, deps, crate::i18n::tf("已添加规则：{class} + {proc} 「{title}」").replace("{class}", &class.to_string()).replace("{proc}", &proc.to_string()).replace("{title}", &title.to_string()));
     }
     #[cfg(not(windows))]
     {
@@ -17106,10 +17104,10 @@ fn export_history(state: &mut State, deps: &LogicDeps) {
         .join("clipx-export.json");
     match deps.store.export_json(&path) {
         Ok(n) => {
-            notify(state, deps, format!("已导出 {n} 条 → {}", path.display()));
+            notify(state, deps, crate::i18n::tf("已导出 {n} 条 → {}").replace("{n}", &n.to_string()));
         }
         Err(e) => {
-            notify_error(state, deps, format!("导出失败：{e}"));
+            notify_error(state, deps, crate::i18n::tf("导出失败：{e}").replace("{e}", &e.to_string()));
         }
     }
 }
@@ -17125,17 +17123,13 @@ fn import_history(
         .join("clipx-export.json");
     match deps.store.import_json(&path) {
         Ok(st) => {
-            notify(
-                state,
-                deps,
-                format!("导入完成：新增 {}，跳过 {}", st.inserted, st.skipped_dup),
-            );
+            notify(state, deps, crate::i18n::f2("导入完成：新增 {}，跳过 {}", st.inserted, st.skipped_dup));
             if state.visible {
                 refresh(state, deps, true);
             }
         }
         Err(e) => {
-            notify_error(state, deps, format!("导入失败：{e}"));
+            notify_error(state, deps, crate::i18n::tf("导入失败：{e}").replace("{e}", &e.to_string()));
         }
     }
 }
@@ -17161,7 +17155,7 @@ fn check_updates_now(state: &mut State, deps: &LogicDeps) {
         false,
         None,
     );
-    notify(state, deps, format!("正在检查更新（当前 {cur}）…"));
+    notify(state, deps, crate::i18n::tf("正在检查更新（当前 {cur}）…").replace("{cur}", &cur.to_string()));
 }
 
 /// 把更新状态推进「关于」组「更新」区，并在统一窗打开时立即重绘。

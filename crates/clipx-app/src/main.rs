@@ -815,6 +815,14 @@ fn main() -> Result<()> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // --onb-demo <first|upgrade|manual>[:step]：直接打开引导页指定步骤（拍完即退）。
+    let onb_demo: Option<String> = {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|a| a == "--onb-demo")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     // --shell-demo：强制「开始菜单/搜索前台」形态后呼出弹窗拍快照。
     //   Shell 定位分支（固定到工作区左上 + 插到 Shell 之上）外部往返才能出现，
     //   不注入则本机以外无法稳定复现；拍完对照 pos_debug.log 的 branch=shell-workarea。
@@ -859,6 +867,7 @@ fn main() -> Result<()> {
         || update_demo.is_some()
         || qf_demo.is_some()
         || batch_demo.is_some()
+        || onb_demo.is_some()
         || shell_demo
         || plugin_demo.is_some()
         || vault_dialog_demo.is_some()
@@ -1001,12 +1010,20 @@ fn main() -> Result<()> {
                 }               // --batch-demo <off|fifo|lifo>：批次模式三处配色回归自检（拍完即退）。
                 //   顺序讲究：先 Toggle 显示弹窗（否则 refresh 不跑、列表是空的），
                 //   等首刷完成再注入模式——注入会自己触发一次 refresh。
+                if let Some(spec) = onb_demo {
+                    let _ = tx.send(AppEvt::OnbDemo(spec));
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    crate::quit();
+                    return;
+                }
                 if let Some(mode) = batch_demo {
                     let _ = tx.send(AppEvt::Toggle);
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     let _ = tx.send(AppEvt::BatchDemo(mode));
                     std::thread::sleep(std::time::Duration::from_millis(600));
-                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    // 多留 5 秒给截图窗口（原 300ms 常常来不及抓拍悬浮球 + 队列态）。
+                    std::thread::sleep(std::time::Duration::from_millis(5000));
                     crate::quit();
                     return;
                 }
@@ -1683,7 +1700,7 @@ fn ensure_single_instance() -> bool {
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     eprintln!("clipx 已在运行（菜单栏图标），本次启动退出");
-                    crate::sys_notify::show("clipx 已在运行", "点菜单栏的 clipx 图标或按呼出热键即可使用");
+                    crate::sys_notify::show(crate::i18n::t("clipx 已在运行"), crate::i18n::t("点菜单栏的 clipx 图标或按呼出热键即可使用"));
                     return false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));

@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use clipx_core::{EntryKind, EntryMeta};
 use clipx_store::Store;
 
+use crate::i18n::t;
+
 /// 设计稿基准：`--sz`（42/64/96）÷ 4 得 em，widget 直径 4.3em。
 pub const BALL_SIZE_SM: f32 = 45.15;
 pub const BALL_SIZE_MD: f32 = 68.8;
@@ -58,7 +60,7 @@ impl BallMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Normal => "普通",
+            Self::Normal => t("普通"),
             Self::Fifo => "FIFO",
             Self::Lifo => "LIFO",
         }
@@ -102,9 +104,9 @@ impl BallSize {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Small => "小",
-            Self::Medium => "标准",
-            Self::Large => "大",
+            Self::Small => t("小"),
+            Self::Medium => t("标准"),
+            Self::Large => t("大"),
         }
     }
 
@@ -138,13 +140,13 @@ pub enum BallKind {
 impl BallKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Empty => "内容",
-            Self::Text => "文本",
-            Self::Code => "代码",
-            Self::Image => "图片",
-            Self::Link => "链接",
-            Self::Color => "颜色",
-            Self::File => "文件",
+            Self::Empty => t("内容"),
+            Self::Text => t("文本"),
+            Self::Code => t("代码"),
+            Self::Image => t("图片"),
+            Self::Link => t("链接"),
+            Self::Color => t("颜色"),
+            Self::File => t("文件"),
         }
     }
 
@@ -523,7 +525,7 @@ pub fn domain_of(raw: &str) -> String {
     let host = host.trim_end_matches('.');
     let first = host.split('.').next().unwrap_or("").trim();
     if first.is_empty() {
-        "链接".to_string()
+        t("链接").to_string()
     } else {
         first.to_string()
     }
@@ -571,7 +573,7 @@ pub fn head_from_meta(meta: &EntryMeta, store: &Store) -> BallHead {
             head.kind = BallKind::Image;
             head.title = chars_limited(&clean_ball_text(&raw_preview), 80);
             if head.title.is_empty() {
-                head.title = "图片".to_string();
+                head.title = t("图片").to_string();
             }
             if let Some(t) = store.get_thumb(meta.id) {
                 if !t.blob.is_empty() {
@@ -603,7 +605,7 @@ pub fn head_from_meta(meta: &EntryMeta, store: &Store) -> BallHead {
             } else {
                 head.kind = BallKind::Text;
                 head.snippet = if clean.is_empty() {
-                    "（空文本）".to_string()
+                    t("（空文本）").to_string()
                 } else {
                     chars_limited(&clean, 120)
                 };

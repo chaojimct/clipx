@@ -809,7 +809,7 @@ impl Render for SettingsWindow {
         }
         nav = nav.child(div().flex_1()).child(
             div().px(px(8.)).pb(px(4.)).text_size(px(11.)).text_color(muted)
-                .child(crate::i18n::tf(&format!("共 {} 项", self.snap.sections.len()))),
+                .child(crate::i18n::f1("共 {} 项", self.snap.sections.len())),
         );
 
         // ---- 右详情：标题 + 分组卡片（每组小标题 + 圆角卡片，行内左右两列） ----
@@ -902,7 +902,7 @@ impl Render for SettingsWindow {
                     .child(div().text_size(px(11.)).text_color(muted).child(pv.desc));
                 let mut line = div().w_full().flex().items_center().gap(px(8.))
                     .child(div().flex_1().text_size(px(11.)).text_color(secondary)
-                        .child(crate::i18n::tf(&format!("状态：{}", pv.state))));
+                        .child(crate::i18n::tf("状态：{}").replacen("{}", &pv.state, 1)));
                 if pv.has_btn {
                     let tx = self.evt_tx.clone();
                     let label = pv.btn_label.clone();

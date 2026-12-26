@@ -126,6 +126,12 @@ impl OnboardingWindow {
                 paste_touch_top: false,
                 theme: "System".into(),
                 floating_ball: false,
+                ball_size: "Medium".into(),
+                ball_preview: true,
+                batch_mode: "Off".into(),
+                batch_auto_off: true,
+                batch_merge: false,
+                queue_hud: true,
                 run_at_startup: false,
                 check_updates: true,
                 filejump_enabled: true,
@@ -187,7 +193,7 @@ impl OnboardingWindow {
                 } else {
                     (
                         tf("你已成功升级到 v{v}").replace("{v}", &snap.version),
-                        t("本次更新带来输入增强五件套的逐项引导：如何触发、如何操作、如何快速试用，并可在引导内直接决定是否启用。").to_string(),
+                        t("本次更新带来全局悬浮球与 FIFO / LIFO 两种特殊队列模式，并把界面语言接入每一个窗口。下面先带你快速配置，再逐项了解输入增强五件套。").to_string(),
                     )
                 };
                 let mut col = div().flex().flex_col().gap(px(12.)).child(
@@ -197,9 +203,10 @@ impl OnboardingWindow {
                 );
                 if !first {
                     let bullets = [
-                        t("新增「输入增强」引导：文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 逐项讲清"),
-                        t("每项增强都能当场开关，选择即时生效并保存"),
-                        t("界面语言：简体中文 / 繁體中文 / English，可随时切换（托盘右键 → 新手引导 可重看）"),
+                        t("全局悬浮球：桌面常驻队列环，单击呼出、双击直接粘贴、右键切换模式，不占任务栏也不抢焦点"),
+                        t("FIFO / LIFO 两种特殊队列模式：Alt+/ 循环切换，Alt+点击 入队，Enter 贴一条、Ctrl+Enter 一次贴完全部"),
+                        t("全界面多语言：主弹窗、悬浮球、引导页与设置统一支持 简体中文 / 繁體中文 / English，切换即时生效"),
+                        t("输入增强五件套：文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 继续逐项说明并当场开关"),
                     ];
                     let mut card = div()
                         .w_full()
@@ -223,10 +230,11 @@ impl OnboardingWindow {
                     col = col.child(div().text_size(px(12.)).text_color(muted).child(t("可以继续选择你的常用配置，也可以直接跳过。")));
                 } else {
                     let features = [
+                        (t("全局悬浮球"), t("桌面常驻的队列环：单击呼出剪贴板、双击直接粘贴、右键切换队列模式与预览，不占任务栏也不抢焦点。")),
+                        (t("FIFO / LIFO 批量队列"), t("Alt+/ 循环切换普通 → LIFO → FIFO；Alt+点击 入队，Enter 贴下一条，Ctrl+Enter 一次贴完全部。")),
                         (t("呼出面板"), t("任意应用里按热键呼出面板，焦点不丢；直接打字即可用拼音/首字母模糊搜索。")),
                         (t("按住功能键 + 方向键"), t("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴。按键被面板吞掉，不会穿透给系统。")),
-                        (t("批量队列"), t("Alt+/ 切换 FIFO / LIFO 队列，Ctrl+Enter 按顺序一次贴完全部。")),
-                        (t("输入增强五件套"), t("文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR——下一步可以逐项了解、启用并试用。")),
+                        (t("输入增强五件套"), t("文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR——后面可以逐项了解、启用并试用。")),
                     ];
                     let mut card = div()
                         .w_full().flex().flex_col().gap(px(10.)).p(px(14.))
@@ -241,6 +249,125 @@ impl OnboardingWindow {
                     col = col.child(card);
                 }
                 col.child(self.language_block(pal, text, secondary, accent, border))
+            }
+            Step::FloatingBall => {
+                let mut col = Self::head(
+                    t("全局悬浮球"),
+                    t("桌面常驻的队列环：不占任务栏、不抢焦点，随时掌握剪贴板状态，点一下就能呼出面板。"),
+                    text,
+                    secondary,
+                );
+                let mut size_row = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(Self::eyebrow(t("悬浮球尺寸"), muted));
+                for (val, label) in [("Small", t("小")), ("Medium", t("标准")), ("Large", t("大"))] {
+                    let tx = self.evt_tx.clone();
+                    let v = val.to_string();
+                    let selected = snap.ball_size == val;
+                    size_row = size_row.child(chip(label, selected, accent, text, border, pal, move |cx| {
+                        let _ = tx.send(AppEvt::CfgChoice("ballsize".into(), v.clone()));
+                        cx.stop_propagation();
+                    }));
+                }
+                col = col
+                    .child(self.toggle_row(
+                        pal,
+                        t("显示悬浮球"),
+                        t("桌面常驻队列环，可拖到任意位置；单击呼出剪贴板，双击直接粘贴"),
+                        snap.floating_ball,
+                        "floatball",
+                    ))
+                    .child(size_row)
+                    .child(self.toggle_row(
+                        pal,
+                        t("环心显示内容预览"),
+                        t("开 = 环心展示图片缩略图、文本摘要、域名或色块；关 = 只显示类型字形"),
+                        snap.ball_preview,
+                        "ballpreview",
+                    ))
+                    .child(self.guide_card(
+                        pal,
+                        t("悬浮球怎么用"),
+                        t("开启后常驻桌面右下角，可拖到任意顺手的位置；托盘右键菜单也能随时显示或隐藏。"),
+                        t("环外进度弧与右下角数字徽标实时显示队列剩余条数与下一条"),
+                        t("单击呼出剪贴板 · 双击直接粘贴队首 · 右键打开菜单（普通 / FIFO / LIFO、内容预览、打开或关闭面板、设置…）"),
+                        t("打开「显示悬浮球」，把球拖到屏幕右侧，单击呼出面板，再按 Esc 关闭"),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .child(t("悬浮球不抢焦点、不挡键盘；呼出后的按键全部由面板处理，不会穿透给系统。")),
+                    );
+                col
+            }
+            Step::Queue => {
+                let mut col = Self::head(
+                    t("批量队列：FIFO / LIFO 两种特殊模式"),
+                    t("一次整理多条、按顺序连续粘贴。Alt+/ 循环切换 普通 → LIFO → FIFO，顶栏与悬浮球徽标实时显示剩余条数。"),
+                    text,
+                    secondary,
+                );
+                let mode = snap.batch_mode.as_str();
+                let opts: [(&str, &str, &str, &str); 3] = [
+                    ("Off", t("普通模式"), t("选一条贴一条，一次只贴当前条目。"), "Off"),
+                    ("Lifo", t("LIFO 队列 · 后进先出"), t("最后加入的最先贴：连续复制几条后，从最近的一条开始往前贴。"), "LIFO"),
+                    ("Fifo", t("FIFO 队列 · 先进先出"), t("最早加入的最先贴：按加入顺序挨个贴完，适合整理好的一组内容。"), "FIFO"),
+                ];
+                for (val, title_l, desc_l, cap) in opts {
+                    let tx = self.evt_tx.clone();
+                    let v = val.to_string();
+                    let selected = mode == val;
+                    col = col.child(mode_option(
+                        title_l,
+                        desc_l,
+                        cap,
+                        selected,
+                        accent,
+                        text,
+                        secondary,
+                        border,
+                        pal,
+                        move |cx| {
+                            let _ = tx.send(AppEvt::CfgChoice("batch".into(), v.clone()));
+                            cx.stop_propagation();
+                        },
+                    ));
+                }
+                col = col
+                    .child(self.guide_card(
+                        pal,
+                        t("队列怎么用"),
+                        t("队列模式下 Alt+点击条目即可入队或出队；FIFO 取最早加入的一条，LIFO 取最新加入的一条，队首变化时自动预写回剪贴板。"),
+                        t("Alt+/ 循环切换模式，或在面板顶栏点模式标签；双击条目始终直接粘贴、不入队"),
+                        t("Enter 粘贴下一条并出队 · Ctrl+Enter（或 Ctrl+Shift+V）按顺序一次贴完全部 · 右键悬浮球也能切模式"),
+                        t("切到 FIFO 或 LIFO，Alt+点击 3 条内容入队，看悬浮球数字徽标变化，再到目标窗口连续按 Enter"),
+                    ))
+                    .child(self.toggle_row(
+                        pal,
+                        t("贴完自动回普通模式"),
+                        t("开 = 队列清空后自动回到普通模式；关 = 保持当前队列模式"),
+                        snap.batch_auto_off,
+                        "autooff",
+                    ))
+                    .child(self.toggle_row(
+                        pal,
+                        t("文本批量合并粘贴"),
+                        t("开 = 相邻纯文本合并成一段再贴；关 = 逐条粘贴"),
+                        snap.batch_merge,
+                        "merge",
+                    ))
+                    .child(self.toggle_row(
+                        pal,
+                        t("队列状态浮窗"),
+                        t("FIFO / LIFO 时在插入点旁显示剩余条数与下一条"),
+                        snap.queue_hud,
+                        "qhud",
+                    ));
+                col
             }
             Step::Hotkey => {
                 let mut col = Self::head(
@@ -353,7 +480,13 @@ impl OnboardingWindow {
                     text,
                     secondary,
                 );
-                let cards: [(&str, &str, &str, Option<&str>); 5] = [
+                let cards: [(&str, &str, &str, Option<&str>); 6] = [
+                    (
+                        "◍",
+                        t("全局悬浮球"),
+                        t("桌面常驻的队列环：不占任务栏、不抢焦点；单击呼出、双击直接粘贴、右键切换模式与预览。"),
+                        Some(t("单击呼出 · 双击粘贴 · 右键菜单")),
+                    ),
                     (
                         "◉",
                         t("呼出面板"),
@@ -368,9 +501,9 @@ impl OnboardingWindow {
                     ),
                     (
                         "≣",
-                        t("批量队列"),
-                        t("Alt+/ 切换 FIFO / LIFO 队列，Ctrl+Enter 按顺序一次贴完全部。"),
-                        Some("Alt + /  ·  Ctrl + Enter"),
+                        t("FIFO / LIFO 批量队列"),
+                        t("Alt+/ 循环切换普通 → LIFO → FIFO；Alt+点击入队，Enter 贴下一条，Ctrl+Enter 一次贴完全部。"),
+                        Some("Alt + /  ·  Alt + 点击  ·  Ctrl + Enter"),
                     ),
                     (
                         "▤",
@@ -380,8 +513,8 @@ impl OnboardingWindow {
                     ),
                     (
                         "◈",
-                        t("文件跳转与悬浮球"),
-                        t("文件对话框里按 Ctrl+G 直达收藏/常用目录；开启悬浮球后桌面常驻队列环，点一下即可呼出。"),
+                        t("文件夹快速跳转 / 文件快搜"),
+                        t("文件对话框里按 Ctrl+G 直达收藏与常用目录；资源管理器里直接打字，当前文件夹优先、再搜全盘。"),
                         Some("Ctrl + G"),
                     ),
                 ];
@@ -546,13 +679,6 @@ impl OnboardingWindow {
                     .child(row)
                     .child(self.toggle_row(
                         pal,
-                        t("显示悬浮球"),
-                        t("桌面常驻队列环，可拖动，点一下呼出剪贴板"),
-                        snap.floating_ball,
-                        "floatball",
-                    ))
-                    .child(self.toggle_row(
-                        pal,
                         t("开机自启动"),
                         t("登录系统后自动启动 clipx"),
                         snap.run_at_startup,
@@ -587,6 +713,14 @@ impl OnboardingWindow {
                     (t("外观：{theme}").replace("{theme}", theme), theme.to_string()),
                     (
                         t("悬浮球：{ball}").replace("{ball}", t(if snap.floating_ball { "已开启" } else { "已关闭" })),
+                        String::new(),
+                    ),
+                    (
+                        t("队列模式：{mode}").replace("{mode}", match snap.batch_mode.as_str() {
+                            "Fifo" => t("FIFO 队列（先进先出）"),
+                            "Lifo" => t("LIFO 队列（后进先出）"),
+                            _ => t("普通模式"),
+                        }),
                         String::new(),
                     ),
                     (
@@ -872,6 +1006,37 @@ impl OnboardingWindow {
                     .text_color(text)
                     .child(body.to_string()),
             )
+    }
+
+    /// 引导卡片：标题 + 简述 + 「如何触发 / 如何操作 / 快速试用」三行（悬浮球与队列步骤共用）。
+    fn guide_card(
+        &self,
+        pal: Pal,
+        title: &'static str,
+        desc: &'static str,
+        trigger: &'static str,
+        how: &'static str,
+        trial: &'static str,
+    ) -> Div {
+        let text = paint(pal.text);
+        let secondary = paint(pal.secondary);
+        let accent = paint(pal.mode);
+        let border = rgba_hex(pal.border, 0x88);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p(px(14.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(border)
+            .bg(paint(pal.surface))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(text).child(title.to_string()))
+            .child(div().text_size(px(12.)).text_color(secondary).child(desc.to_string()))
+            .child(Self::enh_line(t("如何触发"), trigger, accent, text))
+            .child(Self::enh_line(t("如何操作"), how, accent, text))
+            .child(Self::enh_line(t("快速试用"), trial, accent, text))
     }
 }
 
@@ -1212,5 +1377,75 @@ fn primary_btn(label: &str, on_click: impl Fn(&mut gpui::App) + 'static) -> Div 
         .text_color(paint(0xFFFFFF))
         .cursor_pointer()
         .child(label.to_string())
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
+}
+
+/// 带说明的选项行（队列模式三选）：单选圆点 + 标题/说明 + 右侧缩写键帽。
+fn mode_option(
+    label: &str,
+    desc: &str,
+    keycap: &str,
+    selected: bool,
+    accent: gpui::Hsla,
+    text: gpui::Hsla,
+    secondary: gpui::Hsla,
+    border: gpui::Hsla,
+    pal: Pal,
+    on_click: impl Fn(&mut gpui::App) + 'static,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .px(px(14.))
+        .py(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(if selected { accent } else { border })
+        .bg(if selected { rgba_hex(pal.mode, 0x1E) } else { paint(pal.surface) })
+        .cursor_pointer()
+        .child(
+            div()
+                .w(px(16.))
+                .h(px(16.))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_1()
+                .border_color(if selected { accent } else { border })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |this| this.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(accent))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(if selected { accent } else { text })
+                        .child(label.to_string()),
+                )
+                .child(div().text_size(px(11.5)).text_color(secondary).child(desc.to_string())),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .text_size(px(10.5))
+                .text_color(if selected { accent } else { secondary })
+                .child(keycap.to_string()),
+        )
         .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
 }

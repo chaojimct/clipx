@@ -22,16 +22,16 @@ pub const VAULT_STATUS_MISSING: &str = "未检测到 bw（请先安装 Bitwarden
 pub fn vault_boundary_hint(b: VaultBoundary) -> &'static str {
     match b {
         VaultBoundary::MissingCli => {
-            "未检测到 Bitwarden CLI：打开设置 → 密码库，点「下载」装内建包，或自行安装 bw 后再搜 `bw `。"
+            crate::i18n::t("未检测到 Bitwarden CLI：打开设置 → 密码库，点「下载」装内建包，或自行安装 bw 后再搜 `bw `。")
         }
         VaultBoundary::Locked => {
-            concat!("密码库已锁定：打开设置 → 密码库，点「解锁」输入主密码（记住设备开着可用 ", crate::hello::hello_name!(), "）。")
+            crate::i18n::t(concat!("密码库已锁定：打开设置 → 密码库，点「解锁」输入主密码（记住设备开着可用 ", crate::hello::hello_name!(), "）。"))
         }
         VaultBoundary::Needs2fa => {
-            "需要二次验证：设置 → 密码库点「登录」，弹窗内可输入验证器 / 邮箱验证码完成；YubiKey 方式请到终端或网页完成一次。"
+            crate::i18n::t("需要二次验证：设置 → 密码库点「登录」，弹窗内可输入验证器 / 邮箱验证码完成；YubiKey 方式请到终端或网页完成一次。")
         }
         VaultBoundary::NeedsCaptcha => {
-            "需要人机验证：请到网页端或终端完成一次登录后再回来解锁。"
+            crate::i18n::t("需要人机验证：请到网页端或终端完成一次登录后再回来解锁。")
         }
     }
 }
@@ -86,11 +86,11 @@ pub fn vault_probe_stage(p: &VaultProbe) -> VaultStage {
 /// 探活 → 状态展示行（`已解锁 · 服务器 · 账号` 口径与 `vault_dot` 配套）。
 pub fn vault_probe_status_text(p: &VaultProbe) -> String {
     match p {
-        VaultProbe::Missing => "未检测到 bw（请先安装 Bitwarden CLI）".to_string(),
+        VaultProbe::Missing => crate::i18n::t("未检测到 bw（请先安装 Bitwarden CLI）").to_string(),
         VaultProbe::Info(server, email, status) => {
             clipx_vault::format_vault_status(server, email, status)
         }
-        VaultProbe::Err(msg) => format!("状态未知：{msg}"),
+        VaultProbe::Err(msg) => crate::i18n::fill("状态未知：{msg}", &[("{msg}", msg.as_str())]),
     }
 }
 
@@ -133,16 +133,17 @@ pub fn decide_morph_fill(user_ok: bool, pw_ok: bool, gate: bool) -> MorphFillDec
 pub fn morph_fill_message(d: MorphFillDecision, name: &str) -> Option<String> {
     match d {
         MorphFillDecision::Complete | MorphFillDecision::Fallthrough => None,
-        MorphFillDecision::PasswordOnly => Some(format!(
-            "已为 {name} 填入密码（账号未改）。请目视确认焦点仍在密码框后再继续。"
+        MorphFillDecision::PasswordOnly => Some(crate::i18n::fill(
+            "已为 {name} 填入密码（账号未改）。请目视确认焦点仍在密码框后再继续。",
+            &[("{name}", name)],
         )),
         MorphFillDecision::UsernameOnlyStop => Some(
-            "用户名已填入，密码未写入：为避免把密码发到错误位置，已停止自动填充。请点进密码框后按 Alt+2 只填密码。"
-                .into(),
+            crate::i18n::t("用户名已填入，密码未写入：为避免把密码发到错误位置，已停止自动填充。请点进密码框后按 Alt+2 只填密码。")
+                .to_string(),
         ),
         MorphFillDecision::UnrecognizedStop => Some(
-            "未识别到可用的密码框，已停止自动填充，以免把密码发到错误位置。请点进密码框后按 Alt+2 只填密码；账号框用 Alt+1。"
-                .into(),
+            crate::i18n::t("未识别到可用的密码框，已停止自动填充，以免把密码发到错误位置。请点进密码框后按 Alt+2 只填密码；账号框用 Alt+1。")
+                .to_string(),
         ),
     }
 }
@@ -161,7 +162,7 @@ pub fn ocr_pack_status_line(
 ) -> Option<(String, bool)> {
     if !feature_on {
         return Some((
-            "当前构建未含精度引擎（--no-default-features 应急瘦身）。".into(),
+            crate::i18n::t("当前构建未含精度引擎（--no-default-features 应急瘦身）。").to_string(),
             true,
         ));
     }
@@ -169,14 +170,14 @@ pub fn ocr_pack_status_line(
         let err = err.trim();
         if !err.is_empty() {
             return Some((
-                format!("模型下载失败：{err}。当前仍使用系统 OCR，可在下方重试下载。"),
+                crate::i18n::fill("模型下载失败：{err}。当前仍使用系统 OCR，可在下方重试下载。", &[("{err}", err)]),
                 true,
             ));
         }
     }
     if models_ready && need_restart {
         return Some((
-            "模型已下载，请重启 clipx 后生效；重启前仍使用系统 OCR。".into(),
+            crate::i18n::t("模型已下载，请重启 clipx 后生效；重启前仍使用系统 OCR。").to_string(),
             false,
         ));
     }
@@ -184,7 +185,7 @@ pub fn ocr_pack_status_line(
         return None;
     }
     Some((
-        "精度引擎模型未就绪，当前使用系统 OCR。下载完成后需重启 clipx 才会切换到精度引擎。".into(),
+        crate::i18n::t("精度引擎模型未就绪，当前使用系统 OCR。下载完成后需重启 clipx 才会切换到精度引擎。").to_string(),
         false,
     ))
 }
@@ -192,9 +193,9 @@ pub fn ocr_pack_status_line(
 /// 拓展包状态短文案（「已下载」不要让人以为当下进程已经切到精度引擎）。
 pub fn ocr_pack_state_label(models_ready: bool, need_restart: bool) -> String {
     if models_ready && need_restart {
-        "已下载（待重启）".into()
+        crate::i18n::t("已下载（待重启）").to_string()
     } else if models_ready {
-        "已下载".into()
+        crate::i18n::t("已下载").to_string()
     } else {
         String::new() // 调用方保留「未下载（n/m）」计算
     }
@@ -207,7 +208,7 @@ pub fn is_prerelease(cargo: &str) -> bool {
 /// 关于页版本行：预发布标识要写明不是正式发版。
 pub fn version_label(cargo: &str) -> String {
     if is_prerelease(cargo) {
-        format!("{cargo}（开发版，非正式发版）")
+        crate::i18n::fill("{cargo}（开发版，非正式发版）", &[("{cargo}", cargo)])
     } else {
         cargo.to_string()
     }

@@ -275,7 +275,7 @@ impl Render for QuickFindFloat {
                                 .flex_shrink_0()
                                 .text_size(px(10.))
                                 .text_color(path_c)
-                                .child("全盘"),
+                                .child(crate::i18n::t("全盘")),
                         )
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -387,7 +387,7 @@ impl Render for QuickFindFloat {
                                 .px(px(12.))
                                 .text_size(px(13.))
                                 .text_color(ink_secondary(pal))
-                                .child(hint.clone()),
+                                .child(crate::i18n::tf(&hint)),
                         )
                     })
                     .children(rows),
@@ -404,7 +404,7 @@ impl Render for QuickFindFloat {
                     .border_color(rgba_hex(pal.separator, 0xB0))
                     .text_size(px(10.))
                     .text_color(ink_muted(pal))
-                    .child("↑↓ 选择  ·  Enter 定位  ·  Esc 关闭"),
+                    .child(crate::i18n::t("↑↓ 选择  ·  Enter 定位  ·  Esc 关闭")),
             )
     }
 }

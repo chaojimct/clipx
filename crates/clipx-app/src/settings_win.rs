@@ -236,17 +236,17 @@ impl WinState {
         self.legacy_visible = visible;
         self.legacy_has_autostart = has_autostart;
         let mut t = if running {
-            "老版 ClipboardX 正在运行".to_string()
+            crate::i18n::t("老版 ClipboardX 正在运行").to_string()
         } else {
-            "检测到老版 ClipboardX 仍设置为开机自启".to_string()
+            crate::i18n::t("检测到老版 ClipboardX 仍设置为开机自启").to_string()
         };
         if has_autostart && running {
-            t.push_str("，且仍设置为开机自启");
+            t.push_str(crate::i18n::t("，且仍设置为开机自启"));
         }
         if let Some(p) = exe {
             t.push_str(&format!("（{p}）"));
         }
-        t.push_str("。历史已导入到 clipx；建议停用它的自启，避免两套剪贴板监听并存。");
+        t.push_str(crate::i18n::t("。历史已导入到 clipx；建议停用它的自启，避免两套剪贴板监听并存。"));
         self.legacy_status = t;
     }
 
@@ -254,23 +254,23 @@ impl WinState {
 
 pub(crate) fn theme_label(t: &str) -> &str {
     match t {
-        "Dark" => "暗色",
-        "Light" => "亮色",
-        _ => "跟随系统",
+        "Dark" => crate::i18n::t("暗色"),
+        "Light" => crate::i18n::t("亮色"),
+        _ => crate::i18n::t("跟随系统"),
     }
 }
 pub(crate) fn pos_label(t: &str) -> &str {
     if t == "Mouse" {
-        "鼠标处"
+        crate::i18n::t("鼠标处")
     } else {
-        "光标处"
+        crate::i18n::t("光标处")
     }
 }
 pub(crate) fn hide_label(b: bool) -> &'static str {
     if b {
-        "任意点击隐藏"
+        crate::i18n::t("任意点击隐藏")
     } else {
-        "仅切换应用隐藏"
+        crate::i18n::t("仅切换应用隐藏")
     }
 }
 pub(crate) fn paste_label(t: &str) -> &str {
@@ -282,30 +282,30 @@ pub(crate) fn paste_label(t: &str) -> &str {
 }
 pub(crate) fn follow_label(t: &str) -> &str {
     if t == "Mouse" {
-        "跟随鼠标"
+        crate::i18n::t("跟随鼠标")
     } else {
-        "跟随对话框"
+        crate::i18n::t("跟随对话框")
     }
 }
 pub(crate) fn qfopen_label(t: &str) -> &str {
     if t == "DirectOpen" {
-        "直接打开"
+        crate::i18n::t("直接打开")
     } else {
-        "从资源管理器打开"
+        crate::i18n::t("从资源管理器打开")
     }
 }
 pub(crate) fn qffollow_label(t: &str) -> &str {
     if t == "Explorer" {
-        "跟随资源管理器"
+        crate::i18n::t("跟随资源管理器")
     } else {
-        "跟随鼠标"
+        crate::i18n::t("跟随鼠标")
     }
 }
 pub(crate) fn ocr_engine_label(t: &str) -> &str {
     match t {
-        "media" => "系统引擎",
-        "rapid" => "高精度拓展包",
-        _ => "自动",
+        "media" => crate::i18n::t("系统引擎"),
+        "rapid" => crate::i18n::t("高精度拓展包"),
+        _ => crate::i18n::t("自动"),
     }
 }
 pub(crate) fn engine_label(t: &str) -> &str {
@@ -320,9 +320,9 @@ pub(crate) fn engine_label(t: &str) -> &str {
 pub(crate) fn engine_status(t: &str) -> String {
     let e = clipx_everything::Engine::parse(t);
     if clipx_everything::engine_available(e) {
-        format!("{} 服务在运行", e.as_setting())
+        crate::i18n::f1("{} 服务在运行", e.as_setting())
     } else {
-        format!("{} 未运行 · 自动改用内置目录递归", e.as_setting())
+        crate::i18n::f1("{} 未运行 · 自动改用内置目录递归", e.as_setting())
     }
 }
 
@@ -363,14 +363,14 @@ impl WinState {
         let path = PathBuf::from(self.import_path.trim());
         let incoming = clipx_filejump::custom::CustomStore::load(&path);
         if incoming.rules.is_empty() {
-            return format!("导入文件无规则：{}", path.to_string_lossy());
+            return crate::i18n::f1("导入文件无规则：{}", path.to_string_lossy());
         }
         let mut store = clipx_filejump::custom::CustomStore { rules: self.custom_rules.clone() };
         let (added, replaced) = store.import_merge(incoming);
         self.custom_rules = store.rules;
         match self.persist_custom() {
-            Ok(_) => format!("导入完成：新增 {added}，覆盖 {replaced}"),
-            Err(e) => format!("写盘失败：{e}"),
+            Ok(_) => crate::i18n::fill("导入完成：新增 {added}，覆盖 {replaced}", &[("{added}", added.to_string().as_str()), ("{replaced}", replaced.to_string().as_str())]),
+            Err(e) => crate::i18n::fill("写盘失败：{e}", &[("{e}", e.to_string().as_str())]),
         }
     }
 
@@ -379,8 +379,8 @@ impl WinState {
         let path = PathBuf::from(self.import_path.trim());
         let store = clipx_filejump::custom::CustomStore { rules: self.custom_rules.clone() };
         match store.save(&path) {
-            Ok(_) => format!("已导出 {} 条到 {}", store.rules.len(), path.to_string_lossy()),
-            Err(e) => format!("导出失败：{e}"),
+            Ok(_) => crate::i18n::f2("已导出 {} 条到 {}", store.rules.len(), path.to_string_lossy()),
+            Err(e) => crate::i18n::fill("导出失败：{e}", &[("{e}", e.to_string().as_str())]),
         }
     }
 

@@ -129,6 +129,36 @@ pub fn tf(zh: &str) -> String {
     }
 }
 
+/// 模板词条填充：`f1("共 {} 条", n)`。词典用 `{}` 占位，按出现顺序逐个替换。
+pub fn f1(zh: &str, a: impl std::fmt::Display) -> String {
+    tf(zh).replacen("{}", &a.to_string(), 1)
+}
+
+/// 两个占位符的模板词条填充：`f2("第 {} / {} 页", a, b)`。
+pub fn f2(zh: &str, a: impl std::fmt::Display, b: impl std::fmt::Display) -> String {
+    tf(zh)
+        .replacen("{}", &a.to_string(), 1)
+        .replacen("{}", &b.to_string(), 1)
+}
+
+/// 三个占位符的模板词条填充：`f3("共 {} 项（当前路径 {} · 全盘 {}）", a, b, c)`。
+pub fn f3(zh: &str, a: impl std::fmt::Display, b: impl std::fmt::Display, c: impl std::fmt::Display) -> String {
+    tf(zh)
+        .replacen("{}", &a.to_string(), 1)
+        .replacen("{}", &b.to_string(), 1)
+        .replacen("{}", &c.to_string(), 1)
+}
+
+/// 具名占位符填充：`fill("下载失败：{reason}，请稍后重试", &[("{reason}", &reason)])`。
+/// 先按当前语言翻译模板，再逐个替换 `{name}` 占位符。
+pub fn fill(zh: &str, pairs: &[(&str, &str)]) -> String {
+    let mut s = tf(zh);
+    for (k, v) in pairs {
+        s = s.replace(k, v);
+    }
+    s
+}
+
 /// 显式指定语言的静态翻译（单测 / 与当前语言无关的场合）。
 pub fn tr(lang: Lang, zh: &'static str) -> &'static str {
     match lang {
@@ -141,8 +171,8 @@ pub fn tr(lang: Lang, zh: &'static str) -> &'static str {
 fn en_map() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let mut m = HashMap::with_capacity(EN.len() + EN_ONBOARDING.len());
-        for (k, v) in EN.iter().chain(EN_ONBOARDING.iter()) {
+        let mut m = HashMap::with_capacity(EN.len() + EN_ONBOARDING.len() + EN_POPUP.len());
+        for (k, v) in EN.iter().chain(EN_ONBOARDING).chain(EN_POPUP) {
             m.insert(*k, *v);
         }
         m
@@ -847,6 +877,483 @@ const EN_ONBOARDING: &[(&str, &str)] = &[
     ("输入增强：{n} / {total} 项已启用", "Enhancers: {n} of {total} enabled"),
     ("已开启", "On"),
     ("已关闭", "Off"),
+];
+
+/// 主弹窗 / 预览浮层 / 悬浮球 / 轻提示等界面（GPUI 直接渲染层）的英文词典。
+/// 说明：同一原文若已在上方词条出现，这里以更新、更贴合界面的译法覆盖（后插入者生效）。
+const EN_POPUP: &[(&str, &str)] = &[
+    // ---- 主弹窗：通用 ----
+    ("短语", "Snippet"),
+    ("颜色", "Color"),
+    ("链接", "Link"),
+    ("代码", "Code"),
+    ("没有匹配", "No matches"),
+    ("剪贴板还是空的", "Clipboard is empty"),
+    ("选择", "Select"),
+    ("粘贴", "Paste"),
+    ("空格", "Space"),
+    ("预览", "Preview"),
+    ("类型", "Type"),
+    ("筛选", "Filter"),
+    ("关于剪贴板", "About clipboard"),
+    ("快捷键", "Shortcuts"),
+    ("清除未固定", "Clear unpinned"),
+    ("普通", "Normal"),
+    // ---- 外观面板 ----
+    ("本机", "This device"),
+    ("主题色", "Accent color"),
+    ("透明度", "Opacity"),
+    ("弹窗透明度", "Popup opacity"),
+    ("40% – 100%，拖动即时预览", "40% – 100%, drag for live preview"),
+    (
+        "主题、材质、布局和密度互相独立，可自由组合；主题色默认青绿 #139493。",
+        "Theme, material, layout and density are independent and freely combinable; the default accent is teal #139493.",
+    ),
+    ("青绿", "Teal"),
+    ("雾蓝", "Mist blue"),
+    ("靛紫", "Indigo"),
+    ("玫红", "Rose"),
+    ("琥珀", "Amber"),
+    ("翠绿", "Emerald"),
+    // ---- 编辑浮层 / 操作 ----
+    ("编辑文本", "Edit text"),
+    ("Ctrl+Enter 保存", "Ctrl+Enter to save"),
+    ("设为短语", "Save as snippet"),
+    ("Enter 保存", "Enter to save"),
+    ("另存", "Save as"),
+    ("打开", "Open"),
+    ("路径", "Path"),
+    ("改短语", "Edit snippet"),
+    ("编辑", "Edit"),
+    ("复制", "Copy"),
+    ("取消", "Cancel"),
+    ("置顶", "Pin"),
+    ("取消置顶", "Unpin"),
+    ("删除", "Delete"),
+    ("复制到剪贴板", "Copy to clipboard"),
+    ("复制账号", "Copy username"),
+    ("粘贴文字（OCR）", "Paste text (OCR)"),
+    ("复制文字（OCR）", "Copy text (OCR)"),
+    ("作为文件粘贴", "Paste as file"),
+    ("粘贴为 JSON 文件", "Paste as JSON file"),
+    ("图片另存为", "Save image as"),
+    ("复制路径", "Copy path"),
+    ("打开文件", "Open file"),
+    ("在文件管理器中定位", "Show in file manager"),
+    ("修改快捷短语", "Edit snippet"),
+    ("设为快捷短语", "Save as snippet"),
+    ("批量粘贴", "Paste all"),
+    ("只看来自", "Only from"),
+    // ---- 预览 ----
+    ("第 {} 页 / 共 {} 页", "Page {} of {}"),
+    ("第 {} 页", "Page {}"),
+    ("第 {} / {} 页", "Page {} of {}"),
+    ("正在后台加载…", "Loading in background…"),
+    ("‹ 上一页", "‹ Prev"),
+    ("下一页 ›", "Next ›"),
+    ("重试", "Retry"),
+    ("PDF 页面渲染失败", "Failed to render PDF page"),
+    ("PDF 页面不可用", "PDF page unavailable"),
+    ("工作簿没有可显示的工作表", "This workbook has no displayable sheet"),
+    ("资源管理器预览", "Explorer preview"),
+    ("空格快速预览 · Esc 关闭", "Space quick preview · Esc to close"),
+    ("条目", "Item"),
+    ("Esc 关闭", "Esc to close"),
+    ("复制选区", "Copy selection"),
+    ("复制文字", "Copy text"),
+    ("图片", "Image"),
+    ("文件", "File"),
+    ("富文本", "Rich text"),
+    ("文本", "Text"),
+    ("Word 文档", "Word document"),
+    ("PDF 文档", "PDF document"),
+    ("Excel 表格", "Excel spreadsheet"),
+    // ---- 列表副标题 / 相对时间 / 筛选标签 ----
+    ("已置顶", "Pinned"),
+    ("正文命中", "Matched in content"),
+    ("{} 个文件", "{} files"),
+    ("刚刚", "Just now"),
+    ("{} 分钟前", "{} min ago"),
+    ("{} 小时前", "{} h ago"),
+    ("来源", "Source"),
+    ("大小 {size_text}", "Size {size_text}"),
+    ("第 {page}/{pages} 页 · {sel}/{total}", "Page {page}/{pages} · {sel}/{total}"),
+    // ---- 其他 ----
+    ("二维码", "QR code"),
+    ("另有 {} 个二维码", "+{} more QR codes"),
+    ("拉取标题与概述中…", "Fetching title & summary…"),
+    ("复制链接", "Copy link"),
+    ("现在", "Now"),
+    // ---- 悬浮球 / 队列环 ----
+    ("即将粘贴", "Paste now"),
+    ("下一个", "Next"),
+    ("共 {} 条", "{} items"),
+    ("{} 项待粘贴", "{} queued"),
+    ("暂无记录", "Nothing here yet"),
+    ("队列为空", "Queue is empty"),
+    ("{} 等 {} 个文件", "{} +{} files"),
+    ("共 {} 个文件", "{} files"),
+    ("普通模式", "Normal mode"),
+    ("FIFO 队列", "FIFO queue"),
+    ("LIFO 队列", "LIFO queue"),
+    ("粘贴模式", "Paste mode"),
+    ("内容预览", "Content preview"),
+    ("关闭剪贴板", "Close clipboard"),
+    ("打开剪贴板", "Open clipboard"),
+    ("设置…", "Settings…"),
+    ("双击悬浮球直接粘贴", "Double-click the ball to paste"),
+    ("内容", "Content"),
+    ("（空文本）", "(empty text)"),
+    ("小", "Small"),
+    ("标准", "Standard"),
+    ("大", "Large"),
+    // ---- 快速查找 / 文件夹跳转 ----
+    ("全盘", "All drives"),
+    ("↑↓ 选择  ·  Enter 定位  ·  Esc 关闭", "↑↓ Select  ·  Enter Locate  ·  Esc Close"),
+    ("没有匹配的文件夹", "No matching folders"),
+    ("取消收藏", "Remove favorite"),
+    ("收藏", "Favorite"),
+    ("定位中…", "Locating…"),
+    ("正在定位当前文件夹…", "Locating the current folder…"),
+    ("无匹配项", "No matches"),
+    ("{} 项", "{} items"),
+    ("{} 项（全盘）", "{} items (all drives)"),
+    ("共 {} 项（当前路径 {} · 全盘 {}）", "{} items ({} in this folder · {} across all drives)"),
+    // ---- 密码库弹窗 ----
+    ("解锁密码库", "Unlock vault"),
+    ("登录 · 二次验证", "Sign in · 2FA"),
+    ("登录 Bitwarden", "Sign in to Bitwarden"),
+    (
+        "输入主密码解锁；关闭窗口即清空，不保存。",
+        "Enter your master password to unlock. Closing the window clears it; nothing is saved.",
+    ),
+    (
+        "账号开启了二次验证，输入验证码完成登录。",
+        "Two-factor authentication is on. Enter the verification code to finish signing in.",
+    ),
+    (
+        "主密码只进内存、永不保存；自建服务器（Vaultwarden）可在下方填地址。",
+        "Your master password stays in memory only and is never saved. For a self-hosted server (Vaultwarden), enter the URL below.",
+    ),
+    ("账号", "Account"),
+    ("邮箱", "Email"),
+    ("主密码", "Master password"),
+    ("自建服务器", "Self-hosted server"),
+    ("收起地址", "Hide URL"),
+    ("展开填地址", "Enter URL"),
+    ("服务器地址", "Server URL"),
+    ("验证方式", "Verification method"),
+    ("验证器 App", "Authenticator app"),
+    ("验证码", "Verification code"),
+    ("发送验证码", "Send code"),
+    ("还没登录？改为登录 →", "Not signed in? Sign in →"),
+    ("请稍候…", "Please wait…"),
+    ("继续", "Continue"),
+    ("返回上一步", "Back"),
+    ("验证", "Verify"),
+    // ---- 更新与状态 / 设置 ----
+    ("共 {} 项", "{} items"),
+    ("状态：{}", "Status: {}"),
+    ("正在获取版本信息…", "Fetching version info…"),
+    (
+        "检查更新失败：连不上 GitHub（网络/代理问题）",
+        "Update check failed: cannot reach GitHub (network or proxy issue)",
+    ),
+    (
+        "该平台暂无可用更新包，已为你打开下载页",
+        "No update package for this platform yet; opened the download page",
+    ),
+    ("无法创建下载目录", "Cannot create the download folder"),
+    ("正在下载 {} · {} / {}", "Downloading {} · {} / {}"),
+    ("正在下载 {} · {}", "Downloading {} · {}"),
+    ("正在下载 {}", "Downloading {}"),
+    ("开始下载 {}", "Starting download {}"),
+    ("下载失败：{reason}，请稍后重试", "Download failed: {reason}. Please try again later."),
+    ("下载完成（{}），正在安装…", "Download complete ({}), installing…"),
+    (
+        "正在安装新版本，clipx 将自动重启…",
+        "Installing the new version; clipx will restart automatically…",
+    ),
+    ("安装包已打开，请按提示完成更新", "Installer opened; follow its prompts to finish updating"),
+    ("便携模式不自动覆盖，已打开下载页", "Portable mode does not auto-replace; opened the download page"),
+    ("启动安装程序失败，已打开下载页", "Failed to launch the installer; opened the download page"),
+    ("网络中断或磁盘写入被拒", "Network interrupted or disk write denied"),
+    ("curl 启动失败（{e}）", "Failed to launch curl ({e})"),
+    ("老版 ClipboardX 正在运行", "Legacy ClipboardX is running"),
+    ("检测到老版 ClipboardX 仍设置为开机自启", "Legacy ClipboardX is still set to start with Windows"),
+    ("，且仍设置为开机自启", ", and it is still set to start with Windows"),
+    (
+        "。历史已导入到 clipx；建议停用它的自启，避免两套剪贴板监听并存。",
+        ". History has been imported into clipx; disable its autostart to avoid running two clipboard listeners.",
+    ),
+    ("{} 服务在运行", "{} service is running"),
+    ("{} 未运行 · 自动改用内置目录递归", "{} not running · falling back to built-in folder walk"),
+    ("导入文件无规则：{}", "No rules found in the import file: {}"),
+    ("导入完成：新增 {added}，覆盖 {replaced}", "Import complete: {added} added, {replaced} replaced"),
+    ("写盘失败：{e}", "Failed to write: {e}"),
+    ("已导出 {} 条到 {}", "Exported {} rules to {}"),
+    ("导出失败：{e}", "Export failed: {e}"),
+    // ---- 密码库 / OCR 状态说明 ----
+    (
+        "未检测到 Bitwarden CLI：打开设置 → 密码库，点「下载」装内建包，或自行安装 bw 后再搜 `bw `。",
+        "Bitwarden CLI not found: open Settings → Vault and click Download for the bundled copy, or install bw and search `bw `.",
+    ),
+    (
+        "密码库已锁定：打开设置 → 密码库，点「解锁」输入主密码（记住设备开着可用 Windows Hello）。",
+        "Vault is locked: open Settings → Vault, click Unlock and enter your master password (with Remember this device on, you can use Windows Hello).",
+    ),
+    (
+        "需要二次验证：设置 → 密码库点「登录」，弹窗内可输入验证器 / 邮箱验证码完成；YubiKey 方式请到终端或网页完成一次。",
+        "2FA required: go to Settings → Vault, click Sign in and enter an authenticator or email code in the dialog; for YubiKey, complete one sign-in in a terminal or browser first.",
+    ),
+    (
+        "需要人机验证：请到网页端或终端完成一次登录后再回来解锁。",
+        "Captcha required: complete one sign-in in the browser or terminal, then come back to unlock.",
+    ),
+    ("未检测到 bw（请先安装 Bitwarden CLI）", "bw not found (please install Bitwarden CLI)"),
+    ("状态未知：{msg}", "Status unknown: {msg}"),
+    (
+        "已为 {name} 填入密码（账号未改）。请目视确认焦点仍在密码框后再继续。",
+        "Filled the password for {name} (username unchanged). Visually confirm focus is still in the password field before continuing.",
+    ),
+    (
+        "用户名已填入，密码未写入：为避免把密码发到错误位置，已停止自动填充。请点进密码框后按 Alt+2 只填密码。",
+        "Username filled, password not written: autofill stopped so the password does not go to the wrong place. Click into the password field and press Alt+2 to fill only the password.",
+    ),
+    (
+        "未识别到可用的密码框，已停止自动填充，以免把密码发到错误位置。请点进密码框后按 Alt+2 只填密码；账号框用 Alt+1。",
+        "No usable password field detected; autofill stopped so the password does not go to the wrong place. Click into the password field and press Alt+2 for password only; use Alt+1 for the username field.",
+    ),
+    (
+        "当前构建未含精度引擎（--no-default-features 应急瘦身）。",
+        "This build has no high-accuracy OCR engine (lean build without default features).",
+    ),
+    (
+        "模型下载失败：{err}。当前仍使用系统 OCR，可在下方重试下载。",
+        "Model download failed: {err}. Still using system OCR; you can retry the download below.",
+    ),
+    (
+        "模型已下载，请重启 clipx 后生效；重启前仍使用系统 OCR。",
+        "Model downloaded. Restart clipx to activate it; system OCR is used until then.",
+    ),
+    (
+        "精度引擎模型未就绪，当前使用系统 OCR。下载完成后需重启 clipx 才会切换到精度引擎。",
+        "High-accuracy OCR models are not ready; using system OCR. After the download completes, restart clipx to switch to the high-accuracy engine.",
+    ),
+    ("已下载（待重启）", "Downloaded (restart to apply)"),
+    ("已下载", "Downloaded"),
+    ("{cargo}（开发版，非正式发版）", "{cargo} (dev build, not an official release)"),
+    // ---- 单实例提示 ----
+    ("clipx 已在运行", "clipx is already running"),
+    (
+        "点菜单栏的 clipx 图标或按呼出热键即可使用",
+        "Click the clipx icon in the menu bar or press the hotkey to use it",
+    ),
+    // ---- 托盘 / 轻提示（逻辑层 notify / toast） ----
+    ("操作失败", "Operation failed"),
+    ("正在更新", "Updating"),
+    ("准备下载…", "Preparing download…"),
+    ("vault 操作进行中，稍候再试", "Vault operation in progress, try again shortly"),
+    ("先解锁再同步", "Unlock before syncing"),
+    ("再点一次确认清空历史（快捷短语保留）", "Click again to confirm clearing history (snippets are kept)"),
+    (
+        "再点一次确认清理（已固定保留，快捷短语保留）",
+        "Click again to confirm cleanup (pinned items and snippets are kept)",
+    ),
+    ("悬浮球位置保存失败", "Failed to save floating ball position"),
+    (
+        "主窗检索已关（设置 → 密码库 → 主窗检索）：输入框内按热键仍可贴框填充",
+        "Main-window search is off (Settings → Vault → Main-window search): the hotkey still works inside input boxes for inline vault fill",
+    ),
+    ("队列是空的：Alt+点击 先加几条", "Queue is empty: Alt+Click a few items to add them first"),
+    ("设置保存失败", "Failed to save settings"),
+    (
+        "菜单栏图标已隐藏：用热键呼出剪贴板，设置在窗口右上「更多」菜单里",
+        "Menu bar icon hidden: use the hotkey to open the clipboard; Settings is in the More menu at the top right of the window",
+    ),
+    (
+        "Bitwarden CLI：开始下载（约 40MB，完成后自动启用）",
+        "Bitwarden CLI: starting download (~40 MB, enabled automatically when done)",
+    ),
+    ("打不开下载页", "Could not open the download page"),
+    ("打不开项目主页", "Could not open the project page"),
+    (
+        "OCR 精度引擎：开始下载（完成提示重启生效）",
+        "OCR high-accuracy engine: starting download (restart needed after completion)",
+    ),
+    (
+        "Bitwarden CLI 就绪：点「登录」开始使用 `bw ` 搜索",
+        "Bitwarden CLI ready: click Sign in to start using `bw ` search",
+    ),
+    ("未选择进程", "No process selected"),
+    ("已在名单中", "Already in the list"),
+    ("删除失败", "Delete failed"),
+    ("剪贴板不可用", "Clipboard unavailable"),
+    ("复制失败", "Copy failed"),
+    (
+        "检查更新失败：连不上 GitHub（网络/代理问题），稍后再试",
+        "Update check failed: cannot reach GitHub (network or proxy issue). Try again later.",
+    ),
+    (
+        "vault 提示行不可填充：按行内说明先解锁/安装 bw",
+        "This vault hint cannot be filled: follow the inline instructions to unlock or install bw first",
+    ),
+    ("粘贴失败：剪贴板没写进去，请再试一次", "Paste failed: clipboard write did not go through. Please try again."),
+    (
+        "目标窗口权限更高：内容已在剪贴板，请在目标窗口按 Ctrl+V",
+        "The target window runs with higher privileges: the content is on the clipboard, press Ctrl+V in the target window",
+    ),
+    ("没有可粘贴的内容", "Nothing to paste"),
+    ("TOTP 已续拷（直接粘贴）", "TOTP copied too (pasting directly)"),
+    (
+        "vault 填充成功，但剪贴板恢复失败（请手动复制）",
+        "Vault fill succeeded, but restoring the clipboard failed (please copy manually)",
+    ),
+    ("已填充密码，TOTP 已续拷（直接粘贴）", "Password filled, TOTP copied too (pasting directly)"),
+    (
+        "vault 操作进行中（解锁/同步中…），稍候再试",
+        "Vault operation in progress (unlocking/syncing…). Try again shortly.",
+    ),
+    ("建议已过期：重新呼出再回车", "Suggestion expired: reopen and press Enter again"),
+    (
+        "自动填充成功，但剪贴板恢复失败（请手动复制）",
+        "Autofill succeeded, but restoring the clipboard failed (please copy manually)",
+    ),
+    ("复制失败：剪贴板没写进去", "Copy failed: clipboard write did not go through"),
+    ("密码已复制，15 秒后自动清除", "Password copied; it will be cleared in 15 seconds"),
+    ("条目已过期：重新搜一次再试", "Entry expired: search again and retry"),
+    ("剪贴板不可用：换个目标窗口再试", "Clipboard unavailable: try another target window"),
+    ("该条目没有用户名（只填密码用 Alt+2）", "This entry has no username (use Alt+2 to fill the password only)"),
+    ("没找到用户名框：在用户名框点一下再按 Alt+1", "Username field not found: click into the username field and press Alt+1"),
+    ("当前是纯复制模式：用户名没有可粘的目标", "Copy-only mode: there is no target to paste the username into"),
+    ("填充失败：用户名没写进剪贴板", "Fill failed: username was not written to the clipboard"),
+    (
+        "用户名已填充，但剪贴板恢复失败（请手动复制）",
+        "Username filled, but restoring the clipboard failed (please copy manually)",
+    ),
+    ("该条目没有 TOTP", "This entry has no TOTP"),
+    (
+        "TOTP 已复制，15 秒后自动清除（直接粘贴）",
+        "TOTP copied; it will be cleared in 15 seconds (pasting directly)",
+    ),
+    ("队列条目暂时无法读取，请重试", "Queue item temporarily unreadable. Please retry."),
+    ("批量粘贴失败，队列已保留", "Batch paste failed; the queue is kept"),
+    ("该条目没有账号名", "This entry has no account name"),
+    ("账号已复制", "Account copied"),
+    (
+        "文件夹跳转未启用：设置 → 文件夹跳转 → 打开「启用文件夹跳转」",
+        "Folder jump is off: Settings → Folder jump → turn on Enable folder jump",
+    ),
+    ("已复制路径", "Path copied"),
+    (
+        "再点一次托盘「清空历史」确认（5 秒内有效，之后自动取消）",
+        "Click Clear history in the tray again to confirm (valid for 5 seconds, then cancels automatically)",
+    ),
+    (
+        "目标窗口权限更高：候选已入剪贴板，请手动删词后 Ctrl+V",
+        "The target window runs with higher privileges: the candidate is on the clipboard; delete the extra text and press Ctrl+V",
+    ),
+    ("队列条目暂时无法读取，请重试；队列已保留", "Queue item temporarily unreadable; the queue is kept. Please retry."),
+    ("已复制，但写入历史失败", "Copied, but writing to history failed"),
+    ("先选中一段文字再搜索", "Select some text before searching"),
+    ("已打开搜索", "Search opened"),
+    ("打开搜索失败", "Failed to open search"),
+    ("打开失败：文件可能已移动或删除", "Failed to open: the file may have been moved or deleted"),
+    (
+        "探测失败：当前没有前台窗口（先把目标文件对话框点成前台再试）",
+        "Probe failed: no foreground window (bring the target file dialog to the front and try again)",
+    ),
+    ("正在下载 Bitwarden CLI", "Downloading Bitwarden CLI"),
+    ("已清空 {n} 条历史（快捷短语保留）", "Cleared {n} history items (snippets kept)"),
+    (
+        "已清理 {n} 条非固定历史（已固定保留，快捷短语保留）",
+        "Cleared {n} unpinned history items (pinned items and snippets kept)",
+    ),
+    ("已清空队列（{n} 项）", "Queue cleared ({n} items)"),
+    ("打不开数据目录：{dir}", "Cannot open data folder: {dir}"),
+    ("已复制 {text}", "Copied {text}"),
+    ("已是最新版本 {current}", "Already on the latest version {current}"),
+    ("打不开链接：{url}", "Cannot open link: {url}"),
+    (
+        "发现新版本 {tag}（当前 {cur}），开始自动更新…",
+        "New version {tag} found (current {cur}); starting automatic update…",
+    ),
+    (
+        "发现新版本 {tag}（当前 {cur}）· 设置「关于」页 → 下载并安装",
+        "New version {tag} found (current {cur}) · Settings → About → Download and install",
+    ),
+    (
+        "快捷键 {} 没能注册：多半已被其他程序占用，换一个再试",
+        "Shortcut {} could not be registered: another app probably uses it. Try a different one.",
+    ),
+    ("WPF 历史导入失败：{e}", "WPF history import failed: {e}"),
+    ("已从系统剪贴板历史补回 {inserted} 条", "Restored {inserted} items from system clipboard history"),
+    ("已存为 {}，正在粘贴", "Saved as {}, pasting now"),
+    ("已填充 {} 的密码", "Filled the password for {}"),
+    ("{done_word}，TOTP 已续拷（直接粘贴）", "{done_word}; TOTP copied too (pasting directly)"),
+    ("{done_word}，TOTP 已直接键入目标框", "{done_word}; TOTP typed directly into the target field"),
+    ("vault 取密码失败：{e}", "Vault password fetch failed: {e}"),
+    ("已填充 {} 的用户名", "Filled the username for {}"),
+    ("已逐字填充 {} 的用户名", "Typed the username for {} character by character"),
+    ("vault 取 TOTP 失败：{e}", "Vault TOTP fetch failed: {e}"),
+    ("已按顺序粘贴并出队 {count} 条", "Pasted {count} items in order and removed them from the queue"),
+    ("已清空 {n} 条历史记录", "Cleared {n} history items"),
+    ("已保存：{}", "Saved: {}"),
+    ("已添加规则：{class} + {proc} 「{title}」", "Rule added: {class} + {proc} \"{title}\""),
+    ("已导出 {n} 条 → {}", "Exported {n} rules → {}"),
+    ("导入完成：新增 {}，跳过 {}", "Import complete: {} added, {} skipped"),
+    ("导入失败：{e}", "Import failed: {e}"),
+    ("正在检查更新（当前 {cur}）…", "Checking for updates (current {cur})…"),
+    ("本次更新带来全局悬浮球与 FIFO / LIFO 两种特殊队列模式，并把界面语言接入每一个窗口。下面先带你快速配置，再逐项了解输入增强五件套。", "This release introduces the global floating ball and the two special queue modes (FIFO / LIFO), and brings interface language support to every window. Let's set up the essentials first, then walk through the five input enhancers."),
+    ("全局悬浮球：桌面常驻队列环，单击呼出、双击直接粘贴、右键切换模式，不占任务栏也不抢焦点", "Global floating ball: an always-on-desktop queue ring — click to summon, double-click to paste directly, right-click to switch modes, without touching the taskbar or stealing focus"),
+    ("FIFO / LIFO 两种特殊队列模式：Alt+/ 循环切换，Alt+点击 入队，Enter 贴一条、Ctrl+Enter 一次贴完全部", "Two special queue modes, FIFO / LIFO: Alt+/ cycles modes, Alt+Click enqueues, Enter pastes the next item, Ctrl+Enter pastes the whole queue"),
+    ("全界面多语言：主弹窗、悬浮球、引导页与设置统一支持 简体中文 / 繁體中文 / English，切换即时生效", "Full interface language support: main popup, floating ball, onboarding and settings all support 简体中文 / 繁體中文 / English, applied instantly"),
+    ("输入增强五件套：文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 继续逐项说明并当场开关", "Five input enhancers: folder jump, file quick search, preview pane replacement, space preview and OCR — each explained in turn with live toggles"),
+    ("全局悬浮球", "Global floating ball"),
+    ("桌面常驻的队列环：单击呼出剪贴板、双击直接粘贴、右键切换队列模式与预览，不占任务栏也不抢焦点。", "An always-on-desktop queue ring: click to open the clipboard, double-click to paste directly, right-click to switch queue modes and preview — no taskbar clutter, no focus stealing."),
+    ("FIFO / LIFO 批量队列", "FIFO / LIFO batch queue"),
+    ("Alt+/ 循环切换普通 → LIFO → FIFO；Alt+点击 入队，Enter 贴下一条，Ctrl+Enter 一次贴完全部。", "Alt+/ cycles Normal → LIFO → FIFO; Alt+Click to enqueue, Enter pastes the next item, Ctrl+Enter pastes the whole queue."),
+    ("文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR——后面可以逐项了解、启用并试用。", "Folder jump, file quick search, preview pane replacement, space preview and OCR — each covered later so you can enable and try them."),
+    ("桌面常驻的队列环：不占任务栏、不抢焦点，随时掌握剪贴板状态，点一下就能呼出面板。", "An always-on-desktop queue ring: no taskbar clutter, no focus stealing — see your clipboard status at a glance and open the panel with one click."),
+    ("悬浮球尺寸", "Floating ball size"),
+    ("桌面常驻队列环，可拖到任意位置；单击呼出剪贴板，双击直接粘贴", "Always-on-desktop queue ring, draggable anywhere; click to open the clipboard, double-click to paste directly"),
+    ("开 = 环心展示图片缩略图、文本摘要、域名或色块；关 = 只显示类型字形", "On = the ring center shows image thumbnails, text snippets, domains or color swatches; Off = type glyph only"),
+    ("悬浮球怎么用", "How to use the floating ball"),
+    ("开启后常驻桌面右下角，可拖到任意顺手的位置；托盘右键菜单也能随时显示或隐藏。", "Once enabled it stays at the bottom-right of the desktop and can be dragged anywhere handy; the tray right-click menu can also show or hide it at any time."),
+    ("环外进度弧与右下角数字徽标实时显示队列剩余条数与下一条", "The outer arc and the corner count badge show the remaining queue count and the next item in real time"),
+    ("单击呼出剪贴板 · 双击直接粘贴队首 · 右键打开菜单（普通 / FIFO / LIFO、内容预览、打开或关闭面板、设置…）", "Click to open the clipboard · Double-click to paste the queue head directly · Right-click for the menu (Normal / FIFO / LIFO, content preview, open or close panel, settings…)"),
+    ("打开「显示悬浮球」，把球拖到屏幕右侧，单击呼出面板，再按 Esc 关闭", "Turn on “Show floating ball”, drag it to the right edge of your screen, click to open the panel, then press Esc to close"),
+    ("悬浮球不抢焦点、不挡键盘；呼出后的按键全部由面板处理，不会穿透给系统。", "The floating ball never steals focus or blocks the keyboard; once the panel is open every key is handled by clipx and never leaks to the system."),
+    ("批量队列：FIFO / LIFO 两种特殊模式", "Batch queues: two special modes, FIFO & LIFO"),
+    ("一次整理多条、按顺序连续粘贴。Alt+/ 循环切换 普通 → LIFO → FIFO，顶栏与悬浮球徽标实时显示剩余条数。", "Collect several items and paste them one after another in order. Alt+/ cycles Normal → LIFO → FIFO; the header and floating-ball badge show the remaining count in real time."),
+    ("选一条贴一条，一次只贴当前条目。", "Pick one, paste one — only the current item is pasted."),
+    ("LIFO 队列 · 后进先出", "LIFO queue · Last In, First Out"),
+    ("最后加入的最先贴：连续复制几条后，从最近的一条开始往前贴。", "The most recently added item is pasted first: copy several items and paste them starting from the newest."),
+    ("FIFO 队列 · 先进先出", "FIFO queue · First In, First Out"),
+    ("最早加入的最先贴：按加入顺序挨个贴完，适合整理好的一组内容。", "The earliest added item is pasted first: finish a group in the exact order it was added."),
+    ("队列怎么用", "How to use queues"),
+    ("队列模式下 Alt+点击条目即可入队或出队；FIFO 取最早加入的一条，LIFO 取最新加入的一条，队首变化时自动预写回剪贴板。", "In queue mode, Alt+Click an item to enqueue or dequeue it; FIFO takes the earliest added item and LIFO the latest, and the next item is pre-written to the clipboard whenever the head changes."),
+    ("Alt+/ 循环切换模式，或在面板顶栏点模式标签；双击条目始终直接粘贴、不入队", "Alt+/ cycles modes, or click the mode label in the panel header; double-clicking an item always pastes directly without enqueuing"),
+    ("Enter 粘贴下一条并出队 · Ctrl+Enter（或 Ctrl+Shift+V）按顺序一次贴完全部 · 右键悬浮球也能切模式", "Enter pastes the next item and dequeues it · Ctrl+Enter (or Ctrl+Shift+V) pastes the whole queue in order · the floating ball's right-click menu can also switch modes"),
+    ("切到 FIFO 或 LIFO，Alt+点击 3 条内容入队，看悬浮球数字徽标变化，再到目标窗口连续按 Enter", "Switch to FIFO or LIFO, Alt+Click three items to enqueue them, watch the floating-ball badge update, then press Enter repeatedly in your target window"),
+    ("贴完自动回普通模式", "Return to Normal when the queue empties"),
+    ("开 = 队列清空后自动回到普通模式；关 = 保持当前队列模式", "On = switch back to Normal automatically once the queue is empty; Off = keep the current queue mode"),
+    ("开 = 相邻纯文本合并成一段再贴；关 = 逐条粘贴", "On = merge adjacent plain-text items into one block before pasting; Off = paste one by one"),
+    ("FIFO / LIFO 时在插入点旁显示剩余条数与下一条", "While FIFO / LIFO is active, show the remaining count and next item next to the caret"),
+    ("桌面常驻的队列环：不占任务栏、不抢焦点；单击呼出、双击直接粘贴、右键切换模式与预览。", "An always-on-desktop queue ring: no taskbar clutter, no focus stealing; click to open, double-click to paste directly, right-click to switch modes and preview."),
+    ("单击呼出 · 双击粘贴 · 右键菜单", "Click to open · Double-click to paste · Right-click menu"),
+    ("Alt+/ 循环切换普通 → LIFO → FIFO；Alt+点击入队，Enter 贴下一条，Ctrl+Enter 一次贴完全部。", "Alt+/ cycles Normal → LIFO → FIFO; Alt+Click to enqueue, Enter pastes the next item, Ctrl+Enter pastes the whole queue."),
+    ("文件夹快速跳转 / 文件快搜", "Folder jump / file quick search"),
+    ("文件对话框里按 Ctrl+G 直达收藏与常用目录；资源管理器里直接打字，当前文件夹优先、再搜全盘。", "Press Ctrl+G in any Open/Save dialog to jump straight to pinned and frequent folders; in Explorer just start typing — the current folder first, then the whole disk."),
+    ("队列模式：{mode}", "Queue mode: {mode}"),
+    ("FIFO 队列（先进先出）", "FIFO queue (First In, First Out)"),
+    ("LIFO 队列（后进先出）", "LIFO queue (Last In, First Out)"),
+    ("共 {} 项 · 固定 {} 项", "{} items · {} pinned"),
+    ("{} 条结果", "{} results"),
+    ("图片 {dims}", "Image {dims}"),
+    ("正在获取网页概述…", "Fetching page summary…"),
+    ("PDF 位图数据无效", "Invalid PDF bitmap data"),
+    ("全部", "All"),
 ];
 
 #[cfg(test)]

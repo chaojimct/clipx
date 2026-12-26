@@ -81,10 +81,10 @@ pub fn download_and_install(tx: Sender<AppEvt>, tag: Option<String>) {
                     done,
                 });
             };
-            report("正在获取版本信息…".into(), None, false);
+            report(crate::i18n::t("正在获取版本信息…").to_string(), None, false);
             let Some(rel) = fetch_latest() else {
                 report(
-                    "检查更新失败：连不上 GitHub（网络/代理问题）".into(),
+                    crate::i18n::t("检查更新失败：连不上 GitHub（网络/代理问题）").to_string(),
                     None,
                     true,
                 );
@@ -93,7 +93,7 @@ pub fn download_and_install(tx: Sender<AppEvt>, tag: Option<String>) {
             let ver = tag.unwrap_or_else(|| rel.tag.clone());
             let Some(asset) = pick_asset(&rel, &ver) else {
                 report(
-                    "该平台暂无可用更新包，已为你打开下载页".into(),
+                    crate::i18n::t("该平台暂无可用更新包，已为你打开下载页").to_string(),
                     None,
                     true,
                 );
@@ -101,7 +101,7 @@ pub fn download_and_install(tx: Sender<AppEvt>, tag: Option<String>) {
                 return;
             };
             let Some(dir) = download_dir() else {
-                report("无法创建下载目录".into(), None, true);
+                report(crate::i18n::t("无法创建下载目录").to_string(), None, true);
                 return;
             };
             let dest = dir.join(&asset.name);
@@ -110,29 +110,29 @@ pub fn download_and_install(tx: Sender<AppEvt>, tag: Option<String>) {
             // 借用 `report`（而不是再 clone 一个 tx）：`report` 是 Fn，可以被反复调用。
             let dl = |pct: Option<f32>, read: u64, total: Option<u64>| {
                 let text = match total.filter(|t| *t > 0) {
-                    Some(t) => format!(
+                    Some(t) => crate::i18n::f3(
                         "正在下载 {} · {} / {}",
-                        name,
+                        &name,
                         human_size(read),
                         human_size(t)
                     ),
                     // read == 0：非 Windows 走 curl，只能拿到百分比，别硬编个「0 B」
-                    None if read > 0 => format!("正在下载 {} · {}", name, human_size(read)),
-                    None => format!("正在下载 {name}"),
+                    None if read > 0 => crate::i18n::f2("正在下载 {} · {}", &name, human_size(read)),
+                    None => crate::i18n::f1("正在下载 {}", &name),
                 };
                 report(text, pct, false);
             };
-            report(format!("开始下载 {}", asset.name), Some(0.0), false);
+            report(crate::i18n::f1("开始下载 {}", asset.name), Some(0.0), false);
             if let Err(reason) = download(&asset.url, &dest, &dl) {
                 report(
-                    format!("下载失败：{reason}，请稍后重试"),
+                    crate::i18n::fill("下载失败：{reason}，请稍后重试", &[("{reason}", reason.as_str())]),
                     None,
                     true,
                 );
                 return;
             }
             report(
-                format!("下载完成（{}），正在安装…", human_size(file_len(&dest))),
+                crate::i18n::f1("下载完成（{}），正在安装…", human_size(file_len(&dest))),
                 Some(1.0),
                 false,
             );
@@ -144,21 +144,21 @@ pub fn download_and_install(tx: Sender<AppEvt>, tag: Option<String>) {
                     // 中止（SUPPRESSMSGBOXES），表现就是“程序退了、安装包没动静”。
                     // 不要 sleep，装完后由安装器 [Run] 把新版拉起来。
                     report(
-                        "正在安装新版本，clipx 将自动重启…".into(),
+                        crate::i18n::t("正在安装新版本，clipx 将自动重启…").to_string(),
                         Some(1.0),
                         false,
                     );
                     std::process::exit(0);
                 }
                 InstallOutcome::ManualOpen => {
-                    report("安装包已打开，请按提示完成更新".into(), None, true);
+                    report(crate::i18n::t("安装包已打开，请按提示完成更新").to_string(), None, true);
                 }
                 InstallOutcome::Portable => {
-                    report("便携模式不自动覆盖，已打开下载页".into(), None, true);
+                    report(crate::i18n::t("便携模式不自动覆盖，已打开下载页").to_string(), None, true);
                     let _ = open_url(RELEASES_PAGE);
                 }
                 InstallOutcome::Failed => {
-                    report("启动安装程序失败，已打开下载页".into(), None, true);
+                    report(crate::i18n::t("启动安装程序失败，已打开下载页").to_string(), None, true);
                     let _ = open_url(RELEASES_PAGE);
                 }
             }
@@ -349,7 +349,7 @@ fn download(url: &str, dest: &Path, report: &dyn Fn(Option<f32>, u64, Option<u64
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("curl 启动失败（{e}）"))?;
+            .map_err(|e| crate::i18n::fill("curl 启动失败（{e}）", &[("{e}", e.to_string().as_str())]))?;
         // stderr 既是进度条也是报错通道：逐 `\r` 切段，百分比回投，
         // 同时留最后一段非进度文本，失败时直接报原因。
         let mut err_tail = Vec::<u8>::new();
@@ -385,7 +385,7 @@ fn download(url: &str, dest: &Path, report: &dyn Fn(Option<f32>, u64, Option<u64
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .last()
-                .unwrap_or("网络中断或磁盘写入被拒")
+                .unwrap_or_else(|| crate::i18n::t("网络中断或磁盘写入被拒"))
                 .to_string();
             Err(truncate_for_display(&reason, 300).to_string())
         }
