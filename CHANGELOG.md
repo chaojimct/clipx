@@ -2,6 +2,13 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## Unreleased
+
+- **修复 macOS / Linux 上 `cargo test --workspace` 编译失败（`clipx-preview-handler` 的 Windows 专用模块未做平台门控）**：
+  - **根因**：`clipx-preview-handler` 是 Windows Shell 的进程内 COM 预览处理器，`windows` crate 只在 `cfg(windows)` 下声明为依赖；但 `lib.rs` 里的 `mod pane_bridge;` / `mod render;` 没有平台门控。`cargo test --workspace` 在 Ubuntu / macOS 上同样会编译这个 crate，直接报 `error[E0433]: cannot find module or crate 'windows'`，v0.10.48、v0.10.49 的 CI 均因此变红（与当次业务改动无关）。
+  - **修复**：`lib.rs` 中 `pane_bridge`、`render` 改为 `#[cfg(windows)]` 门控，与 `clipx-tsf` 的非 Windows 存根同一处理思路；纯数据解析、不碰窗口 / GDI 的 `content` 模块保持全平台编译，其单测在非 Windows 上也能运行；非 Windows 平台仍由原有 `stub` 导出同名符号，Windows 产物形态不变。
+  - **验证**：本机 `rustup` 装有 `x86_64-unknown-linux-gnu`，`cargo check -p clipx-preview-handler --target x86_64-unknown-linux-gnu --locked --all-targets` 改前复现 10 个 `E0433`、改后通过；Windows 宿主 `cargo test -p clipx-preview-handler --locked` 7 passed / 0 failed。
+
 ## v0.10.49 — 2026-12-26
 
 - **修复资源管理器预览窗格尺寸溢出 Explorer、拖动 Explorer 时窗格不跟随或延迟数秒**：

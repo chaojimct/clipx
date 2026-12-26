@@ -11,7 +11,15 @@
 #![allow(non_snake_case)]
 
 mod content;
+
+// `pane_bridge` / `render` 直接使用 `windows` crate（只在 `cfg(windows)` 下声明为依赖），
+// 且预览处理器本身就是 Windows Shell 的进程内 COM DLL。必须按 `cfg(windows)` 门控，
+// 否则 CI 的 `cargo test --workspace` 在 macOS / Linux 上会编译它们并报
+// `cannot find module or crate 'windows'`（与 clipx-tsf 的非 Windows 存根同一处理，
+// 2026-12-26 v0.10.49 CI 实测）。`content` 是纯数据解析、不碰窗口/GDI，保持全平台编译可测。
+#[cfg(windows)]
 mod pane_bridge;
+#[cfg(windows)]
 mod render;
 
 #[cfg(windows)]
