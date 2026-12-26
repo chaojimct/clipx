@@ -65,10 +65,10 @@
       "feat.7t": "密码库只读填充",
       "feat.7d": "可选接入 Bitwarden / Vaultwarden：主密码与会话只在内存，Windows Hello / Touch ID 快速解锁，不建库不落盘。",
       "feat.8t": "多语言与新手引导",
-      "feat.8d": "简体中文 / 繁體中文 / English 随时切换；首次安装与升级后分步引导功能，并当场帮你选好关键配置。",
+      "feat.8d": "简体中文 / 繁體中文 / English 随时切换；首次安装与升级后分步引导，输入增强五件套逐项讲清触发方式、操作与快速试用，并能当场开关。",
       "enh.tag": "输入增强 · 系统集成",
       "enh.h2": "不止剪贴板：把顺手做进系统里",
-      "enh.p": "五个高频动作，clipx 都替你把路铺平：对话框里直达文件夹、资源管理器里搜全盘、用原生预览替换系统预览窗格、按空格即看，以及把图片里的文字变成可搜可选的文本。",
+      "enh.p": "五个高频动作，clipx 都替你把路铺平：对话框里直达文件夹、资源管理器里搜全盘、用原生预览替换系统预览窗格、按空格即看，以及把图片里的文字变成可搜可选的文本。升级后新手引导会逐项讲清如何触发、如何操作、如何快速试用，并可当场决定是否启用。",
       "enh.1t": "文件夹快速跳转",
       "enh.1d": "在任意「打开 / 保存」对话框里按 Ctrl+G，直接跳到收藏或最近用过的文件夹，再也不用一层层点进去。",
       "enh.1a": "收藏夹 + 最近访问 + 模糊搜索，敲几个字就能定位",
@@ -182,7 +182,7 @@
       "dl.linux": "目前为构建骨架：纯 Rust 部分三平台通过编译与测试，桌面后端待落地。",
       "dl.linux1": "压缩包",
       "dl.linux2": "Debian 包",
-      "dl.foot": "首次启动即进入新手引导：选语言、定热键、配粘贴方式与主题，几步搞定。",
+      "dl.foot": "首次启动即进入新手引导：选语言、定热键、配粘贴方式与主题，还能逐项了解并开关输入增强五件套。",
       "dl.more": "全部版本与更新日志 →",
       "foot.tagline": "快、轻、悦目的原生剪贴板管理器与输入增强工具。用 Rust + GPUI 写得又快又好看。",
       "foot.releases": "版本发布",
@@ -252,10 +252,10 @@
       "feat.7t": "Read-only vault fill",
       "feat.7d": "Optional Bitwarden / Vaultwarden integration: master password and session stay in memory only, with Windows Hello / Touch ID unlock. No database, no plaintext on disk.",
       "feat.8t": "Multilingual & onboarding",
-      "feat.8d": "简体中文 / 繁體中文 / English switchable anytime. First-run and post-upgrade onboarding walks through key features and key settings.",
+      "feat.8d": "简体中文 / 繁體中文 / English switchable anytime. First-run and post-upgrade onboarding walks through key features, explains how to trigger, use and quickly try each of the five enhancers, and lets you switch them on the spot.",
       "enh.tag": "Input enhancer · System integration",
       "enh.h2": "More than a clipboard: input enhancers baked into the OS",
-      "enh.p": "Five everyday chores, smoothed out: jump straight to a folder from any dialog, search the whole disk from Explorer, replace the system preview pane with a native renderer, preview with a tap of Space, and turn text inside images into searchable, selectable text.",
+      "enh.p": "Five everyday chores, smoothed out: jump straight to a folder from any dialog, search the whole disk from Explorer, replace the system preview pane with a native renderer, preview with a tap of Space, and turn text inside images into searchable, selectable text. After upgrading, the onboarding tour explains how to trigger, use and quickly try each one — and lets you enable it on the spot.",
       "enh.1t": "Jump straight to a folder",
       "enh.1d": "Press Ctrl+G in any Open / Save dialog to leap to a favourite or recent folder — no more clicking through levels.",
       "enh.1a": "Favourites + recents + fuzzy search: a few keystrokes is all it takes",
@@ -369,7 +369,7 @@
       "dl.linux": "Build skeleton for now: the pure-Rust parts compile and pass CI on all three platforms; desktop backends are pending.",
       "dl.linux1": "Tarball",
       "dl.linux2": "Debian package",
-      "dl.foot": "First launch opens the onboarding wizard: pick language, hotkey, paste behaviour and theme in a few steps.",
+      "dl.foot": "First launch opens the onboarding wizard: pick language, hotkey, paste behaviour and theme — and learn, enable and try each of the five system enhancers.",
       "dl.more": "All releases & changelog →",
       "foot.tagline": "A fast, light and handsome native clipboard manager & input enhancer, built with Rust + GPUI.",
       "foot.releases": "Releases",
@@ -382,7 +382,7 @@
 
   var state = {
     lang: "zh",
-    version: "0.11.0",
+    version: "0.12.0",
     assets: []
   };
 

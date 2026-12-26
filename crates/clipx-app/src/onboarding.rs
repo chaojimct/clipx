@@ -36,6 +36,9 @@ pub enum Step {
     Paste,
     /// 核心功能巡礼（只读卡片）。
     Features,
+    /// 输入增强五件套：文件夹快速跳转 / 文件快搜 / 预览窗格替代 / 空格预览 / OCR。
+    /// 逐项说明如何触发、如何操作、如何快速试用，并带启用开关（即时落盘生效）。
+    Enhancers,
     /// 外观与启动：主题 + 悬浮球 + 开机自启 + 自动更新。
     Appearance,
     /// 完成：配置摘要 + 开始使用 / 打开设置。
@@ -47,6 +50,7 @@ const FIRST_RUN_STEPS: &[Step] = &[
     Step::Hotkey,
     Step::Paste,
     Step::Features,
+    Step::Enhancers,
     Step::Appearance,
     Step::Done,
 ];
@@ -55,9 +59,13 @@ const UPGRADE_STEPS: &[Step] = &[
     Step::WhatsNew,
     Step::Hotkey,
     Step::Paste,
+    Step::Enhancers,
     Step::Appearance,
     Step::Done,
 ];
+
+/// 输入增强五件套的项数（完成页摘要分母用）。
+pub const ENHANCER_TOTAL: usize = 5;
 
 pub fn steps(mode: Mode) -> &'static [Step] {
     match mode {
@@ -127,6 +135,17 @@ pub struct OnboardingSnapshot {
     pub floating_ball: bool,
     pub run_at_startup: bool,
     pub check_updates: bool,
+    // ---- 输入增强五件套实时开关（与 `Settings` 同源；引导内直接切换）----
+    /// 文件夹快速跳转（`filejump_enabled`，默认开）。
+    pub filejump_enabled: bool,
+    /// 资源管理器文件快搜（`explorer_everything_quickfind_enabled`，默认开）。
+    pub quickfind_enabled: bool,
+    /// 资源管理器预览窗格替代（`explorer_preview_handler_enabled`，默认关）。
+    pub preview_pane_enabled: bool,
+    /// 资源管理器空格预览（`explorer_space_preview_enabled`，默认关）。
+    pub space_preview_enabled: bool,
+    /// 图片 OCR 识别（`image_ocr_enabled`，默认开）。
+    pub ocr_enabled: bool,
     // ---- 窗口外观 ----
     pub dark: bool,
     pub glass: bool,
@@ -135,6 +154,20 @@ pub struct OnboardingSnapshot {
 impl OnboardingSnapshot {
     pub fn total(&self) -> usize {
         steps(self.mode).len()
+    }
+
+    /// 已启用的输入增强项数（完成页摘要用）。
+    pub fn enhancers_enabled(&self) -> usize {
+        [
+            self.filejump_enabled,
+            self.quickfind_enabled,
+            self.preview_pane_enabled,
+            self.space_preview_enabled,
+            self.ocr_enabled,
+        ]
+        .iter()
+        .filter(|v| **v)
+        .count()
     }
 
     pub fn step_clamped(&self) -> usize {
@@ -232,16 +265,24 @@ mod tests {
     #[test]
     fn steps_and_navigation() {
         let first = steps(Mode::FirstRun);
-        assert_eq!(first.len(), 6);
+        assert_eq!(first.len(), 7);
         assert_eq!(first[0], Step::Welcome);
         assert_eq!(*first.last().unwrap(), Step::Done);
         assert_eq!(steps(Mode::Manual), first);
+        assert!(first.contains(&Step::Enhancers));
+        // 输入增强页排在核心功能巡礼之后、外观与启动之前。
+        assert!(first.iter().position(|s| *s == Step::Enhancers).unwrap()
+            > first.iter().position(|s| *s == Step::Features).unwrap());
+        assert!(first.iter().position(|s| *s == Step::Enhancers).unwrap()
+            < first.iter().position(|s| *s == Step::Appearance).unwrap());
 
         let up = steps(Mode::Upgrade);
         assert_eq!(up[0], Step::WhatsNew);
         assert_eq!(*up.last().unwrap(), Step::Done);
         assert!(up.contains(&Step::Hotkey) && up.contains(&Step::Paste) && up.contains(&Step::Appearance));
+        assert!(up.contains(&Step::Enhancers));
         assert!(!up.contains(&Step::Welcome));
+        assert!(!up.contains(&Step::Features));
     }
 
     #[test]
@@ -262,6 +303,11 @@ mod tests {
             floating_ball: false,
             run_at_startup: false,
             check_updates: true,
+            filejump_enabled: true,
+            quickfind_enabled: true,
+            preview_pane_enabled: false,
+            space_preview_enabled: false,
+            ocr_enabled: true,
             dark: true,
             glass: false,
         };
@@ -277,6 +323,43 @@ mod tests {
         assert!(!s0.can_back());
         assert!(!s0.is_last());
         assert!(s0.progress() > 0.0 && s0.progress() < 0.2);
+    }
+
+    #[test]
+    fn enhancers_enabled_counts_the_five_toggles() {
+        assert_eq!(ENHANCER_TOTAL, 5);
+        let mut snap = OnboardingSnapshot {
+            mode: Mode::FirstRun,
+            step: 0,
+            version: "0.12.0".into(),
+            language: "system".into(),
+            hotkey_text: "Alt+`".into(),
+            hotkey_preset: "Alt",
+            replace_win_v: false,
+            paste_mode: "CtrlV".into(),
+            paste_double_click: false,
+            paste_simulate: true,
+            paste_touch_top: false,
+            theme: "System".into(),
+            floating_ball: false,
+            run_at_startup: false,
+            check_updates: true,
+            filejump_enabled: true,
+            quickfind_enabled: true,
+            preview_pane_enabled: false,
+            space_preview_enabled: false,
+            ocr_enabled: true,
+            dark: true,
+            glass: false,
+        };
+        assert_eq!(snap.enhancers_enabled(), 3);
+        snap.preview_pane_enabled = true;
+        snap.space_preview_enabled = true;
+        snap.ocr_enabled = false;
+        snap.filejump_enabled = false;
+        snap.quickfind_enabled = false;
+        assert_eq!(snap.enhancers_enabled(), 2);
+        assert!(snap.enhancers_enabled() <= ENHANCER_TOTAL);
     }
 
     #[test]

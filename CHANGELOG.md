@@ -2,6 +2,18 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.12.0 — 2026-12-26
+
+- **新手引导新增「输入增强五件套」专页（首次安装 / 升级 / 手动引导均包含）**：
+  - **步骤编排**：`onboarding.rs` 新增 `Step::Enhancers`，排在「核心功能巡礼」之后、「外观与启动」之前；首次安装 / 手动引导 7 步（欢迎 → 呼出热键 → 粘贴方式 → 核心功能 → 输入增强 → 外观 → 完成），升级引导 6 步（本版亮点 → 呼出热键 → 粘贴方式 → 输入增强 → 外观 → 完成）。
+  - **五张功能卡（`gpui_onboarding.rs`）**：文件夹快速跳转、文件快搜、预览窗格替代、空格预览、OCR 图片文字识别；每张卡含平台标注（`Windows / macOS` 或 `仅 Windows`）、一句话说明，以及「如何触发 / 如何操作 / 快速试用」三行结构化提示（例如「打开记事本『另存为』，按 Ctrl+G 输入『桌面』回车」；预览窗格卡附「开启会写入当前用户预览处理器注册、自动备份原处理器，可随时关闭恢复」说明）。
+  - **当场决定启用**：每张卡右侧带「已启用 / 未启用」状态与开关，复用既有 `AppEvt::CfgBool` 的 `fj` / `qf` / `shellprev` / `spaceprev` / `ocr` 五键——逻辑层即时落盘并 `apply_live_settings` 全量扇出（注册 / 反注册预览处理器、空格预览钩子、快搜钩子、OCR 开关等），`push_onboarding` 回推快照刷新界面；预览处理器注册失败时沿用既有回滚逻辑（开关自动关回并报错）。
+  - **摘要与联动**：`OnboardingSnapshot` 新增 5 个增强开关字段（`filejump_enabled` / `quickfind_enabled` / `preview_pane_enabled` / `space_preview_enabled` / `ocr_enabled`）与 `enhancers_enabled()` 计数；完成页摘要新增「输入增强：N / 5 项已启用」；欢迎页亮点加入「输入增强五件套」一条；升级页亮点改为介绍本版增强引导、当场开关与多语言。
+  - **三语**：`i18n.rs` 的 `EN_ONBOARDING` 补齐全部新增文案的英文翻译（繁中沿用词表 + 字表转换）；`onboarding.rs` 单测更新步骤断言（首次 7 步 / 升级 6 步，`Enhancers` 位于 `Features` 与 `Appearance` 之间）并新增 `enhancers_enabled_counts_the_five_toggles`。
+- **修复**：升级亮点卡片在英文 / 繁體中文界面下长句不换行、向右溢出的问题——亮点行正文容器补 `flex_1().min_w(px(0.))`（与增强卡、核心功能卡一致），完成页摘要行同样补全自适应宽度，三语界面均可正常折行。
+- **版本与文档**：版本号 0.12.0（Cargo.toml / Cargo.lock / Inno Setup / release 工作流默认值 / 官网静态资源名 / 文档状态头）；README「国际化与引导」补充输入增强引导说明；官网「多语言与新手引导」卡片与下载区文案同步提到引导页可逐项了解并开关输入增强；ROADMAP 记录本里程碑。
+- **验证**：`cargo check -p clipx-app --bin clipx --locked` 0 error；`cargo test -p clipx-app --bin clipx --locked` 368 passed / 0 failed / 6 ignored；Release 构建并部署本机，真实启动实拍核验引导页「输入增强五件套」步骤（简体中文 / English / 繁體中文）顶部与滚屏渲染、开关即时落盘并回推界面（空格预览 开 → 关 → 开）、语言 chips 切换，以及「开始使用」写入 `onboarding_version: 0.12.0`。
+
 ## v0.11.0 — 2026-12-26
 
 - **国际化：简体中文 / 繁體中文 / English 三语界面**：

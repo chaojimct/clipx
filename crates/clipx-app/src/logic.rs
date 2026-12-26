@@ -3001,6 +3001,11 @@ fn onboarding_snapshot(state: &State) -> crate::onboarding::OnboardingSnapshot {
         floating_ball: s.floating_ball_enabled,
         run_at_startup: s.run_at_startup,
         check_updates: s.check_updates,
+        filejump_enabled: s.filejump_enabled,
+        quickfind_enabled: s.explorer_everything_quickfind_enabled,
+        preview_pane_enabled: s.explorer_preview_handler_enabled,
+        space_preview_enabled: s.explorer_space_preview_enabled,
+        ocr_enabled: s.image_ocr_enabled,
         dark: theme_dark(&state.settings),
         glass: theme_glass(&state.settings),
     }

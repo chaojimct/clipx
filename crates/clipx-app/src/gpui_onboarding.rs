@@ -128,6 +128,11 @@ impl OnboardingWindow {
                 floating_ball: false,
                 run_at_startup: false,
                 check_updates: true,
+                filejump_enabled: true,
+                quickfind_enabled: true,
+                preview_pane_enabled: false,
+                space_preview_enabled: false,
+                ocr_enabled: true,
                 dark: true,
                 glass: false,
             },
@@ -182,7 +187,7 @@ impl OnboardingWindow {
                 } else {
                     (
                         tf("你已成功升级到 v{v}").replace("{v}", &snap.version),
-                        t("本次更新带来了多语言界面、全新引导，以及更顺手的设置体验。").to_string(),
+                        t("本次更新带来输入增强五件套的逐项引导：如何触发、如何操作、如何快速试用，并可在引导内直接决定是否启用。").to_string(),
                     )
                 };
                 let mut col = div().flex().flex_col().gap(px(12.)).child(
@@ -192,9 +197,9 @@ impl OnboardingWindow {
                 );
                 if !first {
                     let bullets = [
-                        t("全新「新手引导」：首次安装或升级后分步介绍关键功能"),
-                        t("界面语言：简体中文 / 繁體中文 / English，即时切换"),
-                        t("引导内直接配置热键、粘贴方式、主题与悬浮球等关键选项"),
+                        t("新增「输入增强」引导：文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 逐项讲清"),
+                        t("每项增强都能当场开关，选择即时生效并保存"),
+                        t("界面语言：简体中文 / 繁體中文 / English，可随时切换（托盘右键 → 新手引导 可重看）"),
                     ];
                     let mut card = div()
                         .w_full()
@@ -211,7 +216,7 @@ impl OnboardingWindow {
                         card = card.child(
                             div().flex().items_start().gap(px(8.))
                                 .child(div().mt(px(4.)).w(px(5.)).h(px(5.)).rounded_full().bg(accent))
-                                .child(div().flex_1().text_size(px(13.)).text_color(text).child(b)),
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).text_color(text).child(b)),
                         );
                     }
                     col = col.child(card);
@@ -221,6 +226,7 @@ impl OnboardingWindow {
                         (t("呼出面板"), t("任意应用里按热键呼出面板，焦点不丢；直接打字即可用拼音/首字母模糊搜索。")),
                         (t("按住功能键 + 方向键"), t("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴。按键被面板吞掉，不会穿透给系统。")),
                         (t("批量队列"), t("Alt+/ 切换 FIFO / LIFO 队列，Ctrl+Enter 按顺序一次贴完全部。")),
+                        (t("输入增强五件套"), t("文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR——下一步可以逐项了解、启用并试用。")),
                     ];
                     let mut card = div()
                         .w_full().flex().flex_col().gap(px(10.)).p(px(14.))
@@ -436,6 +442,88 @@ impl OnboardingWindow {
                 col = col.child(list);
                 col
             }
+            Step::Enhancers => {
+                let mut col = Self::head(
+                    t("输入增强五件套"),
+                    t("clipx 除了剪贴板，还内置五项系统级增强。下面逐项说明如何触发、如何操作、如何快速试用——需要哪项就打开哪项，开关立即生效。"),
+                    text,
+                    secondary,
+                );
+                let win_only = t("仅 Windows");
+                let cards = [
+                    EnhCard {
+                        glyph: "跳",
+                        title: t("文件夹快速跳转"),
+                        platform: "Windows / macOS",
+                        desc: t("在「打开 / 保存」对话框里，一键直达收藏或最近的文件夹。"),
+                        trigger: t("在任意打开 / 保存对话框里按 Ctrl+G"),
+                        how: t("输入关键字筛选 → ↑↓ 选择 → Enter 立即跳转"),
+                        trial: t("打开记事本「另存为」，按 Ctrl+G 输入「桌面」回车"),
+                        note: None,
+                        on: snap.filejump_enabled,
+                        key: "fj",
+                    },
+                    EnhCard {
+                        glyph: "搜",
+                        title: t("文件快搜"),
+                        platform: "Windows / macOS",
+                        desc: t("在资源管理器里直接打字：当前文件夹优先，再搜全盘。"),
+                        trigger: t("打开资源管理器窗口，直接敲中英文、拼音或首字母"),
+                        how: t("↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭"),
+                        trial: t("随便打开一个文件夹，打两个字，按 Enter 定位文件"),
+                        note: None,
+                        on: snap.quickfind_enabled,
+                        key: "qf",
+                    },
+                    EnhCard {
+                        glyph: "窗",
+                        title: t("预览窗格替代"),
+                        platform: win_only,
+                        desc: t("用 clipx 原生渲染接管资源管理器右侧预览窗格，选中即预览。"),
+                        trigger: t("开启后，在资源管理器里单击选中任意支持的文件"),
+                        how: t("右侧窗格即时显示图片、PDF、Office、Markdown 与代码；拖动窗口实时跟随"),
+                        trial: t("开启后打开一个装有文档或图片的文件夹，点选文件看右侧窗格"),
+                        note: Some(t("开启会写入当前用户的预览处理器注册（自动备份原处理器，可随时关闭恢复）。")),
+                        on: snap.preview_pane_enabled,
+                        key: "shellprev",
+                    },
+                    EnhCard {
+                        glyph: "空",
+                        title: t("空格预览"),
+                        platform: win_only,
+                        desc: t("Quick Look 式浮窗：资源管理器里选中文件按空格，原地看内容。"),
+                        trigger: t("在资源管理器选中文件后按 空格"),
+                        how: t("再按 空格 或 Esc 关闭；点击别处、进入编辑框自动收起"),
+                        trial: t("开启后选中一张图片或一个文档，按一下空格键"),
+                        note: None,
+                        on: snap.space_preview_enabled,
+                        key: "spaceprev",
+                    },
+                    EnhCard {
+                        glyph: "字",
+                        title: t("OCR 图片文字识别"),
+                        platform: "Windows / macOS",
+                        desc: t("本地识别截图与图片中的文字：可搜索、可选词复制，不联网。"),
+                        trigger: t("复制截图或图片（文件条目里的图片也会自动识别）"),
+                        how: t("在面板直接搜索图中文字；预览里单击选词、框选多行按阅读顺序复制"),
+                        trial: t("截一张带字的图，呼出面板搜图里的词，或在预览里选词"),
+                        note: None,
+                        on: snap.ocr_enabled,
+                        key: "ocr",
+                    },
+                ];
+                let mut list = div().flex().flex_col().gap(px(8.));
+                for c in cards {
+                    list = list.child(self.enh_card(pal, c));
+                }
+                col = col.child(list).child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(muted)
+                        .child(t("所有开关都会即时保存，之后可在 设置 → 插件 中随时调整或查看详细选项。")),
+                );
+                col
+            }
             Step::Appearance => {
                 let mut col = Self::head(
                     t("外观与启动"),
@@ -501,6 +589,12 @@ impl OnboardingWindow {
                         t("悬浮球：{ball}").replace("{ball}", t(if snap.floating_ball { "已开启" } else { "已关闭" })),
                         String::new(),
                     ),
+                    (
+                        tf("输入增强：{n} / {total} 项已启用")
+                            .replace("{n}", &snap.enhancers_enabled().to_string())
+                            .replace("{total}", &crate::onboarding::ENHANCER_TOTAL.to_string()),
+                        String::new(),
+                    ),
                 ];
                 let mut card = div()
                     .w_full()
@@ -515,8 +609,8 @@ impl OnboardingWindow {
                 for (line, _) in lines {
                     card = card.child(
                         div().flex().items_center().gap(px(8.))
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(accent))
-                            .child(div().text_size(px(13.)).text_color(text).child(line)),
+                            .child(div().w(px(6.)).h(px(6.)).flex_shrink_0().rounded_full().bg(accent))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).text_color(text).child(line)),
                     );
                 }
                 Self::head(
@@ -641,6 +735,158 @@ impl OnboardingWindow {
                     }),
             )
     }
+
+    /// 「输入增强五件套」卡片：左侧字形 + 中间「是什么 / 如何触发 / 如何操作 / 快速试用」+ 右侧启用开关。
+    /// 开关复用 `AppEvt::CfgBool`（键与设置页同源：fj / qf / shellprev / spaceprev / ocr），
+    /// 逻辑层落盘并 `apply_live_settings` 即时扇出，成功后自动回推快照刷新本窗。
+    fn enh_card(&self, pal: Pal, c: EnhCard) -> Div {
+        let text = paint(pal.text);
+        let secondary = paint(pal.secondary);
+        let muted = paint(pal.muted);
+        let accent = paint(pal.mode);
+        let border = rgba_hex(pal.border, 0x88);
+        let tx = self.evt_tx.clone();
+        let k = c.key.to_string();
+        let on = c.on;
+        let on_color = if on { accent } else { secondary };
+        let switch_col = div()
+            .id(c.key)
+            .flex_shrink_0()
+            .w(px(52.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.))
+            .pt(px(2.))
+            .cursor_pointer()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(on_color)
+                    .child(if on { t("已启用") } else { t("未启用") }),
+            )
+            .child(
+                div()
+                    .w(px(38.))
+                    .h(px(22.))
+                    .rounded_full()
+                    .bg(if on { accent } else { rgba_hex(pal.border, 0xCC) })
+                    .flex()
+                    .items_center()
+                    .when(on, |this| this.justify_end())
+                    .when(!on, |this| this.justify_start())
+                    .child(div().mx(px(3.)).w(px(16.)).h(px(16.)).rounded_full().bg(paint(0xFFFFFF))),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = tx.send(AppEvt::CfgBool(k.clone()));
+                cx.stop_propagation();
+            });
+
+        div()
+            .w_full()
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .p(px(11.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if on { rgba_hex(pal.mode, 0x66) } else { border })
+            .bg(paint(pal.surface))
+            .child(
+                div()
+                    .w(px(30.))
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .rounded(px(8.))
+                    .bg(rgba_hex(pal.mode, if on { 0x26 } else { 0x14 }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(on_color)
+                    .child(c.glyph.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(text)
+                                    .child(c.title.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .h(px(17.))
+                                    .px(px(6.))
+                                    .rounded(px(4.))
+                                    .bg(rgba_hex(pal.border, 0x44))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.))
+                                    .text_color(muted)
+                                    .child(c.platform.to_string()),
+                            ),
+                    )
+                    .child(div().text_size(px(12.)).text_color(secondary).child(c.desc.to_string()))
+                    .child(Self::enh_line(t("如何触发"), c.trigger, accent, text))
+                    .child(Self::enh_line(t("如何操作"), c.how, accent, text))
+                    .child(Self::enh_line(t("快速试用"), c.trial, accent, text))
+                    .when_some(c.note, |this, note| {
+                        this.child(div().text_size(px(10.5)).text_color(muted).child(note.to_string()))
+                    }),
+            )
+            .child(switch_col)
+    }
+
+    /// 增强卡片里的一行说明：短标签（彩色）+ 正文。
+    fn enh_line(label: &'static str, body: &'static str, label_color: gpui::Hsla, text: gpui::Hsla) -> Div {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(50.))
+                    .text_size(px(10.5))
+                    .text_color(label_color)
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(11.5))
+                    .text_color(text)
+                    .child(body.to_string()),
+            )
+    }
+}
+
+/// 「输入增强五件套」引导卡片的数据（文案已按当前语言取好）。
+struct EnhCard {
+    glyph: &'static str,
+    title: &'static str,
+    platform: &'static str,
+    desc: &'static str,
+    trigger: &'static str,
+    how: &'static str,
+    trial: &'static str,
+    note: Option<&'static str>,
+    on: bool,
+    key: &'static str,
 }
 
 impl Render for OnboardingWindow {

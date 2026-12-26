@@ -1,6 +1,6 @@
 # clipx 路线图
 
-> 状态：v2.5 · 2026-12-26 · 当前版本 **v0.11.0**（国际化与引导：界面支持简体中文 / 繁體中文 / English，默认跟随系统，可在「设置 → 常规 → 界面语言」即时切换；首次安装与升级后弹出分步引导页，当场选择界面语言、呼出热键、粘贴方式、外观与开机自启/更新检查，托盘或菜单栏可随时重新打开「新手引导」；上一版 v0.10.50 为按住功能键 + 方向键导航与 Win 方向键不穿透修复）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 状态：v2.6 · 2026-12-26 · 当前版本 **v0.12.0**（输入增强引导：引导页新增「输入增强五件套」专页，文件夹快速跳转 / 文件快搜 / 预览窗格替代 / 空格预览 / OCR 逐项说明「如何触发 / 如何操作 / 快速试用」并带启用开关，当场落盘生效；上一版 v0.11.0 为国际化（简 / 繁 / 英）、首次安装与升级引导页、README 重写与官网）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 1. 当前状态
 
@@ -13,7 +13,7 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 - **OCR 与文档预览**：Windows RapidOCR 默认精度引擎 + Media OCR 回退、行/词框交互复制；macOS Vision（行/词框）；富文档原生预览（`xdoc-model` + `xdoc-gpui`：docx/doc/odt/ott/msg、xlsx/xlsm/xls/ods/ots/csv/tsv、pptx/ppt/odp/otp、md/markdown/mdown、PDF 页面光栅；docx/md 虚拟滚动、xlsx 多表标签/选中格/首屏快照+后台整表补全、pptx 虚拟滚动/首屏前 3 页+后台补全/绝对坐标版式与独立备注块、PDF 多页翻页 + 长页滚动；RTF 文本摘录）。
 - **Windows 增强**：文件对话框跳转（ShellNavigate）、Everything/FindX 快速查找、Bitwarden/Vaultwarden 只读填充（含 Windows Hello/内置 `bw` 下载）。
 - **macOS 核心支持**：AppKit/GPUI 无焦点浮层与菜单栏、CGEventTap 键盘/鼠标（Cmd 重路由 Ctrl、修饰键放行）、AX 光标与文件跳转（`Cmd+Shift+G`）、Cmd+V/AX 直填、Vision OCR、Spotlight（`mdfind`）、Touch ID/钥匙串快速解锁、登录项自启、ad-hoc 签名 dmg。
-- **界面语言与新手引导**：`i18n` 模块（`ZhCn` / `ZhTw` / `En`，Windows 按 `GetUserDefaultUILanguage`、其他平台按 `LC_ALL`/`LC_MESSAGES`/`LANG` 解析「跟随系统」，繁中经词表 + 字表转换）；设置、托盘菜单、主面板关键 chrome、引导页均已本地化；`onboarding` 状态机区分首次安装 / 升级 / 手动三种模式与步骤表；`gpui_onboarding` 引导窗逐步引导关键功能并即时写回配置。项目官网（`site/`）经 GitHub Pages 发布。
+- **界面语言与新手引导**：`i18n` 模块（`ZhCn` / `ZhTw` / `En`，Windows 按 `GetUserDefaultUILanguage`、其他平台按 `LC_ALL`/`LC_MESSAGES`/`LANG` 解析「跟随系统」，繁中经词表 + 字表转换）；设置、托盘菜单、主面板关键 chrome、引导页均已本地化；`onboarding` 状态机区分首次安装 / 升级 / 手动三种模式与步骤表；`gpui_onboarding` 引导窗逐步引导关键功能并即时写回配置，其中「输入增强五件套」专页逐项说明触发 / 操作 / 快速试用并提供即时生效的启用开关。项目官网（`site/`）经 GitHub Pages 发布。
 - **系统集成**：托盘/菜单栏、热键、自启（Windows 计划任务 / macOS 登录项）、通知、更新检查/自动更新、便携数据目录。
 
 老版 Windows ClipboardX（WPF）历史库已支持首启自动导入 / `--import-wpf` 手动重跑，不再维护迁移专项路线。
@@ -39,6 +39,7 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 | 资源管理器预览窗格跟随修复（2026-12-26，v0.10.49） | 窗格浮窗去掉 `window_min_size`（GPUI 折成 `WM_GETMINMAXINFO` 最小跟踪尺寸会钳制 `SetWindowPos`），浮窗与 Explorer 预览子窗逐像素一致、不再溢出 Explorer 右边界；`set_pane_z_above_owner` 在已紧贴 owner 正上方时改用 `SWP_NOZORDER`（原先拿 `GW_HWNDPREV(owner)`＝窗格自己当 `hWndInsertAfter` 是静默 no-op，移动/缩放全丢 → 拖 Explorer 不跟随、延迟数秒）；`spawn_pane_watcher` 每 ≈200ms 心跳复报 `PanePlace`，GPUI 侧比对窗口实际矩形与 z-order（点一下 Explorer 会把窗格压到预览宿主窗后面）并强制重新落位 |
 | 按住功能键 + 方向键导航（2026-12-26，v0.10.50） | 面板呼出后按住功能键（Alt+` 的 Alt / 默认 Ctrl+` 的 Ctrl / Win+V 的 Win）：`↑/↓` 上下选择、`←/→` 左右翻页（多文件预览逐文件切换，否则滚一屏），导航即算「轮选过」，松开功能键直接粘贴当前条并关窗；`keymap::Flags.summon_mod_held` + `route` 第 6 段、`gesture::cycle_nav`、`KeyEvt::CycleStep/CyclePage`、`logic::{cycle_step,cycle_page}`；Win 接管新增 `WIN_CYCLE_NAV` 会话位，置位期间方向键转面板导航 + `WIN_CONSUMED_KEYS` 成对吞掉，不合成 Win 组合；修复 `set_visible(true)` 误清 `WIN_CYCLE_NAV` 导致 Win 方向键仍穿透，补真实时序回归用例与全局态测试锁 |
 | 国际化与引导页（2026-12-26，v0.11.0） | 新增 `i18n.rs`（`Lang::{ZhCn,ZhTw,En}`、`t/tf/tr`、英文词典、繁中词表 + 字表、`GetUserDefaultUILanguage` 系统语言解析），`settings.language`（`system` / `zh-CN` / `zh-TW` / `en-US`，默认跟随系统）即时生效并联动托盘 / 引导；`section.rs` 全量本地化设置项并新增「常规 → 界面 → 界面语言」；新增 `onboarding.rs` + `gpui_onboarding.rs` 分步引导窗（首次安装 / 升级 / 手动三种步骤表，欢迎、本版新功能、呼出热键、粘贴方式、关键功能、外观、完成摘要），当场写回语言 / 热键 / 粘贴 / 主题 / 悬浮球 / 自启 / 更新检查；`onboarding_version` 记录已看版本避免重复弹出，托盘 / 菜单栏新增「新手引导」；重写 README、补齐 MIT LICENSE，新增 `site/` 官网与 `.github/workflows/pages.yml` 部署 |
+| 输入增强五件套引导页（2026-12-26，v0.12.0） | `onboarding.rs` 新增 `Step::Enhancers`（首次安装 / 手动引导 7 步、升级引导 6 步，位于核心功能之后、外观之前），`OnboardingSnapshot` 新增 5 个增强开关字段与 `enhancers_enabled()`；`gpui_onboarding.rs` 渲染五张增强卡（文件夹快速跳转 / 文件快搜 / 预览窗格替代 / 空格预览 / OCR），每张含平台标注、一句话说明与「如何触发 / 如何操作 / 快速试用」三行提示，右侧「已启用 / 未启用」开关复用 `AppEvt::CfgBool`（`fj` / `qf` / `shellprev` / `spaceprev` / `ocr`）即时落盘、`apply_live_settings` 扇出并由 `push_onboarding` 回推刷新，预览处理器注册失败沿用既有回滚；完成页摘要新增「输入增强：N / 5 项已启用」，欢迎页与升级亮点同步植入五件套介绍；`i18n.rs` 的 `EN_ONBOARDING` 补齐英文翻译（繁中沿用词表 + 字表） |
 
 ## 3. 后续计划
 
