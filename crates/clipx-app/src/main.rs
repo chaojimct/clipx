@@ -57,6 +57,9 @@ mod float_ball;
 mod gpui_vaultfill;
 mod gpui_settings;
 mod gpui_vault_dialog;
+mod gpui_onboarding;
+mod i18n;
+mod onboarding;
 mod vault_key;
 mod win_popup;
 #[cfg(target_os = "macos")]
@@ -291,6 +294,8 @@ fn main() -> Result<()> {
     let db_path = default_db_path()?;
     let settings_path = default_settings_path()?;
     let settings = settings::load(&settings_path);
+    // 界面语言：尽早生效（托盘首帧、设置窗口标题、引导页都读全局语言）。
+    crate::i18n::set_from_setting(&settings.language);
 
     if std::env::args().any(|a| a == "--bench") {
         return bench();

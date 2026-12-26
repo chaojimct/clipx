@@ -606,6 +606,18 @@ pub struct Settings {
     /// 资源管理器选中文件按空格弹出 Quick Look 式预览浮窗。
     #[serde(default)]
     pub explorer_space_preview_enabled: bool,
+
+    // ===== 界面语言与新手引导 =====
+    /// 界面语言：`system`（默认，跟随系统）/ `zh-CN` / `zh-TW` / `en-US`。
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// 新手引导已完成到的应用版本号（空 = 从未走过；不等于当前版本 → 启动时展示升级引导）。
+    #[serde(default)]
+    pub onboarding_version: String,
+}
+
+fn default_language() -> String {
+    "system".into()
 }
 
 fn default_bw() -> String {
@@ -802,6 +814,8 @@ impl Settings {
             vault_search: true,
             explorer_preview_handler_enabled: false,
             explorer_space_preview_enabled: false,
+            language: default_language(),
+            onboarding_version: String::new(),
         }
     }
 
@@ -876,6 +890,10 @@ impl Settings {
         self.ui_accent = format!("#{accent:06X}");
         if !["Caret", "Mouse"].contains(&self.popup_position.as_str()) {
             self.popup_position = default_caret();
+        }
+        // 界面语言：只认四个合法值，非法/旧值回「跟随系统」。
+        if !["system", "zh-CN", "zh-TW", "en-US"].contains(&self.language.as_str()) {
+            self.language = default_language();
         }
         if !["CtrlV", "ShiftInsert"].contains(&self.paste_mode.as_str()) {
             self.paste_mode = default_ctrlv();

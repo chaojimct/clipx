@@ -244,7 +244,7 @@
 
   var state = {
     lang: "zh",
-    version: "0.10.50",
+    version: "0.11.0",
     assets: []
   };
 

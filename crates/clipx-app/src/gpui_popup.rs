@@ -557,6 +557,8 @@ struct PendingGpui {
     pprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
     srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
     drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
+    /// 新手引导窗通道（首次安装 / 升级后的分步导览）。
+    orx: mpsc::Receiver<crate::onboarding::OnboardingMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
 }
 
@@ -599,6 +601,9 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
     // 登录/解锁弹窗：独立通道。
     let (dtx, drx) = mpsc::channel();
     let _ = crate::vault_dialog::install_sender(dtx);
+    // 新手引导窗：独立通道（首次安装 / 升级后的分步引导）。
+    let (otx, orx) = mpsc::channel();
+    let _ = crate::onboarding::install_sender(otx);
     if !logic::install_popup_sender(tx) {
         anyhow::bail!("弹窗通道已经装过");
     }
@@ -618,6 +623,7 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
             pprx,
             srx,
             drx,
+            orx,
             evt_tx,
         });
         Ok(())
@@ -628,7 +634,7 @@ pub fn start(evt_tx: mpsc::Sender<AppEvt>) -> anyhow::Result<()> {
             .name("clipx-gpui".into())
             .spawn(move || {
                 run_loop(
-                    rx, trx, frx, qrx, irx, krx, vrx, hrx, sprx, pprx, srx, drx, evt_tx,
+                    rx, trx, frx, qrx, irx, krx, vrx, hrx, sprx, pprx, srx, drx, orx, evt_tx,
                 )
             })
             .context("GPUI 线程启动失败")?;
@@ -646,7 +652,7 @@ pub fn run_on_main() {
     if let Some(p) = pending {
         run_loop(
             p.rx, p.trx, p.frx, p.qrx, p.irx, p.krx, p.vrx, p.hrx, p.sprx, p.pprx, p.srx,
-            p.drx, p.evt_tx,
+            p.drx, p.orx, p.evt_tx,
         );
     }
 }
@@ -664,6 +670,7 @@ fn run_loop(
     pprx: mpsc::Receiver<crate::space_preview::SpacePreviewMsg>,
     srx: mpsc::Receiver<crate::plugin_win::SettingsMsg>,
     drx: mpsc::Receiver<crate::vault_dialog::DialogMsg>,
+    orx: mpsc::Receiver<crate::onboarding::OnboardingMsg>,
     evt_tx: mpsc::Sender<AppEvt>,
 ) {
     let incoming = Arc::new(Mutex::new(rx));
@@ -1000,7 +1007,7 @@ fn run_loop(
                     cx,
                 )),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Clipx 设置".into()),
+                    title: Some(crate::i18n::t("Clipx 设置").into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
@@ -1029,7 +1036,7 @@ fn run_loop(
                     cx,
                 )),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Clipx 密码库".into()),
+                    title: Some(crate::i18n::t("Clipx 密码库").into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
@@ -1055,6 +1062,40 @@ fn run_loop(
                 })
             }) {
                 eprintln!("clipx: GPUI 密码库弹窗打开失败: {err}");
+            }
+            // ---- 新手引导窗：常驻隐藏，首次安装 / 升级后按需显示 ----
+            let onboarding_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    size(px(760.), px(580.)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(crate::i18n::t("Clipx 引导").into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                kind: WindowKind::Normal,
+                focus: true,
+                show: false,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: panel_background(),
+                ..Default::default()
+            };
+            let onboarding_rx = Arc::new(Mutex::new(orx));
+            let onboarding_evt = evt_tx.clone();
+            if let Err(err) = gpui_kit::open_window(onboarding_options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    crate::gpui_onboarding::OnboardingWindow::new(
+                        window,
+                        cx,
+                        onboarding_rx,
+                        onboarding_evt,
+                    )
+                })
+            }) {
+                eprintln!("clipx: GPUI 引导窗打开失败: {err}");
             }
             let toast_rx = Arc::new(Mutex::new(trx));
             if let Err(err) = gpui_kit::open_window(toast_options, cx, move |window, cx| {

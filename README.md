@@ -15,7 +15,7 @@ Windows 为主力平台（完整能力），macOS 核心链路可用，Linux 构
 
 [🌐 官网 / 介绍页](https://chaojimct.github.io/clipx/) · [⬇️ 下载最新版](https://github.com/chaojimct/clipx/releases/latest) · [📜 更新日志](CHANGELOG.md) · [📚 文档索引](#文档索引)
 
-<sub>当前版本 **v0.10.50**（2026-12-26） · 数据库 schema **v13**</sub>
+<sub>当前版本 **v0.11.0**（2026-12-26） · 数据库 schema **v13**</sub>
 
 </div>
 

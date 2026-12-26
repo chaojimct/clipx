@@ -1,6 +1,6 @@
 # clipx 技术架构
 
-> 状态：v2.4 · 2026-12-26 · 对应版本 **v0.10.50**，数据库 schema **v13**。配套：[PRD.md](PRD.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
+> 状态：v2.4 · 2026-12-26 · 对应版本 **v0.11.0**，数据库 schema **v13**。配套：[PRD.md](PRD.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
 
 ## 1. 总体结构
 

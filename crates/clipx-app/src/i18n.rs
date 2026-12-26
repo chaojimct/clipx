@@ -1,0 +1,873 @@
+//! 国际化（i18n）：简体中文 / 繁體中文 / English 三语。
+//!
+//! 设计取舍：
+//! - 源码里的中文原文就是词典键（`t("剪贴板")`），简体中文直接原样返回，不查表；
+//!   英文查 `EN` 静态表，缺条目回退中文（渐进覆盖，绝不 panic）；
+//!   繁體中文用词表 + 字表转换（`to_tw`），静态字符串结果缓存并 `leak` 成 `&'static str`
+//!   （键集合有限，泄漏量有界）。
+//! - 单测环境（`cfg(test)`）里未显式 `set_lang` 时 `current()` 恒为 `ZhCn`：
+//!   老单测断言的是一堆中文文案，不能因为 CI runner 是 en-US 就挂。
+//!   需要测多语言的用例用 `tr(lang, s)` 纯函数或显式 `set_lang` 并复位。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    ZhCn,
+    ZhTw,
+    En,
+}
+
+const UNSET: u8 = 0xFF;
+static CUR: AtomicU8 = AtomicU8::new(UNSET);
+
+/// 设置页「界面语言」下拉的候选（原始值, 展示文案）。`system` = 跟随系统。
+pub const LANG_OPTIONS: &[(&str, &str)] = &[
+    ("system", "跟随系统"),
+    ("zh-CN", "简体中文"),
+    ("zh-TW", "繁體中文"),
+    ("en-US", "English"),
+];
+
+/// 设置值 → 生效语言（`system` / 未知值走系统语言）。
+pub fn resolve(setting: &str) -> Lang {
+    match setting {
+        "zh-CN" => Lang::ZhCn,
+        "zh-TW" => Lang::ZhTw,
+        "en-US" => Lang::En,
+        _ => system_lang(),
+    }
+}
+
+/// Windows LANGID → 三语（主语言 0x04 = 中文；台湾/香港/澳门子语言 → 繁中）。
+pub fn lang_from_win_id(id: u16) -> Lang {
+    let primary = id & 0x03FF;
+    let sub = (id >> 10) & 0x3F;
+    if primary == 0x04 {
+        if matches!(sub, 0x01 | 0x03 | 0x05) {
+            Lang::ZhTw
+        } else {
+            Lang::ZhCn
+        }
+    } else {
+        Lang::En
+    }
+}
+
+#[cfg(windows)]
+fn system_lang() -> Lang {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    lang_from_win_id(unsafe { GetUserDefaultUILanguage() })
+}
+
+#[cfg(not(windows))]
+fn system_lang() -> Lang {
+    // 非 Windows：环境变量兜底（macOS 的 AppleLanguages 需要 plist 读取，这里用 LANG 足够）。
+    for k in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = std::env::var(k) {
+            if v.is_empty() {
+                continue;
+            }
+            let l = v.to_ascii_lowercase();
+            if l.starts_with("zh_tw") || l.starts_with("zh_hk") || l.contains("hant") {
+                return Lang::ZhTw;
+            }
+            if l.starts_with("zh") {
+                return Lang::ZhCn;
+            }
+            return Lang::En;
+        }
+    }
+    Lang::ZhCn
+}
+
+/// 当前生效语言。未设置时：单测 → 简中；发布版 → 跟随系统。
+pub fn current() -> Lang {
+    let v = CUR.load(Ordering::Relaxed);
+    if v == UNSET {
+        if cfg!(test) {
+            return Lang::ZhCn;
+        }
+        return resolve("system");
+    }
+    match v {
+        1 => Lang::ZhTw,
+        2 => Lang::En,
+        _ => Lang::ZhCn,
+    }
+}
+
+pub fn set_lang(l: Lang) {
+    CUR.store(l as u8, Ordering::Relaxed);
+}
+
+/// 按设置值（`language` 字段）切换生效语言。
+pub fn set_from_setting(setting: &str) {
+    set_lang(resolve(setting));
+}
+
+/// 翻译静态文案：`t("剪贴板")`。
+pub fn t(zh: &'static str) -> &'static str {
+    tr(current(), zh)
+}
+
+/// 翻译动态/拼接文案（模板、`format!` 出来的串、状态行）。
+/// 整串在词典里就整串翻译；否则繁中做字词转换，英文原样回退。
+pub fn tf(zh: &str) -> String {
+    match current() {
+        Lang::ZhCn => zh.to_string(),
+        Lang::En => en_map()
+            .get(zh)
+            .map(|s| (*s).to_string())
+            .unwrap_or_else(|| zh.to_string()),
+        Lang::ZhTw => to_tw(zh),
+    }
+}
+
+/// 显式指定语言的静态翻译（单测 / 与当前语言无关的场合）。
+pub fn tr(lang: Lang, zh: &'static str) -> &'static str {
+    match lang {
+        Lang::ZhCn => zh,
+        Lang::En => en_map().get(zh).copied().unwrap_or(zh),
+        Lang::ZhTw => tw_static(zh),
+    }
+}
+
+fn en_map() -> &'static HashMap<&'static str, &'static str> {
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(EN.len() + EN_ONBOARDING.len());
+        for (k, v) in EN.iter().chain(EN_ONBOARDING.iter()) {
+            m.insert(*k, *v);
+        }
+        m
+    })
+}
+
+fn tw_cache() -> &'static Mutex<HashMap<&'static str, &'static str>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tw_static(zh: &'static str) -> &'static str {
+    {
+        if let Ok(g) = tw_cache().lock() {
+            if let Some(v) = g.get(zh) {
+                return v;
+            }
+        }
+    }
+    let conv = to_tw(zh);
+    if conv == zh {
+        return zh;
+    }
+    let leaked: &'static str = Box::leak(conv.into_boxed_str());
+    if let Ok(mut g) = tw_cache().lock() {
+        g.insert(zh, leaked);
+    }
+    leaked
+}
+
+/// 简体 → 繁體（词表优先、字表兜底；未知字符原样保留）。
+pub fn to_tw(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut rest = s;
+    'outer: while !rest.is_empty() {
+        for (from, to) in TW_WORDS {
+            if rest.starts_with(from) {
+                out.push_str(to);
+                rest = &rest[from.len()..];
+                continue 'outer;
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(tw_char(c));
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+fn tw_char(c: char) -> char {
+    static MAP: OnceLock<HashMap<char, char>> = OnceLock::new();
+    let m = MAP.get_or_init(|| TW_CHARS.iter().copied().collect());
+    m.get(&c).copied().unwrap_or(c)
+}
+
+/// 繁中词表（最长优先，必须按长度降序手工维护）。
+const TW_WORDS: &[(&str, &str)] = &[
+    ("资源管理器", "檔案總管"),
+    ("资源管理器内", "檔案總管內"),
+    ("剪贴板", "剪貼簿"),
+    ("快捷键", "快速鍵"),
+    ("菜单栏", "選單列"),
+    ("拓展包", "擴充包"),
+    ("对话框", "對話框"),
+    ("文件夹", "資料夾"),
+    ("悬浮球", "懸浮球"),
+    ("密码库", "密碼庫"),
+    ("密码", "密碼"),
+    ("设置", "設定"),
+    ("默认", "預設"),
+    ("鼠标", "滑鼠"),
+    ("窗口", "視窗"),
+    ("文件", "檔案"),
+    ("数据", "資料"),
+    ("信息", "資訊"),
+    ("软件", "軟體"),
+    ("程序", "程式"),
+    ("进程", "處理程序"),
+    ("后台", "背景"),
+    ("运行", "執行"),
+    ("支持", "支援"),
+    ("视频", "影片"),
+    ("网络", "網路"),
+    ("登录", "登入"),
+    ("账户", "帳戶"),
+    ("账号", "帳號"),
+    ("队列", "佇列"),
+    ("悬浮", "懸浮"),
+    ("合并", "合併"),
+    ("历史", "歷史"),
+    ("记录", "記錄"),
+    ("预览", "預覽"),
+    ("列表", "清單"),
+    ("选项", "選項"),
+    ("检查", "檢查"),
+    ("下载", "下載"),
+    ("上传", "上傳"),
+    ("粘贴", "貼上"),
+    ("托盘", "系統匣"),
+    ("图标", "圖示"),
+    ("启动", "啟動"),
+    ("开机", "開機"),
+    ("解锁", "解鎖"),
+    ("锁定", "鎖定"),
+    ("注册", "註冊"),
+    ("保存", "儲存"),
+    ("存储", "儲存"),
+    ("输入", "輸入"),
+    ("输出", "輸出"),
+    ("检索", "檢索"),
+    ("搜索", "搜尋"),
+    ("查找", "尋找"),
+    ("过滤", "篩選"),
+    ("筛选", "篩選"),
+    ("菜单", "選單"),
+    ("插件", "外掛"),
+    ("图片", "圖片"),
+    ("截图", "截圖"),
+    ("空格", "空白鍵"),
+    ("按键", "按鍵"),
+    ("修饰键", "修飾鍵"),
+    ("冲突", "衝突"),
+    ("错误", "錯誤"),
+    ("失败", "失敗"),
+    ("线程", "執行緒"),
+    ("状态", "狀態"),
+    ("进度", "進度"),
+    ("复制", "複製"),
+    ("选中", "選取"),
+    ("选择", "選擇"),
+    ("点击", "點擊"),
+    ("双击", "連按兩下"),
+    ("单击", "按一下"),
+    ("显示", "顯示"),
+    ("隐藏", "隱藏"),
+    ("开启", "開啟"),
+    ("关闭", "關閉"),
+    ("启用", "啟用"),
+    ("应用", "應用"),
+    ("当前", "目前"),
+    ("自动", "自動"),
+    ("手动", "手動"),
+    ("模拟", "模擬"),
+    ("高级", "進階"),
+    ("常规", "一般"),
+    ("关于", "關於"),
+    ("构建", "建置"),
+    ("目录", "目錄"),
+    ("路径", "路徑"),
+    ("导入", "匯入"),
+    ("导出", "匯出"),
+    ("服务器", "伺服器"),
+    ("验证码", "驗證碼"),
+    ("邮箱", "信箱"),
+    ("设置", "設定"),
+    ("后台", "背景"),
+];
+
+/// 简 → 繁 字表（按 `char` 升序排列，供二分查找）。
+const TW_CHARS: &[(char, char)] = &[
+    ('万', '萬'), ('与', '與'), ('专', '專'), ('业', '業'), ('东', '東'), ('丝', '絲'), ('两', '兩'),
+    ('严', '嚴'), ('丧', '喪'), ('个', '個'), ('丰', '豐'), ('临', '臨'), ('为', '為'), ('丽', '麗'),
+    ('举', '舉'), ('义', '義'), ('乌', '烏'), ('乐', '樂'), ('乔', '喬'), ('习', '習'), ('乡', '鄉'),
+    ('书', '書'), ('买', '買'), ('乱', '亂'), ('争', '爭'), ('于', '於'), ('亏', '虧'), ('云', '雲'),
+    ('亚', '亞'), ('产', '產'), ('亩', '畝'), ('亲', '親'), ('亿', '億'), ('仅', '僅'), ('从', '從'),
+    ('仑', '侖'), ('仓', '倉'), ('仪', '儀'), ('们', '們'), ('价', '價'), ('众', '眾'), ('优', '優'),
+    ('伙', '夥'), ('会', '會'), ('传', '傳'), ('伤', '傷'), ('伦', '倫'), ('伪', '偽'), ('体', '體'),
+    ('余', '餘'), ('佣', '傭'), ('侠', '俠'), ('侧', '側'), ('侨', '僑'), ('侩', '儈'), ('俭', '儉'),
+    ('债', '債'), ('倾', '傾'), ('偿', '償'), ('储', '儲'), ('儿', '兒'), ('兑', '兌'), ('党', '黨'),
+    ('兰', '蘭'), ('关', '關'), ('兴', '興'), ('养', '養'), ('兽', '獸'), ('内', '內'), ('冈', '岡'),
+    ('册', '冊'), ('写', '寫'), ('军', '軍'), ('农', '農'), ('冯', '馮'), ('冲', '衝'), ('决', '決'),
+    ('况', '況'), ('冻', '凍'), ('净', '淨'), ('凉', '涼'), ('减', '減'), ('凑', '湊'), ('准', '準'),
+    ('几', '幾'), ('凤', '鳳'), ('凭', '憑'), ('击', '擊'), ('凿', '鑿'), ('划', '劃'), ('刘', '劉'),
+    ('则', '則'), ('刚', '剛'), ('创', '創'), ('删', '刪'), ('别', '別'), ('刮', '颳'), ('制', '製'),
+    ('剂', '劑'), ('剑', '劍'), ('剧', '劇'), ('劝', '勸'), ('办', '辦'), ('务', '務'), ('动', '動'),
+    ('励', '勵'), ('劲', '勁'), ('劳', '勞'), ('势', '勢'), ('勋', '勳'), ('勾', '勾'), ('区', '區'),
+    ('医', '醫'), ('华', '華'), ('协', '協'), ('单', '單'), ('卖', '賣'), ('卢', '盧'), ('卫', '衛'),
+    ('却', '卻'), ('厂', '廠'), ('厅', '廳'), ('历', '歷'), ('厉', '厲'), ('压', '壓'), ('厌', '厭'),
+    ('厕', '廁'), ('厘', '釐'), ('县', '縣'), ('参', '參'), ('双', '雙'), ('发', '發'), ('变', '變'),
+    ('叙', '敘'), ('叠', '疊'), ('只', '只'), ('台', '台'), ('叶', '葉'), ('号', '號'), ('叹', '嘆'),
+    ('吗', '嗎'), ('吨', '噸'), ('听', '聽'), ('启', '啟'), ('吴', '吳'), ('呐', '吶'), ('员', '員'),
+    ('呛', '嗆'), ('呜', '嗚'), ('咏', '詠'), ('响', '響'), ('哑', '啞'), ('哗', '嘩'), ('唤', '喚'),
+    ('啧', '嘖'), ('喷', '噴'), ('嘱', '囑'), ('团', '團'), ('园', '園'), ('围', '圍'), ('图', '圖'),
+    ('圆', '圓'), ('圣', '聖'), ('场', '場'), ('坏', '壞'), ('块', '塊'), ('坚', '堅'), ('坛', '壇'),
+    ('坝', '壩'), ('坞', '塢'), ('坟', '墳'), ('坠', '墜'), ('垄', '壟'), ('垒', '壘'), ('垫', '墊'),
+    ('墙', '牆'), ('增', '增'), ('墨', '墨'), ('壶', '壺'), ('处', '處'), ('备', '備'), ('复', '復'),
+    ('够', '夠'), ('头', '頭'), ('夹', '夾'), ('夺', '奪'), ('奖', '獎'), ('奥', '奧'), ('妇', '婦'),
+    ('妈', '媽'), ('娱', '娛'), ('婴', '嬰'), ('孙', '孫'), ('学', '學'), ('宁', '寧'), ('宝', '寶'),
+    ('实', '實'), ('宠', '寵'), ('审', '審'), ('宪', '憲'), ('宫', '宮'), ('宽', '寬'), ('宾', '賓'),
+    ('对', '對'), ('寻', '尋'), ('导', '導'), ('寿', '壽'), ('将', '將'), ('尔', '爾'), ('尘', '塵'),
+    ('尝', '嘗'), ('层', '層'), ('属', '屬'), ('岁', '歲'), ('岂', '豈'), ('岗', '崗'), ('岛', '島'),
+    ('峡', '峽'), ('币', '幣'), ('帅', '帥'), ('师', '師'), ('帐', '帳'), ('帘', '簾'), ('带', '帶'),
+    ('帮', '幫'), ('干', '幹'), ('并', '並'), ('广', '廣'), ('庄', '莊'), ('庆', '慶'), ('库', '庫'),
+    ('应', '應'), ('底', '底'), ('废', '廢'), ('开', '開'), ('异', '異'), ('弃', '棄'), ('张', '張'),
+    ('弥', '彌'), ('弦', '弦'), ('归', '歸'), ('当', '當'), ('录', '錄'), ('彻', '徹'), ('径', '徑'),
+    ('忆', '憶'), ('忧', '憂'), ('怀', '懷'), ('态', '態'), ('总', '總'), ('恋', '戀'), ('恶', '惡'),
+    ('恼', '惱'), ('悬', '懸'), ('惊', '驚'), ('惧', '懼'), ('惨', '慘'), ('惯', '慣'), ('想', '想'),
+    ('意', '意'), ('爱', '愛'), ('感', '感'), ('愤', '憤'), ('愿', '願'), ('戏', '戲'), ('截', '截'),
+    ('户', '戶'), ('扩', '擴'), ('扫', '掃'), ('扬', '揚'), ('扰', '擾'), ('批', '批'), ('找', '找'),
+    ('执', '執'), ('把', '把'), ('报', '報'), ('担', '擔'), ('拟', '擬'), ('拥', '擁'), ('择', '擇'),
+    ('挂', '掛'), ('挡', '擋'), ('挤', '擠'), ('挥', '揮'), ('损', '損'), ('换', '換'), ('据', '據'),
+    ('捷', '捷'), ('授', '授'), ('掉', '掉'), ('排', '排'), ('接', '接'), ('控', '控'), ('推', '推'),
+    ('提', '提'), ('插', '插'), ('握', '握'), ('搜', '搜'), ('搭', '搭'), ('携', '攜'), ('摄', '攝'),
+    ('摆', '擺'), ('摇', '搖'), ('数', '數'), ('整', '整'), ('断', '斷'), ('无', '無'), ('旧', '舊'),
+    ('时', '時'), ('显', '顯'), ('晒', '曬'), ('晓', '曉'), ('暂', '暫'), ('术', '術'), ('机', '機'),
+    ('杀', '殺'), ('杂', '雜'), ('权', '權'), ('条', '條'), ('来', '來'), ('构', '構'), ('枪', '槍'),
+    ('树', '樹'), ('样', '樣'), ('档', '檔'), ('桥', '橋'), ('梦', '夢'), ('检', '檢'), ('楼', '樓'),
+    ('欧', '歐'), ('欢', '歡'), ('岁', '歲'), ('残', '殘'), ('毁', '毀'), ('毕', '畢'), ('气', '氣'),
+    ('汇', '匯'), ('汉', '漢'), ('没', '沒'), ('沟', '溝'), ('泪', '淚'), ('泼', '潑'), ('洁', '潔'),
+    ('洒', '灑'), ('浅', '淺'), ('测', '測'), ('济', '濟'), ('浏', '瀏'), ('流', '流'), ('浪', '浪'),
+    ('浮', '浮'), ('涨', '漲'), ('渐', '漸'), ('渗', '滲'), ('温', '溫'), ('湾', '灣'), ('满', '滿'),
+    ('滤', '濾'), ('滥', '濫'), ('滚', '滾'), ('滞', '滯'), ('满', '滿'), ('滑', '滑'), ('演', '演'),
+    ('潮', '潮'), ('激', '激'), ('灭', '滅'), ('灯', '燈'), ('灵', '靈'), ('灾', '災'), ('点', '點'),
+    ('炼', '煉'), ('热', '熱'), ('焦', '焦'), ('然', '然'), ('照', '照'), ('状', '狀'), ('犹', '猶'),
+    ('独', '獨'), ('猎', '獵'), ('献', '獻'), ('环', '環'), ('现', '現'), ('电', '電'), ('画', '畫'),
+    ('畅', '暢'), ('疗', '療'), ('疯', '瘋'), ('症', '症'), ('监', '監'), ('盘', '盤'), ('盖', '蓋'),
+    ('着', '著'), ('睁', '睜'), ('码', '碼'), ('砖', '磚'), ('础', '礎'), ('破', '破'), ('硕', '碩'),
+    ('确', '確'), ('离', '離'), ('种', '種'), ('积', '積'), ('称', '稱'), ('稳', '穩'), ('穷', '窮'),
+    ('窃', '竊'), ('窗', '窗'), ('竞', '競'), ('笔', '筆'), ('筑', '築'), ('筛', '篩'), ('签', '簽'),
+    ('简', '簡'), ('算', '算'), ('管', '管'), ('糊', '糊'), ('类', '類'), ('粉', '粉'), ('粘', '粘'),
+    ('索', '索'), ('紧', '緊'), ('纠', '糾'), ('红', '紅'), ('约', '約'), ('级', '級'), ('纪', '紀'),
+    ('纯', '純'), ('纳', '納'), ('纵', '縱'), ('纷', '紛'), ('纸', '紙'), ('线', '線'), ('组', '組'),
+    ('细', '細'), ('终', '終'), ('经', '經'), ('结', '結'), ('绕', '繞'), ('绘', '繪'), ('给', '給'),
+    ('绝', '絕'), ('统', '統'), ('继', '繼'), ('续', '續'), ('维', '維'), ('绵', '綿'), ('综', '綜'),
+    ('绿', '綠'), ('缓', '緩'), ('编', '編'), ('缩', '縮'), ('网', '網'), ('罗', '羅'), ('罚', '罰'),
+    ('罢', '罷'), ('翻', '翻'), ('老', '老'), ('联', '聯'), ('声', '聲'), ('职', '職'), ('脑', '腦'),
+    ('脱', '脫'), ('腾', '騰'), ('节', '節'), ('范', '範'), ('荐', '薦'), ('获', '獲'), ('营', '營'),
+    ('蓝', '藍'), ('虑', '慮'), ('虽', '雖'), ('蚀', '蝕'), ('蚁', '蟻'), ('补', '補'), ('装', '裝'),
+    ('视', '視'), ('览', '覽'), ('触', '觸'), ('订', '訂'), ('计', '計'), ('认', '認'), ('讨', '討'),
+    ('让', '讓'), ('训', '訓'), ('议', '議'), ('记', '記'), ('设', '設'), ('许', '許'), ('论', '論'),
+    ('词', '詞'), ('试', '試'), ('诗', '詩'), ('话', '話'), ('该', '該'), ('详', '詳'), ('语', '語'),
+    ('误', '誤'), ('说', '說'), ('请', '請'), ('读', '讀'), ('课', '課'), ('调', '調'), ('谅', '諒'),
+    ('谈', '談'), ('谋', '謀'), ('谎', '謊'), ('谐', '諧'), ('谓', '謂'), ('谢', '謝'), ('谨', '謹'),
+    ('谱', '譜'), ('贝', '貝'), ('负', '負'), ('贡', '貢'), ('财', '財'), ('责', '責'), ('败', '敗'),
+    ('账', '帳'), ('货', '貨'), ('质', '質'), ('贴', '貼'), ('贵', '貴'), ('贮', '貯'), ('贷', '貸'),
+    ('贸', '貿'), ('费', '費'), ('贺', '賀'), ('资', '資'), ('赏', '賞'), ('赐', '賜'), ('赔', '賠'),
+    ('赖', '賴'), ('赚', '賺'), ('赛', '賽'), ('赞', '讚'), ('赢', '贏'), ('赶', '趕'), ('趋', '趨'),
+    ('跃', '躍'), ('践', '踐'), ('踪', '蹤'), ('车', '車'), ('轨', '軌'), ('转', '轉'), ('轮', '輪'),
+    ('软', '軟'), ('轰', '轟'), ('轻', '輕'), ('载', '載'), ('较', '較'), ('辅', '輔'), ('辆', '輛'),
+    ('辈', '輩'), ('辉', '輝'), ('输', '輸'), ('辞', '辭'), ('边', '邊'), ('辽', '遼'), ('达', '達'),
+    ('迁', '遷'), ('过', '過'), ('迈', '邁'), ('运', '運'), ('还', '還'), ('这', '這'), ('进', '進'),
+    ('远', '遠'), ('违', '違'), ('连', '連'), ('迟', '遲'), ('选', '選'), ('逊', '遜'), ('递', '遞'),
+    ('逻', '邏'), ('遗', '遺'), ('避', '避'), ('邓', '鄧'), ('邮', '郵'), ('邻', '鄰'), ('郑', '鄭'),
+    ('释', '釋'), ('里', '裡'), ('针', '針'), ('钉', '釘'), ('钩', '鉤'), ('钮', '鈕'), ('钱', '錢'),
+    ('钳', '鉗'), ('钻', '鑽'), ('铁', '鐵'), ('铃', '鈴'), ('银', '銀'), ('锁', '鎖'), ('销', '銷'),
+    ('链', '鏈'), ('错', '錯'), ('辑', '輯'), ('镜', '鏡'), ('长', '長'), ('门', '門'), ('闭', '閉'),
+    ('问', '問'), ('闲', '閒'), ('间', '間'), ('闷', '悶'), ('闹', '鬧'), ('闻', '聞'), ('阀', '閥'),
+    ('阁', '閣'), ('阅', '閱'), ('队', '隊'), ('阳', '陽'), ('阴', '陰'), ('阵', '陣'), ('阶', '階'),
+    ('阻', '阻'), ('附', '附'), ('际', '際'), ('陆', '陸'), ('陈', '陳'), ('险', '險'), ('随', '隨'),
+    ('隐', '隱'), ('隔', '隔'), ('难', '難'), ('集', '集'), ('零', '零'), ('静', '靜'), ('非', '非'),
+    ('面', '面'), ('页', '頁'), ('顶', '頂'), ('项', '項'), ('顺', '順'), ('须', '須'), ('预', '預'),
+    ('领', '領'), ('频', '頻'), ('题', '題'), ('颜', '顏'), ('额', '額'), ('风', '風'), ('飞', '飛'),
+    ('饱', '飽'), ('饰', '飾'), ('饼', '餅'), ('养', '養'), ('余', '餘'), ('馆', '館'), ('马', '馬'),
+    ('驱', '驅'), ('验', '驗'), ('驻', '駐'), ('驾', '駕'), ('骂', '罵'), ('骨', '骨'), ('高', '高'),
+    ('鱼', '魚'), ('鲜', '鮮'), ('默', '默'), ('点', '點'), ('齐', '齊'), ('齿', '齒'), ('龄', '齡'),
+    ('龙', '龍'), ('凭', '憑'),
+];
+
+/// 设置窗 / 托盘 / 设置项英文词典（zh → en）。键为源码里的中文原文。
+const EN: &[(&str, &str)] = &[
+    // ---- 下拉候选项 ----
+    ("录制组合键…", "Record shortcut…"),
+    ("跟随系统", "System"),
+    ("暗色", "Dark"),
+    ("亮色", "Light"),
+    ("光标处", "At caret"),
+    ("鼠标处", "At mouse"),
+    ("任意点击隐藏", "Click anywhere to hide"),
+    ("仅切换应用隐藏", "Only when switching apps"),
+    ("小", "Small"),
+    ("标准", "Standard"),
+    ("大", "Large"),
+    ("跟随对话框", "Follow dialog"),
+    ("跟随鼠标", "Follow mouse"),
+    ("从资源管理器打开", "Open in Explorer"),
+    ("直接打开", "Open directly"),
+    ("跟随资源管理器", "Follow Explorer"),
+    ("系统引擎", "System engine"),
+    ("高精度拓展包", "High-accuracy pack"),
+    ("自动", "Auto"),
+    // ---- 剪贴板组 ----
+    ("采集与呼出", "Capture & summon"),
+    (
+        "主面板：Ctrl+` 呼出 · ↑↓ 选择 · Enter 粘贴 · Space 预览 / 检索态分词 · Del 删除 · Ctrl+P 置顶 · Tab 切换模式。托盘图标左键单击 = 显示 / 隐藏。",
+        "Main panel: Ctrl+` summons · ↑↓ select · Enter paste · Space preview / tokenize while searching · Del delete · Ctrl+P pin · Tab switch mode. Left-click the tray icon = show / hide.",
+    ),
+    ("剪贴板历史采集", "Capture clipboard history"),
+    ("关则停新入库（托盘暂停/继续同效）", "Off stops recording new items (same as tray Pause / Resume)"),
+    ("呼出快捷键", "Summon hotkey"),
+    ("批量模式切换", "Batch mode toggle"),
+    ("向上翻页", "Page up"),
+    ("向下翻页", "Page down"),
+    ("面板主键", "Panel modifier"),
+    ("数字快贴 / 短语过滤", "Quick paste digits / phrase filter"),
+    ("每次翻页条数", "Items per page"),
+    ("外观", "Appearance"),
+    ("外观主题", "Theme"),
+    ("不透明度", "Opacity"),
+    ("面板宽度", "Panel width"),
+    ("面板最大高度", "Panel max height"),
+    ("预览行数", "Preview lines"),
+    ("弹出位置", "Popup position"),
+    ("粘贴行为", "Paste behaviour"),
+    ("点击外部隐藏", "Hide on outside click"),
+    ("粘贴模式", "Paste mode"),
+    ("终端目标自动改用 Shift+Insert", "Terminals automatically use Shift+Insert"),
+    ("双击才粘贴", "Double-click to paste"),
+    ("开 = 单击仅选中", "On = single click only selects"),
+    ("双击间隔阈值", "Double-click threshold"),
+    ("毫秒（150 ~ 1000）；列表与悬浮球判定双击的最大间隔", "Milliseconds (150–1000); max interval for double-click in the list and floating ball"),
+    ("粘贴后置顶", "Move to top after paste"),
+    ("开 = 贴过的条目排到最上（对齐老版）", "On = pasted items move to the top (legacy behaviour)"),
+    ("模拟粘贴", "Simulate paste"),
+    ("写回后向目标窗发送粘贴键", "Send the paste key to the target window after writing back"),
+    ("粘贴到文件", "Paste as file"),
+    ("桌面/资源管理器无输入框时，文本图片落成时间戳文件再粘", "When desktop/Explorer has no input box, save text or images as timestamped files and paste them"),
+    ("替换系统 Win+V", "Replace system Win+V"),
+    ("批量队列", "Batch queue"),
+    ("文本批量合并粘贴", "Merge adjacent text when pasting in batch"),
+    ("相邻纯文本合一段；关则逐条", "Merge adjacent plain text into one block; off = one by one"),
+    ("队列贴完后回普通模式", "Return to normal mode when the queue is empty"),
+    ("队列状态浮窗", "Queue HUD"),
+    ("FIFO/LIFO 时在插入点旁显示剩余条数与下一条（与行内补全互斥）", "Shows remaining count and the next item near the caret in FIFO/LIFO mode (exclusive with inline completion)"),
+    ("浮窗跟随平滑动画", "Smooth HUD follow animation"),
+    ("插入点/选区变化时行内补全与队列浮窗平滑滑动；关则直接跳位", "Inline completion and queue HUD glide smoothly when the caret or selection moves; off = jump directly"),
+    ("剪贴板", "Clipboard"),
+    ("呼出、外观与粘贴行为。", "Summon, appearance and paste behaviour."),
+    // ---- 记录与检索 ----
+    ("记录容量与保留", "Capacity & retention"),
+    ("最大记录数", "Max items"),
+    ("最大图片条数", "Max image items"),
+    ("0 = 不限制，上限 5000", "0 = unlimited, up to 5000"),
+    ("单图体积上限", "Max size per image"),
+    ("字节", "bytes"),
+    ("历史保留天数", "History retention (days)"),
+    ("0 = 不限制；超期条目下次启动清理", "0 = unlimited; expired items are pruned on next launch"),
+    ("不记录过滤", "Ignore filters"),
+    ("不记录标题含", "Skip when title contains"),
+    ("空格/逗号分隔多词；命中即整条丢弃", "Space/comma separated keywords; a match drops the whole item"),
+    ("不记录内容含", "Skip when content contains"),
+    ("仅文本；空格/逗号分隔多词", "Text only; space/comma separated keywords"),
+    ("搜索", "Search"),
+    ("全文深搜", "Deep full-text search"),
+    ("开则扫正文与 OCR", "On = also scan body text and OCR"),
+    ("记录与检索", "History & search"),
+    ("存多少、怎么找、快捷短语。", "Capacity, search and quick phrases."),
+    ("快捷短语", "Quick phrases"),
+    // ---- 常规 ----
+    ("开机自启动", "Launch at startup"),
+    ("显示悬浮球", "Show floating ball"),
+    ("桌面常驻队列环，可拖到任意位置，点一下呼出剪贴板", "Always-on desktop queue ring; drag it anywhere, click to summon the clipboard"),
+    ("悬浮环尺寸", "Floating ring size"),
+    ("小 / 标准 / 大，对应设计 42 / 64 / 96 基准", "Small / Standard / Large, matching 42 / 64 / 96 design bases"),
+    ("环心显示内容预览", "Show content preview in ring centre"),
+    (
+        "开 = 环心展示图片缩略图、文本摘要、域名、色块等内容预览；关（默认）只展示粘贴类型（图片/文本/代码/链接/颜色/文件扩展名）",
+        "On = show image thumbnail, text summary, domain or colour swatch in the ring centre; off (default) shows only the paste type (image / text / code / link / colour / file extension)",
+    ),
+    ("强制自绘通知", "Force in-app notifications"),
+    ("忽略系统通知，始终用应用内提示条（右下角、跟随所在屏）", "Ignore system notifications and always use in-app toasts (bottom-right, on the active screen)"),
+    ("以管理员身份启动", "Run as administrator"),
+    ("每次启动弹 UAC", "Shows a UAC prompt on every launch"),
+    ("显示菜单栏图标", "Show menu bar icon"),
+    ("关闭后图标隐藏，用热键呼出剪贴板，设置在窗口右上「更多」菜单里", "When hidden, summon the clipboard with the hotkey; settings live in the top-right \"More\" menu"),
+    ("启动与悬浮球", "Startup & floating ball"),
+    ("数据与维护", "Data & maintenance"),
+    ("导出文件是历史库的完整副本，可在另一台机器上用「导入历史」合并回来（按内容去重）。", "An export is a full copy of the history database; merge it back on another machine with \"Import history\" (deduplicated by content)."),
+    ("导出历史", "Export history"),
+    ("导出历史…", "Export history…"),
+    ("导入历史", "Import history"),
+    ("导入历史…", "Import history…"),
+    ("数据目录", "Data folder"),
+    ("打开数据目录", "Open data folder"),
+    ("退出时清空历史", "Clear history on exit"),
+    ("仅清历史，短语保留", "History only; phrases are kept"),
+    ("危险操作", "Danger zone"),
+    ("下面的操作不可撤销。清空只影响历史记录，快捷短语会保留。", "The actions below cannot be undone. Clearing only affects history; quick phrases are kept."),
+    ("历史记录", "History"),
+    ("两段确认，防误触", "Two-step confirmation to prevent accidents"),
+    ("再次点击确认清空", "Click again to confirm clearing"),
+    ("清空历史", "Clear history"),
+    ("非固定历史", "Unpinned history"),
+    ("只清理未固定的，置顶保留", "Only unpinned items are removed; pinned items stay"),
+    ("再次点击确认清理", "Click again to confirm"),
+    ("清理非固定历史", "Clear unpinned history"),
+    ("常规", "General"),
+    ("启动、数据维护、危险操作。", "Startup, maintenance and danger zone."),
+    ("界面", "Interface"),
+    ("界面语言", "Interface language"),
+    ("立即生效，也决定新手引导与托盘菜单的语言", "Applies immediately; also used by onboarding and the tray menu"),
+    // ---- 文件夹跳转 ----
+    ("启用跳转", "Enable file jump"),
+    ("关则不检测对话框", "Off = do not detect file dialogs"),
+    ("跳转快捷键", "Jump hotkey"),
+    ("列表延时", "Picker delay"),
+    ("0~10000 ms，延时内再按直跳预选项", "0–10000 ms; press again within the delay to jump to the preselected item"),
+    ("对话框打开时自动弹出", "Auto-open when a dialog appears"),
+    ("自动跳转到最佳路径", "Auto-jump to the best path"),
+    ("直跳首条，同框只跳一次", "Jump to the first match; once per dialog"),
+    ("切回时自动同步路径", "Auto-sync path when returning"),
+    ("跳转列表跟随", "Picker follows"),
+    ("基础", "Basics"),
+    ("跳转与搜索", "Jump & search"),
+    ("Shell 注入跳转", "Shell-injected navigation"),
+    ("关则只模拟地址栏；WPS 恒不注入", "Off = only simulate the address bar; WPS is never injected"),
+    ("全盘搜索补充", "Supplement with full-disk search"),
+    ("当前目录优先，再补全盘命中", "Current folder first, then full-disk matches"),
+    ("全盘搜索索引", "Full-disk search index"),
+    ("都没运行则用内置目录递归（深度 3）", "Falls back to a built-in directory walk (depth 3) when neither is running"),
+    ("常用路径", "Favourite paths"),
+    ("常用路径最大数量", "Max favourite paths"),
+    ("自动加入常用阈值", "Auto-add threshold"),
+    ("确认 N 次后入库", "Added after N confirmations"),
+    ("自定义对话框", "Custom dialogs"),
+    ("内置识别不到的「打开 / 保存」窗口，按类名 + 进程名匹配。点「探测文件对话框」抓当前前台窗口，再把结果填进来。", "For \"Open / Save\" windows that are not recognised, match by class name + process name. Click \"Probe file dialog\" to capture the foreground window, then fill in the result."),
+    ("探测文件对话框", "Probe file dialog"),
+    ("导入合并", "Import & merge"),
+    ("导入（合并）", "Import (merge)"),
+    ("导出全部", "Export all"),
+    ("导入文件路径", "Import file path"),
+    ("存储文件：{}", "Store file: {}"),
+    ("窗口列表（删完即时生效）：", "Window list (deletions apply immediately):"),
+    ("文件夹跳转", "Folder jump"),
+    ("打开/保存框直跳目录；全部选项都在这里。", "Jump straight to folders in Open/Save dialogs; every option lives here."),
+    // ---- 快速查找 ----
+    ("快速查找", "Quick find"),
+    ("启用快速查找", "Enable quick find"),
+    ("关则资源管理器内打字无反应", "Off = typing in Explorer does nothing"),
+    ("弹窗跟随", "Popup follows"),
+    ("选中操作", "Selection action"),
+    ("筛选最大条数", "Max filtered results"),
+    ("资源管理器快速查找", "Explorer quick find"),
+    ("资源管理器内键入即搜（Everything / FindX）。", "Type in Explorer to search instantly (Everything / FindX)."),
+    // ---- 行内补全 ----
+    ("行内补全", "Inline completion"),
+    ("启用行内补全", "Enable inline completion"),
+    ("收藏优先，其次常用；默认关", "Favourites first, then frequent; off by default"),
+    ("触发长度", "Trigger length"),
+    ("2 ~ 8 个字符", "2–8 characters"),
+    ("候选条数", "Suggestions"),
+    ("1 ~ 20（超过 8 条开窗滚动）", "1–20 (scrolls when more than 8)"),
+    ("终端里也启用", "Also enable in terminals"),
+    ("默认开；TUI 全屏程序里捣乱就关", "On by default; turn off if it interferes with full-screen TUIs"),
+    ("任意应用打字时跟随补全（实验性）。", "Completion that follows your typing in any app (experimental)."),
+    // ---- OCR ----
+    ("图片文字识别", "Image OCR"),
+    ("关后停新图 OCR，旧结果保留", "Off = stop OCR for new images; existing results are kept"),
+    ("OCR 引擎", "OCR engine"),
+    ("自动=有精度引擎用精度引擎；切换需重启", "Auto = use the high-accuracy engine when available; switching needs a restart"),
+    ("OCR 拓展", "OCR pack"),
+    ("截图图中文字可搜；精度引擎模型随标准构建，下载后需重启生效。", "Text in screenshots becomes searchable; the high-accuracy models ship with the standard build and take effect after download + restart."),
+    // ---- 预览窗格 ----
+    ("资源管理器预览窗格", "Explorer preview pane"),
+    ("注册为当前用户的系统预览处理器：在资源管理器预览窗格中直接预览图片、文档与纯文本", "Registers as a per-user preview handler: preview images, documents and plain text right in the Explorer preview pane"),
+    ("缺少 clipx_preview_handler.dll，插件未生效；请重新安装完整版本。", "clipx_preview_handler.dll is missing, the plugin is inactive; please reinstall the full package."),
+    ("尚未完成注册：请尝试关闭后重新开启此插件。", "Registration is incomplete: try turning this plugin off and on again."),
+    ("已注册为当前用户预览处理器 · 支持 {} 种格式（图片 / 文档 / 文本代码）", "Registered as per-user preview handler · {} formats supported (images / documents / text & code)"),
+    ("未启用。开启后 Clipx 将接管所支持格式的资源管理器预览窗格；关闭时自动恢复原预览器映射。", "Disabled. When enabled, Clipx takes over the Explorer preview pane for supported formats; disabling restores the original handler mapping."),
+    ("预览窗格", "Preview pane"),
+    ("把 Clipx 的文档/图片预览能力注册为系统 IPreviewHandler，资源管理器预览窗格与预览按钮直接生效。", "Registers Clipx document/image preview as a system IPreviewHandler, powering the Explorer preview pane and preview button."),
+    // ---- 空格预览 ----
+    ("空格快速预览", "Space quick preview"),
+    ("在资源管理器选中文件后按空格弹出预览浮窗；再按空格或 Esc 关闭，点击/切换窗口自动收起", "Select a file in Explorer and press Space to open a Quick Look-style floating preview; press Space or Esc again to close, or click/switch windows to dismiss"),
+    ("检测到冲突：{conflict}。空格键可能被双方同时响应，建议在对方设置中关闭空格预览或关闭本插件。", "Conflict detected: {conflict}. Space may be handled by both; turn off space preview in the other app or disable this plugin."),
+    ("潜在冲突：{potential}。若两者同时响应空格，请在对方设置里关闭空格预览。", "Potential conflict: {potential}. If both react to Space, turn off space preview in the other app."),
+    ("未检测到正在运行的空格预览冲突软件。", "No running space-preview conflict software detected."),
+    ("支持资源管理器文件列表：图片、PDF、Office/Markdown/文本代码等；预览同时沿用剪贴板外观主题。", "Works in Explorer file lists: images, PDF, Office/Markdown/text & code, etc. The preview follows the clipboard theme."),
+    ("未启用。开启后在资源管理器文件列表选中任意支持格式的文件按空格即可弹出预览。", "Disabled. When enabled, select any supported file in Explorer and press Space to preview it."),
+    ("空格预览", "Space preview"),
+    ("Quick Look 式资源管理器空格浮窗预览；可检测 PowerToys Peek / QuickLook / Seer 等空格预览冲突软件并提醒。", "Quick Look-style floating preview in Explorer; detects and warns about space-preview conflicts such as PowerToys Peek / QuickLook / Seer."),
+    // ---- 密码库 ----
+    ("未检测", "Not detected"),
+    ("已解锁", "Unlocked"),
+    ("已锁定", "Locked"),
+    ("执行中…", "Working…"),
+    ("密码库", "Vault"),
+    ("启用密码库", "Enable vault"),
+    ("关则热键/钥匙按钮/`bw ` 搜索与后台探活全停", "Off = hotkey, key button, `bw ` search and background probing all stop"),
+    ("已关闭：开启后此处按状态展示登录 / 解锁入口。", "Disabled: once enabled, login / unlock entries appear here depending on status."),
+    ("未安装 Bitwarden CLI——下载后即可登录使用（官方 OSS 包，SHA256 校验）。", "Bitwarden CLI is not installed — download it to sign in (official OSS build, SHA256 verified)."),
+    ("正在下载… {}%", "Downloading… {}%"),
+    ("下载 Bitwarden CLI", "Download Bitwarden CLI"),
+    ("约 40MB；进度见右下角提示条与本页，完成后自动启用", "About 40MB; progress shows in the bottom-right toast and on this page; enabled automatically when done"),
+    ("下载", "Download"),
+    ("已自行安装？把 bw 所在目录加进 PATH，或展开高级配置填 CLI 路径。", "Installed it yourself? Add bw's folder to PATH, or expand Advanced to set the CLI path."),
+    ("当前：{vault_status}", "Current: {vault_status}"),
+    ("登录", "Sign in"),
+    ("弹窗输入邮箱与主密码，支持二次验证码；自建服务器在弹窗里配", "Enter email and master password in a dialog; 2FA codes supported; self-hosted servers are configured there too"),
+    ("解锁", "Unlock"),
+    ("同步", "Sync"),
+    ("手动拉取远端更新（登录成功会自动同步一次）", "Pull remote updates manually (a successful sign-in syncs once automatically)"),
+    ("登出", "Sign out"),
+    ("清除 bw 登录态与内存会话", "Clear bw login state and in-memory session"),
+    ("锁定", "Lock"),
+    ("丢弃内存会话并锁库（daemon 一并锁）", "Drop the in-memory session and lock the vault (and the daemon)"),
+    ("手动拉取远端更新", "Pull remote updates manually"),
+    ("vault_stage_effective 已回退 Unknown", "vault_stage_effective fell back to Unknown"),
+    ("上次操作：{msg}", "Last action: {msg}"),
+    ("状态与操作", "Status & actions"),
+    ("高级配置", "Advanced"),
+    ("服务器 / 账号邮箱 / CLI 路径 / 自动填充热键 / 记住设备 / 逐字模式", "Server / account email / CLI path / autofill hotkey / remember device / type-out mode"),
+    ("收起", "Collapse"),
+    ("展开", "Expand"),
+    ("服务器地址", "Server URL"),
+    ("空=官方；自建 Vaultwarden 填 URL（登录弹窗里也可改）", "Empty = official; enter your Vaultwarden URL here (also editable in the sign-in dialog)"),
+    ("账号邮箱", "Account email"),
+    ("登录弹窗预填用；主密码永不保存", "Prefills the sign-in dialog; the master password is never stored"),
+    ("CLI 路径", "CLI path"),
+    ("默认 bw（内建包就绪自动跟随）；改完即时重建会话", "Defaults to bw (follows the bundled package automatically); changing it rebuilds the session immediately"),
+    ("记住此设备", "Remember this device"),
+    ("贴框自动弹出", "Auto-popup on login fields"),
+    ("焦点落在账号/密码框时自动贴框弹出候选（Bitwarden 插件形态）；关则只留钥匙按钮手动入口", "Shows suggestions beneath focused username/password fields (like the Bitwarden extension); off = only the key button entry"),
+    ("主窗检索", "Main-window search"),
+    ("`bw ` 前缀 + 非输入框热键的大窗快选；关掉后只走填充窗与行内", "`bw ` prefix plus hotkey quick-pick outside inputs; off = only the inline fill popup"),
+    ("自定义匹配词", "Custom match words"),
+    ("空格分隔；命中标题/进程/条目/URI 即强匹配（中文名遇英文页时填一次）", "Space separated; a hit in title/process/item/URI counts as a strong match (fill once for Chinese names on English pages)"),
+    ("自动填充热键", "Autofill hotkey"),
+    ("逐字打出", "Type-out mode"),
+    ("序列不用剪贴板（RDP/禁粘贴框开；TOTP 续拷仍走剪贴板）", "Types the sequence without the clipboard (for RDP/blocked paste boxes; TOTP still copies via clipboard)"),
+    ("Bitwarden / Vaultwarden 只读填充；按当前状态展示入口（登录/解锁走独立弹窗，支持二次验证码）。", "Read-only fill for Bitwarden / Vaultwarden; entries follow the current stage (sign-in/unlock use a separate dialog with 2FA support)."),
+    // ---- 高级 ----
+    ("按键穿透", "Key passthrough"),
+    ("面板开时把键交给外部钩子", "Hand keys to external hooks while the panel is open"),
+    ("穿透哪些修饰键", "Modifiers to pass through"),
+    ("穿透 Caps", "Pass Caps"),
+    ("穿透 Shift", "Pass Shift"),
+    ("穿透 Ctrl", "Pass Ctrl"),
+    ("穿透 Alt", "Pass Alt"),
+    ("穿透 Win", "Pass Win"),
+    ("面板内按键与规则录制", "Panel keys & rule recording"),
+    ("保留面板导航键", "Keep panel navigation keys"),
+    ("穿透规则录制", "Record passthrough rule"),
+    ("穿透规则", "Passthrough rules"),
+    ("高级", "Advanced"),
+    ("按键穿透与掩码（含排除名单与规则列表）。", "Key passthrough and masks (with exclusion list and rule list)."),
+    ("排除应用", "Excluded apps"),
+    ("前台属于这些进程时，全局热键不触发", "Global hotkeys are ignored while these processes are in the foreground"),
+    ("最近进程", "Recent processes"),
+    ("添加到排除", "Add to excluded"),
+    ("删除", "Delete"),
+    ("已收录窗口", "Captured windows"),
+    // ---- 关于 ----
+    ("版本信息", "Version info"),
+    ("Rust + GPUI 写成的 Windows 剪贴板管理器，支持文本/图片/文件历史、批量队列、行内补全与 OCR；老数据可在首次启动时自动导入。", "A Windows clipboard manager written in Rust + GPUI, with text/image/file history, batch queue, inline completion and OCR; legacy data can be imported automatically on first launch."),
+    ("当前版本：{}", "Current version: {}"),
+    ("构建：{}", "Build: {}"),
+    ("数据目录：{data_dir}", "Data folder: {data_dir}"),
+    ("更新：尚未检查", "Updates: not checked yet"),
+    ("检查更新", "Check for updates"),
+    ("更新中…", "Updating…"),
+    ("下载并安装", "Download & install"),
+    ("下载页", "Releases page"),
+    ("项目主页", "Project home"),
+    ("启动时自动检查更新", "Check for updates at startup"),
+    ("发现新版本时自动下载并安装", "Download and install new versions automatically"),
+    ("关闭自动安装时，发现新版本会提示你，点上方「下载并安装」才执行。", "With auto-install off, new versions only prompt you; click \"Download & install\" above to proceed."),
+    ("更新与下载", "Updates & downloads"),
+    ("关于", "About"),
+    ("版本、更新、数据目录（含老版迁移卡片）。", "Version, updates and data folder (with legacy migration card)."),
+    // ---- 设置窗 chrome ----
+    ("Clipx 设置", "Clipx Settings"),
+    ("Clipx 密码库", "Clipx Vault"),
+    ("Clipx 引导", "Clipx Tour"),
+    ("(空) → {}", "(empty) → {}"),
+    ("按下快捷键… Esc 取消", "Press shortcut… Esc to cancel"),
+    ("设置", "Settings"),
+    ("插件", "Plugins"),
+    ("其他", "Other"),
+    ("共 {} 项", "{} items"),
+    ("状态：{}", "Status: {}"),
+    ("新增空短语", "Add blank phrase"),
+    ("删除选中", "Delete selected"),
+    ("触发词", "Trigger"),
+    ("正文", "Content"),
+    ("老版 ClipboardX 迁移收尾", "Legacy ClipboardX migration wrap-up"),
+    ("处理中…", "Working…"),
+    ("停用老版开机自启", "Disable legacy autostart"),
+    ("停用只移除开机自启，不动老版程序与历史数据。确认历史已导入后，可运行老版卸载程序——卸载时选「否」保留数据，切勿选「是」（会一并删除历史库）。", "Disabling only removes autostart; the legacy app and its data are untouched. After confirming your history is imported, run the legacy uninstaller and choose \"No\" to keep data — never choose \"Yes\" (it deletes the history database)."),
+    ("左侧选条目，右侧调；所有改动即时生效并落盘（危险操作二次确认），无需保存。", "Pick a section on the left and adjust on the right; every change applies and saves immediately (danger actions ask twice). No Save button needed."),
+    ("按下快捷键…", "Press a shortcut…"),
+    ("Esc 取消", "Esc to cancel"),
+    // ---- 托盘 ----
+    ("显示 / 隐藏", "Show / Hide"),
+    ("显示 / 隐藏剪贴板", "Show / Hide clipboard"),
+    ("设置…", "Settings…"),
+    ("退出 clipx", "Quit clipx"),
+    ("退出", "Quit"),
+    ("暂停采集", "Pause capture"),
+    ("继续采集", "Resume capture"),
+    ("再点一次确认清空", "Click again to clear"),
+    ("关于 clipx", "About clipx"),
+    ("新手引导", "Feature tour"),
+];
+
+/// 新手引导（onboarding）英文词典：键是引导页里的中文原文。
+const EN_ONBOARDING: &[(&str, &str)] = &[
+    // 通用
+    ("上一步", "Back"),
+    ("下一步", "Next"),
+    ("开始使用", "Get started"),
+    ("跳过引导", "Skip tour"),
+    ("完成", "Done"),
+    ("打开设置", "Open settings"),
+    ("以后可在 托盘右键 → 新手引导 重新打开本页", "You can reopen this tour anytime from the tray menu → Feature tour"),
+    ("第 {} / {} 步", "Step {} of {}"),
+    // 欢迎步
+    ("欢迎使用 clipx", "Welcome to clipx"),
+    ("一个快、轻、悦目的原生剪贴板管理器。先选好界面语言，后面每一步都能随时在设置里改。", "A fast, light, native clipboard manager. Pick your language first — everything can still be changed later in Settings."),
+    ("界面语言", "Interface language"),
+    ("你已成功升级到 v{v}", "You're now on v{v}"),
+    ("本次更新带来了多语言界面、全新引导，以及更顺手的设置体验。", "This release brings a multilingual UI, a brand-new tour, and a smoother settings experience."),
+    ("可以继续选择你的常用配置，也可以直接跳过。", "You can review your key preferences below, or skip right ahead."),
+    ("版本亮点", "What's new"),
+    ("全新「新手引导」：首次安装或升级后分步介绍关键功能", "New onboarding tour: walks through key features after install or upgrade"),
+    ("界面语言：简体中文 / 繁體中文 / English，即时切换", "UI languages: 简体中文 / 繁體中文 / English, switchable instantly"),
+    ("引导内直接配置热键、粘贴方式、主题与悬浮球等关键选项", "Configure hotkey, paste behaviour, theme and floating ball right inside the tour"),
+    // 热键步
+    ("选择呼出快捷键", "Pick your summon hotkey"),
+    ("呼出剪贴板面板的全局热键。推荐 Alt+`，避开与系统 Win+V 的冲突。", "The global hotkey that opens the clipboard panel. Alt+` is recommended and avoids clashing with system Win+V."),
+    ("Alt + `（推荐）", "Alt + ` (recommended)"),
+    ("Ctrl + `（默认）", "Ctrl + ` (default)"),
+    ("接管系统 Win+V", "Take over system Win+V"),
+    ("开启后按 Win+V 会直接打开 clipx，而不是 Windows 自带的剪贴板历史。", "When on, Win+V opens clipx instead of the built-in Windows clipboard history."),
+    ("当前生效：{hk}", "Active now: {hk}"),
+    ("之后可在 设置 → 剪贴板 → 呼出快捷键 录制任意组合键。", "You can record any combination later in Settings → Clipboard → Summon hotkey."),
+    // 粘贴步
+    ("选择粘贴方式", "Choose how clipx pastes"),
+    ("选中条目后 clipx 会把内容写回剪贴板并模拟按键粘贴到前台应用。", "After you pick an item, clipx writes it back to the clipboard and simulates the paste key in the foreground app."),
+    ("粘贴按键", "Paste key"),
+    ("Ctrl+V（通用）", "Ctrl+V (universal)"),
+    ("Shift+Insert（终端更稳）", "Shift+Insert (steadier in terminals)"),
+    ("双击才粘贴", "Double-click to paste"),
+    ("开 = 单击只选中，双击才粘贴并关窗", "On = single click selects, double-click pastes and closes"),
+    ("模拟粘贴", "Simulate paste"),
+    ("写回剪贴板后自动发送粘贴键；关则只复制不粘贴", "Send the paste key after writing back; off = copy only"),
+    ("粘贴后置顶", "Move to top after paste"),
+    ("贴过的条目回到列表最上方", "Pasted items return to the top of the list"),
+    // 功能巡礼步
+    ("认识几个核心功能", "Meet the essentials"),
+    ("这些是日常最常用的能力，记住快捷键就够用了。", "These are the features you'll use every day — a few shortcuts are all you need to remember."),
+    ("呼出面板", "Summon the panel"),
+    ("任意应用里按热键呼出面板，焦点不丢；直接打字即可用拼音/首字母模糊搜索。", "Press the hotkey in any app — focus stays put. Just type to search with fuzzy pinyin or initials."),
+    ("↑↓ 选择 · Enter 粘贴 · Tab 预览 · Esc 关闭", "↑↓ select · Enter paste · Tab preview · Esc close"),
+    ("按住功能键 + 方向键", "Hold modifier + arrow keys"),
+    ("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴。按键被面板吞掉，不会穿透给系统。", "Keep the summon modifier held after opening: ↑↓ moves, ←→ pages, and releasing pastes. Keys are swallowed by the panel and never leak to the system."),
+    ("批量队列", "Batch queue"),
+    ("Alt+/ 切换 FIFO / LIFO 队列，Ctrl+Enter 按顺序一次贴完全部。", "Alt+/ toggles FIFO / LIFO queue mode; Ctrl+Enter pastes everything in order."),
+    ("预览与资源管理器", "Preview & Explorer"),
+    ("Word / Excel / PPT / Markdown / PDF 与图片原生预览、OCR 可搜；资源管理器里按空格快速预览。", "Native previews and searchable OCR for Word / Excel / PPT / Markdown / PDF and images; press Space in Explorer for Quick Look."),
+    ("文件跳转与悬浮球", "File jump & floating ball"),
+    ("文件对话框里按 Ctrl+G 直达收藏/常用目录；开启悬浮球后桌面常驻队列环，点一下即可呼出。", "Ctrl+G jumps straight to favourite folders in file dialogs; the floating ball gives you an always-on queue ring that opens the panel on click."),
+    // 外观与启动步
+    ("外观与启动", "Appearance & startup"),
+    ("选一个顺眼的外观，并决定 clipx 如何随系统启动。", "Pick the look you like and decide how clipx starts with Windows."),
+    ("外观主题", "Theme"),
+    ("桌面常驻队列环，可拖动，点一下呼出剪贴板", "An always-on desktop ring; drag it anywhere, click to summon the clipboard"),
+    ("登录系统后自动启动 clipx", "Start clipx automatically after you sign in"),
+    ("发现新版本会提示你，点一下即可下载安装", "Prompts you when a new version is out; one click downloads and installs it"),
+    // 完成步
+    ("一切就绪", "You're all set"),
+    ("随时按 {hk} 呼出剪贴板。所有设置都可以在设置窗口里调整，也会即时保存。", "Press {hk} anytime to open your clipboard. Everything can be tuned in Settings and saves as you go."),
+    ("呼出键：{hk}", "Hotkey: {hk}"),
+    ("粘贴方式：{paste}", "Paste: {paste}"),
+    ("外观：{theme}", "Theme: {theme}"),
+    ("悬浮球：{ball}", "Floating ball: {ball}"),
+    ("已开启", "On"),
+    ("已关闭", "Off"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_langid_mapping() {
+        assert_eq!(lang_from_win_id(0x0804), Lang::ZhCn);
+        assert_eq!(lang_from_win_id(0x0404), Lang::ZhTw);
+        assert_eq!(lang_from_win_id(0x0C04), Lang::ZhTw);
+        assert_eq!(lang_from_win_id(0x0409), Lang::En);
+    }
+
+    #[test]
+    fn setting_resolution_and_fallbacks() {
+        assert_eq!(resolve("zh-CN"), Lang::ZhCn);
+        assert_eq!(resolve("zh-TW"), Lang::ZhTw);
+        assert_eq!(resolve("en-US"), Lang::En);
+        // 简体原样返回；英文查表；缺失条目回退中文不 panic。
+        assert_eq!(tr(Lang::ZhCn, "剪贴板"), "剪贴板");
+        assert_eq!(tr(Lang::En, "剪贴板"), "Clipboard");
+        assert_eq!(tr(Lang::En, "不存在的键"), "不存在的键");
+    }
+
+    #[test]
+    fn zh_tw_conversion_handles_words_and_chars() {
+        assert_eq!(to_tw("剪贴板"), "剪貼簿");
+        assert_eq!(to_tw("设置"), "設定");
+        assert!(to_tw("呼出快捷键").contains("快速鍵"));
+        // 繁中静态翻译缓存：同键返回同一地址（leak 有界）。
+        let a = tr(Lang::ZhTw, "剪贴板");
+        let b = tr(Lang::ZhTw, "剪贴板");
+        assert_eq!(a, b);
+        assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()));
+        // 纯 ASCII 不泄漏，原样返回。
+        assert_eq!(tr(Lang::ZhTw, "FIFO"), "FIFO");
+    }
+
+    #[test]
+    fn dynamic_strings_translate_or_fall_back() {
+        let _g = crate::i18n::test_lang_lock();
+        // 当前语言在单测里默认简中（不依赖 CI runner 语言）。
+        assert_eq!(current(), Lang::ZhCn);
+        assert_eq!(tf("任意动态文本"), "任意动态文本");
+        set_lang(Lang::En);
+        assert_eq!(tf("剪贴板"), "Clipboard");
+        assert_eq!(tf("未收录的动态文本"), "未收录的动态文本");
+        set_lang(Lang::ZhCn);
+        assert_eq!(t("剪贴板"), "剪贴板");
+    }
+}
+
+/// 单测里改全局语言的用例共用的互斥锁（避免并行测试互相看到对方的语言）。
+#[cfg(test)]
+pub(crate) fn test_lang_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}

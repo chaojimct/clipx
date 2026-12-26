@@ -686,7 +686,7 @@ impl SettingsWindow {
                         .text_size(px(12.))
                         .text_color(if rec { accent } else { text })
                         .child(if rec {
-                            "按下快捷键… Esc 取消".to_string()
+                            crate::i18n::tf("按下快捷键… Esc 取消")
                         } else {
                             label.clone()
                         })
@@ -753,9 +753,9 @@ impl Render for SettingsWindow {
         for (i, sec) in self.snap.sections.iter().enumerate() {
             if last_group != Some(sec.group) {
                 let label = match sec.group {
-                    NavGroup::Settings => "设置",
-                    NavGroup::Plugins => "插件",
-                    NavGroup::Other => "其他",
+                    NavGroup::Settings => crate::i18n::t("设置"),
+                    NavGroup::Plugins => crate::i18n::t("插件"),
+                    NavGroup::Other => crate::i18n::t("其他"),
                 };
                 nav = nav.child(
                     div().px(px(8.)).pt(px(6.)).pb(px(2.)).text_size(px(10.5))
@@ -809,7 +809,7 @@ impl Render for SettingsWindow {
         }
         nav = nav.child(div().flex_1()).child(
             div().px(px(8.)).pb(px(4.)).text_size(px(11.)).text_color(muted)
-                .child(format!("共 {} 项", self.snap.sections.len())),
+                .child(crate::i18n::tf(&format!("共 {} 项", self.snap.sections.len()))),
         );
 
         // ---- 右详情：标题 + 分组卡片（每组小标题 + 圆角卡片，行内左右两列） ----
@@ -902,7 +902,7 @@ impl Render for SettingsWindow {
                     .child(div().text_size(px(11.)).text_color(muted).child(pv.desc));
                 let mut line = div().w_full().flex().items_center().gap(px(8.))
                     .child(div().flex_1().text_size(px(11.)).text_color(secondary)
-                        .child(format!("状态：{}", pv.state)));
+                        .child(crate::i18n::tf(&format!("状态：{}", pv.state))));
                 if pv.has_btn {
                     let tx = self.evt_tx.clone();
                     let label = pv.btn_label.clone();
@@ -931,7 +931,7 @@ impl Render for SettingsWindow {
             // ---- 短语编辑器 ----
             if sec.phrases {
                 detail = detail.child(
-                    div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("快捷短语"),
+                    div().pt(px(6.)).text_size(px(11.)).text_color(muted).child(crate::i18n::t("快捷短语")),
                 );
                 let mut list = div().w_full().flex().flex_col().gap(px(6.));
                 for (pi, line) in self.snap.phrase.rows.iter().enumerate() {
@@ -962,7 +962,7 @@ impl Render for SettingsWindow {
                                 .border_color(border).bg(surface).flex().items_center()
                                 .text_size(px(12.)).text_color(text).cursor_pointer()
                                 .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
-                                .child("新增空短语")
+                                .child(crate::i18n::t("新增空短语"))
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                     let _ = tx_add.send(AppEvt::PhraseAdd);
                                     cx.stop_propagation();
@@ -972,7 +972,7 @@ impl Render for SettingsWindow {
                             div().h(px(28.)).px(px(12.)).rounded(px(6.)).border_1()
                                 .border_color(rgba_hex(pal.danger, 0x88)).bg(surface)
                                 .flex().items_center().text_size(px(12.)).text_color(danger)
-                                .cursor_pointer().child("删除选中")
+                                .cursor_pointer().child(crate::i18n::t("删除选中"))
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                     let _ = tx_del.send(AppEvt::PhraseDel);
                                     cx.stop_propagation();
@@ -983,19 +983,19 @@ impl Render for SettingsWindow {
                 detail = detail
                     .child(
                         div().flex().items_center().gap(px(12.))
-                            .child(div().w(px(120.)).text_size(px(12.5)).text_color(text).child("触发词"))
+                            .child(div().w(px(120.)).text_size(px(12.5)).text_color(text).child(crate::i18n::t("触发词")))
                             .child(inline_field(&self.trig, 220., pal)),
                     )
                     .child(
                         div().flex().items_center().gap(px(12.))
-                            .child(div().w(px(120.)).text_size(px(12.5)).text_color(text).child("正文"))
+                            .child(div().w(px(120.)).text_size(px(12.5)).text_color(text).child(crate::i18n::t("正文")))
                             .child(inline_field(&self.body, 280., pal)),
                     );
             }
 
             // ---- 高级：穿透规则 / 排除应用 / 最近进程 ----
             if sec.id == "advanced" {
-                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("穿透规则"));
+                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child(crate::i18n::t("穿透规则")));
                 let mut list = div().w_full().flex().flex_col().gap(px(6.));
                 for (i, r) in self.snap.rule_rows.iter().enumerate() {
                     let tx = self.evt_tx.clone();
@@ -1007,7 +1007,7 @@ impl Render for SettingsWindow {
                                 div().h(px(24.)).px(px(10.)).rounded(px(6.)).border_1()
                                     .border_color(rgba_hex(pal.danger, 0x88)).text_size(px(11.))
                                     .text_color(danger).flex().items_center().cursor_pointer()
-                                    .child("删除")
+                                    .child(crate::i18n::t("删除"))
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         let _ = tx.send(AppEvt::RuleDel(idx));
                                         cx.stop_propagation();
@@ -1017,8 +1017,8 @@ impl Render for SettingsWindow {
                 }
                 detail = detail.child(list);
                 detail = detail
-                    .child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("排除应用"))
-                    .child(div().text_size(px(11.)).text_color(muted).child("前台属于这些进程时，全局热键不触发"));
+                    .child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child(crate::i18n::t("排除应用")))
+                    .child(div().text_size(px(11.)).text_color(muted).child(crate::i18n::t("前台属于这些进程时，全局热键不触发")));
                 let mut list = div().w_full().flex().flex_col().gap(px(6.));
                 for (i, r) in self.snap.excl_rows.iter().enumerate() {
                     let tx = self.evt_tx.clone();
@@ -1030,7 +1030,7 @@ impl Render for SettingsWindow {
                                 div().h(px(24.)).px(px(10.)).rounded(px(6.)).border_1()
                                     .border_color(rgba_hex(pal.danger, 0x88)).text_size(px(11.))
                                     .text_color(danger).flex().items_center().cursor_pointer()
-                                    .child("删除")
+                                    .child(crate::i18n::t("删除"))
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         let _ = tx.send(AppEvt::ExclDel(idx));
                                         cx.stop_propagation();
@@ -1039,7 +1039,7 @@ impl Render for SettingsWindow {
                     );
                 }
                 detail = detail.child(list);
-                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("最近进程"));
+                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child(crate::i18n::t("最近进程")));
                 let mut list = div().w_full().flex().flex_col().gap(px(4.));
                 for (i, r) in self.snap.procs.iter().enumerate() {
                     let on = i == self.snap.proc_index;
@@ -1064,7 +1064,7 @@ impl Render for SettingsWindow {
                             .border_color(border).bg(surface).flex().items_center()
                             .text_size(px(12.)).text_color(text).cursor_pointer()
                             .hover(|s| s.bg(rgba_hex(pal.mode, 0x14)))
-                            .child("添加到排除")
+                            .child(crate::i18n::t("添加到排除"))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let _ = tx.send(AppEvt::ExclAdd);
                                 cx.stop_propagation();
@@ -1075,7 +1075,7 @@ impl Render for SettingsWindow {
 
             // ---- filejump：自定义对话框列表 ----
             if sec.id == "filejump" {
-                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("已收录窗口"));
+                detail = detail.child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child(crate::i18n::t("已收录窗口")));
                 let mut list = div().w_full().flex().flex_col().gap(px(6.));
                 for (i, r) in self.snap.custom_rows.iter().enumerate() {
                     let tx = self.evt_tx.clone();
@@ -1087,7 +1087,7 @@ impl Render for SettingsWindow {
                                 div().h(px(24.)).px(px(10.)).rounded(px(6.)).border_1()
                                     .border_color(rgba_hex(pal.danger, 0x88)).text_size(px(11.))
                                     .text_color(danger).flex().items_center().cursor_pointer()
-                                    .child("删除")
+                                    .child(crate::i18n::t("删除"))
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         let _ = tx.send(AppEvt::CustomDel(idx));
                                         cx.stop_propagation();
@@ -1101,7 +1101,7 @@ impl Render for SettingsWindow {
             // ---- about：老版迁移卡片 ----
             if sec.id == "about" && self.snap.legacy_visible {
                 detail = detail
-                    .child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child("老版 ClipboardX 迁移收尾"))
+                    .child(div().pt(px(6.)).text_size(px(11.)).text_color(muted).child(crate::i18n::t("老版 ClipboardX 迁移收尾")))
                     .child(div().text_size(px(12.)).text_color(secondary).child(self.snap.legacy_status.clone()));
                 let tx = self.evt_tx.clone();
                 let en = self.snap.legacy_has_autostart && !self.snap.legacy_busy;
@@ -1110,7 +1110,7 @@ impl Render for SettingsWindow {
                         .flex().items_center().text_size(px(12.))
                         .text_color(paint(0xFFFFFF))
                         .when(en, |this| this.cursor_pointer())
-                        .child(if self.snap.legacy_busy { "处理中…" } else { "停用老版开机自启" })
+                        .child(if self.snap.legacy_busy { crate::i18n::t("处理中…") } else { crate::i18n::t("停用老版开机自启") })
                         .when(en, |this| {
                             this.on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let _ = tx.send(AppEvt::LegacyDisableAutostart);
@@ -1120,7 +1120,7 @@ impl Render for SettingsWindow {
                 );
                 detail = detail.child(
                     div().text_size(px(11.5)).text_color(danger)
-                        .child("停用只移除开机自启，不动老版程序与历史数据。确认历史已导入后，可运行老版卸载程序——卸载时选「否」保留数据，切勿选「是」（会一并删除历史库）。"),
+                        .child(crate::i18n::t("停用只移除开机自启，不动老版程序与历史数据。确认历史已导入后，可运行老版卸载程序——卸载时选「否」保留数据，切勿选「是」（会一并删除历史库）。")),
                 );
             }
         }
@@ -1151,7 +1151,7 @@ impl Render for SettingsWindow {
                     .border_color(rgba_hex(pal.separator, 0xA0))
                     .child({
                         let t = div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(text)
-                            .child("设置");
+                            .child(crate::i18n::t("设置"));
                         if cfg!(target_os = "macos") {
                             // 居中显示（对齐系统窗口标题的位置）。
                             t.flex_1().text_center()
@@ -1203,7 +1203,7 @@ impl Render for SettingsWindow {
                     .gap(px(10.))
                     .child(
                         div().text_size(px(11.)).text_color(muted).child(
-                            "左侧选条目，右侧调；所有改动即时生效并落盘（危险操作二次确认），无需保存。",
+                            crate::i18n::t("左侧选条目，右侧调；所有改动即时生效并落盘（危险操作二次确认），无需保存。"),
                         ),
                     )
                     .child(
@@ -1222,8 +1222,8 @@ impl Render for SettingsWindow {
                                 .border_1().border_color(accent).p(px(18.))
                                 .flex().flex_col().items_center().gap(px(6.))
                                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(text).child("按下快捷键…"))
-                                .child(div().text_size(px(11.)).text_color(muted).child("Esc 取消")),
+                                    .text_color(text).child(crate::i18n::t("按下快捷键…")))
+                                .child(div().text_size(px(11.)).text_color(muted).child(crate::i18n::t("Esc 取消"))),
                         ),
                 )
             })

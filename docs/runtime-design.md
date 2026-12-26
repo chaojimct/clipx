@@ -1,6 +1,6 @@
 # clipx 输入增强 runtime 设计（当前落地 + 演进）
 
-> 状态：v2.2 · 2026-12-26 · 对应 **v0.10.50**。本文记录“输入增强 runtime”理念的**实际落地范围**与后续演进边界；不是当前全部已实现功能的清单（当前全量功能见 [PRD.md](PRD.md) / [ARCHITECTURE.md](ARCHITECTURE.md)）。
+> 状态：v2.2 · 2026-12-26 · 对应 **v0.11.0**。本文记录“输入增强 runtime”理念的**实际落地范围**与后续演进边界；不是当前全部已实现功能的清单（当前全量功能见 [PRD.md](PRD.md) / [ARCHITECTURE.md](ARCHITECTURE.md)）。
 
 ## 1. 定位
 

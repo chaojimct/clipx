@@ -1,6 +1,6 @@
 # clipx 产品需求文档（PRD）
 
-> 状态：v2.4 · 2026-12-26 · 对应版本 **v0.10.50** · 配套：[ARCHITECTURE.md](ARCHITECTURE.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
+> 状态：v2.4 · 2026-12-26 · 对应版本 **v0.11.0** · 配套：[ARCHITECTURE.md](ARCHITECTURE.md)、[INTERACTIONS.md](INTERACTIONS.md)、[ROADMAP.md](ROADMAP.md)。
 
 ## 1. 产品定位
 

@@ -93,7 +93,7 @@ pub fn sections(
     vault_busy: bool,
     vault_msg: &str,
 ) -> Vec<SectionInfo> {
-    vec![
+    let mut secs = vec![
         regular_section(s, clear_armed, clear_unpinned_armed),
         clipboard_section(s, win),
         search_section(s),
@@ -106,7 +106,51 @@ pub fn sections(
         shell_preview_plugin(s),
         space_preview_plugin(s),
         about_section(s, win, settings_path),
-    ]
+    ];
+    localize_sections(&mut secs);
+    secs
+}
+
+/// 按当前界面语言（`crate::i18n::current()`）就地翻译整棵设置树。
+///
+/// 所有 `&'static str` 字段走 `t`（简中原样返回、英文查表、繁中转换缓存）；
+/// 动态 `String`（下拉当前文案 / 按钮 / 提示条 / 录制占位）走 `tf`。
+/// 下拉当前文案从翻译后的候选表反查，保证「当前值文案 == 对应候选项」单测恒成立。
+fn localize_sections(secs: &mut [SectionInfo]) {
+    use crate::i18n::{t, tf};
+    for sec in secs.iter_mut() {
+        sec.name = t(sec.name);
+        sec.note = t(sec.note);
+        for r in sec.rows.iter_mut() {
+            r.label = t(r.label);
+            r.help = t(r.help);
+            r.group = t(r.group);
+            match &mut r.kind {
+                CfgKind::Choice {
+                    value,
+                    label,
+                    options,
+                    ..
+                } => {
+                    for (_, l) in options.iter_mut() {
+                        *l = tf(l);
+                    }
+                    if let Some((_, l)) = options.iter().find(|(v, _)| v == value) {
+                        *label = l.clone();
+                    } else {
+                        *label = tf(label);
+                    }
+                }
+                CfgKind::Action { label, .. } => *label = tf(label),
+                CfgKind::Info { text, .. } => *text = tf(text),
+                CfgKind::Record { label, .. } => *label = tf(label),
+                CfgKind::Toggle { .. }
+                | CfgKind::Text { .. }
+                | CfgKind::Slider { .. }
+                | CfgKind::Progress { .. } => {}
+            }
+        }
+    }
 }
 
 /// 给一组连续行打上子分组标题（渲染为小标题 + 卡片；同组行连续）。
@@ -400,6 +444,16 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
         ),
     );
     let mut rows: Vec<CfgRow> = Vec::new();
+    rows.extend(with_group(
+        "界面",
+        vec![ch(
+            "界面语言",
+            "立即生效，也决定新手引导与托盘菜单的语言",
+            "language",
+            &s.language,
+            crate::i18n::LANG_OPTIONS,
+        )],
+    ));
     rows.extend(with_group("启动与悬浮球", startup));
     rows.extend(with_group(
         "数据与维护",

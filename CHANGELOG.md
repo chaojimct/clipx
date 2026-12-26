@@ -2,6 +2,22 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.11.0 — 2026-12-26
+
+- **国际化：简体中文 / 繁體中文 / English 三语界面**：
+  - **语言解析**：新增 `i18n.rs`（`Lang::{ZhCn, ZhTw, En}`）；设置项 `language` 取值 `system`（默认）/ `zh-CN` / `zh-TW` / `en-US`，`system` 时 Windows 读 `GetUserDefaultUILanguage`（0x0404/0x0C04/0x1404 判繁中，其余中文判简中，非中文判 English），macOS / Linux 读 `LC_ALL` / `LC_MESSAGES` / `LANG`；单测环境恒默认简中，避免英文 CI runner 影响既有中文断言。
+  - **翻译接口**：`t(&'static str)` / `tf(&str)`（带 `{}` 占位与运行时片段）/ `tr(Lang, &'static str)`；英文词典覆盖设置项（含下拉候选、分组、说明）、设置窗、托盘菜单、主面板 / 密码库 / 引导窗标题、引导页全部文案；繁體中文经词表（`资源管理器→檔案總管`、`剪贴板→剪貼簿`、`快捷键→快速鍵`、`粘贴→貼上` 等）加字表逐字转换并缓存结果。
+  - **接入位置**：`section.rs` 全量本地化并新增「设置 → 常规 → 界面 → 界面语言」下拉（即时生效，同时决定托盘菜单、设置项与引导页语言）；`gpui_settings.rs` 导航分组、计数、状态、快捷短语、穿透规则、老版迁移等 27 处界面文案；`tray.rs` / `logic.rs` 托盘菜单与勾选项；`mac_win.rs` 菜单栏；引导页与主面板 / 设置窗 / 密码库窗标题；`settings.rs` 新增 `language` 与 `onboarding_version` 字段（旧配置缺省自动兼容，非法语言值归一为 `system`）。
+- **首次安装 / 升级后的新手引导页（Onboarding）**：
+  - **触发规则**：新增 `onboarding.rs`，`entry_mode(onboarding_version, settings_existed, current)`：`onboarding_version` 已等于当前版本则不弹；否则没有旧配置（首次安装）走 `FirstRun` 步骤表（欢迎 → 呼出热键 → 粘贴方式 → 关键功能 → 外观 → 完成），已有旧配置（升级）走 `Upgrade` 步骤表（本版新功能 → 呼出热键 → 粘贴方式 → 外观 → 完成）；完成后写入 `onboarding_version`，同一版本不再重复弹出。
+  - **引导窗口**：新增 `gpui_onboarding.rs`，760×580 独立 GPUI 窗口（标题「Clipx 引导」，可拖动、`Esc` 跳过、`Enter` 下一步、窗口关闭按跳过处理），头部 3px 进度条 + 「第 N / M 步」页脚，支持上一步 / 下一步 / 跳过引导 / 开始使用 / 打开设置。步骤内容：欢迎（语言选择）、本版新功能、呼出热键（`Alt+反引号` / `Ctrl+反引号` 两档预设 + 是否接管 `Win+V`）、粘贴方式（`Ctrl+V` / `Shift+Insert` + 双击粘贴 / 模拟键入 / 贴到光标处）、关键功能五张卡（呼出即搜、按住功能键 + 方向键导航、批量队列、空格预览与预览窗格、行内补全）、外观（跟随系统 / 深色 / 浅色 + 悬浮球 / 开机自启 / 更新检查）、完成摘要（呼出键 / 粘贴方式 / 外观 / 悬浮球）。
+  - **当场生效**：引导页内所有选择都经既有配置通道即时写回并刷新运行中状态（`CfgChoice` 新增 `language`、`hotkey` 两项；其余复用既有键），无需重启；`apply_live_settings` 同步刷新当前语言。
+  - **随时重看**：托盘菜单 / macOS 菜单栏新增「新手引导」项（`ID_ONBOARDING`），点击以 `Manual` 模式重新打开完整引导；托盘「再点一次确认清空」的二次确认判断同时识别英文 `Confirm` 文案。
+- **文档与官网**：
+  - 重写 `README.md`（徽标、核心亮点、功能总览、快捷键速查、安装、平台支持、架构与文档索引），补 MIT `LICENSE`。
+  - 新增 `site/` 介绍网站（`index.html` / `styles.css` / `app.js` / SVG 品牌资源，中英双语切换、滚动出场、应用窗口 mockup、快捷键与键盘交互演示、动态拉取最新 Release 下载链接），`.github/workflows/pages.yml` 自动部署至 GitHub Pages：<https://chaojimct.github.io/clipx/>。
+- **验证**：`cargo check -p clipx-app --bin clipx --locked` 0 error；`cargo test -p clipx-app --bin clipx --locked` 367 passed / 0 failed / 6 ignored（新增 i18n 4 项、onboarding 5 项）。
+
 ## v0.10.50 — 2026-12-26
 
 - **修复按住 Win 时方向键仍穿透（Win+↑/↓/←/→ 仍会贴靠 / 最大化 / 最小化）**：

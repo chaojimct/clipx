@@ -422,6 +422,10 @@ pub enum AppEvt {
     VaultDialogAction(String),
     /// 插件管理窗口关闭（叉号；无草稿可丢）。
     PluginClose,
+    /// 新手引导：打开（启动自动引导 / 托盘「新手引导」/ 完成页打开设置后返回）。
+    OnboardingOpen,
+    /// 新手引导：步骤动作（next / back / skip / done / settings，见 onboarding::parse_nav）。
+    OnboardingAction(String),
 }
 
 /// 右键上下文菜单动作
@@ -2162,6 +2166,9 @@ struct State {
     /// 逻辑线程直接 upgrade 恒返回 None，故开/关状态用本位跟踪，
     /// 置位于 PluginWindowReady / PluginClose，见对应臂）。
     plugin_open: bool,
+    /// 新手引导当前模式（None = 未打开）与步骤下标（会话态，不落盘）。
+    onboarding_mode: Option<crate::onboarding::Mode>,
+    onboarding_step: usize,
     /// 短语编辑器选中行（统一窗口侧）。
     plugin_phrase_index: usize,
     /// 统一窗口清空历史两段确认武装位。
@@ -2354,6 +2361,8 @@ impl State {
 
             plugin_selected: 0,
             plugin_open: false,
+            onboarding_mode: None,
+            onboarding_step: 0,
             plugin_phrase_index: 0,
             plugin_clear_armed: false,
             plugin_clear_unpinned_armed: false,
@@ -2514,8 +2523,12 @@ pub fn spawn(
                     .name("clipx-preview".into())
                     .spawn(move || preview_worker(rx, store, evt_tx, xlsx_full_tx, pptx_full_tx));
             }
+            // 引导判定要用「设置文件在启动前是否存在」区分全新安装 / 老用户升级：
+            // State::new 之后各处保存可能落盘，所以先取快照。
+            let onboarding_settings_existed = deps.settings_path.exists();
             let mut state = State::new(&deps, preview_tx);
             publish_float_ball(&state, &deps);
+            startup_onboarding(&mut state, &deps, onboarding_settings_existed);
             let clipboard = ClipboardContext::new().ok();
             // 密码库开启时启动即探活一次（后台 ~4s）：用户首次打开设置窗时
             // 阶段已是探活结论（登录/解锁按钮直接就位），不用对着快速快照
@@ -2778,6 +2791,24 @@ fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str, value: &str) -
             Some(v) => s.ocr_engine = v.to_string(),
             None => return false,
         },
+        // 界面语言：即时生效（apply_live_settings 里同步 i18n 全局语言）。
+        "language" => match one_of(value, &["system", "zh-CN", "zh-TW", "en-US"]) {
+            Some(v) => s.language = v.to_string(),
+            None => return false,
+        },
+        // 新手引导的热键预设：Alt+` / Ctrl+`（只改主呼出键；其它热键不动）。
+        "hotkey" => {
+            let key = 0xC0u32; // VK_OEM_3（`~）
+            match value {
+                "Alt" => {
+                    s.hotkey = crate::settings::Hotkey::new(crate::settings::MOD_ALT, key)
+                }
+                "Ctrl" => {
+                    s.hotkey = crate::settings::Hotkey::new(crate::settings::MOD_CONTROL, key)
+                }
+                _ => return false,
+            }
+        }
         _ => return false,
     }
     true
@@ -2940,6 +2971,111 @@ fn open_unified_window(state: &mut State, deps: &LogicDeps) {
     let snap = plugin_win_snapshot(state, deps);
     state.plugin_open = true;
     crate::plugin_win::open(snap, state.plugin_selected, anchor);
+}
+
+// ===== 新手引导（onboarding，见 onboarding.rs / gpui_onboarding.rs）=====
+
+/// 构造引导页快照（与设置实时值同源；每次动作 / 配置变化都重算）。
+fn onboarding_snapshot(state: &State) -> crate::onboarding::OnboardingSnapshot {
+    let s = &state.settings;
+    crate::onboarding::OnboardingSnapshot {
+        mode: state
+            .onboarding_mode
+            .unwrap_or(crate::onboarding::Mode::Manual),
+        step: state.onboarding_step,
+        version: crate::onboarding::APP_VERSION.to_string(),
+        language: s.language.clone(),
+        hotkey_text: s.hotkey.display(),
+        hotkey_preset: crate::onboarding::hotkey_preset(
+            s.hotkey.modifiers,
+            s.hotkey.key,
+            crate::settings::MOD_ALT,
+            crate::settings::MOD_CONTROL,
+        ),
+        replace_win_v: s.replace_win_v,
+        paste_mode: s.paste_mode.clone(),
+        paste_double_click: s.paste_double_click,
+        paste_simulate: s.paste_simulate,
+        paste_touch_top: s.paste_touch_top,
+        theme: s.theme.clone(),
+        floating_ball: s.floating_ball_enabled,
+        run_at_startup: s.run_at_startup,
+        check_updates: s.check_updates,
+        dark: theme_dark(&state.settings),
+        glass: theme_glass(&state.settings),
+    }
+}
+
+/// 引导开着时推一帧刷新；没开时什么也不做。
+fn push_onboarding(state: &State) {
+    if state.onboarding_mode.is_none() {
+        return;
+    }
+    crate::onboarding::push(onboarding_snapshot(state));
+}
+
+/// 打开引导（启动自动引导 / 托盘「新手引导」）。
+fn open_onboarding(state: &mut State, deps: &LogicDeps, mode: crate::onboarding::Mode) {
+    let anchor = popup_anchor();
+    if state.visible {
+        hide_popup(state);
+    }
+    state.onboarding_mode = Some(mode);
+    state.onboarding_step = 0;
+    crate::onboarding::open(onboarding_snapshot(state), anchor);
+    let _ = deps;
+}
+
+/// 启动时自动引导判定：全新安装 → 首次引导；老配置升到新版本 → 升级引导；
+/// 本版本已完成过 → 不弹。
+fn startup_onboarding(state: &mut State, deps: &LogicDeps, settings_existed: bool) {
+    if let Some(mode) = crate::onboarding::entry_mode(
+        &state.settings.onboarding_version,
+        settings_existed,
+        crate::onboarding::APP_VERSION,
+    ) {
+        open_onboarding(state, deps, mode);
+    }
+}
+
+/// 引导结束（完成 / 跳过 / 关窗）：把当前版本记进 `onboarding_version` 并落盘。
+fn finish_onboarding(state: &mut State, deps: &LogicDeps) {
+    state.onboarding_mode = None;
+    state.onboarding_step = 0;
+    if state.settings.onboarding_version != crate::onboarding::APP_VERSION {
+        state.settings.onboarding_version = crate::onboarding::APP_VERSION.to_string();
+        let _ = crate::settings::save(&deps.settings_path, &state.settings);
+    }
+    crate::onboarding::hide();
+}
+
+/// 引导步骤动作分发（next / back / skip / done / settings）。
+fn onboarding_action(state: &mut State, deps: &LogicDeps, action: &str) {
+    use crate::onboarding::Nav;
+    let Some(mode) = state.onboarding_mode else {
+        return;
+    };
+    match crate::onboarding::parse_nav(action) {
+        Some(Nav::Next) => {
+            let total = crate::onboarding::steps(mode).len();
+            if state.onboarding_step + 1 >= total {
+                finish_onboarding(state, deps);
+            } else {
+                state.onboarding_step += 1;
+                crate::onboarding::push(onboarding_snapshot(state));
+            }
+        }
+        Some(Nav::Back) => {
+            state.onboarding_step = state.onboarding_step.saturating_sub(1);
+            crate::onboarding::push(onboarding_snapshot(state));
+        }
+        Some(Nav::Skip) | Some(Nav::Done) => finish_onboarding(state, deps),
+        Some(Nav::Settings) => {
+            finish_onboarding(state, deps);
+            open_unified_window_at(state, deps, "regular");
+        }
+        None => {}
+    }
 }
 
 fn plugin_win_snapshot(
@@ -3911,6 +4047,14 @@ fn handle(
             state.plugin_open = false;
             crate::plugin_win::hide();
         }
+        // 托盘「新手引导」/ 启动自动引导：完整功能巡礼（Manual 形态）。
+        AppEvt::OnboardingOpen => {
+            open_onboarding(state, deps, crate::onboarding::Mode::Manual);
+        }
+        // 引导窗按钮：下一步 / 上一步 / 跳过 / 开始使用 / 打开设置。
+        AppEvt::OnboardingAction(action) => {
+            onboarding_action(state, deps, &action);
+        }
         AppEvt::VaultPopupBtn => {
             // 弹窗左下角按钮：忙就直说；已解锁点按即锁定；否则 Hello 优先，主密码兜底。
             // 总开关关着时弹窗里不会有 vault 行/按钮，拒收兜底。
@@ -4207,6 +4351,8 @@ fn handle(
                         crate::hello::clear_session(&data_dir_of(deps));
                     }
                     crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
+                    // 引导页可能正开着（如切语言/切主题/开关悬浮球）→ 顺带刷新一帧。
+                    push_onboarding(state);
                 }
             }
         }
@@ -4238,6 +4384,7 @@ fn handle(
                         notify_error(state, deps, err);
                     }
                     crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
+                    push_onboarding(state);
                 }
             }
         }
@@ -13692,6 +13839,9 @@ fn apply_live_settings(
     let want_shell_preview = state.settings.explorer_preview_handler_enabled;
     let want_space_preview = state.settings.explorer_space_preview_enabled;
     let s = &state.settings;
+    // 界面语言：每次保存设置都重算一次（切语言 / 跟随系统都走这里），
+    // 之后的 refresh_tray 与下次 push 的 sections() 即按新语言出文案。
+    crate::i18n::set_from_setting(&s.language);
     crate::space_preview::set_default_style(crate::space_preview::style_from_settings(s));
     // vault 可执行路径变了 → 重建会话（旧会话丢弃）并清查询缓存。
     // 按解析后路径比（默认 "bw" 且内建包就绪时跟随内建绝对路径，不用改配置）。
@@ -14042,15 +14192,19 @@ fn refresh_tray(state: &State, deps: &LogicDeps) {
         return;
     };
     let paused = crate::policy::is_capture_paused();
-    let pause_label = if paused { "继续采集" } else { "暂停采集" };
+    let pause_label = if paused {
+        crate::i18n::t("继续采集")
+    } else {
+        crate::i18n::t("暂停采集")
+    };
     let armed = state
         .clear_armed_at
         .map(|t| t.elapsed() < Duration::from_secs(5))
         .unwrap_or(false);
     let clear_label = if armed {
-        "再点一次确认清空"
+        crate::i18n::t("再点一次确认清空")
     } else {
-        "清空历史"
+        crate::i18n::t("清空历史")
     };
     let tip = {
         let batch = match state.settings.batch_mode.as_str() {
@@ -14073,7 +14227,7 @@ fn refresh_tray(state: &State, deps: &LogicDeps) {
         tip,
         pause_label: pause_label.into(),
         clear_label: clear_label.into(),
-        about_label: "关于 clipx".into(),
+        about_label: crate::i18n::t("关于 clipx").into(),
         icon,
         icon_w,
         icon_h,
@@ -14129,9 +14283,9 @@ pub(crate) fn initial_tray_state(settings: &crate::settings::Settings) -> crate:
     let (icon, icon_w, icon_h) = tray_icon_rgba(&settings.batch_mode);
     crate::tray::TrayState {
         tip,
-        pause_label: if paused { "继续采集" } else { "暂停采集" }.into(),
-        clear_label: "清空历史".into(),
-        about_label: "关于 clipx".into(),
+        pause_label: crate::i18n::t(if paused { "继续采集" } else { "暂停采集" }).into(),
+        clear_label: crate::i18n::t("清空历史").into(),
+        about_label: crate::i18n::t("关于 clipx").into(),
         icon,
         icon_w,
         icon_h,

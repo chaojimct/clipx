@@ -134,6 +134,7 @@ mod win {
     const ID_SETTINGS: usize = 4;
     const ID_ABOUT: usize = 5;
     const ID_QUIT: usize = 6;
+    const ID_ONBOARDING: usize = 7;
 
     struct Shared {
         evt_tx: Sender<AppEvt>,
@@ -323,19 +324,23 @@ mod win {
     unsafe fn show_menu(sh: &Shared) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let st = sh.state.lock().unwrap().clone();
-        append(menu, MF_STRING, ID_TOGGLE, "显示 / 隐藏");
+        append(menu, MF_STRING, ID_TOGGLE, crate::i18n::t("显示 / 隐藏"));
         append(menu, MF_STRING, ID_PAUSE, &st.pause_label);
-        let clear_flags = if st.clear_label.contains("确认") {
+        let clear_flags = if st.clear_label.contains("确认")
+            || st.clear_label.contains("confirm")
+            || st.clear_label.contains("Confirm")
+        {
             MF_STRING
         } else {
             MF_STRING
         };
         append(menu, clear_flags, ID_CLEAR, &st.clear_label);
         append(menu, MF_SEPARATOR, 0, "");
-        append(menu, MF_STRING, ID_SETTINGS, "设置");
+        append(menu, MF_STRING, ID_SETTINGS, crate::i18n::t("设置"));
+        append(menu, MF_STRING, ID_ONBOARDING, crate::i18n::t("新手引导"));
         append(menu, MF_STRING, ID_ABOUT, &st.about_label);
         append(menu, MF_SEPARATOR, 0, "");
-        append(menu, MF_STRING, ID_QUIT, "退出");
+        append(menu, MF_STRING, ID_QUIT, crate::i18n::t("退出"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -365,6 +370,9 @@ mod win {
             }
             ID_SETTINGS => {
                 let _ = sh.evt_tx.send(AppEvt::OpenPlugin);
+            }
+            ID_ONBOARDING => {
+                let _ = sh.evt_tx.send(AppEvt::OnboardingOpen);
             }
             ID_ABOUT => {
                 let _ = sh.evt_tx.send(AppEvt::OpenPluginAt("about".to_string()));

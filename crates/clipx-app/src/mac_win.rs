@@ -783,6 +783,11 @@ define_class!(
             send_evt(AppEvt::OpenPlugin);
         }
 
+        #[unsafe(method(onboarding:))]
+        fn onboarding(&self, _sender: Option<&AnyObject>) {
+            send_evt(AppEvt::OnboardingOpen);
+        }
+
         #[unsafe(method(about:))]
         fn about(&self, _sender: Option<&AnyObject>) {
             send_evt(AppEvt::OpenPluginAt("about".to_string()));
@@ -871,15 +876,16 @@ pub fn install_status_item(evt_tx: mpsc::Sender<AppEvt>) {
         it.setTag(tag);
         menu.addItem(&it);
     };
-    add("显示 / 隐藏剪贴板", sel!(toggle:), 1);
+    add(crate::i18n::t("显示 / 隐藏剪贴板"), sel!(toggle:), 1);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add("暂停采集", sel!(pause:), TAG_PAUSE);
-    add("清空历史", sel!(clear:), TAG_CLEAR);
+    add(crate::i18n::t("暂停采集"), sel!(pause:), TAG_PAUSE);
+    add(crate::i18n::t("清空历史"), sel!(clear:), TAG_CLEAR);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add("设置…", sel!(settings:), 4);
-    add("关于 clipx", sel!(about:), TAG_ABOUT);
+    add(crate::i18n::t("设置…"), sel!(settings:), 4);
+    add(crate::i18n::t("新手引导"), sel!(onboarding:), 7);
+    add(crate::i18n::t("关于 clipx"), sel!(about:), TAG_ABOUT);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add("退出 clipx", sel!(quitApp:), 6);
+    add(crate::i18n::t("退出 clipx"), sel!(quitApp:), 6);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
 
