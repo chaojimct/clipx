@@ -29,7 +29,7 @@ Windows 为主力平台（完整能力），macOS 核心链路可用，Linux 构
 | 🔒 | **纯本地、零依赖** | Rust + GPUI 原生渲染，无 Electron / 无 WebView；SQLite（WAL + FTS5）单文件存储，所有数据都在 exe 同级 `Data/`，整个目录可随盘迁移 |
 | 🔍 | **中文搜索到位** | 全拼、首字母、次读音与常见模糊音（`z/zh`、`c/ch`、`s/sh`、`an/ang`、`en/eng`、`in/ing`）开箱即用 |
 | 📚 | **不只能存文本** | 文本 / 富文本 / 图片 / 文件列表全采集；Office、Markdown、PDF、ODF 原生渲染预览，图片 OCR 与二维码识别、文字可拖选复制 |
-| 🧩 | **输入增强一整套** | 批量队列（FIFO / LIFO）、行内补全、光标定位、文件对话框跳转、密码库只读填充、资源管理器空格预览与预览窗格 |
+| 🧩 | **输入增强五件套** | **文件夹快速跳转**（`Ctrl+G`）、**文件快搜**（FindX / Everything / Spotlight）、**预览窗格替代**（`IPreviewHandler`）、**空格预览**（Quick Look 式）、**图片 OCR**；再加批量队列（FIFO / LIFO）、行内补全、光标定位与密码库只读填充 |
 | 🌍 | **多语言 & 引导** | 简体中文 / 繁體中文 / English（可跟随系统），首次安装与升级后都有一步步的功能引导与关键配置选择 |
 
 ---
@@ -67,7 +67,7 @@ Windows 为主力平台（完整能力），macOS 核心链路可用，Linux 构
 - **只读场景选区锚点**：无法输入光标的应用 / 网页中，拖选或双击选词并 `Ctrl+C` 后，队列 HUD 以选区收笔点为锚点展示；点击别处、切换前台窗口、开始打字或闲置超时后自动失效。
 - 浮窗跟随**平滑动画**（默认开启，可配置关闭）：约 150ms 缓出滑动，目标连续变化从当前位置接续、不回跳。
 
-### OCR、二维码与富文档预览
+### OCR 识别、二维码与富文档预览
 - 默认启用 **RapidOCR**（ONNX / PP-OCRv6 small，DirectML 加速），模型按需下载到 `Data/ocr-models/`；失败或未启用时回退 Windows Media OCR；macOS 使用系统 Vision。
 - 识别结果保留行框与词框：预览图上悬停高亮、单击选词、框选多行按阅读序复制；文件条目内的图片自动进入 OCR 队列（schema v13 `file_ocr` 表）并可被搜索命中。
 - 富文档复用两个独立库：
@@ -75,11 +75,14 @@ Windows 为主力平台（完整能力），macOS 核心链路可用，Linux 构
   - **`xdoc-gpui`**：GPUI 原生渲染——docx / markdown 虚拟滚动、xlsx 多工作表虚拟表格、pptx 按页虚拟滚动（首屏前 3 页秒开 + 后台补全）、PDF 纸张样式单页渲染；`SelectableStyledText` 让文档文字可拖选复制。
 - 解析上限与降级：结构化文档 64 MB、Markdown 16 MB；超限或失败自动降级元数据卡，预览永不 panic。
 
-### 资源管理器与系统集成
-- **空格预览（Quick Look 式）**：资源管理器选中文件按空格弹出预览浮窗，再按空格 / `Esc` 关闭；点击别处或焦点进入编辑框自动收起；与右侧预览窗格可同时使用。
-- **预览窗格（`IPreviewHandler` 插件）**：把 clipx 注册为资源管理器预览窗格处理器（HKCU，备份并覆盖原处理器），覆盖图片、PDF、Office、Markdown、文本代码等；由同一个 GPUI `PreviewFloat` 贴齐预览窗格渲染，拖动资源管理器实时跟随；支持异步 OCR 与本地二维码识别（`rqrr`，不联网）。
-- **文件对话框跳转**：`Ctrl+G` 呼出，收藏 / 最近文件夹 + 模糊搜索；Windows 通过 `ClipboardXShellNavigate` 原生 DLL 驱动，macOS 通过 AX + `Cmd+Shift+G`。
-- **快速查找**：Windows 支持 Everything / FindX / 当前目录降级；macOS 使用 Spotlight（`mdfind`）。
+### 系统级输入增强（五件套）
+- **📁 文件夹快速跳转（`Ctrl+G`）**：在任意「打开 / 保存」对话框呼出，**收藏 / 最近文件夹 + 模糊搜索**，敲几个字直达目标目录。Windows 通过 `ClipboardXShellNavigate` 原生 DLL 检测对话框并注入路径（兼容 WPS 等常见对话框，误判已排除）；macOS 通过 AX 识别 open / save panel 并以 `Cmd+Shift+G` 跳转。
+- **🔎 文件快搜**：在资源管理器（或桌面）直接打字即搜，**当前文件夹优先、再延伸全盘**；`↑↓` 选择、`←→` 翻页、`Ctrl+N` 快选、`Enter` 定位、`Esc` 关闭。Windows 优先 **FindX** 拼音检索、**Everything** 兜底，均未安装时退回当前目录枚举；macOS 使用 **Spotlight**（`mdfind`）。
+- **🪟 预览替代（`IPreviewHandler` 预览窗格）**：把 clipx 注册为资源管理器的预览窗格处理器（HKCU，自动备份并覆盖原处理器，可一键恢复），选中文件右侧即出原生渲染预览，替代系统自带预览控件；覆盖**图片、PDF、Office、Markdown、文本代码**等。由同一个 GPUI `PreviewFloat` 贴齐预览子窗渲染：浮窗与预览子窗**逐像素一致**，**拖动资源管理器实时跟随**（≈200ms 心跳自愈矩形与 z-order）；支持异步 OCR 与本地二维码识别（`rqrr`，不联网）。
+- **⚡ 空格预览（Quick Look 式）**：资源管理器选中文件按 `空格` 就地弹出预览浮窗，再按 `空格` / `Esc` 关闭；图片、文档、表格、幻灯片、PDF、文本代码原生渲染、可拖选复制；点击别处或焦点进入编辑框自动收起；修饰键放行（`Shift+滚轮` 横向滚动不闪退）；与右侧预览窗格可同时使用。
+- **🔤 OCR 识别**：截图、复制的图片与文件条目内图片自动 OCR 入库并参与搜索；默认 **RapidOCR**（ONNX / PP-OCRv6 small，DirectML 加速，模型按需下载），失败回退 Windows Media OCR，macOS 使用 Vision；行框 / 词框悬停高亮、单击选词、框选多行按阅读序复制（详见上方「OCR 识别、二维码与富文档预览」）。
+
+### 其他系统集成
 - **密码库只读填充（可选）**：对接 Bitwarden / Vaultwarden CLI（`bw`），主密码与会话内存化（`zeroize`），不建库、不落盘明文；Windows 快速解锁用 Windows Hello（DPAPI），macOS 用 Touch ID / 钥匙串。
 - 托盘 / 菜单栏常驻与菜单、全局热键、开机自启（Windows 计划任务 / macOS 登录项）、`Win+V` 替换（可选）、通知、GitHub Release 更新检查与可选自动更新。
 

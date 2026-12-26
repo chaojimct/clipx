@@ -4,9 +4,9 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>clipx — 快、轻、悦目的原生剪贴板与输入增强工具</title>
-<meta name="description" content="clipx 是一个快、轻、悦目的原生剪贴板管理器与输入增强工具：Rust + GPUI 原生渲染，呼出不抢焦点，SQLite 本地存储，支持拼音搜索、批量队列、OCR、富文档预览、文件对话框跳转与密码库只读填充。" />
+<meta name="description" content="clipx 是一个快、轻、悦目的原生剪贴板管理器与输入增强工具：Rust + GPUI 原生渲染，呼出不抢焦点，SQLite 本地存储，支持拼音搜索、批量队列、图片 OCR、富文档预览、文件夹快速跳转、文件快搜、资源管理器预览窗格替代与空格预览、密码库只读填充。" />
 <meta property="og:title" content="clipx — 快、轻、悦目的原生剪贴板与输入增强工具" />
-<meta property="og:description" content="Rust + GPUI 原生剪贴板管理器：不抢焦点的呼出面板、拼音搜索、批量队列、OCR 与富文档预览。" />
+<meta property="og:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：不抢焦点的呼出面板、拼音搜索、批量队列、OCR、文件夹快速跳转、文件快搜、预览窗格替代与空格预览。" />
 <meta property="og:type" content="website" />
 <meta property="og:image" content="assets/banner.svg" />
 <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
@@ -24,6 +24,7 @@
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#features" data-i18n="nav.features">特性</a>
+      <a href="#enhance" class="hide-md" data-i18n="nav.enhance">增强</a>
       <a href="#interaction" class="hide-md" data-i18n="nav.interaction">交互</a>
       <a href="#shortcuts" data-i18n="nav.shortcuts">快捷键</a>
       <a href="#download" data-i18n="nav.download">下载</a>
@@ -212,7 +213,7 @@
         <article class="card reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/><path d="m9 13 2 2 4-4"/></svg></div>
           <h3 data-i18n="feat.6t">资源管理器深度集成</h3>
-          <p data-i18n="feat.6d">空格快速预览、右侧预览窗格插件、Everything / FindX 快速查找，以及 <code>Ctrl+G</code> 文件对话框跳转。</p>
+          <p data-i18n="feat.6d">文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 五大输入增强，下面一一展开。</p>
         </article>
         <article class="card reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v2"/></svg></div>
@@ -224,6 +225,181 @@
           <h3 data-i18n="feat.8t">多语言与新手引导</h3>
           <p data-i18n="feat.8d">简体中文 / 繁體中文 / English 随时切换；首次安装与升级后分步引导功能，并当场帮你选好关键配置。</p>
         </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======== INPUT ENHANCERS ======== -->
+  <section id="enhance">
+    <div class="wrap">
+      <div class="sec-head reveal">
+        <div class="sec-tag" data-i18n="enh.tag">输入增强 · 系统集成</div>
+        <h2 data-i18n="enh.h2">不止剪贴板：把顺手做进系统里</h2>
+        <p data-i18n="enh.p">五个高频动作，clipx 都替你把路铺平：对话框里直达文件夹、资源管理器里搜全盘、用原生预览替换系统预览窗格、按空格即看，以及把图片里的文字变成可搜可选的文本。</p>
+      </div>
+      <div class="enh-grid">
+
+        <!-- 1. folder jump -->
+        <article class="enh-card c7 reveal">
+          <div class="enh-visual">
+            <div class="mwin jump">
+              <div class="mwin-bar"><span class="mwin-dots"><i></i><i></i><i></i></span><b data-i18n="enh.1bar">另存为 — 季度报告.docx</b></div>
+              <div class="mbar-path"><span>D:</span><span>›</span><span data-i18n="enh.1path1">工作</span><span>›</span><span data-i18n="enh.1path2">项目</span><span>›</span><span>2026</span></div>
+              <div class="mrows">
+                <div class="mrow"><span class="fico folder"></span><span class="mtxt"><b>2026-Q4</b></span></div>
+                <div class="mrow"><span class="fico folder"></span><span class="mtxt"><b data-i18n="enh.1f0">旧版归档</b></span></div>
+              </div>
+              <div class="mpal">
+                <div class="mpal-input">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                  <span data-i18n="enh.1ph">输入关键字或路径，例如：设计</span>
+                  <i class="caret"></i>
+                  <kbd>Ctrl</kbd><kbd>G</kbd>
+                </div>
+                <div class="mrows">
+                  <div class="mrow active"><span class="star">★</span><span class="mtxt"><b data-i18n="enh.1f1">设计素材</b><small>D:\Design\Assets</small></span><em data-i18n="enh.1fav">收藏</em></div>
+                  <div class="mrow"><span class="star">★</span><span class="mtxt"><b data-i18n="enh.1f2">客户合同</b><small>D:\Legal\Contracts</small></span><em data-i18n="enh.1fav">收藏</em></div>
+                  <div class="mrow"><span class="rec">↺</span><span class="mtxt"><b data-i18n="enh.1r1">季度复盘</b><small>D:\Projects\2026\Q4</small></span><em data-i18n="enh.1rec">最近</em></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="enh-body">
+            <span class="enh-tag"><kbd>Ctrl</kbd>+<kbd>G</kbd></span>
+            <h3 data-i18n="enh.1t">文件夹快速跳转</h3>
+            <p data-i18n="enh.1d">在任意「打开 / 保存」对话框里按 Ctrl+G，直接跳到收藏或最近用过的文件夹，再也不用一层层点进去。</p>
+            <ul class="enh-list">
+              <li data-i18n="enh.1a">收藏夹 + 最近访问 + 模糊搜索，敲几个字就能定位</li>
+              <li data-i18n="enh.1b">Windows 通过原生 ClipboardXShellNavigate DLL 注入路径，WPS 等常见对话框同样适用</li>
+              <li data-i18n="enh.1c">macOS 用辅助功能识别对话框，自动以 Cmd+Shift+G 跳转</li>
+            </ul>
+          </div>
+        </article>
+
+        <!-- 2. quick file find -->
+        <article class="enh-card c5 reveal">
+          <div class="enh-visual">
+            <div class="mwin qf">
+              <div class="mwin-bar"><span class="mwin-dots"><i></i><i></i><i></i></span><b data-i18n="enh.2bar">资源管理器 · 2026-Q4</b></div>
+              <div class="mqf-input">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <span data-i18n="enh.2q">季度</span><i class="caret"></i>
+              </div>
+              <div class="mrows">
+                <div class="mrow active"><span class="fico doc"></span><span class="mtxt"><b data-i18n="enh.2r1">季度复盘纪要.docx</b><small>D:\Projects\2026\Q4</small></span><em data-i18n="enh.2local">当前文件夹</em></div>
+                <div class="mrow"><span class="fico xls"></span><span class="mtxt"><b data-i18n="enh.2r2">2026-Q4-预算表.xlsx</b><small>D:\Finance\Budget</small></span><em data-i18n="enh.2all">全盘</em></div>
+                <div class="mrow"><span class="fico ppt"></span><span class="mtxt"><b data-i18n="enh.2r3">季度汇报.pptx</b><small>D:\Projects\Reports</small></span></div>
+              </div>
+              <div class="mfoot" data-i18n="enh.2hint">↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭</div>
+            </div>
+          </div>
+          <div class="enh-body">
+            <span class="enh-tag" data-i18n="enh.2tag">Everything · FindX · Spotlight</span>
+            <h3 data-i18n="enh.2t">文件快搜</h3>
+            <p data-i18n="enh.2d">在资源管理器里直接敲字就开始搜：当前文件夹优先，没找到立刻延伸到全盘；中文、拼音、首字母都能命中。</p>
+            <ul class="enh-list">
+              <li data-i18n="enh.2a">FindX 拼音检索优先、Everything 兜底，两者都没装也能退回当前目录搜索</li>
+              <li data-i18n="enh.2b">↑↓ 选择、←→ 翻页、Ctrl+N 快选、Enter 定位、Esc 关闭</li>
+              <li data-i18n="enh.2c">macOS 使用 Spotlight（mdfind）检索全盘</li>
+            </ul>
+          </div>
+        </article>
+
+        <!-- 3. preview pane replacement -->
+        <article class="enh-card c5 reveal">
+          <div class="enh-visual">
+            <div class="mwin exp">
+              <div class="mwin-bar"><span class="mwin-dots"><i></i><i></i><i></i></span><b>Explorer</b></div>
+              <div class="exp-body">
+                <div class="exp-list">
+                  <div class="mrow active"><span class="fico doc"></span><span class="mtxt"><b data-i18n="enh.3f1">季度复盘纪要.docx</b></span></div>
+                  <div class="mrow"><span class="fico xls"></span><span class="mtxt"><b data-i18n="enh.3f2">2026-Q4-预算表.xlsx</b></span></div>
+                  <div class="mrow"><span class="fico ppt"></span><span class="mtxt"><b data-i18n="enh.3f3">季度汇报.pptx</b></span></div>
+                  <div class="mrow"><span class="fico img"></span><span class="mtxt"><b data-i18n="enh.3f4">现场照片.png</b></span></div>
+                </div>
+                <div class="exp-pane">
+                  <div class="pane-head"><span data-i18n="enh.3pane">预览窗格 · clipx</span><i></i></div>
+                  <div class="pd-title" data-i18n="enh.3doc">季度复盘纪要</div>
+                  <div class="pd-line accent"></div>
+                  <div class="pd-line w90"></div>
+                  <div class="pd-line w80"></div>
+                  <div class="pd-line w64"></div>
+                  <div class="pd-grid"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+                  <div class="pd-cap" data-i18n="enh.3cap">原生渲染 · 拖动窗口实时跟随</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="enh-body">
+            <span class="enh-tag" data-i18n="enh.3tag">IPreviewHandler 预览窗格</span>
+            <h3 data-i18n="enh.3t">预览替代：资源管理器预览窗格</h3>
+            <p data-i18n="enh.3d">把 clipx 注册为资源管理器的预览窗格处理器，选中文件，右侧即出原生渲染的预览，替代系统自带的预览控件。</p>
+            <ul class="enh-list">
+              <li data-i18n="enh.3a">覆盖图片、PDF、Office、Markdown 与文本代码；注册在 HKCU 并自动备份原处理器，可一键恢复</li>
+              <li data-i18n="enh.3b">浮窗与资源管理器预览子窗逐像素对齐，拖动窗口实时跟随</li>
+              <li data-i18n="enh.3c">支持异步 OCR 与本地二维码识别，不联网</li>
+            </ul>
+          </div>
+        </article>
+
+        <!-- 4. space quick look -->
+        <article class="enh-card c7 reveal">
+          <div class="enh-visual">
+            <div class="mwin exp">
+              <div class="mwin-bar"><span class="mwin-dots"><i></i><i></i><i></i></span><b data-i18n="enh.4bar">Explorer · 设计稿</b></div>
+              <div class="exp-body solo">
+                <div class="exp-list">
+                  <div class="mrow active"><span class="fico img"></span><span class="mtxt"><b data-i18n="enh.4n1">设计稿-终版.png</b></span></div>
+                  <div class="mrow"><span class="fico img"></span><span class="mtxt"><b data-i18n="enh.4n2">封面-横版.png</b></span></div>
+                  <div class="mrow"><span class="fico doc"></span><span class="mtxt"><b data-i18n="enh.4n3">需求说明.docx</b></span></div>
+                  <div class="mrow"><span class="fico doc"></span><span class="mtxt"><b data-i18n="enh.4n4">接口文档.md</b></span></div>
+                </div>
+                <div class="sfloat">
+                  <div class="sfloat-thumb"></div>
+                  <div class="sfloat-meta"><b data-i18n="enh.4name">设计稿-终版.png</b><kbd>Space</kbd></div>
+                </div>
+              </div>
+              <div class="mfoot"><span data-i18n="enh.4hint">按 Space 弹出 · 再按 Space / Esc 关闭 · 与右侧预览窗格可同时使用</span></div>
+            </div>
+          </div>
+          <div class="enh-body">
+            <span class="enh-tag"><kbd>Space</kbd></span>
+            <h3 data-i18n="enh.4t">空格预览（Quick Look 式）</h3>
+            <p data-i18n="enh.4d">在资源管理器里选中文件按一下空格，就地弹出浮窗预览；再按空格或 Esc 关闭，浏览节奏不被打断。</p>
+            <ul class="enh-list">
+              <li data-i18n="enh.4a">图片、文档、表格、幻灯片、PDF 与文本代码原生渲染，正文可拖选复制</li>
+              <li data-i18n="enh.4b">点击别处或焦点进入编辑框自动收起；与右侧预览窗格可同时使用</li>
+              <li data-i18n="enh.4c">按住 Shift 滚轮可横向滚动（表格锁定纵向），预览不闪不退</li>
+            </ul>
+          </div>
+        </article>
+
+        <!-- 5. OCR -->
+        <article class="enh-card full reveal">
+          <div class="enh-visual">
+            <div class="mwin ocr">
+              <div class="mwin-bar"><span class="mwin-dots"><i></i><i></i><i></i></span><b data-i18n="enh.5bar">screenshot.png · 2560×1440</b></div>
+              <div class="ocr-img">
+                <div class="ocr-row"><span class="obox">2026 Q4</span><span class="obox dim" data-i18n="enh.5o1">季度复盘</span></div>
+                <div class="ocr-row"><span class="obox" data-i18n="enh.5o2">营收同比增长 18%</span></div>
+                <div class="ocr-row"><span class="obox sel" data-i18n="enh.5o3">下季度重点：华东区交付</span></div>
+                <div class="ocr-chart" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+              </div>
+              <div class="mfoot" data-i18n="enh.5hint">已识别 3 行 · 可搜索 · 单击选词 / 框选复制</div>
+            </div>
+          </div>
+          <div class="enh-body">
+            <span class="enh-tag" data-i18n="enh.5tag">本地 OCR · 离线可用</span>
+            <h3 data-i18n="enh.5t">OCR 识别：截图里的字也能搜、能选</h3>
+            <p data-i18n="enh.5d">截图、复制的图片，以及文件条目里的图片都会自动 OCR 入库：既能被搜索命中，也能在图上直接选词、框选复制。</p>
+            <ul class="enh-list">
+              <li data-i18n="enh.5a">默认 RapidOCR（ONNX · PP-OCRv6 · DirectML 加速），模型按需下载；失败回退 Windows Media OCR，macOS 使用系统 Vision</li>
+              <li data-i18n="enh.5b">行框 / 词框悬停高亮，单击选词、框选多行按阅读顺序复制；识别文本同步入库可检索</li>
+              <li data-i18n="enh.5c">纯本地离线识别，不联网；附带本地二维码识别</li>
+            </ul>
+          </div>
+        </article>
+
       </div>
     </div>
   </section>
