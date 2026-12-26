@@ -5664,6 +5664,10 @@ fn handle_key(
         // 连打轮选（issue #5）：按住修饰键重复热键 = 下一条（循环），松手粘贴
         KeyEvt::CycleNext => cycle_advance(state, deps),
         KeyEvt::CycleRelease => cycle_release(state, deps, clipboard),
+        // 按住功能键 + ↑/↓（R2 延伸）：轮选会话里上下选择（到头即停），松开功能键粘贴
+        KeyEvt::CycleStep(delta) => cycle_step(state, deps, delta),
+        // 按住功能键 + ←/→：轮选会话里左右翻页，松开功能键粘贴
+        KeyEvt::CyclePage(delta) => cycle_page(state, deps, delta),
         KeyEvt::PgUp | KeyEvt::Left => {
             if !preview_step_image(state, deps, -1) {
                 scroll_page(state, deps, -1);
@@ -5797,6 +5801,31 @@ fn cycle_advance(
     }
     state.last_cycle_at = Some(now);
     move_selection(state, deps, 1, false, true);
+    state.cycle_active = true;
+}
+
+/// 按住功能键 + ↑/↓（R2 的延伸）：轮选会话里上下移动选中。
+/// 与普通 ↑/↓ 同一移动语义（到头即停、不循环、跨页自动续取）；
+/// 不做 120ms 去抖——按住方向键的自动重复按正常列表导航逐格走。
+/// 导航一下即 `cycle_active = true`：松开功能键走 `cycle_release` 粘贴当前条。
+fn cycle_step(state: &mut State, deps: &LogicDeps, delta: i32) {
+    if !state.visible || state.items.is_empty() {
+        return;
+    }
+    move_selection(state, deps, delta, false, false);
+    state.cycle_active = true;
+}
+
+/// 按住功能键 + ←/→（R2 的延伸）：轮选会话里左右翻页。
+/// 与 `PgUp/PgDn` / 普通 `←/→` 同一翻页语义（多文件预览时先逐文件切换，
+/// 否则按一屏滚动）；同样 `cycle_active = true`，松开功能键粘贴当前条。
+fn cycle_page(state: &mut State, deps: &LogicDeps, delta: i32) {
+    if !state.visible {
+        return;
+    }
+    if !preview_step_image(state, deps, delta) {
+        scroll_page(state, deps, delta);
+    }
     state.cycle_active = true;
 }
 
@@ -17302,6 +17331,80 @@ mod tests {
         assert_eq!(state.selected, 0);
         assert!(!is_placeholder(&state.items[0]));
         assert!(state.cycle_active);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle_step_moves_selection_clamps_and_arms_release() {
+        let (dir, deps, mut state, _keep) = paging_fixture("cstep", 2000, 300);
+        refresh(&mut state, &deps, true);
+        state.visible = true;
+
+        select_single(&mut state, 5);
+        assert!(!state.cycle_active);
+        handle_key(KeyEvt::CycleStep(1), &mut state, &deps, None);
+        assert_eq!(state.selected, 6, "按住功能键 + ↓ 应下移一条");
+        assert!(state.cycle_active, "方向键导航即算轮选过：松开功能键要粘贴");
+
+        handle_key(KeyEvt::CycleStep(-1), &mut state, &deps, None);
+        assert_eq!(state.selected, 5, "按住功能键 + ↑ 应上移一条");
+
+        // 跨页：落点在未取区间 → 先取实再选（与普通 ↓ 同一续页语义）。
+        select_single(&mut state, 199);
+        handle_key(KeyEvt::CycleStep(1), &mut state, &deps, None);
+        assert_eq!(state.selected, 200, "按住功能键 + ↓ 应跨进下一页");
+        assert!(!is_placeholder(&state.items[200]));
+
+        // 到头即停（不循环）：首条再 ↑、末条再 ↓ 都不动。
+        select_single(&mut state, 0);
+        handle_key(KeyEvt::CycleStep(-3), &mut state, &deps, None);
+        assert_eq!(state.selected, 0, "首条再往上应停住");
+        fill_browse_range(&mut state, &deps, 295, 300);
+        select_single(&mut state, 299);
+        state.cycle_active = false;
+        handle_key(KeyEvt::CycleStep(3), &mut state, &deps, None);
+        assert_eq!(state.selected, 299, "末条再往下应停住（不循环回绕）");
+        assert!(state.cycle_active);
+
+        // 隐藏态（非会话）：绝不移动选中，也不能把 cycle_active 弄脏。
+        state.visible = false;
+        state.cycle_active = false;
+        handle_key(KeyEvt::CycleStep(1), &mut state, &deps, None);
+        assert_eq!(state.selected, 299);
+        assert!(!state.cycle_active);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle_page_scrolls_a_screen_and_arms_release() {
+        let (dir, deps, mut state, _keep) = paging_fixture("cpage", 2000, 300);
+        refresh(&mut state, &deps, true);
+        state.visible = true;
+        select_single(&mut state, 0);
+        state.first_visible = 0;
+        let rel = state.selected - state.first_visible;
+
+        handle_key(KeyEvt::CyclePage(1), &mut state, &deps, None);
+        assert!(state.first_visible > 0, "按住功能键 + → 应往下翻一屏");
+        assert_eq!(
+            state.selected,
+            state.first_visible + rel,
+            "翻页保持选中项在屏内的相对位置"
+        );
+        assert!(state.cycle_active, "翻页即算轮选过：松开功能键要粘贴");
+
+        handle_key(KeyEvt::CyclePage(-1), &mut state, &deps, None);
+        assert_eq!(state.first_visible, 0, "按住功能键 + ← 应翻回上一屏");
+
+        // 隐藏态（非会话）：不翻页也不武装。
+        state.visible = false;
+        state.cycle_active = false;
+        let before = state.first_visible;
+        handle_key(KeyEvt::CyclePage(1), &mut state, &deps, None);
+        assert_eq!(state.first_visible, before);
+        assert!(!state.cycle_active);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

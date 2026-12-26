@@ -27,6 +27,27 @@ pub fn hotkey_press(has_modifier: bool, released_since_last: bool) -> Press {
     }
 }
 
+/// 按住功能键时方向键的动作（R2 的延伸：轮选会话里不用连点呼出键也能逐条走）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CycleNav {
+    /// ↑/↓：上下移动选中（-1 上一条 / +1 下一条；到头即停，不循环）。
+    Step(i32),
+    /// ←/→：左右翻页（-1 上一页 / +1 下一页；多文件预览时同样逐文件切换）。
+    Page(i32),
+}
+
+/// 方向键 → 轮选导航动作（纯函数，单测覆盖）：↑↓ = 选择，←→ = 翻页。
+/// 非方向键返回 None。只有「面板可见 + 功能键按着」时才该消费结果（见 keymap::route）。
+pub fn cycle_nav(vk: u32) -> Option<CycleNav> {
+    match vk {
+        0x26 => Some(CycleNav::Step(-1)),
+        0x28 => Some(CycleNav::Step(1)),
+        0x25 => Some(CycleNav::Page(-1)),
+        0x27 => Some(CycleNav::Page(1)),
+        _ => None,
+    }
+}
+
 /// R3：只有"轮选过"的会话，松开功能键才粘贴。
 pub fn release_should_paste(visible: bool, cycled: bool) -> bool {
     visible && cycled
@@ -76,6 +97,18 @@ mod tests {
         assert!(release_should_paste(true, true));
         assert!(!release_should_paste(true, false));
         assert!(!release_should_paste(false, true));
+    }
+
+    #[test]
+    fn arrows_map_to_step_and_page() {
+        assert_eq!(cycle_nav(0x26), Some(CycleNav::Step(-1)), "↑ 上一条");
+        assert_eq!(cycle_nav(0x28), Some(CycleNav::Step(1)), "↓ 下一条");
+        assert_eq!(cycle_nav(0x25), Some(CycleNav::Page(-1)), "← 上一页");
+        assert_eq!(cycle_nav(0x27), Some(CycleNav::Page(1)), "→ 下一页");
+        // 非方向键不归轮选导航：Enter / PgUp / 字符键等走各自原有绑定。
+        for vk in [0x0D, 0x21, 0x22, 0x30, 0x41, 0x5B, 0x12] {
+            assert_eq!(cycle_nav(vk), None, "vk={vk:#x} 不该被当成方向键");
+        }
     }
 
     #[test]

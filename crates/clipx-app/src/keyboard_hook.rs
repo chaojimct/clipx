@@ -110,6 +110,13 @@ pub enum KeyEvt {
     CycleNext,
     /// 连打轮选中修饰键松开：逻辑层粘贴当前选中并关窗（非轮选会话中到达则忽略）
     CycleRelease,
+    /// 按住功能键 + ↑/↓（R2 的延伸）：轮选会话里上下移动选中（-1 上一条 / +1 下一条；
+    /// 到头即停，不循环）。发出即算「轮选过」——松开功能键走 CycleRelease 粘贴当前条。
+    /// 钩子侧同时吞掉原键（带功能键的方向键绝不穿透：Win+方向键 = 贴靠/最大化）。
+    CycleStep(i32),
+    /// 按住功能键 + ←/→（R2 的延伸）：轮选会话里左右翻页（-1 上一页 / +1 下一页；
+    /// 多文件预览时同样逐文件切换）。同样武装松手粘贴。
+    CyclePage(i32),
     /// 面板可见时命中 FileJump 热键
     FileJumpHotkey,
     /// 面板可见时命中批量模式热键
@@ -351,6 +358,14 @@ static WIN_TAKEN_EXT: AtomicBool = AtomicBool::new(false);
 /// 对应 keyup 必须继续吞掉，直到物理键真正抬起（含 Win 先松开、键后松开的顺序），
 /// 否则系统会收到孤立的 keyup，或者残留到下一次接管误吞别人的抬起。
 static WIN_CONSUMED_KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+/// 本轮 Win 接管期间，方向键归面板导航（轮选会话的上下选择 / 左右翻页），
+/// **不**合成 `Win+方向键` 交给系统（Win+↑/↓/←/→ 是贴靠/最大化/最小化，会「穿透」）。
+///
+/// 置位：① `Win+V` 送 `KeyEvt::WinV` 呼出那一发（此时逻辑线程可能还没把面板标成
+/// 可见——必须当场置位，否则紧随其后的方向键会走 `SwallowAsChord` 合成 Win 贴靠）；
+/// ② 面板已可见时新按下 Win 开始接管（与 Alt 呼出后重新按住 Alt 同效）。
+/// 清除：Win↑ 结束接管、单按 Win 归还、接管过期/关闭替换、面板隐藏（会话结束）。
+static WIN_CYCLE_NAV: AtomicBool = AtomicBool::new(false);
 /// 弹窗钉住或点外不关时，Explorer 前台按键放行。
 #[allow(dead_code)]
 static EXPLORER_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
@@ -874,6 +889,7 @@ pub fn set_replace_win_v(v: bool) {
         // 关掉替换时立刻放手：否则接管闩会把之后的 Win 键全吞掉（Win 键失联）。
         WIN_TAKEN.store(false, Ordering::SeqCst);
         WIN_USED.store(false, Ordering::SeqCst);
+        WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1030,6 +1046,50 @@ pub fn cycle_release_should_fire(combo_mod: u32, mods: u32, vk: u32) -> bool {
 /// → 轮选下一条；首次 V（新 Win 会话）或面板不可见 → 保持原 WinV 语义。
 pub fn winv_cycle_advance(repeat: bool, visible: bool) -> bool {
     repeat && visible
+}
+
+/// 方向键 → 轮选导航事件（`gesture::cycle_nav` 的 KeyEvt 翻译；非方向键 None）。
+/// `keymap::route` 与 Windows 的 Win 接管段（`intercept_win_v`）共用同一映射。
+pub fn cycle_nav_evt(vk: u32) -> Option<KeyEvt> {
+    match crate::gesture::cycle_nav(vk)? {
+        crate::gesture::CycleNav::Step(d) => Some(KeyEvt::CycleStep(d)),
+        crate::gesture::CycleNav::Page(d) => Some(KeyEvt::CyclePage(d)),
+    }
+}
+
+/// 是否处于「按住功能键 + 方向键」导航会话：呼出功能键（`CLIP_MOD`：Alt+` 的 Alt、
+/// 默认 Ctrl+` 的 Ctrl）或 Win+V 的 Win 此刻还按在手里，且属于本次可见会话。
+///
+/// 唯一裁决是 `modifier::held_any`（会话 && 没见过真实抬起 && 记账||物理）——
+/// 面板隐藏（`set_visible(false)` 结束会话）恒 false，不会在隐藏态截走方向键；
+/// 重新按下功能键（up_seen 位被真实 keydown 清掉）即刻恢复，与 R5「面板打开期间
+/// 重新按下也立即生效」同口径。
+pub fn cycle_nav_mod_held() -> bool {
+    let clip_mod = CLIP_MOD.load(Ordering::SeqCst);
+    let bits = clip_mod | crate::settings::MOD_WIN;
+    bits != 0 && crate::modifier::held_any(bits, latch_mask(), phys_mask())
+}
+
+/// 本轮方向键导航的「组合修饰位」：呼出热键的修饰键还按着就记它（Alt+` 的 Alt、
+/// Ctrl+` 的 Ctrl），否则记 Win（Win+V 会话）。松手判定 `cycle_release_should_fire`
+/// 只认这个位——记错会把正常松键误判成「组合已破」而提前粘贴。
+fn cycle_nav_combo_mod() -> u32 {
+    let clip_mod = CLIP_MOD.load(Ordering::SeqCst);
+    if clip_mod != 0 && crate::modifier::session_active() {
+        let cur = (latch_mask() | phys_mask()) & !crate::modifier::up_seen_mask();
+        if (cur & clip_mod) == clip_mod {
+            return clip_mod;
+        }
+    }
+    crate::settings::MOD_WIN
+}
+
+/// 方向键导航发出时武装「松开功能键即粘贴」（R3）：与连点轮选共用
+/// `CYCLE_ARMED` / `CYCLE_COMBO_MOD` 会话位，之后松开功能键走各自既有路径
+/// （Alt/`Ctrl` 断链 `take_phases` 第 4 段 / `handle_keyup`；Win↑ 在 `intercept_win_v`）。
+pub fn note_cycle_nav_armed() {
+    CYCLE_ARMED.store(true, Ordering::SeqCst);
+    CYCLE_COMBO_MOD.store(cycle_nav_combo_mod(), Ordering::SeqCst);
 }
 
 /// Win 键接管的一次处置（对齐 `docs/INTERACTIONS.md` §8 的「从 Win↓ 开始接管」）。
@@ -1287,6 +1347,8 @@ pub fn set_visible(v: bool) {
     // 隐藏 = 会话结束，修饰键记账复位到“已松开”（下次呼出从新会话起算）。
     CYCLE_ARMED.store(false, Ordering::SeqCst);
     CYCLE_COMBO_MOD.store(0, Ordering::SeqCst);
+    // Win 接管的「方向键归面板导航」会话位同理：面板一隐藏就作废。
+    WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
     if !v {
         CYCLE_MOD_RELEASED.store(true, Ordering::SeqCst);
         // 卡住的记账不能留给下一次呼出（丢了 keyup 的兜底；一般由 heal 负责）。
@@ -2429,6 +2491,60 @@ mod platform {
             // 合成掩码就是并集
             assert_eq!(masked_mods(MOD_ALT, MOD_CONTROL), MOD_ALT | MOD_CONTROL);
         }
+
+        /// R2 延伸（Win 接管段）：Win 会话里 `Win+方向键` 必须变成面板导航事件
+        /// （`CycleStep/CyclePage`）并吞掉按下/抬起，绝不能被 `win_take_action`
+        /// 当成 Win 组合去合成 `Win+↑/↓/←/→`（那会在系统里触发贴靠/最大化/最小化）。
+        /// 注意：本用例改多处全局静态量，结尾恢复原值（并装一个临时事件通道收事件）。
+        #[test]
+        fn win_cycle_nav_arrows_become_panel_nav_not_win_chord() {
+            use crate::keyboard_hook::{evt_channel, CYCLE_ARMED, REPLACE_WIN_V, WIN_CYCLE_NAV};
+            let rx = evt_channel();
+            REPLACE_WIN_V.store(true, Ordering::SeqCst);
+            WIN_TAKEN.store(true, Ordering::SeqCst);
+            WIN_USED.store(false, Ordering::SeqCst);
+            WIN_TAKEN_AT.store(now_ms(), Ordering::SeqCst);
+            WIN_CYCLE_NAV.store(true, Ordering::SeqCst);
+            CYCLE_ARMED.store(false, Ordering::SeqCst);
+
+            // Win+↓ 按下：吞键 + 发 CycleStep(1) + 武装松手粘贴。
+            let down = kb(0x28);
+            assert!(
+                unsafe { super::intercept_win_v(&down, true, false) },
+                "Win+↓ 必须被吞掉，不得放行/合成给系统"
+            );
+            assert!(
+                WIN_CONSUMED_KEYS[0x28].load(Ordering::SeqCst),
+                "按下被吞 → 抬起要由 WIN_CONSUMED_KEYS 成对吞掉"
+            );
+            assert!(CYCLE_ARMED.load(Ordering::SeqCst), "导航即算轮选过：要武装松手粘贴");
+            assert_eq!(rx.try_recv().ok(), Some(KeyEvt::CycleStep(1)));
+
+            // 抬起：成对吞掉并清 consumed，不再发事件。
+            assert!(
+                unsafe { super::intercept_win_v(&down, false, true) },
+                "Win+↓ 抬起必须吞掉"
+            );
+            assert!(!WIN_CONSUMED_KEYS[0x28].load(Ordering::SeqCst));
+            assert!(rx.try_recv().is_err(), "抬起不再发导航事件");
+
+            // Win+←/→ 同理翻页（← 上一页 / → 下一页），一轮一个事件。
+            CYCLE_ARMED.store(false, Ordering::SeqCst);
+            for (vk, want) in [(0x25u32, KeyEvt::CyclePage(-1)), (0x27, KeyEvt::CyclePage(1))] {
+                let k = kb(vk);
+                assert!(unsafe { super::intercept_win_v(&k, true, false) });
+                assert_eq!(rx.try_recv().ok(), Some(want));
+                assert!(unsafe { super::intercept_win_v(&k, false, true) });
+            }
+
+            // 恢复全局状态，避免污染并行测试。
+            WIN_TAKEN.store(false, Ordering::SeqCst);
+            WIN_USED.store(false, Ordering::SeqCst);
+            WIN_TAKEN_AT.store(0, Ordering::SeqCst);
+            WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
+            CYCLE_ARMED.store(false, Ordering::SeqCst);
+            REPLACE_WIN_V.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Win 键接管的唯一入口（`docs/INTERACTIONS.md` §8 第 4 条「从 Win↓ 就开始接管」）。
@@ -2469,6 +2585,7 @@ mod platform {
             WIN_TAKEN.store(false, Ordering::SeqCst);
             WIN_USED.store(false, Ordering::SeqCst);
             WIN_HELD.store(false, Ordering::SeqCst);
+            super::WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
             clear_win_consumed();
             crate::win_popup::append_debug_log(
                 "winv_debug.log",
@@ -2479,6 +2596,27 @@ mod platform {
         // Shift/Ctrl/Alt 放行给系统：Win+Shift+S / Win+Ctrl+D 需要系统自己看见它们。
         if taken && win_takeover_passthrough_modifier(vk) {
             return false;
+        }
+        // R2 延伸：Win+V 呼出的面板会话（或面板已可见时开始接管）里 Win 还按着时，
+        // ↑/↓ 上下选择、←/→ 左右翻页，松开 Win 直接粘贴；**不合成 Win+方向键**——
+        // 否则 Win+↑/↓/←/→ 会触发系统的贴靠/最大化/最小化（快捷键穿透）。
+        // 必须在 win_take_action 之前：它会把非 V 键一律判成 SwallowAsChord。
+        if taken && down && super::WIN_CYCLE_NAV.load(Ordering::SeqCst) {
+            if let Some(evt) = super::cycle_nav_evt(vk) {
+                // 吞掉按下；抬起由本函数开头的 WIN_CONSUMED_KEYS 成对吞掉。
+                WIN_CONSUMED_KEYS[idx].store(true, Ordering::SeqCst);
+                WIN_USED.store(true, Ordering::SeqCst);
+                // 导航期间给接管续命：Win+V 呼出后停顿几秒再按方向键，不能因为
+                // 距 Win↓ 已超过 8s 被判过期而把方向键掉回系统（Win+↓ 变贴靠/滚动）。
+                WIN_TAKEN_AT.store(now_ms(), Ordering::SeqCst);
+                super::note_cycle_nav_armed();
+                crate::win_popup::append_debug_log(
+                    "winv_debug.log",
+                    &format!("take vk=0x{vk:X} -> cycle-nav {evt:?}"),
+                );
+                send(evt);
+                return true;
+            }
         }
         let action = win_take_action(vk, down, up, taken, used, false);
         if action == WinTake::Pass {
@@ -2500,6 +2638,10 @@ mod platform {
                     if !taken {
                         WIN_USED.store(false, Ordering::SeqCst);
                         clear_win_consumed();
+                        // 面板已经开着时重新按下 Win（新接管）立即生效：方向键归面板导航。
+                        // 面板隐藏时先不置位——等这轮真的按了 V 呼出（SwallowAsHotkey
+                        // 那一发）或面板由别的途径可见时再说。
+                        super::WIN_CYCLE_NAV.store(is_visible(), Ordering::SeqCst);
                     }
                     WIN_TAKEN_VK.store(vk, Ordering::SeqCst);
                     WIN_TAKEN_SCAN.store(kb.scanCode, Ordering::SeqCst);
@@ -2511,6 +2653,8 @@ mod platform {
                     // 系统看到的是已经收尾的完整组合，不会弹出开始菜单。
                     WIN_TAKEN.store(false, Ordering::SeqCst);
                     WIN_USED.store(false, Ordering::SeqCst);
+                    // 方向键导航会话随 Win↑ 结束（松手粘贴走下面的 CycleRelease）。
+                    super::WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
                     clear_chord_cleanup();
                     // 连打轮选松手粘贴（issue #5）：Win 抬起 = 松手，逻辑层粘贴当前
                     // 选中并关窗。必须在本函数返回前发——这个 keyup 被吞了，走不到
@@ -2534,6 +2678,7 @@ mod platform {
                 let win_vk = if is_win_vk(win_vk) { win_vk } else { vk };
                 WIN_TAKEN.store(false, Ordering::SeqCst);
                 WIN_USED.store(false, Ordering::SeqCst);
+                super::WIN_CYCLE_NAV.store(false, Ordering::SeqCst);
                 clear_chord_cleanup();
                 enqueue_win_injection(WinInjectJob::Tap {
                     vk: win_vk,
@@ -2566,6 +2711,12 @@ mod platform {
                 WIN_CONSUMED_KEYS[idx].store(true, Ordering::SeqCst);
                 WIN_USED.store(true, Ordering::SeqCst);
                 let repeat = used;
+                // 这一发 V 会呼出面板 → 本轮 Win 会话的方向键归面板导航（当场置位：
+                // 逻辑线程可能还没把面板标成可见，紧随其后的 ↑/↓ 不能掉进 Win 贴靠）；
+                // 这一发 V 是收起（面板已开）→ 不置位，交给 set_visible(false) 收尾。
+                if !repeat {
+                    super::WIN_CYCLE_NAV.store(!is_visible(), Ordering::SeqCst);
+                }
                 let win = true; // 走的是接管路径 ⇒ Win 名义上按着（物理态被吞，不可读）
                 let ctrl = key_down(VK_CONTROL);
                 crate::win_popup::append_debug_log(
@@ -3811,6 +3962,9 @@ fn translate(vk: u32, scan: u32) -> Option<KeyEvt> {
             // 搜索框真的在吃键：不是文件跳转面板、不是条目/短语编辑浮层。
             //（密码库对话框在调用方就分流了，到不了这里。）
             input_active: !FJ_PICKER.load(Ordering::SeqCst) && super::edit_mode() == 0,
+            // R2 延伸：呼出功能键（Alt+`/Ctrl+` 的修饰键、Win+V 的 Win）还按着
+            // → ↑/↓ 上下选择、←/→ 左右翻页（结果必吞键，绝不漏给系统/前台）。
+            summon_mod_held: super::cycle_nav_mod_held(),
         };
         let mut decision = crate::keymap::route(&keys, mods, vk, &flags);
         if matches!(decision, crate::keymap::Decision::Fallback) && mods_hot != mods {
@@ -3843,6 +3997,11 @@ fn translate(vk: u32, scan: u32) -> Option<KeyEvt> {
                 return Some(KeyEvt::Toggle);
             }
             crate::keymap::Decision::Emit(evt) | crate::keymap::Decision::EmitPass(evt) => {
+                // 按住功能键 + 方向键（R2 延伸）：导航即「本轮轮选过」——
+                // 武装松手粘贴（R3），松开功能键（Alt/Ctrl 断链或 Win↑）即粘贴当前条。
+                if matches!(evt, KeyEvt::CycleStep(_) | KeyEvt::CyclePage(_)) {
+                    super::note_cycle_nav_armed();
+                }
                 Some(evt)
             }
             crate::keymap::Decision::Fallback => {

@@ -741,6 +741,8 @@ fn route_with(mods: u32, vk: u32) -> crate::keymap::Decision {
         shift_only: shift && !others(MOD_CONTROL | MOD_ALT | MOD_WIN),
         panel_down: panel_down(mods),
         input_active: !super::FJ_PICKER.load(Ordering::SeqCst) && super::edit_mode() == 0,
+        // R2 延伸：呼出功能键（Cmd+` 的 Cmd、Win+V 等）还按着 → 方向键导航。
+        summon_mod_held: super::cycle_nav_mod_held(),
     };
     crate::keymap::route(&keys, mods, vk, &flags)
 }
@@ -852,6 +854,10 @@ fn visible_key(vk: u32, mods: u32, event: CGEventRef) -> bool {
         crate::keymap::Decision::Emit(evt) => {
             if is_hotkey_evt(&evt) {
                 note_hotkey_emit();
+            }
+            // 按住功能键 + 方向键（R2 延伸）：导航即「本轮轮选过」，松开功能键粘贴。
+            if matches!(evt, KeyEvt::CycleStep(_) | KeyEvt::CyclePage(_)) {
+                super::note_cycle_nav_armed();
             }
             send(evt);
             true

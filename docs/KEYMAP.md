@@ -1,6 +1,6 @@
 # 键路由（keymap）
 
-> 状态：v2.2 · 2026-12-26 · 对应 **v0.10.49**。
+> 状态：v2.3 · 2026-12-26 · 对应 **v0.10.49**（未发布增补：按住功能键 + 方向键导航）。
 >
 > 这份文档回答一个问题：**用户按下一个键/鼠标点击，程序是怎么决定「它归谁」的。**
 > 行为规格（呼出、轮选、松手粘贴、入队、HUD/卡片）在 `docs/INTERACTIONS.md`；
@@ -72,7 +72,8 @@
 4. **面板主键**：主键+数字快贴、主键+Tab 短语过滤；
 5. **自定义翻页**：默认 `Ctrl+-` / `Ctrl+=`；
 6. **裸 Shift**：`Shift+Enter`、`Shift+↑/↓`；
-7. 其余 → `Fallback`（尾巴：`Backspace/Enter/Esc/Delete/Home/End/PgUp/PgDn/↑↓←→/Tab/Space/Menu` → 字符翻译）。
+7. **按住功能键 + 方向键**（R2 延伸，`Flags::summon_mod_held`）：`↑/↓` → `CycleStep(-1/+1)`（上下选择，到头即停）、`←/→` → `CyclePage(-1/+1)`（左右翻页，多文件预览时逐文件切换）。命中即 `Emit`（**吞键**）：带功能键的方向键绝不掉进 `Fallback` 漏给系统（`Win+↑/↓/←/→` 贴靠/最大化/最小化、`Alt+←/→` 前进/后退）。`summon_mod_held` 由 `keyboard_hook::cycle_nav_mod_held()`（`modifier::held_any(CLIP_MOD | MOD_WIN, …)`）提供，路由不读静态键态；排在裸 Shift 之后：Shift 被设成呼出功能键时 `Shift+↑/↓` 仍归扩选；
+8. 其余 → `Fallback`（尾巴：`Backspace/Enter/Esc/Delete/Home/End/PgUp/PgDn/↑↓←→/Tab/Space/Menu` → 字符翻译）。
 
 两条口径要注意：
 
@@ -143,9 +144,10 @@ macOS 复用同一张 `keymap.rs` 路由表与同一套 `KeyEvt` 语义，差异
 - **Cmd 当 Ctrl 用**：`Cmd` 组合先按系统语义原样路由，未命中时映射为 `Ctrl` 再路由（`Cmd+C/V/A/Z` 等在面板内按 Ctrl 家族生效）；`Control/Cmd` 未命中绑定放行给系统。
 - 鼠标 `mouse_hook_mac.rs` 为 listen-only tap，用 `CGWindowListCopyWindowInfo` 枚举本进程在屏窗口判断点击内外，语义同「面板外点击隐藏」。
 
-### 5.3 Windows 接管段的两个硬约束
+### 5.3 Windows 接管段的三个硬约束
 
 - **Win+V 替换（`intercept_win_v`）**：真实 `Win↓` 被接管后，非 V 的 Win 组合不得 `ReplayDownThenPass`（放行物理键 + 异步补 `Win↓` 有竞态，物理键先到时 `Win+E/Win+I` 全部失效）；必须吞键并经串行 `clipx-win-inject` 队列一次 `SendInput` 合成 `Win↓ + 键↓ + 键↑ + Win↑`。Shift/Ctrl/Alt 放行让系统自行成组，物理 keyup 按 `WIN_CONSUMED_KEYS` 成对吞掉；单按 Win 仍补 tap，Win+V 路径不变。
+- **Win 会话里的方向键归面板（`WIN_CYCLE_NAV`）**：本轮 Win+V 把面板呼出（`SwallowAsHotkey` 非 repeat 且面板此前不可见）或面板已可见时重新按下 Win（`Swallow` 的 Win↓、`!taken`）→ 置位；`Win↑`、单按 Win 补 tap、`set_visible(false)`、`set_replace_win_v(false)`、接管超时过期 → 清零。置位期间 `intercept_win_v` 在 `win_take_action` **之前**把 `Win+↑/↓/←/→` 直接转成 `CycleStep/CyclePage`（`WIN_CONSUMED_KEYS` 吞抬起、`note_cycle_nav_armed()` 武装松手粘贴）——否则 `win_take_action` 会把非 V 键判成 `SwallowAsChord`，合成 `Win+方向键` 触发系统贴靠/最大化/最小化（穿透）。
 - **Alt/Win 呼出断链（`chord_cleanup_should_fire`）**：隐藏态钩子吞掉呼出组合时宿主已经收到修饰键↓，因此无论 `RegisterHotKey` 是否注册成功（`CLIP_HOTKEY_REGISTERED`）都必须吞掉呼出修饰键↑并补 `Ctrl↓ Ctrl↑ + 修饰键↑`；武装在 `rung_hidden_hotkey` 匹配时立即完成，不依赖 show 线程。
 
 ## 6. 别再做这些

@@ -65,6 +65,11 @@ pub struct Flags {
     /// 编辑类组合（`Ctrl+A/Z/Y/X/V/Backspace`）只有这时才认：文件跳转面板里
     /// `Ctrl+A` 之类的键另有归属，不能被搜索框语义抢走。
     pub input_active: bool,
+    /// 呼出功能键此刻按在手里（Alt+` 的 Alt、Ctrl+` 的 Ctrl、Win+V 的 Win），
+    /// 且属于本次可见会话。由调用方用 `modifier::held_any` 结算
+    /// （`keyboard_hook::cycle_nav_mod_held`），路由不自己读键态。
+    /// 只给「按住功能键 + 方向键」一条绑定用：轮选会话里的上下选择 / 左右翻页。
+    pub summon_mod_held: bool,
 }
 
 /// 路由结论。
@@ -216,6 +221,23 @@ pub fn route(keys: &Keys, mods: u32, vk: u32, flags: &Flags) -> Decision {
         }
     }
 
+    // ---- 6. 按住功能键 + 方向键：轮选会话里上下选择 / 左右翻页 ----
+    // R2 的延伸：呼出后手指还按着功能键（Alt+` 的 Alt、Ctrl+` 的 Ctrl、Win+V 的 Win，
+    // 或面板开着期间重新按住），↑/↓ 上下选、←/→ 翻页；导航一下即算「轮选过」，
+    // 松开功能键走 R3 松手粘贴当前条。
+    // 放在「裸 Shift」之后：Shift 被设成呼出功能键时 Shift+↑/↓ 仍按扩选算；
+    // Ctrl/Alt/Win 功能键下 `shift_only` 不成立，能落到这里。
+    // 必须命中 Emit（吞键）：带功能键的方向键不能掉进 Fallback 漏给系统
+    // （Win+↑/↓/←/→ 是贴靠/最大化/最小化，Alt+←/→ 是浏览器前进后退）。
+    if flags.summon_mod_held {
+        if let Some(nav) = crate::gesture::cycle_nav(vk) {
+            return Decision::Emit(match nav {
+                crate::gesture::CycleNav::Step(d) => KeyEvt::CycleStep(d),
+                crate::gesture::CycleNav::Page(d) => KeyEvt::CyclePage(d),
+            });
+        }
+    }
+
     Decision::Fallback
 }
 
@@ -359,6 +381,59 @@ mod tests {
         assert_eq!(route(&k, MOD_SHIFT, 0x10, &s), Decision::Fallback);
         // Ctrl+Shift+↑ 不是扩选。
         assert_eq!(route(&k, MOD_CONTROL | MOD_SHIFT, 0x26, &ctrl()), Decision::Fallback);
+    }
+
+    #[test]
+    fn summon_modifier_plus_arrows_steps_and_pages() {
+        // R2 延伸：呼出功能键还按着时，↑/↓ 上下选择、←/→ 左右翻页；
+        // 必须命中 Emit（吞掉原键），绝不能落 Fallback 漏给系统。
+        let k = keys();
+        let held = Flags {
+            summon_mod_held: true,
+            input_active: true,
+            panel_down: true,
+            ..Default::default()
+        };
+        assert_eq!(route(&k, MOD_ALT, 0x26, &held), Decision::Emit(KeyEvt::CycleStep(-1)));
+        assert_eq!(route(&k, MOD_ALT, 0x28, &held), Decision::Emit(KeyEvt::CycleStep(1)));
+        assert_eq!(route(&k, MOD_ALT, 0x25, &held), Decision::Emit(KeyEvt::CyclePage(-1)));
+        assert_eq!(route(&k, MOD_ALT, 0x27, &held), Decision::Emit(KeyEvt::CyclePage(1)));
+        // Win+V 的 Win 也按着同样导航（Win+方向键不得交给系统做贴靠/最大化）。
+        assert_eq!(route(&k, MOD_WIN, 0x28, &held), Decision::Emit(KeyEvt::CycleStep(1)));
+        assert_eq!(route(&k, MOD_WIN, 0x27, &held), Decision::Emit(KeyEvt::CyclePage(1)));
+        // Ctrl+` 默认热键的 Ctrl 同理（ctrl_only 下方向键没有别的归属）。
+        assert_eq!(
+            route(&k, MOD_CONTROL, 0x26, &Flags { ctrl_only: true, summon_mod_held: true, ..Default::default() }),
+            Decision::Emit(KeyEvt::CycleStep(-1))
+        );
+        // 功能键没按着（Shown·Idle）：原来语义不变（Fallback → 尾巴给普通 ↑↓←→）。
+        assert_eq!(route(&k, MOD_ALT, 0x28, &Flags::default()), Decision::Fallback);
+        assert_eq!(route(&k, MOD_ALT, 0x25, &Flags::default()), Decision::Fallback);
+        // 只认方向键：功能键按着时的其它未绑定键不受影响。
+        for vk in [0x0D, 0x21, 0x22, 0x41] {
+            assert_eq!(
+                route(&k, MOD_ALT, vk, &held),
+                Decision::Fallback,
+                "vk={vk:#x} 不该被方向键规则吃掉"
+            );
+        }
+        // Shift 被设成呼出功能键时：裸 Shift 的扩选仍优先（shift_only 在前）。
+        let shift_held = Flags {
+            summon_mod_held: true,
+            shift_only: true,
+            ..Default::default()
+        };
+        assert_eq!(route(&k, MOD_SHIFT, 0x26, &shift_held), Decision::Emit(KeyEvt::ShiftUp));
+        // Shift 只是加料（Alt 功能键 + Shift 同按）：shift_only 不成立，方向键仍归导航。
+        let alt_shift = Flags {
+            summon_mod_held: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            route(&k, MOD_ALT | MOD_SHIFT, 0x28, &alt_shift),
+            Decision::Emit(KeyEvt::CycleStep(1))
+        );
     }
 
     #[test]
