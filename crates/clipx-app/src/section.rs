@@ -964,6 +964,7 @@ fn vault_plugin(
             }
             VS::LoggedOut => {
                 play.push(info(format!("当前：{vault_status}")));
+                play.push(info(crate::i18n::t("下一步：点「登录」输入邮箱与主密码完成一次登录。").to_string()));
                 play.push(act_en(
                     "登录",
                     "弹窗输入邮箱与主密码，支持二次验证码；自建服务器在弹窗里配",
@@ -974,6 +975,7 @@ fn vault_plugin(
             }
             VS::Locked => {
                 play.push(info(format!("当前：{vault_status}")));
+                play.push(info(crate::i18n::t("下一步：点「解锁」输入主密码（记住设备开着可用系统快捷解锁）。").to_string()));
                 play.push(act_en(
                     "解锁",
                     concat!("弹窗输主密码；「记住此设备」开着可用 ", crate::hello::hello_name!()),
@@ -998,6 +1000,7 @@ fn vault_plugin(
             }
             VS::Unlocked => {
                 play.push(info(format!("当前：{vault_status}")));
+                play.push(info(crate::i18n::t("已解锁：在登录框按热键或贴框填充；离开电脑前可点「锁定」。").to_string()));
                 play.push(act_en(
                     "锁定",
                     "丢弃内存会话并锁库（daemon 一并锁）",
@@ -1020,8 +1023,29 @@ fn vault_plugin(
                     !busy,
                 ));
             }
+            VS::Error => {
+                play.push(info(format!("当前：{vault_status}")));
+                play.push(info(crate::i18n::t(
+                    "自动探活失败：请检查网络、服务器地址或 CLI 路径后重试；可先运行自检查看 CLI 版本、状态与 bw serve 健康。",
+                ).to_string()));
+                play.push(act_en(
+                    "重试",
+                    "重新探活密码库状态（不改登录态，不泄露任何秘密）",
+                    "vault-retry",
+                    busy_label(busy, "重试"),
+                    !busy,
+                ));
+            }
             VS::Unknown => unreachable!("vault_stage_effective 已回退 Unknown"),
         }
+        // 各阶段通用只读自检：CLI 版本 / 状态 / bw serve 健康 / 最近错误。
+        play.push(act_en(
+            "运行自检",
+            "检查 CLI 版本、状态、bw serve 健康与最近错误（只读，不泄露任何密码/条目）",
+            "vault-selfcheck",
+            busy_label(busy, "运行自检"),
+            !busy,
+        ));
         // 常驻结果行：失败原文/成功播报，不只靠 4.5 秒 toast。
         if !msg.is_empty() {
             play.push(info(format!("上次操作：{msg}")));
@@ -1406,7 +1430,7 @@ mod tests {
             .into_iter()
             .find(|s| s.id == "vault")
             .unwrap();
-        assert_eq!(row_keys(&v), vec!["vault-dl-cli", "vault-adv"]);
+        assert_eq!(row_keys(&v), vec!["vault-dl-cli", "vault-selfcheck", "vault-adv"]);
         assert!(v.rows.iter().any(|r| matches!(r.kind, CfgKind::Progress { .. })), "NoCli 应带不确定进度行占位");
         // 下载中：进度行带数值 + 百分比文案，下载按钮消失。
         let dir = std::env::temp_dir();
@@ -1417,7 +1441,7 @@ mod tests {
         w.set_bw_dl_progress(0.4);
         let secs = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "");
         let v = secs.into_iter().find(|x| x.id == "vault").unwrap();
-        assert_eq!(row_keys(&v), vec!["vault-adv"]);
+        assert_eq!(row_keys(&v), vec!["vault-selfcheck", "vault-adv"]);
         assert!(v
             .rows
             .iter()
@@ -1429,19 +1453,26 @@ mod tests {
             .into_iter()
             .find(|s| s.id == "vault")
             .unwrap();
-        assert_eq!(row_keys(&v), vec!["vault-login", "vault-adv"]);
+        assert_eq!(row_keys(&v), vec!["vault-login", "vault-selfcheck", "vault-adv"]);
         // 阶段 C（已登录未解锁）：解锁 + 同步 + 登出。
         let v = vault_secs_at(VS::Locked)
             .into_iter()
             .find(|s| s.id == "vault")
             .unwrap();
-        assert_eq!(row_keys(&v), vec!["vault-unlock", "vault-sync", "vault-logout", "vault-adv"]);
+        assert_eq!(row_keys(&v), vec!["vault-unlock", "vault-sync", "vault-logout", "vault-selfcheck", "vault-adv"]);
         // 阶段 D（已解锁）：锁定 + 同步 + 登出（登录/解锁消失）。
         let v = vault_secs_at(VS::Unlocked)
             .into_iter()
             .find(|s| s.id == "vault")
             .unwrap();
-        assert_eq!(row_keys(&v), vec!["vault-lock", "vault-sync", "vault-logout", "vault-adv"]);
+        assert_eq!(row_keys(&v), vec!["vault-lock", "vault-sync", "vault-logout", "vault-selfcheck", "vault-adv"]);
+        // 阶段 E（探活失败）：摘要 + 下一步 + 重试/自检，不再伪装成待解锁。
+        let v = vault_secs_at(VS::Error)
+            .into_iter()
+            .find(|s| s.id == "vault")
+            .unwrap();
+        assert_eq!(row_keys(&v), vec!["vault-retry", "vault-selfcheck", "vault-adv"]);
+        assert!(v.rows.iter().any(|r| matches!(&r.kind, CfgKind::Info { text, .. } if text.contains("自动探活失败") && text.contains("下一步") || text.contains("自检"))));
     }
 
     #[test]

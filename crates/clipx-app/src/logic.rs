@@ -403,6 +403,8 @@ pub enum AppEvt {
         gen: u64,
         probe: crate::ux_status::VaultProbe,
     },
+    /// 密码库只读自检完成（CLI 版本 / 状态 / serve 健康 / 最近错误，脱敏）。
+    VaultSelfCheckDone(String),
     /// 后台 vault 建议拉取完成（无前缀融合 D）：过代丢弃由 fg 一致性门做
     ///（渲染时前台变了即弃）；存入缓存，弹窗开着就刷新置顶。
     VaultSuggestReady {
@@ -926,6 +928,93 @@ fn request_vault_status_async(state: &mut State, deps: &LogicDeps) {
             };
             let _ = tx.send(AppEvt::VaultStatusReady { gen, probe });
         });
+}
+
+/// 密码库只读自检：后台运行（不堵逻辑线程），检查 CLI 版本、bw 状态、
+/// `bw serve` 健康与最近错误；输出脱敏，绝不含任何密码/条目内容。
+fn start_vault_selfcheck(state: &mut State, deps: &LogicDeps) {
+    if state.vault_check_busy {
+        return;
+    }
+    state.vault_check_busy = true;
+    let tx = deps.evt_tx.clone();
+    let exe = state.vault.exe().to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("clipx-vault-selfcheck".into())
+        .spawn(move || {
+            let msg = run_vault_selfcheck(&exe);
+            let _ = tx.send(AppEvt::VaultSelfCheckDone(msg));
+        });
+    notify(state, deps, "开始运行密码库自检…");
+    push_vault(state, deps);
+}
+
+/// 纯函数：拼装脱敏自检摘要（单测锁定，不含任何秘密）。
+fn format_vault_selfcheck(
+    cli_version: Option<&str>,
+    status: &str,
+    health: &clipx_vault::VaultHealth,
+) -> String {
+    let cli = match cli_version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => format!("CLI {v}"),
+        None => "CLI 不可用".to_string(),
+    };
+    let serve = if health.running {
+        let port = health
+            .port
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into());
+        let pid = health
+            .daemon_pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into());
+        let owner = if health.owned { "（本进程拉起）" } else { "（接管）" };
+        let backoff = if health.restart_backoff_secs > 0 {
+            format!("，{}s 后重试", health.restart_backoff_secs)
+        } else {
+            String::new()
+        };
+        format!("运行中 :{port} pid {pid}{owner}{backoff}")
+    } else {
+        let backoff = if health.restart_backoff_secs > 0 {
+            format!("，{}s 后重试", health.restart_backoff_secs)
+        } else {
+            String::new()
+        };
+        format!("未运行{backoff}")
+    };
+    let err = {
+        let e = health.last_error.trim();
+        if e.is_empty() { "无" } else { e }
+    };
+    format!("{cli} · 状态 {status} · bw serve {serve} · 最近错误：{err}")
+}
+
+fn run_vault_selfcheck(exe: &std::path::Path) -> String {
+    let cli_version = std::process::Command::new(exe)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .last()
+                .map(str::to_string)
+        });
+    let status = match clipx_vault::serve::try_client_fast()
+        .and_then(|c| c.status_info().ok())
+    {
+        Some((_, _, st)) => st,
+        None => match clipx_vault::Vault::new(exe).status_info() {
+            Ok((_, _, st)) => st,
+            Err(e) => format!("不可用（{e}）"),
+        },
+    };
+    let health = clipx_vault::serve::health();
+    format_vault_selfcheck(cli_version.as_deref(), &status, &health)
 }
 
 /// 统一窗密码库动作完成后统一收尾：状态刷新 + 详情重推（状态/圆点都走这次 push）。
@@ -2260,6 +2349,8 @@ struct State {
     /// vault 后台操作进行中（应用/登录/登出/同步/解锁/锁定单发；
     /// 进行中按钮置灰，状态行显示"运行中…"，用户不用对着 frozen 干等）。
     vault_busy: bool,
+    /// 密码库只读自检进行中（与真实 vault 操作互斥，防连点）。
+    vault_check_busy: bool,
     /// 忙时弹窗页脚短文案（`VaultOp::short_label`；空闲时清空）。
     vault_busy_label: String,
     /// vault 最近一次操作结果（成功/失败原文），常驻显示在密码库组行里，
@@ -2450,6 +2541,7 @@ impl State {
             plugin_legacy_busy: false,
             vault_status_gen: 0,
             vault_busy: false,
+            vault_check_busy: false,
             vault_busy_label: String::new(),
             vault_msg: String::new(),
             vault_autotype: false,
@@ -3006,7 +3098,7 @@ fn open_unified_window_at(state: &mut State, deps: &LogicDeps, id: &str) {
         state.plugin_clear_armed,
         state.plugin_clear_unpinned_armed,
         &state.settings_win.vault_status_for_plugin(),
-            state.vault_busy,
+            state.vault_busy || state.vault_check_busy,
             &state.vault_msg,
     );
     state.plugin_selected = secs.iter().position(|s| s.id == id).unwrap_or(0);
@@ -3273,7 +3365,7 @@ fn plugin_win_snapshot(
         state.plugin_clear_armed,
         state.plugin_clear_unpinned_armed,
         &state.settings_win.vault_status_for_plugin(),
-        state.vault_busy,
+        state.vault_busy || state.vault_check_busy,
         &state.vault_msg,
     );
     let selected_id = sections
@@ -4480,6 +4572,16 @@ fn handle(
             state.settings_win.set_vault_status(status);
             push_plugin(state, deps);
         }
+        AppEvt::VaultSelfCheckDone(msg) => {
+            state.vault_check_busy = false;
+            state.vault_msg = format!("自检：{msg}");
+            let toast_msg = crate::i18n::fill(
+                "密码库自检完成：{msg}",
+                &[("{msg}", msg.as_str())],
+            );
+            notify(state, deps, toast_msg);
+            push_vault(state, deps);
+        }
         // ===== 统一配置行（全即时语义）=====
         // 每臂三步：改 live 设置 → 落盘 → apply_live_settings 全扇出。
         // toggle/choice/action 点后 push 刷新行；text/slider 不 push（光标/拖动会抖）。
@@ -4632,6 +4734,15 @@ fn handle(
                     return;
                 }
                 vault_lock_flow(state, deps)
+            }
+            "vault-selfcheck" => start_vault_selfcheck(state, deps),
+            "vault-retry" => {
+                if !state.settings.vault_enabled {
+                    return;
+                }
+                request_vault_status_async(state, deps);
+                notify(state, deps, "正在重新探活密码库状态…");
+                push_vault(state, deps);
             }
             "vault-logout" => vault_logout_flow(state, deps),
             "vault-sync" => vault_sync_flow(state, deps),
@@ -18451,6 +18562,37 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
+    }
+
+    #[test]
+    fn vault_selfcheck_summary_is_complete_and_redacted() {
+        let h = clipx_vault::VaultHealth {
+            running: true,
+            base: "http://127.0.0.1:8087".into(),
+            port: Some(8087),
+            daemon_pid: Some(4242),
+            owned: true,
+            restart_backoff_secs: 0,
+            last_error: String::new(),
+        };
+        let s = format_vault_selfcheck(Some("2026.1.0"), "unlocked", &h);
+        assert!(s.contains("CLI 2026.1.0"));
+        assert!(s.contains("状态 unlocked"));
+        assert!(s.contains("bw serve 运行中 :8087 pid 4242"));
+        assert!(s.contains("最近错误：无"));
+        let h2 = clipx_vault::VaultHealth {
+            running: false,
+            base: String::new(),
+            port: None,
+            daemon_pid: None,
+            owned: false,
+            restart_backoff_secs: 15,
+            last_error: "bw serve 已退出（15s 后自动重试）".into(),
+        };
+        let s2 = format_vault_selfcheck(None, "不可用（timeout）", &h2);
+        assert!(s2.contains("CLI 不可用"));
+        assert!(s2.contains("bw serve 未运行，15s 后重试"));
+        assert!(s2.contains("最近错误：bw serve 已退出"));
     }
 
     #[test]

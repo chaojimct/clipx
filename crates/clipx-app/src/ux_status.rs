@@ -51,6 +51,8 @@ pub enum VaultStage {
     Locked,
     /// 已解锁：主 CTA = 锁定。
     Unlocked,
+    /// 已装 CLI 但探活失败/状态异常：主 CTA = 运行自检 + 重试，并给出下一步。
+    Error,
     /// 探活未回（首帧）：按 CLI 可用性回退。
     #[default]
     Unknown,
@@ -68,8 +70,8 @@ pub enum VaultProbe {
     Err(String),
 }
 
-/// 探活 → 阶段（未知 status 一律按 Locked 兜底，宁可让用户点一次解锁看报错，
-/// 也不要错判成已登录/没装）。
+/// 探活 → 阶段（未知 status / 探活失败统一 Error 阶段：展示自检与重试入口，
+/// 并给出下一步，不再把错误伪装成「待解锁」误导用户反复输主密码）。
 pub fn vault_probe_stage(p: &VaultProbe) -> VaultStage {
     match p {
         VaultProbe::Missing => VaultStage::NoCli,
@@ -77,9 +79,9 @@ pub fn vault_probe_stage(p: &VaultProbe) -> VaultStage {
             "unauthenticated" => VaultStage::LoggedOut,
             "locked" => VaultStage::Locked,
             "unlocked" => VaultStage::Unlocked,
-            _ => VaultStage::Locked,
+            _ => VaultStage::Error,
         },
-        VaultProbe::Err(_) => VaultStage::Locked,
+        VaultProbe::Err(_) => VaultStage::Error,
     }
 }
 
@@ -260,7 +262,7 @@ mod tests {
     #[test]
     fn vault_probe_stage_maps_all_boundaries() {
         use VaultProbe as P;
-        // 三态直映；未知值/探活失败一律 Locked 兜底（宁可多点一次解锁）。
+        // 三态直映；未知值/探活失败走 Error 阶段（自检 + 重试 + 下一步）。
         assert_eq!(
             vault_probe_stage(&P::Info(
                 "https://x".into(),
@@ -279,10 +281,10 @@ mod tests {
         );
         assert_eq!(
             vault_probe_stage(&P::Info("s".into(), "e".into(), "bogus".into())),
-            VaultStage::Locked
+            VaultStage::Error
         );
         assert_eq!(vault_probe_stage(&P::Missing), VaultStage::NoCli);
-        assert_eq!(vault_probe_stage(&P::Err("网络超时".into())), VaultStage::Locked);
+        assert_eq!(vault_probe_stage(&P::Err("网络超时".into())), VaultStage::Error);
         // 展示行：Missing 保持「未检测」前缀（vault_dot 按它判 warn）。
         assert!(vault_probe_status_text(&P::Missing).starts_with("未检测"));
         let t = vault_probe_status_text(&P::Info(

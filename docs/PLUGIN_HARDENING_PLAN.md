@@ -115,13 +115,14 @@
   - 验收：单测覆盖强/弱匹配、host 归一、`open` 不命中 `opencode` 类误伤；本机在浏览器登录页实测自动弹出与 Esc 抑制。
   - 备注：`model.rs` 新增 `host_match_score`（浏览器严格 host 精确 3 / 同可注册域 2，空 host=0，不看标题/自定义弱词）与 `host_from_address_bar`（只取 host，拒绝搜索词/伪协议）；`vault_inline.rs` 新增 `foreground_browser_host`（Windows UIA 读 Chrome/Edge/Firefox 地址栏，200ms hwnd 缓存，不落盘/不写日志）+ `is_omnibox_metadata`；`logic.rs` 新增 `VaultCtx`（exe/title/page_host/browser）贯穿建议缓存/填充下拉/主窗建议，缓存按上下文指纹失效；浏览器 host 未知自动弹出关闭（含锁态不自动弹）、手动空过滤可浏览全量且过滤仍可搜；自动弹出增加探针上下文 3s 新鲜度；`vault_assoc` 高级设置展示与一键清除（i18n）；焦点短抖动 350ms 去抖（`fill_hide_at` + tick），`fill_hide` 幂等清 pending；单测 vault 28 passed / app 379 passed（+2）；真机浏览器实测归入 WP3.1。
 
-- [ ] **WP2.4 设置页状态向导与自检入口**
+- [x] **WP2.4 设置页状态向导与自检入口**
   - 改动：`section.rs`（vault_plugin）/ `gpui_settings.rs`（如需）/ `logic.rs` / `i18n.rs`。
   - 内容：
     1. 按 `NoCli / LoggedOut / Locked / Unlocked / Error` 显示状态摘要 + 主操作；错误文案给出下一步；
     2. 新增「运行自检」动作：检查 CLI 版本、状态、serve 健康、最近错误（只读，不泄密）；
     3. 折叠高级项保持一致；新增文案补英文。
   - 验收：各状态下设置页入口/文案正确；自检结果可见；i18n 覆盖。
+  - 备注：`ux_status.rs` 新增 `VaultStage::Error`（探活 Err/未知 status 直入 Error，不再伪装 Locked）；`section.rs` 每阶段补状态摘要+下一步，Error 阶段主操作「重试」+「运行自检」，所有启用阶段常驻「运行自检」只读动作；`logic.rs` 新增 `VaultSelfCheckDone` 异步自检（CLI `--version`、bw 状态、`VaultHealth` serve 健康/最近错误，结果写入 `vault_msg` 常驻显示 + toast，后台线程不堵 UI），`vault-retry` 重试探活；新文案补英文词条；单测新增 `vault_selfcheck_summary_is_complete_and_redacted`、Error 阶段行快照与自检行断言，app 380 passed。
 
 - [ ] **WP2.5 自动锁定与隐私闭环**
   - 改动：`settings.rs` / `section.rs` / `logic.rs` / `i18n.rs`。
