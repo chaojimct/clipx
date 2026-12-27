@@ -200,7 +200,7 @@ fn main() -> Result<()> {
             });
             println!("  {label:<22} {med:>8.1}ms {p99:>8.1}ms {max:>8.1}ms {hits:>8}");
         }
-        let (med, p99, max, hits) = bench(rounds, || store.search_inline("Seed", 8).len());
+        let (med, p99, max, hits) = bench(rounds, || store.search_inline("Seed", 8, "smart").len());
         println!("  {:<22} {med:>8.1}ms {p99:>8.1}ms {max:>8.1}ms {hits:>8}", "行内: Seed");
         // 会话增量：逐键扩展，旧路（每键全查）vs 新路（首查+内存过滤）。
         // 等价性断言：内存过滤行数必须等于全查行数（复用判定正确性的实证）。

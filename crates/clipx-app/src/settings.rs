@@ -531,16 +531,10 @@ pub struct Settings {
     pub inline_enabled: bool,
     #[serde(default = "default_inline_min")]
     pub inline_min_len: i64,
-    /// ghost 浮层的手动微调（物理像素）。TSF 光标矩形不可靠的宿主（如部分
-    /// WebView/Electron 自绘输入框）靠它对齐；Ctrl+Alt+方向键调，0 复位。
-    #[serde(default)]
-    pub inline_ghost_dx: i32,
-    #[serde(default)]
-    pub inline_ghost_dy: i32,
-    /// 每个宿主（exe 基名小写，无 .exe）的 ghost 偏移。
-    /// TSF 光标矩形比可见文字低的宿主（Electron 自绘输入框）靠它对齐。
-    #[serde(default)]
-    pub inline_ghost_offsets: std::collections::BTreeMap<String, (i32, i32)>,
+    /// 行内补全匹配模式：smart（默认：前缀优先 + 拼音/包含辅助）/
+    /// prefix（仅原文前缀，少打扰）/ contains（原文+拼音包含，更积极）。
+    #[serde(default = "default_inline_mode")]
+    pub inline_match_mode: String,
     #[serde(default = "default_inline_max")]
     pub inline_max_items: i64,
     #[serde(default = "default_inline_blacklist")]
@@ -626,6 +620,9 @@ fn default_bw() -> String {
 
 fn default_inline_min() -> i64 {
     3
+}
+fn default_inline_mode() -> String {
+    "smart".into()
 }
 fn default_inline_max() -> i64 {
     5
@@ -795,9 +792,7 @@ impl Settings {
             retention_days: 0,
             inline_enabled: false,
             inline_min_len: default_inline_min(),
-            inline_ghost_dx: 0,
-            inline_ghost_dy: 0,
-            inline_ghost_offsets: Default::default(),
+            inline_match_mode: default_inline_mode(),
             inline_max_items: default_inline_max(),
             inline_blacklist: Vec::new(),
             inline_in_terminal: true,
@@ -868,9 +863,12 @@ impl Settings {
         self.filejump_recent_max = self.filejump_recent_max.clamp(1, 10);
         self.filejump_auto_add_min = self.filejump_auto_add_min.clamp(1, 100);
         self.inline_min_len = self.inline_min_len.clamp(2, 8);
-        self.inline_ghost_dx = self.inline_ghost_dx.clamp(-400, 400);
-        self.inline_ghost_dy = self.inline_ghost_dy.clamp(-400, 400);
+        if !["smart", "prefix", "contains"].contains(&self.inline_match_mode.as_str()) {
+            self.inline_match_mode = default_inline_mode();
+        }
         self.inline_max_items = self.inline_max_items.clamp(1, 20);
+        // 排除应用旧配置可能含大小写/后缀/重复项：加载时统一归一到小写进程名。
+        self.inline_blacklist = crate::inline::normalize_app_list(&self.inline_blacklist);
         self.explorer_everything_quickfind_max_results =
             self.explorer_everything_quickfind_max_results.clamp(1, 2000);
         if !["System", "Dark", "Light"].contains(&self.theme.as_str()) {
@@ -1093,6 +1091,30 @@ mod tests {
             serde_json::from_str(r#"["C:\\a", {"phrase":"w","path":"C:\\b"}]"#).unwrap();
         assert_eq!(v[0].path(), "C:\\a");
         assert_eq!(v[1].phrase(), "w");
+    }
+
+    #[test]
+    fn legacy_inline_ghost_fields_are_ignored() {
+        // v0.14 及更早的 settings.json 可能带已删除的 ghost 偏移字段：
+        // serde 忽略未知字段，不能让整份配置回落默认值。
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["inline_ghost_dx"] = serde_json::json!(12);
+        v["inline_ghost_dy"] = serde_json::json!(-8);
+        v["inline_ghost_offsets"] = serde_json::json!({"chrome": [1, 2]});
+        v["inline_enabled"] = serde_json::json!(true);
+        let s: Settings = serde_json::from_value(v).expect("旧字段必须兼容");
+        assert!(s.inline_enabled);
+        assert_eq!(s.inline_min_len, default_inline_min());
+    }
+
+    #[test]
+    fn normalize_inline_blacklist() {
+        let mut s = Settings::default();
+        s.inline_blacklist = vec!["WeChat.exe".into(), "  ".into(), "wechat".into(), "Code".into()];
+        s.inline_match_mode = "Bogus".into();
+        s.normalize();
+        assert_eq!(s.inline_blacklist, vec!["wechat", "code"]);
+        assert_eq!(s.inline_match_mode, "smart");
     }
 
     #[test]

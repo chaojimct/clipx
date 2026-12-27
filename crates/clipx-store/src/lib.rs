@@ -200,6 +200,7 @@ enum Cmd {
     SearchInline {
         query: String,
         limit: i64,
+        mode: String,
         reply: mpsc::Sender<Vec<EntryMeta>>,
     },
     UpdateText {
@@ -467,9 +468,10 @@ impl Store {
                         Cmd::SearchInline {
                             query,
                             limit,
+                            mode,
                             reply,
                         } => {
-                            let _ = reply.send(handle_search_inline(&conn, &query, limit));
+                            let _ = reply.send(handle_search_inline(&conn, &query, limit, &mode));
                         }
                         Cmd::ListSources { reply } => {
                             let _ = reply.send(handle_list_sources(&conn));
@@ -799,14 +801,16 @@ impl Store {
         rx.recv().map_err(|_| anyhow!("store 线程已退出"))?
     }
 
-    /// Inline 补全检索：只看文本/富文本，前缀优先，收藏优先，其次常用+最近。
-    pub fn search_inline(&self, query: &str, limit: i64) -> Vec<EntryMeta> {
+    /// Inline 补全检索：只看文本/富文本。`mode`：`prefix` 仅原文前缀；
+/// `smart` / `contains` 走原文 + 拼音 + 全文宽召回（返回上限放大，交由调用方排序）。
+pub fn search_inline(&self, query: &str, limit: i64, mode: &str) -> Vec<EntryMeta> {
         let (reply, rx) = mpsc::channel();
         if self
             .tx
             .send(Cmd::SearchInline {
                 query: query.to_string(),
                 limit,
+                mode: mode.to_string(),
                 reply,
             })
             .is_err()
@@ -2351,32 +2355,49 @@ fn handle_search(
     select_metas(conn, &sql, params_from_iter(binds))
 }
 
-/// Inline 补全专用：单 token 前缀优先。
+/// Inline 补全专用检索：只取文本/富文本。
 ///
-/// 语义与主弹窗不同：打字中的 `chaoji` 应优先命中**以它开头**的条目
-/// （邮箱/账号/网址），而不是任意位置包含。排序：
-/// pinned DESC，前缀命中优先，use_count DESC，created_ms DESC。
-fn handle_search_inline(conn: &Connection, query: &str, limit: i64) -> Vec<EntryMeta> {
+/// - `mode == "prefix"`：只返回 preview 以查询开头（忽略大小写）的条目；
+/// - `smart` / `contains`：原文、拼音、全文宽召回并放大返回量（最多 160 条），
+///   由 `clipx-app::inline` 按当前应用/使用频次/最近使用做最终排序与截断。
+/// - 排序：原文前缀优先，其次收藏、常用、最近使用、创建时间。
+fn handle_search_inline(conn: &Connection, query: &str, limit: i64, mode: &str) -> Vec<EntryMeta> {
     let q = query.trim();
-    if q.is_empty() || q.chars().count() < 2 {
+    if q.is_empty() || q.chars().count() < 2 || limit <= 0 {
         return Vec::new();
     }
     // 只取文本类；图片/文件不参与行内补全。
     let cols = "e.id, e.kind, e.preview, e.pinned, e.created_ms, COALESCE(e.source_app, ''), COALESCE(e.use_count, 0), COALESCE(e.last_used_ms, 0)";
-    let like_sub = like_pattern(q);
-    let mut prefix = String::new();
-    for c in q.chars() {
+    let ql = q.to_lowercase();
+    // 前缀模式（含 LIKE 通配符转义）：`_` 是行内允许字符，必须按字面量处理。
+    let mut prefix_pat = String::new();
+    for c in ql.chars() {
         match c {
             '\\' | '%' | '_' => {
-                prefix.push('\\');
-                prefix.push(c);
+                prefix_pat.push('\\');
+                prefix_pat.push(c);
             }
-            _ => prefix.push(c),
+            _ => prefix_pat.push(c),
         }
     }
-    prefix.push('%');
-    let ql = q.to_lowercase();
-    let prefix_low = format!("{ql}%");
+    prefix_pat.push('%');
+    if mode == "prefix" {
+        return select_metas(
+            conn,
+            &format!(
+                "SELECT {cols} FROM entries e
+                 WHERE e.kind IN (0, 3)
+                   AND lower(e.preview) LIKE ?1 ESCAPE '\\'
+                 ORDER BY e.pinned DESC, e.use_count DESC, e.last_used_ms DESC,
+                          e.created_ms DESC, length(e.preview) ASC
+                 LIMIT ?2"
+            ),
+            params![Value::Text(prefix_pat), Value::Integer(limit)],
+        );
+    }
+    // 宽召回：取 limit 的 8 倍供调用方重排（上限 160），避免 SQL 截断前缀候选。
+    let fetch_limit = limit.saturating_mul(8).clamp(limit, 160);
+    let like_sub = like_pattern(q);
     // 拼音 LIKE 走归一变体（与入库 blob 同归一），原文/全文走原 token。
     let variants = clipx_core::pinyin::canonical_query_variants(&ql);
     let mut pinyin_or = Vec::with_capacity(variants.len());
@@ -2390,9 +2411,12 @@ fn handle_search_inline(conn: &Connection, query: &str, limit: i64) -> Vec<Entry
     let full_n = next;
     binds.push(Value::Text(like_pattern(q)));
     next += 1;
-    binds.push(Value::Integer(limit * 3));
+    let prefix_n = next;
+    binds.push(Value::Text(prefix_pat));
+    next += 1;
     let limit_n = next;
-    let rows = select_metas(
+    binds.push(Value::Integer(fetch_limit));
+    select_metas(
         conn,
         &format!(
             "SELECT {cols} FROM entries e
@@ -2401,26 +2425,13 @@ fn handle_search_inline(conn: &Connection, query: &str, limit: i64) -> Vec<Entry
              WHERE e.kind IN (0, 3)
                AND (e.preview LIKE ?1 ESCAPE '\\' OR {}
                     OR p.full_text LIKE ?{full_n} ESCAPE '\\')
-             ORDER BY e.pinned DESC, e.use_count DESC, e.created_ms DESC
+             ORDER BY CASE WHEN lower(e.preview) LIKE ?{prefix_n} ESCAPE '\\' THEN 0 ELSE 1 END,
+                      e.pinned DESC, e.use_count DESC, e.last_used_ms DESC, e.created_ms DESC
              LIMIT ?{limit_n}",
             pinyin_or.join(" OR ")
         ),
         params_from_iter(binds),
-    );
-    // Rust 侧做前缀提权：preview/full_text 开头命中排前，保持收藏优先大组内稳定。
-    let mut scored: Vec<(u8, EntryMeta)> = Vec::with_capacity(rows.len());
-    for m in rows {
-        let pl = m.preview.to_lowercase();
-        let is_prefix = pl.starts_with(&ql) || pl.contains(&prefix_low.trim_end_matches('%'));
-        scored.push((if is_prefix { 0 } else { 1 }, m));
-    }
-    scored.sort_by(|a, b| {
-        b.1
-            .pinned
-            .cmp(&a.1.pinned)
-            .then(a.0.cmp(&b.0))
-    });
-    scored.into_iter().map(|(_, m)| m).take(limit.max(0) as usize).collect()
+    )
 }
 
 fn handle_get_text(conn: &Connection, id: i64) -> Option<String> {
@@ -3322,6 +3333,29 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].preview, "第一条记录");
         assert!(!rows[0].pinned);
+    }
+
+    #[test]
+    fn search_inline_modes_filter_and_escape_wildcards() {
+        let (store, _keep) = temp_store();
+        for text in [
+            "github.com/foo",
+            "visit github.com/foo",
+            "my_github",
+            "myxgithub",
+        ] {
+            store.insert(NewEntry::from_text(text.into())).unwrap();
+        }
+        let prefix = store.search_inline("github", 10, "prefix");
+        assert_eq!(prefix.len(), 1, "prefix 模式只返回 preview 开头命中");
+        assert!(prefix[0].preview.starts_with("github"));
+        let smart = store.search_inline("github.com", 10, "smart");
+        assert_eq!(smart.len(), 2, "宽召回保留包含命中，前缀排前");
+        assert!(smart[0].preview.starts_with("github.com"));
+        // `_` 是行内允许字符，必须按字面量匹配而不是 LIKE 通配符。
+        let under = store.search_inline("my_", 10, "prefix");
+        assert_eq!(under.len(), 1);
+        assert_eq!(under[0].preview, "my_github");
     }
 
     #[test]

@@ -630,13 +630,36 @@ fn inline_plugin(s: &Settings) -> SectionInfo {
             tg("启用行内补全", "收藏优先，其次常用；默认关", "inline", s.inline_enabled),
             tx("触发长度", "2 ~ 8 个字符", "inlinemin", s.inline_min_len.to_string(), 140),
             tx("候选条数", "1 ~ 20（超过 8 条开窗滚动）", "inlinemax", s.inline_max_items.to_string(), 140),
+            ch(
+                "匹配方式",
+                "智能=前缀优先+拼音辅助；仅前缀=更少打扰；包含=更积极",
+                "inlinemode",
+                &s.inline_match_mode,
+                &[("smart", "智能"), ("prefix", "仅原文前缀"), ("contains", "包含")],
+            ),
             tg("终端里也启用", "默认开；TUI 全屏程序里捣乱就关", "inlineterm", s.inline_in_terminal),
+            tx(
+                "排除应用",
+                "逗号或空格分隔，命中进程名时不弹出（如 WeChat, code）",
+                "inlinelist",
+                s.inline_blacklist.join(", "),
+                260,
+            ),
+            CfgRow {
+                label: "",
+                help: "",
+                group: "",
+                kind: CfgKind::Info {
+                    text: "排查：Data/inline_focus.log 记录守卫原因/锚点耗时/接受结果（需 CLIPX_DEBUG=1，不含键入原文）。".into(),
+                    warn: false,
+                },
+            },
         ],
     );
     SectionInfo {
         id: "inline",
         name: "行内补全",
-        note: "任意应用打字时跟随补全（实验性）。",
+        note: "默认关；任意应用打字时跟随补全，前缀优先，拼音/子串命中只显示计数入口。",
         pack: None,
         rows,
         phrases: false,

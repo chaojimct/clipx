@@ -127,6 +127,8 @@ pub enum AppEvt {
     ListChanged,
     /// OCR 完成（或新图片入队后处理完）：刷新列表与预览中的 OCR 文本
     OcrDone,
+    /// 行内补全接受结果（后台线程回投）：失败/高权限兜底/剪贴板恢复失败时提示。
+    InlineAcceptResult { error: bool, message: String },
     /// 后台解码完成的预览图（gen 过期则丢弃；tier 2=磁盘渲染图先上，3=全解精化）
     PreviewReady {
         gen: u64,
@@ -2166,8 +2168,10 @@ struct State {
     /// show 时算好的锚点：存量更新节流跟随，不再每键跑全量探测
     inline_ax: i32,
     inline_ay: i32,
-    /// 上次锚点解析时刻：存量更新 700ms 节流跟随光标
+    /// 上次锚点解析时刻：可见期间按探测耗时自适应节流跟随光标
     inline_resolved_at: std::time::Instant,
+    /// 上次 inline 锚点探测耗时（ms）：用来决定跟随节流档位（快宿主跟得紧，慢宿主退避）。
+    inline_anchor_cost_ms: u32,
     /// 插件管理窗口左侧导航选中（统一序号；只存不落盘，重开保持）。
     plugin_selected: usize,
     /// 统一设置窗口是否打开（Slint Weak::upgrade 有创建线程亲和性，
@@ -2373,6 +2377,7 @@ impl State {
             inline_ax: 0,
             inline_ay: 0,
             inline_resolved_at: std::time::Instant::now(),
+            inline_anchor_cost_ms: 0,
 
             plugin_selected: 0,
             plugin_open: false,
@@ -2689,6 +2694,10 @@ fn cfg_text_apply(settings: &mut crate::settings::Settings, key: &str, text: &st
         "qfmax" => t.parse::<i64>().map(|v| s.explorer_everything_quickfind_max_results = v.max(0) as u32).is_ok(),
         "inlinemin" => t.parse::<i64>().map(|v| s.inline_min_len = v).is_ok(),
         "inlinemax" => t.parse::<i64>().map(|v| s.inline_max_items = v).is_ok(),
+        "inlinelist" => {
+            s.inline_blacklist = crate::inline::parse_app_list(t);
+            true
+        }
         // 密码库：纯字符串，直收（trim）；validate 不碰这三个字段，normalize 回滚无影响。
         "vault-server" => {
             if !clipx_vault::valid_server_url(t) {
@@ -2807,6 +2816,10 @@ fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str, value: &str) -
         },
         "ocrengine" => match one_of(value, crate::settings::ocr_engine_options()) {
             Some(v) => s.ocr_engine = v.to_string(),
+            None => return false,
+        },
+        "inlinemode" => match one_of(value, &["smart", "prefix", "contains"]) {
+            Some(v) => s.inline_match_mode = v.to_string(),
             None => return false,
         },
         // 界面语言：即时生效（apply_live_settings 里同步 i18n 全局语言）。
@@ -5217,6 +5230,13 @@ fn handle(
             );
         }
         AppEvt::ToastDismiss => hide_toast(state, deps),
+        AppEvt::InlineAcceptResult { error, message } => {
+            if error {
+                notify_error(state, deps, message);
+            } else {
+                notify(state, deps, message);
+            }
+        }
         AppEvt::OpenUrl(url) => {
             // 交给系统默认浏览器；打不开就把链接留在提示条上，用户可手抄。
             if !crate::update::open_url(&url) {
@@ -14571,49 +14591,51 @@ fn touch_pasted(state: &State, deps: &LogicDeps, id: ItemId) {
 
 // ===== 行内补全（Inline Suggest）=====
 
-fn inline_guarded(state: &State) -> bool {
+/// 行内补全守卫：返回不触发原因（None = 允许）。日志只写原因，不写键入内容。
+fn inline_guard_reason(state: &State) -> Option<&'static str> {
     if !crate::inline::is_allowed(&state.settings) {
-        return false;
+        return Some("disabled");
     }
     #[cfg(windows)]
     {
         if crate::win_popup::window_is_own_process(crate::win_popup::foreground_hwnd()) {
-            return false;
+            return Some("own-window");
         }
         // 终端/TUI 兜底（钩子侧已拦，这里防竞态：按键与处理之间切了窗口）。
         // 开关在设置里（inline_in_terminal，默认开）。
         if !state.settings.inline_in_terminal
             && crate::paste::is_console_target(crate::win_popup::foreground_hwnd())
         {
-            return false;
+            return Some("terminal");
         }
         // 组字不在这里拦（Imm 开关在中文模式下恒为真，会把拼音输入一刀切掉；
         // 用户明确要求拼音时照常触发）。真正的活跃组字由下面的 UIA 判定
         // 在 show/补全决策点压制。
         if crate::win_popup::focus_is_password() {
-            return false;
+            return Some("password");
         }
         let exe = crate::win_popup::foreground_exe_base();
         if crate::inline::app_suppressed(&exe, &state.settings) {
-            return false;
+            return Some("excluded-app");
         }
     }
     #[cfg(target_os = "macos")]
     {
         // 前台是自己（frontmost_pid 对自身返回 0）/ 密码框 / 黑名单应用：不补全。
         if crate::win_popup::foreground_hwnd() == 0 || crate::win_popup::focus_is_password() {
-            return false;
+            return Some("unfocused-or-password");
         }
         if !state.settings.inline_in_terminal && crate::mac_win::frontmost_is_terminal() {
-            return false;
+            return Some("terminal");
         }
         let exe = crate::win_popup::foreground_exe_base();
         if crate::inline::app_suppressed(&exe, &state.settings) {
-            return false;
+            return Some("excluded-app");
         }
     }
-    true
+    None
 }
+
 
 /// 输入法组字判定：只认 UIA 活跃组字区间（候选窗确实打开了）。
 /// 只用在「钩子已吞键」的分支（导航/补全/Esc）：命中则把键原样重放回去，
@@ -14798,12 +14820,12 @@ fn inline_on_dismissed(state: &mut State, deps: &LogicDeps) {
 }
 
 fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
-    if !inline_guarded(state) {
+    if let Some(reason) = inline_guard_reason(state) {
         #[cfg(windows)]
         crate::win_popup::write_data_log(
             "inline_focus.log",
             &format!(
-                "guarded-off buflen={} {}",
+                "guard-off reason={reason} buflen={} {}",
                 state.inline_buffer.chars().count(),
                 crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
             ),
@@ -14812,7 +14834,23 @@ fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
         state.inline_buffer.clear();
         return;
     }
-    let items = crate::inline::query_items(&deps.store, &state.settings, &state.inline_buffer);
+    // 当前前台进程基名：行内排序做来源亲和（采集时同应用的内容排前）。
+    let fg_exe = {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            crate::win_popup::foreground_exe_base()
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            String::new()
+        }
+    };
+    let items = crate::inline::query_items(
+        &deps.store,
+        &state.settings,
+        &state.inline_buffer,
+        &fg_exe,
+    );
     #[cfg(windows)]
     if items.is_empty()
         && (state.inline_buffer.chars().count() as i64) >= state.settings.inline_min_len
@@ -14820,8 +14858,9 @@ fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
         crate::win_popup::write_data_log(
             "inline_focus.log",
             &format!(
-                "refresh buflen={} matches=0",
-                state.inline_buffer.chars().count()
+                "refresh buflen={} matches=0 mode={}",
+                state.inline_buffer.chars().count(),
+                state.settings.inline_match_mode,
             ),
         );
     }
@@ -14892,10 +14931,11 @@ fn inline_activate(
         && text.chars().count() <= 220
         && crate::inline::starts_with_ci(&text, &state.inline_buffer);
     let backspaces = if composing || suffix_only { 0 } else { nchars };
-    let text: String = if suffix_only {
-        text.chars().skip(nchars).collect()
+    let full_text = text;
+    let send_text: String = if suffix_only {
+        full_text.chars().skip(nchars).collect()
     } else {
-        text
+        full_text.clone()
     };
     #[cfg(windows)]
     crate::win_popup::write_data_log(
@@ -14915,15 +14955,8 @@ fn inline_activate(
         }
     };
     // 高 IL 目标：合成键（退格+粘贴）到不了，只写剪贴板 + 明确提示手动完成。
-    // 判定在逻辑线程做（后台线程无 notify 通道）。
+    // 判定在逻辑线程做；结果由后台线程经 evt_tx 回投（写成功/失败都可见）。
     let synthetic_blocked = crate::paste::target_blocks_synthetic_input(target);
-    if synthetic_blocked {
-        notify(
-            state,
-            deps,
-            "目标窗口权限更高：候选已入剪贴板，请手动删词后 Ctrl+V",
-        );
-    }
     // 先关窗再动手：删词 + 写剪贴板 + 模拟粘贴都在后台线程做，
     // 逻辑线程只清态，避免 80ms+ 的 sleep 卡住后续键。
     // 注意 clipboard 引用不能进后台线程（生命周期），线程内新建 ctx。
@@ -14935,6 +14968,7 @@ fn inline_activate(
     state.inline_buffer.clear();
     let gate = deps.gate.clone();
     let store = deps.store.clone();
+    let evt_tx = deps.evt_tx.clone();
     let paste_mode = state.settings.paste_mode.clone();
     std::thread::Builder::new()
         .name("clipx-inline-accept".into())
@@ -14973,44 +15007,110 @@ fn inline_activate(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let Ok(ctx) = ClipboardContext::new() else {
+                let _ = evt_tx.send(AppEvt::InlineAcceptResult {
+                    error: true,
+                    message: "补全失败：剪贴板不可用".into(),
+                });
                 return;
             };
+            // 备份原剪贴板文本：补全粘贴完成后恢复，避免把候选留在剪贴板里
+            // 污染用户剪贴板或二次进历史（隐私/一致性，与密码库 ephemeral 同思路）。
+            let saved_text = ctx.get_text().ok();
             let for_console = crate::paste::is_console_target(target);
             gate.arm();
+            // 高 IL 窗口不能发合成键：直接给完整候选到剪贴板，让用户手动替换。
+            let payload: &str = if synthetic_blocked { &full_text } else { &send_text };
             let ok = if for_console {
-                crate::paste::write_text_for_target(&ctx, &text, true).is_ok()
+                crate::paste::write_text_for_target(&ctx, payload, true).is_ok()
             } else {
-                crate::paste::write_text(&ctx, &text).is_ok()
+                crate::paste::write_text(&ctx, payload).is_ok()
             };
-            if ok {
-                if item.id >= 0 {
-                    store.touch(item.id);
-                }
+            if !ok {
                 #[cfg(windows)]
-                {
-                    if synthetic_blocked {
-                        return;
-                    }
-                    // Electron 系（opencode Desktop / VS Code / Cursor）读剪贴板走
-                    // 异步 IPC，写完立刻 Ctrl+V 会撞上旧内容/空内容；多等一帧。
-                    // 原生应用这 60ms 无感，补全场景更不敏感。
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        clipx_host::quirks::ELECTRON_PASTE_SETTLE_MS,
-                    ));
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                    let mode = crate::paste::paste_mode_for_target(target, &paste_mode);
-                    crate::paste::send_paste(mode);
+                crate::win_popup::write_data_log(
+                    "inline_focus.log",
+                    "accept-result ok=false reason=clipboard-write",
+                );
+                let _ = evt_tx.send(AppEvt::InlineAcceptResult {
+                    error: true,
+                    message: "补全失败：没写进剪贴板，请手动输入".into(),
+                });
+                return;
+            }
+            if item.id >= 0 {
+                store.touch(item.id);
+            }
+            #[cfg(windows)]
+            {
+                if synthetic_blocked {
+                    crate::win_popup::write_data_log(
+                        "inline_focus.log",
+                        "accept-result ok=true branch=elevated-clipboard-only",
+                    );
+                    let _ = evt_tx.send(AppEvt::InlineAcceptResult {
+                        error: false,
+                        message: "目标窗口权限更高：完整候选已入剪贴板，请手动替换后 Ctrl+V"
+                            .into(),
+                    });
+                    return;
                 }
-                #[cfg(not(windows))]
-                {
-                    let _ = &paste_mode;
-                    // Electron 宿主读剪贴板走异步 IPC：写完多等一帧再 Cmd+V（与 Windows 同口径）。
-                    std::thread::sleep(std::time::Duration::from_millis(60));
-                    crate::paste::send_paste("");
-                }
+                // Electron 系（opencode Desktop / VS Code / Cursor）读剪贴板走
+                // 异步 IPC，写完立刻 Ctrl+V 会撞上旧内容/空内容；多等一帧。
+                // 原生应用这 60ms 无感，补全场景更不敏感。
+                std::thread::sleep(std::time::Duration::from_millis(
+                    clipx_host::quirks::ELECTRON_PASTE_SETTLE_MS,
+                ));
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let mode = crate::paste::paste_mode_for_target(target, &paste_mode);
+                crate::paste::send_paste(mode);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // Electron 宿主读剪贴板走异步 IPC：写完多等一帧再 Cmd+V（与 Windows 同口径）。
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                crate::paste::send_paste("");
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = &paste_mode;
+                crate::paste::send_paste("");
+            }
+            // 等目标宿主读完剪贴板（Electron 异步 IPC / 慢应用），再恢复原内容。
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            gate.arm();
+            let restored = match &saved_text {
+                Some(t) => crate::paste::write_text(&ctx, t).is_ok(),
+                None => crate::paste::write_text(&ctx, "").is_ok(),
+            };
+            #[cfg(windows)]
+            crate::win_popup::write_data_log(
+                "inline_focus.log",
+                &format!(
+                    "accept-result ok=true branch=paste restored={restored} backspaces={backspaces}"
+                ),
+            );
+            if !restored {
+                let _ = evt_tx.send(AppEvt::InlineAcceptResult {
+                    error: true,
+                    message: "补全已粘贴，但剪贴板恢复失败（请手动复制）".into(),
+                });
             }
         })
         .ok();
+}
+
+/// 行内锚点跟随节流（按上次探测耗时自适应）：
+/// - 快宿主（≤25ms）：120ms，打字节拍内跟得上；
+/// - 中等（≤80ms）：280ms；
+/// - 慢宿主（Electron/Chromium 等 UIA 慢路径）：650ms，避免每键全量探测把宿主 UI 线程拖死。
+fn inline_follow_interval_ms(last_cost_ms: u32) -> u64 {
+    if last_cost_ms <= 25 {
+        120
+    } else if last_cost_ms <= 80 {
+        280
+    } else {
+        650
+    }
 }
 
 /// 光标右上角的单行补全提示卡（替代贴字 ghost）。
@@ -15024,7 +15124,10 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             return;
         }
         if !state.inline_preview_on
-            || state.inline_resolved_at.elapsed() >= std::time::Duration::from_millis(700)
+            || state.inline_resolved_at.elapsed()
+                >= std::time::Duration::from_millis(inline_follow_interval_ms(
+                    state.inline_anchor_cost_ms,
+                ))
         {
             let t0 = std::time::Instant::now();
             #[cfg_attr(not(windows), allow(unused_mut))]
@@ -15047,6 +15150,7 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
             }
             state.inline_ax = ax;
             state.inline_ay = ay;
+            state.inline_anchor_cost_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
             state.inline_resolved_at = std::time::Instant::now();
             crate::win_popup::write_data_log(
                 "inline_focus.log",
@@ -15060,9 +15164,11 @@ fn show_inline_preview(state: &mut State, deps: &LogicDeps) {
         let q = state.inline_buffer.clone();
         let n = state.inline_items.len();
         let top = &state.inline_items[0];
-        // 收起态只给「前缀命中」画补全；拼音/子串命中只给「↓N」计数入口。
+        // 收起态默认只给「前缀命中」画补全；拼音/子串命中只给「↓N」计数入口。
         // 否则打 xiao 会看到一条毫不相干的长文本（pinyin blob 子串恰好命中）。
-        let prefix_top = top.is_prefix;
+        // 匹配方式设为「包含」时放宽：首条非前缀也直接展示（接受时整段替换）。
+        let prefix_top =
+            top.is_prefix || state.settings.inline_match_mode == "contains";
         let (rows, hint, label) = if prefix_top {
             let hi = clipx_core::pinyin::pinyin_hit_span(&top.preview, &q);
             let hint = if n > 1 {
@@ -15164,6 +15270,7 @@ fn show_inline(state: &mut State, deps: &LogicDeps) {
             }
             state.inline_ax = ax;
             state.inline_ay = ay;
+            state.inline_anchor_cost_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
             state.inline_resolved_at = std::time::Instant::now();
             crate::win_popup::write_data_log(
                 "inline_focus.log",
@@ -15254,8 +15361,10 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
     let h = rows.len() as f32 * 30.0 + 30.0 + 2.0;
     #[cfg(any(windows, target_os = "macos"))]
     {
-        // 存量更新节流跟随光标：两次解析至少间隔 700ms，且只走无缓存的新鲜链路。
-        if !newly_shown && state.inline_resolved_at.elapsed() >= std::time::Duration::from_millis(700)
+        // 存量更新按探测耗时自适应节流跟随光标（快宿主 120ms / 慢宿主退避到 650ms）。
+        let follow_ms = inline_follow_interval_ms(state.inline_anchor_cost_ms);
+        if !newly_shown
+            && state.inline_resolved_at.elapsed() >= std::time::Duration::from_millis(follow_ms)
         {
             let t0 = std::time::Instant::now();
             let (ax, ay, branch) = crate::win_popup::resolve_inline_anchor();
@@ -15265,13 +15374,15 @@ fn push_inline_ui(state: &mut State, deps: &LogicDeps, newly_shown: bool) {
                 state.inline_ax = ax;
                 state.inline_ay = ay;
             }
+            state.inline_anchor_cost_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
             state.inline_resolved_at = std::time::Instant::now();
             crate::win_popup::write_data_log(
                 "inline_focus.log",
                 &format!(
-                    "anchor-follow {} branch={branch} cost={}ms",
+                    "anchor-follow {} branch={branch} cost={}ms next={}ms",
                     crate::win_popup::fg_info_line(crate::win_popup::foreground_hwnd()),
                     t0.elapsed().as_millis(),
+                    inline_follow_interval_ms(state.inline_anchor_cost_ms),
                 ),
             );
         }
@@ -18302,6 +18413,16 @@ mod tests {
     }
 
     #[test]
+    fn inline_follow_interval_adaptive() {
+        assert_eq!(inline_follow_interval_ms(0), 120);
+        assert_eq!(inline_follow_interval_ms(25), 120);
+        assert_eq!(inline_follow_interval_ms(26), 280);
+        assert_eq!(inline_follow_interval_ms(80), 280);
+        assert_eq!(inline_follow_interval_ms(81), 650);
+        assert_eq!(inline_follow_interval_ms(500), 650);
+    }
+
+    #[test]
     fn cfg_text_parses_and_rejects_like_save() {        // 合法即收，非法/越界原值不动（旧保存校验同口径）。
         let mut s = crate::settings::Settings::default();
         assert!(cfg_text_apply(&mut s, "max_items", "123"));
@@ -18318,6 +18439,11 @@ mod tests {
         assert!(!cfg_text_apply(&mut s, "imgbytes", "0"));
         assert!(cfg_text_apply(&mut s, "qfmax", "7"));
         assert_eq!(s.explorer_everything_quickfind_max_results, 7);
+        // 行内补全排除应用：多分隔符、大小写、.exe、去重、空清空。
+        assert!(cfg_text_apply(&mut s, "inlinelist", " WeChat.exe, chrome.exe  WeChat；Code; "));
+        assert_eq!(s.inline_blacklist, vec!["wechat", "chrome", "code"]);
+        assert!(cfg_text_apply(&mut s, "inlinelist", "   "));
+        assert!(s.inline_blacklist.is_empty());
         assert!(!cfg_text_apply(&mut s, "nope", "1"));
         // 密码库三键：合法即收（归一），非法原值不动。
         assert!(cfg_text_apply(&mut s, "vault-server", "https://vault.example.com/"));
@@ -18376,6 +18502,12 @@ mod tests {
         assert_eq!(s.ocr_engine, "media");
         assert!(!cfg_choice_apply(&mut s, "ocrengine", "???"));
         assert_eq!(s.ocr_engine, "media");
+        assert!(cfg_choice_apply(&mut s, "inlinemode", "prefix"));
+        assert_eq!(s.inline_match_mode, "prefix");
+        assert!(!cfg_choice_apply(&mut s, "inlinemode", "fuzzy"));
+        assert_eq!(s.inline_match_mode, "prefix");
+        assert!(cfg_choice_apply(&mut s, "inlinemode", "contains"));
+        assert_eq!(s.inline_match_mode, "contains");
         assert!(!cfg_choice_apply(&mut s, "nope", "x"));
     }
 
