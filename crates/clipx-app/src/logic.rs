@@ -3050,6 +3050,8 @@ fn onboarding_snapshot(state: &State) -> crate::onboarding::OnboardingSnapshot {
         preview_pane_enabled: s.explorer_preview_handler_enabled,
         space_preview_enabled: s.explorer_space_preview_enabled,
         ocr_enabled: s.image_ocr_enabled,
+        inline_enabled: s.inline_enabled,
+        vault_enabled: s.vault_enabled,
         dark: theme_dark(&state.settings),
         glass: theme_glass(&state.settings),
     }

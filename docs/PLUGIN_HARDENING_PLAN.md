@@ -174,3 +174,4 @@
 |---|---|---|---|---|
 | 基线 | 2026-12-27 13:41 | WP0.1 | `main @ 6962ad0`，工作区干净；v0.14.0 本机已部署 | WP1.1 |
 | 第 1 轮 | 2026-12-27 13:50–14:00 | WP1.1–WP1.5 | 行内设置补齐（排除应用 + 匹配方式 + 死配置清理 + i18n）；store/app 候选模式与排序过滤；自适应跟随 120/280/650ms；剪贴板备份恢复 + 高权限/失败可见提示；守卫原因/接受结果诊断日志；`cargo check --workspace --all-targets` exit 0，`cargo test -p clipx-app --bin clipx` 376 passed / 6 ignored，`cargo test -p clipx-store --lib` 48 passed / 3 ignored（含新增 store 模式测试） | WP1.6 行内引导展示 |
+| 第 1 轮（续） | 2026-12-27 14:00 | WP1.6 | 引导新增「可选插件：行内补全与密码库」步骤（首次/升级均 10 步，默认关闭，介绍触发/操作/试用 + 即时开关，中英 i18n）；升级亮点与 Features 卡补齐；README / 官网 feat.5 / feat.8 / 引导步数 / 三语同步更新；`node --check` 与 site/onboarding i18n 检查全绿；app 单测 376 passed | 进入 WP2 密码库产品化 |

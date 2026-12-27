@@ -141,6 +141,8 @@ impl OnboardingWindow {
                 preview_pane_enabled: false,
                 space_preview_enabled: false,
                 ocr_enabled: true,
+                inline_enabled: false,
+                vault_enabled: false,
                 dark: true,
                 glass: false,
             },
@@ -208,7 +210,7 @@ impl OnboardingWindow {
                         t("主面板效率：主键+数字快贴、Shift/Ctrl 多选连贴、Space 预览、Ctrl+P 置顶、Del×2 删除、主键+Tab 只看短语"),
                         t("快捷短语与右键转换：历史条目右键设为短语或编辑文本；作为文件 / JSON 粘贴；桌面与资源管理器直接粘贴文字或图片会自动落成时间戳文件"),
                         t("隐私与数据：托盘暂停采集、退出清空历史（保留短语）、标题 / 内容关键词过滤、排除应用不触发热键、历史导出 / 导入 JSON，敏感剪贴板格式自动跳过"),
-                        t("外观与可选增强：面板右上角调材质 / 布局 / 密度 / 主题色 / 透明度；行内补全与密码库只读填充在 设置 → 行内补全 / 密码库 开启"),
+                        t("外观与可选增强：面板右上角调材质 / 布局 / 密度 / 主题色 / 透明度；下一步介绍行内补全与密码库只读填充两个可选插件"),
                     ];
                     let mut card = div()
                         .w_full()
@@ -652,7 +654,7 @@ impl OnboardingWindow {
                     (
                         "饰",
                         t("外观与可选增强"),
-                        t("面板右上角调材质、布局、密度、主题色与透明度；行内补全与密码库只读填充在 设置 → 行内补全 / 密码库 开启。"),
+                        t("面板右上角调材质、布局、密度、主题色与透明度；行内补全与密码库只读填充在下一步介绍，可即时启用。"),
                         t("面板右上角"),
                     ),
                 ];
@@ -753,6 +755,51 @@ impl OnboardingWindow {
                         .text_size(px(11.5))
                         .text_color(muted)
                         .child(t("预览窗格与空格预览还支持多文件逐文件切换、文档正文拖选复制（Ctrl+C 入历史）；所有开关都会即时保存，之后可在 设置 的对应插件页随时调整或查看详细选项。")),
+                );
+                col
+            }
+            Step::Plugins => {
+                let mut col = Self::head(
+                    t("可选插件：行内补全与密码库"),
+                    t("两个默认关闭的进阶能力，平时不开也不影响主剪贴板流程。下面说明如何触发、如何操作、如何快速试用——需要哪项再打开，开关立即生效。"),
+                    text,
+                    secondary,
+                );
+                let cards = [
+                    EnhCard {
+                        glyph: "补",
+                        title: t("行内补全"),
+                        platform: "Windows / macOS",
+                        desc: t("在任意输入框打字时，光标旁提示匹配过的剪贴板内容或快捷短语。"),
+                        trigger: t("开启后，在任意输入框键入一段已复制文字的 3 个以上开头字符"),
+                        how: t("光标旁出现候选卡：Tab 接受 · ↑↓ 选择 · Esc 关闭；匹配方式可在设置里切换"),
+                        trial: t("先复制一句常用文字，启用后到记事本输入它的前 3 个字符，按 Tab 补全"),
+                        note: Some(t("默认关闭；可在 设置 → 行内补全 配置排除应用、匹配方式与跟进速度。")),
+                        on: snap.inline_enabled,
+                        key: "inline",
+                    },
+                    EnhCard {
+                        glyph: "钥",
+                        title: t("密码库只读填充"),
+                        platform: "Windows / macOS",
+                        desc: t("对接 Bitwarden / Vaultwarden 官方 CLI：登录框自动出现候选，只读填充账号、密码与验证码。"),
+                        trigger: t("启用并登录解锁后，光标进入账号 / 密码框自动出现候选；也可在设置里配置呼出键"),
+                        how: t("↑↓ 选择 · Enter 全填 · Alt+1/2/3 分别填账号 / 密码 / 验证码 · Esc 关闭"),
+                        trial: t("启用后到 设置 → 密码库 检测并登录 bw CLI，解锁后到任一登录页点一下密码框"),
+                        note: Some(t("默认关闭；主密码不落盘、只读填充不写回；需要本机已安装 Bitwarden / Vaultwarden 或 bw CLI。")),
+                        on: snap.vault_enabled,
+                        key: "vault",
+                    },
+                ];
+                let mut list = div().flex().flex_col().gap(px(8.));
+                for c in cards {
+                    list = list.child(self.enh_card(pal, c));
+                }
+                col = col.child(list).child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(muted)
+                        .child(t("两个插件默认关闭，不启用完全不影响日常剪贴板；所有开关都会即时保存，之后可在 设置 的对应插件页调整详细选项。")),
                 );
                 col
             }

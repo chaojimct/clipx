@@ -44,6 +44,8 @@ pub enum Step {
     /// 输入增强五件套：文件夹快速跳转 / 文件快搜 / 预览窗格替代 / 空格预览 / OCR。
     /// 逐项说明如何触发、如何操作、如何快速试用，并带启用开关（即时落盘生效）。
     Enhancers,
+    /// 可选插件：行内补全 + 密码库只读填充（默认关闭；介绍触发/操作/试用与开关）。
+    Plugins,
     /// 外观与启动：主题 + 悬浮球 + 开机自启 + 自动更新。
     Appearance,
     /// 完成：配置摘要 + 开始使用 / 打开设置。
@@ -58,6 +60,7 @@ const FIRST_RUN_STEPS: &[Step] = &[
     Step::Paste,
     Step::Features,
     Step::Enhancers,
+    Step::Plugins,
     Step::Appearance,
     Step::Done,
 ];
@@ -70,6 +73,7 @@ const UPGRADE_STEPS: &[Step] = &[
     Step::Paste,
     Step::Features,
     Step::Enhancers,
+    Step::Plugins,
     Step::Appearance,
     Step::Done,
 ];
@@ -172,6 +176,11 @@ pub struct OnboardingSnapshot {
     pub space_preview_enabled: bool,
     /// 图片 OCR 识别（`image_ocr_enabled`，默认开）。
     pub ocr_enabled: bool,
+    // ---- 可选插件开关（默认关；引导内介绍并允许即时开启）----
+    /// 行内补全（`inline_enabled`）。
+    pub inline_enabled: bool,
+    /// 密码库只读填充（`vault_enabled`）。
+    pub vault_enabled: bool,
     // ---- 窗口外观 ----
     pub dark: bool,
     pub glass: bool,
@@ -291,7 +300,7 @@ mod tests {
     #[test]
     fn steps_and_navigation() {
         let first = steps(Mode::FirstRun);
-        assert_eq!(first.len(), 9);
+        assert_eq!(first.len(), 10);
         assert_eq!(first[0], Step::Welcome);
         // 全局悬浮球 + 队列模式紧跟欢迎页，放在非常靠前的位置。
         assert_eq!(first[1], Step::FloatingBall);
@@ -310,7 +319,7 @@ mod tests {
             < first.iter().position(|s| *s == Step::Hotkey).unwrap());
 
         let up = steps(Mode::Upgrade);
-        assert_eq!(up.len(), 9);
+        assert_eq!(up.len(), 10);
         assert_eq!(up[0], Step::WhatsNew);
         // 升级引导同样把悬浮球、队列模式排在最前（紧跟版本亮点）。
         assert_eq!(up[1], Step::FloatingBall);
@@ -318,6 +327,13 @@ mod tests {
         assert_eq!(*up.last().unwrap(), Step::Done);
         assert!(up.contains(&Step::Hotkey) && up.contains(&Step::Paste) && up.contains(&Step::Appearance));
         assert!(up.contains(&Step::Enhancers));
+        // 可选插件（行内补全 / 密码库）紧跟输入增强，在 Appearance 之前。
+        assert!(up.contains(&Step::Plugins));
+        assert!(first.contains(&Step::Plugins));
+        assert!(first.iter().position(|s| *s == Step::Plugins).unwrap()
+            > first.iter().position(|s| *s == Step::Enhancers).unwrap());
+        assert!(first.iter().position(|s| *s == Step::Plugins).unwrap()
+            < first.iter().position(|s| *s == Step::Appearance).unwrap());
         // 升级引导也带精简版主面板效率巡礼（与首次引导同一页）。
         assert!(up.contains(&Step::Features));
         assert_eq!(
@@ -358,6 +374,8 @@ mod tests {
             preview_pane_enabled: false,
             space_preview_enabled: false,
             ocr_enabled: true,
+            inline_enabled: false,
+            vault_enabled: false,
             dark: true,
             glass: false,
         };
@@ -407,6 +425,8 @@ mod tests {
             preview_pane_enabled: false,
             space_preview_enabled: false,
             ocr_enabled: true,
+            inline_enabled: false,
+            vault_enabled: false,
             dark: true,
             glass: false,
         };
