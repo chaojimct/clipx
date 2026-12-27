@@ -696,6 +696,7 @@ impl OnboardingWindow {
                         note: None,
                         on: snap.filejump_enabled,
                         key: "fj",
+                        action: None,
                     },
                     EnhCard {
                         glyph: "搜",
@@ -708,6 +709,7 @@ impl OnboardingWindow {
                         note: None,
                         on: snap.quickfind_enabled,
                         key: "qf",
+                        action: None,
                     },
                     EnhCard {
                         glyph: "窗",
@@ -720,6 +722,7 @@ impl OnboardingWindow {
                         note: Some(t("开启会写入当前用户的预览处理器注册（自动备份原处理器，可随时关闭恢复）。")),
                         on: snap.preview_pane_enabled,
                         key: "shellprev",
+                        action: None,
                     },
                     EnhCard {
                         glyph: "空",
@@ -732,6 +735,7 @@ impl OnboardingWindow {
                         note: None,
                         on: snap.space_preview_enabled,
                         key: "spaceprev",
+                        action: None,
                     },
                     EnhCard {
                         glyph: "字",
@@ -744,6 +748,7 @@ impl OnboardingWindow {
                         note: None,
                         on: snap.ocr_enabled,
                         key: "ocr",
+                        action: None,
                     },
                 ];
                 let mut list = div().flex().flex_col().gap(px(8.));
@@ -760,8 +765,8 @@ impl OnboardingWindow {
             }
             Step::Plugins => {
                 let mut col = Self::head(
-                    t("可选插件：行内补全与密码库"),
-                    t("两个默认关闭的进阶能力，平时不开也不影响主剪贴板流程。下面说明如何触发、如何操作、如何快速试用——需要哪项再打开，开关立即生效。"),
+                    t("可选插件：行内补全与密码库（只读）"),
+                    t("两个默认关闭的进阶能力，平时不开也不影响主剪贴板流程；未启用时不会安装或拉起任何 bw 进程。下面说明如何触发、如何操作、如何快速试用——需要哪项再打开，开关立即生效。"),
                     text,
                     secondary,
                 );
@@ -777,18 +782,20 @@ impl OnboardingWindow {
                         note: Some(t("默认关闭；可在 设置 → 行内补全 配置排除应用、匹配方式与跟进速度。")),
                         on: snap.inline_enabled,
                         key: "inline",
+                        action: None,
                     },
                     EnhCard {
                         glyph: "钥",
                         title: t("密码库只读填充"),
                         platform: "Windows / macOS",
-                        desc: t("对接 Bitwarden / Vaultwarden 官方 CLI：登录框自动出现候选，只读填充账号、密码与验证码。"),
-                        trigger: t("启用并登录解锁后，光标进入账号 / 密码框自动出现候选；也可在设置里配置呼出键"),
-                        how: t("↑↓ 选择 · Enter 全填 · Alt+1/2/3 分别填账号 / 密码 / 验证码 · Esc 关闭"),
-                        trial: t("启用后到 设置 → 密码库 检测并登录 bw CLI，解锁后到任一登录页点一下密码框"),
-                        note: Some(t("默认关闭；主密码不落盘、只读填充不写回；需要本机已安装 Bitwarden / Vaultwarden 或 bw CLI。")),
+                        desc: t("只读填充 Bitwarden / Vaultwarden 的登录类条目：对接官方 bw CLI，在登录框贴框弹出候选，填入账号、密码与验证码；不保存主密码，也不写回或修改密码库。"),
+                        trigger: t("先在 设置 → 密码库 启用并下载或指定 bw CLI（未启用不会安装或拉起 bw / bw serve 进程），登录并解锁后，光标进入账号 / 密码框自动出现候选；也可按专属热键呼出"),
+                        how: t("↑↓ 选择 · Enter 全填 · Alt+1/2/3 分别填账号 / 密码 / 验证码 · Esc 关闭；Windows 支持空闲超时 / 系统锁屏自动锁定"),
+                        trial: t("打开 设置 → 密码库，点「下载」自动获取 bw CLI（或手动填路径）→ 登录 → 解锁，再到任一登录页点一下密码框"),
+                        note: Some(t("仅支持登录类条目的只读填充（不支持新建 / 编辑 / 删除条目）；支持 Bitwarden 官方云与 Vaultwarden 自建服务器；Windows 完整支持（浏览器站点严格匹配、自动锁定），macOS 支持识别与填充。")),
                         on: snap.vault_enabled,
                         key: "vault",
+                        action: Some((t("去 设置 → 密码库 启用 / 下载 / 登录 →"), "vault-settings")),
                     },
                 ];
                 let mut list = div().flex().flex_col().gap(px(8.));
@@ -1033,6 +1040,7 @@ impl OnboardingWindow {
         let border = rgba_hex(pal.border, 0x88);
         let tx = self.evt_tx.clone();
         let k = c.key.to_string();
+        let action = c.action;
         let on = c.on;
         let on_color = if on { accent } else { secondary };
         let switch_col = div()
@@ -1131,6 +1139,24 @@ impl OnboardingWindow {
                     .child(Self::enh_line(t("快速试用"), c.trial, accent, text))
                     .when_some(c.note, |this, note| {
                         this.child(div().text_size(px(10.5)).text_color(muted).child(note.to_string()))
+                    })
+                    .when_some(action, |this, (label, act)| {
+                        let tx_act = self.evt_tx.clone();
+                        let act_id = act.to_string();
+                        this.child(
+                            div()
+                                .id(act_id.clone())
+                                .mt(px(3.))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent)
+                                .child(label.to_string())
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = tx_act.send(AppEvt::OnboardingAction(act_id.clone()));
+                                    cx.stop_propagation();
+                                }),
+                        )
                     }),
             )
             .child(switch_col)
@@ -1263,6 +1289,8 @@ struct EnhCard {
     note: Option<&'static str>,
     on: bool,
     key: &'static str,
+    /// 可选直达入口（文案，OnboardingAction 动作 id）。
+    action: Option<(&'static str, &'static str)>,
 }
 
 impl Render for OnboardingWindow {

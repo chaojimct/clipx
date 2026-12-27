@@ -276,7 +276,7 @@
         <article class="card reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="4"/></svg></div>
           <h3 data-i18n="feat.8t">全界面多语言与新手引导</h3>
-          <p data-i18n="feat.8d">简体中文 / 繁體中文 / English 覆盖主弹窗、悬浮球、设置与引导页，切换即时生效；首次安装与升级均为 10 步引导：悬浮球与队列排在最前，主面板效率巡礼讲清数字快贴、快捷短语、右键转换、隐私数据、外观与可选增强，输入增强五件套与可选插件（行内补全 / 密码库只读填充）逐项讲清触发 / 操作 / 快速试用并能当场开关。</p>
+          <p data-i18n="feat.8d">简体中文 / 繁體中文 / English 覆盖主弹窗、悬浮球、设置与引导页，切换即时生效；首次安装与升级均为 10 步引导：悬浮球与队列排在最前，主面板效率巡礼讲清数字快贴、快捷短语、右键转换、隐私数据、外观与可选增强，输入增强五件套与可选插件（行内补全 / 密码库只读填充：仅登录类条目、未启用不拉起进程，可直达 设置 → 密码库 启用 / 下载 / 登录）逐项讲清触发 / 操作 / 快速试用并能当场开关。</p>
         </article>
         <article class="card reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h7"/><path d="m16 15 2 2 4-4"/></svg></div>
@@ -306,7 +306,7 @@
         <article class="card reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v2"/></svg></div>
           <h3 data-i18n="feat.7t">密码库只读填充</h3>
-          <p data-i18n="feat.7d">可选接入 Bitwarden / Vaultwarden（<code>bw</code> CLI）：主密码永不落盘、会话仅留内存，Windows Hello / Touch ID 快速解锁；登录框自动弹出候选，<code>Ctrl+Alt+L</code> 自动填充，<code>Alt+1/2/3</code> 分填用户名 / 密码 / TOTP、<code>Alt+Enter</code> 全填，支持逐字打出模式。</p>
+          <p data-i18n="feat.7d">可选接入 Bitwarden / Vaultwarden（<code>bw</code> CLI）：仅支持登录类条目的只读填充，不新建 / 编辑 / 删除条目，也不写回密码库；未启用不安装、不拉起任何进程。主密码永不落盘、会话仅留内存，Windows Hello / Touch ID 快速解锁；提供状态向导与只读自检、自动锁定（Windows 空闲超时 / 系统锁屏）、地址栏站点严格匹配与贴框自动弹候选（Windows），<code>Ctrl+Alt+L</code> / <code>Alt+1/2/3</code> / <code>Alt+Enter</code> 填充、逐字打出模式；macOS 支持辅助功能识别与填充。</p>
         </article>
       </div>
     </div>
@@ -600,7 +600,7 @@
         </div>
       </div>
       <div class="dl-foot reveal">
-        <span data-i18n="dl.foot">首次启动与升级均进入 10 步新手引导：先选语言，再配置全局悬浮球与 FIFO / LIFO 队列，定热键与粘贴方式，过一遍主面板效率巡礼（数字快贴、快捷短语、右键转换、隐私数据、外观与可选增强）、输入增强五件套与可选插件（行内补全 / 密码库只读填充），最后配外观与开机自启。</span>
+        <span data-i18n="dl.foot">首次启动与升级均进入 10 步新手引导：先选语言，再配置全局悬浮球与 FIFO / LIFO 队列，定热键与粘贴方式，过一遍主面板效率巡礼（数字快贴、快捷短语、右键转换、隐私数据、外观与可选增强）、输入增强五件套与可选插件（行内补全 / 密码库只读填充：仅登录类条目，未启用不拉起进程，可直达密码库设置），最后配外观与开机自启。</span>
         <a href="https://github.com/chaojimct/clipx/releases" target="_blank" rel="noopener" style="color:var(--teal);font-weight:600" data-i18n="dl.more">全部版本与更新日志 →</a>
       </div>
     </div>

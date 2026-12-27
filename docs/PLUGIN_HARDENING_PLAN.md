@@ -137,7 +137,7 @@
     3. 填充日志结构化（仅分支/结果/应用名，不含秘密）；审计 vault 相关界面残留硬编码中文并接入 i18n。
   - 验收：单测/手工覆盖成功、失败、多步登录、剪贴板恢复；`grep` 审计结果记录在日志。
 
-- [ ] **WP2.7 密码库配置与引导展示**
+- [x] **WP2.7 密码库配置与引导展示**（2026-12-27：`onboarding.rs` 新增 `Nav::VaultSettings`（`vault-settings`）与解析/单测；`logic.rs` 引导动作直达 `open_unified_window_at(..., "vault")`；`gpui_onboarding.rs` Plugins 步骤改为「可选插件：行内补全与密码库（只读）」，密码库卡明确只读填充、仅登录类条目、未启用不安装/不拉起 `bw`/`bw serve`、需下载或指定 CLI 并登录解锁、Windows 完整支持与 macOS 边界，新增「去 设置 → 密码库 启用 / 下载 / 登录 →」直达按钮；`i18n.rs` 补齐上述英文词条；README 密码库段按「能力边界 / 状态向导 / 解锁自动锁定 / 匹配填充 / 兜底安全 / 平台支持」重写并同步引导说明；官网 `site/index.html` 与 `site/app.js` 中英文同步能力边界、平台口径与引导入口。验收：`node --check site/app.js` 通过；`E:\clipx-shots\tools\site-i18n-check.js` 输出 `html keys 236 missing zh [] missing en []`；`check-onb-i18n.js` 输出 `onb CJK t() keys: 184 missing EN: 0`；`cargo test -p clipx-app --bin clipx` 384 passed / 6 ignored。）
   - 改动：`gpui_onboarding.rs` / `onboarding.rs` / `i18n.rs` / `README.md` / `site/`。
   - 内容：引导页可选增强补密码库介绍卡（说明只读填充、需要 `bw` CLI/登录，未启用不拉起进程，给一键下载/登录入口或说明）；三语；README/官网如实描述能力边界（只读、登录类条目、平台支持）。
   - 验收：三语显示完整；官网双语检查脚本通过；无夸大宣传。

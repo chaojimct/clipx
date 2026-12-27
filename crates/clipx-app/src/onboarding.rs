@@ -113,6 +113,8 @@ pub enum Nav {
     Done,
     /// 完成页「打开设置」：关引导并打开设置窗。
     Settings,
+    /// 插件步骤「去密码库设置」：关引导并直达 设置 → 密码库（启用/下载/登录入口）。
+    VaultSettings,
 }
 
 pub fn parse_nav(s: &str) -> Option<Nav> {
@@ -122,6 +124,7 @@ pub fn parse_nav(s: &str) -> Option<Nav> {
         "skip" => Some(Nav::Skip),
         "done" => Some(Nav::Done),
         "settings" => Some(Nav::Settings),
+        "vault-settings" => Some(Nav::VaultSettings),
         _ => None,
     }
 }
@@ -447,6 +450,7 @@ mod tests {
         assert_eq!(parse_nav("skip"), Some(Nav::Skip));
         assert_eq!(parse_nav("done"), Some(Nav::Done));
         assert_eq!(parse_nav("settings"), Some(Nav::Settings));
+        assert_eq!(parse_nav("vault-settings"), Some(Nav::VaultSettings));
         assert_eq!(parse_nav("bogus"), None);
         assert_eq!(parse_nav(""), None);
     }

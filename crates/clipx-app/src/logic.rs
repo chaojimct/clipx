@@ -3352,6 +3352,10 @@ fn onboarding_action(state: &mut State, deps: &LogicDeps, action: &str) {
             finish_onboarding(state, deps);
             open_unified_window_at(state, deps, "regular");
         }
+        Some(Nav::VaultSettings) => {
+            finish_onboarding(state, deps);
+            open_unified_window_at(state, deps, "vault");
+        }
         None => {}
     }
 }
