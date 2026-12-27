@@ -147,3 +147,18 @@ curl.exe -s -X POST http://127.0.0.1:52888/mcp `
 - 客户端条目格式与跨平台配置路径。
 
 真实进程验收（隔离数据目录，release 构建）：`--mcp-stdio` 逐行 JSON-RPC 返回 `initialize` / `tools/list` / `tools/call`；GUI 实例开启后 `http://127.0.0.1:<port>/health` 返回服务信息，无令牌返回 401，带令牌 `initialize` 返回会话头，`search_clipboard` 命中真实剪贴板记录。
+
+---
+
+## 9. 发布与验收（v0.16.0）
+
+| 项目 | 结果 |
+|---|---|
+| 单元测试 | `cargo test -p clipx-app --bin clipx --quiet` → 396 passed / 0 failed / 6 ignored |
+| 编译检查 | `cargo check --workspace --all-targets` exit 0 |
+| release 构建 | `target\release\clipx.exe` 87,342,592 B，SHA256 `C96A7A52BAE702F37856AC656E3487F4922EF10CEF40E565844AF96AAC1B1332` |
+| 本机部署 | 经既有 `clipx-autostart` 计划任务热替换安装目录二进制，逐字节与 release 产物一致；托盘 `NIM_ADD ok icon=64x64 src=asset`；默认不监听（`mcp_enabled=false`） |
+| 引导页实拍 | 升级引导第 1 步「版本亮点」为 MCP 四条（入口 / 5 工具 / 一键添加 / 状态与安全），见 `E:\clipx-shots\raw\v160\onb-whatsnew-mcp-0.png` |
+| CI | main CI run `52104886896` success（Windows / macOS / Ubuntu 测试 + 两个 cross-check 全绿） |
+| Release | run `52104892178` success；GitHub Release `v0.16.0` 非草稿，5 个资产齐全：`clipx-0.16.0-setup.exe` 38,125,672 B、`clipx-0.16.0-win-x64-portable.zip` 51,245,344 B、`clipx-0.16.0-macos.dmg` 30,161,033 B、`clipx_0.16.0_amd64.deb` 28,901,566 B、`clipx-0.16.0-linux-x64.tar.gz` 38,123,524 B |
+| 官网 | Pages run `52104886884` success，线上 `https://chaojimct.github.io/clipx/` 已显示 v0.16.0 与 MCP 章节 / 组图 |
