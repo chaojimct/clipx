@@ -9274,7 +9274,16 @@ fn vault_secret(state: &State, field: &str, id: &str) -> Result<Zeroizing<String
         "totp" => state.vault.totp(id),
         _ => state.vault.password(id),
     };
-    r.map_err(|e| e.to_string())
+    r.map_err(|e| match &e {
+        clipx_vault::VaultError::Parse(m) if m == &format!("{field} 为空") => {
+            if field == "totp" {
+                "该条目没有可用的验证码（TOTP）".to_string()
+            } else {
+                "该条目未保存密码，请先在密码库中补全".to_string()
+            }
+        }
+        _ => e.to_string(),
+    })
 }
 
 /// 密码库秘密填充（M2）：现取 → 备份剪贴板 → 写秘密 → 粘贴 → 恢复剪贴板 → 清零。
@@ -18104,6 +18113,10 @@ mod tests {
             username: "alice".into(),
             has_totp: true,
             uri: "https://github.com".into(),
+            uris: vec!["https://github.com".into()],
+            favorite: false,
+            folder_id: String::new(),
+            revision_date: String::new(),
         };
         let row = vault_row(3, &it);
         assert_eq!(row.id, ItemId::Ext("vault", 3));
@@ -18165,6 +18178,14 @@ mod tests {
             username: user.into(),
             has_totp: false,
             uri: uri.into(),
+            uris: if uri.is_empty() {
+                Vec::new()
+            } else {
+                vec![uri.into()]
+            },
+            favorite: false,
+            folder_id: String::new(),
+            revision_date: String::new(),
         };
         let items = vec![
             mk("GitHub", "https://github.com", "dev01"),
@@ -18198,6 +18219,14 @@ mod tests {
             username: String::new(),
             has_totp: false,
             uri: uri.into(),
+            uris: if uri.is_empty() {
+                Vec::new()
+            } else {
+                vec![uri.into()]
+            },
+            favorite: false,
+            folder_id: String::new(),
+            revision_date: String::new(),
         };
         // 前台 chrome + 标题含 github.com：
         let items = vec![

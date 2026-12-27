@@ -87,13 +87,14 @@
 
 ### 阶段 2：密码库产品化
 
-- [ ] **WP2.1 条目模型修正与匹配单测**
+- [x] **WP2.1 条目模型修正与匹配单测**
   - 改动：`crates/clipx-vault/src/model.rs`、`clipx-vault/src/lib.rs`、相关调用方。
   - 内容：
     1. `parse_list` 只收 `type == 1` 登录条目（或显式丢弃无 `login` 条目），解析全部 `uris`（保留第一个用于展示），保留 `favorite`/`folderId`/`revisionDate`（按需要）；
     2. 统一 host 提取：去 scheme/端口/路径、小写、处理 `www.` 与多级子域匹配；匹配评分补单测（精确 host > 可注册域 > 标题/名称弱匹配）；
     3. 调用方对空密码/空用户名条目安全处理，不崩、不误填。
   - 验收：fixture 覆盖 note-only、多 URI、无 login、异常 JSON；旧行为兼容；相关 crate 单测全绿。
+  - 备注：`VaultItem` 增加 `uris/favorite/folder_id/revision_date`；`parse_list` 仅保留登录条目（`type==1`，缺省要求有 `login` 对象）、解析全部 URI；统一 host 归一化（去 scheme/端口/路径/userinfo、小写、去尾点与 `www.`、拒绝含空白畸形串）、`registrable_domain` + 子域识别；新增 `match_score_with_host`（地址栏精确 host 3 > 同可注册域 2 > 弱匹配），单测覆盖 note-only/非登录 type/多 URI/www/`open` 不误伤 `opencode`；空密码错误映射为可读提示。`cargo test -p clipx-vault --lib` 23 passed / 2 ignored，`cargo test -p clipx-app --bin clipx` 376 passed / 6 ignored。
 
 - [ ] **WP2.2 `bw serve` 生命周期与健康自检**
   - 改动：`clipx-vault/src/serve.rs` / `client.rs`、`crates/clipx-app/src/logic.rs`（调用点）。
