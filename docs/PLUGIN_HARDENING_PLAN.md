@@ -96,13 +96,14 @@
   - 验收：fixture 覆盖 note-only、多 URI、无 login、异常 JSON；旧行为兼容；相关 crate 单测全绿。
   - 备注：`VaultItem` 增加 `uris/favorite/folder_id/revision_date`；`parse_list` 仅保留登录条目（`type==1`，缺省要求有 `login` 对象）、解析全部 URI；统一 host 归一化（去 scheme/端口/路径/userinfo、小写、去尾点与 `www.`、拒绝含空白畸形串）、`registrable_domain` + 子域识别；新增 `match_score_with_host`（地址栏精确 host 3 > 同可注册域 2 > 弱匹配），单测覆盖 note-only/非登录 type/多 URI/www/`open` 不误伤 `opencode`；空密码错误映射为可读提示。`cargo test -p clipx-vault --lib` 23 passed / 2 ignored，`cargo test -p clipx-app --bin clipx` 376 passed / 6 ignored。
 
-- [ ] **WP2.2 `bw serve` 生命周期与健康自检**
+- [x] **WP2.2 `bw serve` 生命周期与健康自检**
   - 改动：`clipx-vault/src/serve.rs` / `client.rs`、`crates/clipx-app/src/logic.rs`（调用点）。
   - 内容：
     1. 审计并补强：锁文件 port+app pid+daemon pid 原子写、PID 复用校验、退出/锁定/登出清理、孤儿回收、serve 崩溃重启退避；
     2. 增加 `VaultHealth` 状态输出（serve 端口/存活/上次错误），供设置页/日志使用；
     3. 开机/解锁后探活失败自动回落 CLI，不阻塞 UI 线程。
   - 验收：单测覆盖锁文件异常/旧格式/进程校验；手工 `Get-Process bw` / 端口检查无残留；日志脱敏。
+  - 备注：锁文件 v2 原子写（临时文件 + rename），`app_pid`/`daemon` 校验 + 端口范围校验，旧格式（仅 `pid`）拒绝并清理；`pid_is_clipx` 防抢占另一活实例，`app_pid` 存活时保留锁文件；daemon pid 复用/失联孤儿回收（pkill 前校验 `pid_is_bw`）；`daemon_alive` + 崩溃后指数退避 5/15/30/60s；新增 `VaultHealth`/`health()`/`summary()`（端口/pid/owned/退避/最近错误，无秘密）；`mark_serve_ok` 清失败计数/退避/错误；`try_client` 对自有子进程退出即时失效。单测 26 passed / 2 ignored。人工核对本机发现历史 v0.14.0 及更早遗留 10 个 elevated `bw serve` 孤儿（8087–8098，另 5172 属当前运行中的 clipx 84752）：当前非提权 shell `taskkill` 返回 Access denied，待重启/提权清理；新版本退出/锁文件回收链路已修复。
 
 - [ ] **WP2.3 站点匹配与自动弹出策略收紧**
   - 改动：`crates/clipx-app/src/logic.rs` / `vault_fill.rs` / `vault_inline.rs` / `crates/clipx-vault/src/model.rs`。

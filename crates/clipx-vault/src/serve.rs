@@ -17,6 +17,7 @@
 //! `Data/bw_serve.json`（port+pid）认领疑似自己的孤儿。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -71,8 +72,14 @@ pub fn try_client_fast() -> Option<ServeClient> {
 }
 
 fn try_client_with(timeout: Duration) -> Option<ServeClient> {
-    let guard = slot().lock().ok()?;
-    let st = guard.as_ref()?;
+    let mut guard = slot().lock().ok()?;
+    let st = guard.as_mut()?;
+    // 自己拉起的子进程退出后立刻不再复用（认领的孤儿靠 HTTP 失败快速兜底）。
+    if let Some(child) = st.owned.as_mut() {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return None;
+        }
+    }
     Some(ServeClient {
         base: st.base.clone(),
         agent: agent(timeout),
@@ -83,29 +90,186 @@ fn try_client_with(timeout: Duration) -> Option<ServeClient> {
 /// not logged in.` 即退）——置位后跳过重复尝试，直到登录/解锁成功调
 /// [`mark_serve_ok`] 清除。防的是每次探活/操作都白付一次 node 冷启动
 /// + 退出 + 30 秒等待的循环（首版正是这样把「登录」按钮拖没的）。
-static SPAWN_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPAWN_DEAD: AtomicBool = AtomicBool::new(false);
+/// 连续失败次数（用于指数退避；成功 / mark_serve_ok 清零）。
+static FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
+/// 退避截止时刻（崩溃重启保护，避免 daemon 起一次死一次把调用线程拖死）。
+static BACKOFF_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+/// 最近一次 serve 错误（脱敏摘要，供自检/日志；不含秘密）。
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+/// serve 健康摘要（供设置页自检 / 日志；只描述进程与端口，不含任何秘密）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultHealth {
+    /// daemon 当前是否存活（已接管状态且进程仍在）。
+    pub running: bool,
+    /// `http://127.0.0.1:<port>`（未启动为空）。
+    pub base: String,
+    pub port: Option<u16>,
+    pub daemon_pid: Option<u32>,
+    /// 是否由本进程拉起（false = 认领的孤儿/未启动）。
+    pub owned: bool,
+    /// 当前重启退避剩余秒数（0 = 未处于退避）。
+    pub restart_backoff_secs: u64,
+    /// 最近一次错误（脱敏；成功启动后会保留到下次 mark_serve_ok 或成功时清空）。
+    pub last_error: String,
+}
+
+impl VaultHealth {
+    /// 一行摘要给日志/设置页状态行用（永不含秘密）。
+    pub fn summary(&self) -> String {
+        let state = if self.running { "running" } else { "stopped" };
+        let port = self
+            .port
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let pid = self
+            .daemon_pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let mut s = format!(
+            "serve={state} port={port} pid={pid} owned={} backoff={}s",
+            self.owned, self.restart_backoff_secs
+        );
+        if !self.last_error.is_empty() {
+            s.push_str(" last_error=");
+            s.push_str(&self.last_error);
+        }
+        s
+    }
+}
+
+/// 连续失败退避秒数：5 / 15 / 30 / 60（上限 60s）。
+fn backoff_secs(fail_count: u32) -> u64 {
+    match fail_count {
+        0 => 0,
+        1 => 5,
+        2 => 15,
+        3 => 30,
+        _ => 60,
+    }
+}
+
+fn backoff_remaining() -> u64 {
+    let Ok(mut g) = BACKOFF_UNTIL.lock() else {
+        return 0;
+    };
+    match *g {
+        Some(until) if until > Instant::now() => {
+            (until - Instant::now()).as_secs().max(1)
+        }
+        Some(_) => {
+            *g = None;
+            0
+        }
+        None => 0,
+    }
+}
+
+fn record_serve_failure(msg: impl Into<String>) {
+    let msg = msg.into();
+    let clean: String = msg.chars().filter(|c| !c.is_control()).take(180).collect();
+    if let Ok(mut g) = LAST_ERROR.lock() {
+        *g = clean;
+    }
+    let n = FAIL_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+    let secs = backoff_secs(n);
+    if let Ok(mut g) = BACKOFF_UNTIL.lock() {
+        *g = Some(Instant::now() + Duration::from_secs(secs));
+    }
+}
+
+fn clear_serve_failure() {
+    FAIL_COUNT.store(0, Ordering::SeqCst);
+    if let Ok(mut g) = BACKOFF_UNTIL.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = LAST_ERROR.lock() {
+        g.clear();
+    }
+}
 
 /// 登录/解锁成功的调用方清「serve 不可用」记忆（状态变了，daemon 值得再试）。
 pub fn mark_serve_ok() {
-    SPAWN_DEAD.store(false, std::sync::atomic::Ordering::SeqCst);
+    SPAWN_DEAD.store(false, Ordering::SeqCst);
+    clear_serve_failure();
+}
+
+/// 当前 serve 健康摘要（只读，不启动进程；可能做一次轻量存活探测）。
+pub fn health() -> VaultHealth {
+    let backoff = backoff_remaining();
+    let last_error = LAST_ERROR
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mut guard = match slot().lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return VaultHealth {
+                running: false,
+                base: String::new(),
+                port: None,
+                daemon_pid: None,
+                owned: false,
+                restart_backoff_secs: backoff,
+                last_error,
+            };
+        }
+    };
+    let Some(st) = guard.as_mut() else {
+        return VaultHealth {
+            running: false,
+            base: String::new(),
+            port: None,
+            daemon_pid: None,
+            owned: false,
+            restart_backoff_secs: backoff,
+            last_error,
+        };
+    };
+    let running = daemon_alive(st);
+    let port = st
+        .base
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok());
+    VaultHealth {
+        running,
+        base: st.base.clone(),
+        port,
+        daemon_pid: st.daemon_pid,
+        owned: st.owned.is_some(),
+        restart_backoff_secs: backoff,
+        last_error,
+    }
 }
 
 /// 确保 daemon 在（没起就起；调用方必须是后台线程首次约 4s）。
 /// `data_dir` 放锁文件；`exe` 是 bw 二进制路径。
 pub fn ensure_client(data_dir: &Path, exe: &Path) -> Result<ServeClient, String> {
-    if let Some(c) = try_client() {
-        return Ok(c);
-    }
-    if SPAWN_DEAD.load(std::sync::atomic::Ordering::SeqCst) {
+    if SPAWN_DEAD.load(Ordering::SeqCst) {
         return Err("bw serve 当前起不来（未登录态即退），登录/解锁成功后自动恢复".into());
     }
+    let remaining = backoff_remaining();
+    if remaining > 0 {
+        return Err(format!("bw serve 重启退避中（{remaining}s）"));
+    }
     let mut guard = slot().lock().map_err(|e| format!("serve 锁坏了：{e}"))?;
-    // 双检（等待锁的功夫别人可能已经起好了）。
-    if let Some(st) = guard.as_ref() {
-        return Ok(ServeClient {
-            base: st.base.clone(),
-            agent: agent(HTTP_TIMEOUT),
-        });
+    // 已有状态：先确认 daemon 还活着；退出/崩溃的 daemon 要清理并按退避重试，
+    // 不能把坏状态一直当成可用（旧版 try_client 会把死句柄当热 daemon）。
+    if let Some(st) = guard.as_mut() {
+        if daemon_alive(st) {
+            return Ok(ServeClient {
+                base: st.base.clone(),
+                agent: agent(HTTP_TIMEOUT),
+            });
+        }
+        if let Some(mut dead) = guard.take() {
+            stop_state(&mut dead);
+        }
+        record_serve_failure("bw serve 进程已退出，准备重启");
+        let wait = backoff_remaining();
+        return Err(format!("bw serve 已退出（{wait}s 后自动重试）"));
     }
     // 认领锁文件里的疑似孤儿（自己上次崩溃残留）：daemon pid 活着、确实是
     // bw.exe、且 /status 通才接管。旧版锁文件只有 app pid（会被 pid 复用骗过）
@@ -117,6 +281,7 @@ pub fn ensure_client(data_dir: &Path, exe: &Path) -> Result<ServeClient, String>
             daemon_pid: Some(daemon_pid),
             lockfile: Some(lockfile_path(data_dir)),
         });
+        clear_serve_failure();
         return Ok(ServeClient {
             base,
             agent: agent(HTTP_TIMEOUT),
@@ -134,16 +299,25 @@ pub fn ensure_client(data_dir: &Path, exe: &Path) -> Result<ServeClient, String>
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("bw serve 起不来：{e}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("bw serve 起不来：{e}");
+            record_serve_failure(&msg);
+            return Err(msg);
+        }
+    };
     let base = format!("http://127.0.0.1:{port}");
     if let Err(e) = wait_ready(&base, &mut child) {
         // 进程退出（多半是未登录态）：记账 + 收尸，下次直接走 CLI 不再白等。
         let _ = child.kill();
         let _ = child.wait();
-        SPAWN_DEAD.store(true, std::sync::atomic::Ordering::SeqCst);
+        SPAWN_DEAD.store(true, Ordering::SeqCst);
+        record_serve_failure(e.clone());
         return Err(e);
     }
-    SPAWN_DEAD.store(false, std::sync::atomic::Ordering::SeqCst);
+    SPAWN_DEAD.store(false, Ordering::SeqCst);
+    clear_serve_failure();
     let daemon_pid = child.id();
     write_lockfile(data_dir, port, daemon_pid);
     *guard = Some(ServeState {
@@ -158,6 +332,36 @@ pub fn ensure_client(data_dir: &Path, exe: &Path) -> Result<ServeClient, String>
     })
 }
 
+/// 停掉一个 ServeState：优先杀自己拉起的 Child；认领来的孤儿先验明是 bw
+/// 再按 pid 收尸；最后删锁文件（失败也不阻塞退出）。
+fn stop_state(st: &mut ServeState) {
+    if let Some(mut child) = st.owned.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else if let Some(pid) = st.daemon_pid {
+        // 认领来的孤儿没有 Child 句柄：按 pid 收尸（先验明是 bw，防 pid 复用误杀）。
+        if pid_alive(pid) && pid_is_bw(pid) {
+            kill_process(pid);
+        }
+    }
+    st.daemon_pid = None;
+    if let Some(path) = st.lockfile.take() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// 当前 state 里的 daemon 是否存活：自己拉起的用 try_wait（无子进程开销），
+/// 认领的走 pid 存活 + 进程名校验（防 pid 复用）。
+fn daemon_alive(st: &mut ServeState) -> bool {
+    if let Some(child) = st.owned.as_mut() {
+        return matches!(child.try_wait(), Ok(None));
+    }
+    match st.daemon_pid {
+        Some(pid) => pid_alive(pid) && pid_is_bw(pid),
+        None => false,
+    }
+}
+
 /// 退出时调：杀掉自己起的 daemon（认领/自起的都杀；别人起的不碰因为我们从不蹭）。
 pub fn shutdown() {
     let mut guard = match slot().lock() {
@@ -165,18 +369,7 @@ pub fn shutdown() {
         Err(_) => return,
     };
     if let Some(mut st) = guard.take() {
-        if let Some(mut child) = st.owned.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        } else if let Some(pid) = st.daemon_pid {
-            // 认领来的孤儿没有 Child 句柄：按 pid 收尸（先验明是 bw，防 pid 复用误杀）。
-            if pid_is_bw(pid) {
-                kill_process(pid);
-            }
-        }
-        if let Some(path) = st.lockfile.take() {
-            let _ = std::fs::remove_file(path);
-        }
+        stop_state(&mut st);
     }
 }
 
@@ -418,14 +611,70 @@ fn lockfile_path(data_dir: &Path) -> PathBuf {
     data_dir.join("bw_serve.json")
 }
 
+/// 锁文件解析结果（当前格式含 `app_pid`/`daemon`；旧格式只有 `pid` 视为无效）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LockInfo {
+    port: u16,
+    app_pid: Option<u32>,
+    daemon_pid: u32,
+}
+
+/// 纯函数解析 + 校验锁文件内容：端口必须在 8087–8099，daemon pid 非 0。
+fn parse_lockfile(text: &str) -> Option<LockInfo> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let port = v.get("port")?.as_u64()?;
+    if !(PORT_START as u64..=PORT_END as u64).contains(&port) {
+        return None;
+    }
+    let daemon_pid = v.get("daemon")?.as_u64()?;
+    if daemon_pid == 0 || daemon_pid > u32::MAX as u64 {
+        return None;
+    }
+    let app_pid = v
+        .get("app_pid")
+        .and_then(|x| x.as_u64())
+        .or_else(|| v.get("pid").and_then(|x| x.as_u64()))
+        .and_then(|p| u32::try_from(p).ok());
+    Some(LockInfo {
+        port: port as u16,
+        app_pid,
+        daemon_pid: daemon_pid as u32,
+    })
+}
+
+/// 原子写锁文件（同目录临时文件 + rename；Windows rename 覆盖失败时先删旧文件）。
 fn write_lockfile(data_dir: &Path, port: u16, daemon_pid: u32) {
     let _ = std::fs::create_dir_all(data_dir);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
     let body = serde_json::json!({
+        "version": 2,
         "port": port,
+        "app_pid": std::process::id(),
+        // 兼容旧字段名（仍指向 clipx 进程，不是 daemon）。
         "pid": std::process::id(),
         "daemon": daemon_pid,
+        "updated_at": now_ms,
     });
-    let _ = std::fs::write(lockfile_path(data_dir), body.to_string());
+    let path = lockfile_path(data_dir);
+    let tmp = data_dir.join(format!(
+        "bw_serve.{}.{}.tmp",
+        std::process::id(),
+        now_ms
+    ));
+    if std::fs::write(&tmp, body.to_string()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        // Windows 上 rename 到已存在目标可能失败：删旧后再 rename。
+        let _ = std::fs::remove_file(&path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// 认领孤儿：锁文件里的 daemon pid 还活着、确实是 bw.exe、且 /status 通 →
@@ -434,18 +683,27 @@ fn write_lockfile(data_dir: &Path, port: u16, daemon_pid: u32) {
 /// 旧版锁文件只有 app pid：Windows 的 pid 复用会让一个无关进程「看起来活着」，
 /// 进而连到上一个会话遗留的 daemon（它的 serverUrl/账号都可能已失效）——
 /// 现场表现为解锁报 Unable to fetch ServerConfig（2026-12-11）。
-/// 旧格式一律不认领；无效锁文件顺手删掉。
+/// 旧格式一律不认领；无效锁文件顺手删掉。若锁文件记录的 app_pid 仍是
+/// 在运行的另一个 clipx，则不抢占（保留锁文件，返回 None 走新起/CLI）。
 fn adopt_lockfile(data_dir: &Path) -> Option<(String, u32)> {
     let path = lockfile_path(data_dir);
     let text = std::fs::read_to_string(&path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let port = v.get("port")?.as_u64()? as u16;
-    let daemon = v.get("daemon")?.as_u64()? as u32;
-    if !pid_alive(daemon) || !pid_is_bw(daemon) {
+    let Some(info) = parse_lockfile(&text) else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    if let Some(app) = info.app_pid {
+        if app != std::process::id() && pid_alive(app) && pid_is_clipx(app) {
+            // 另一个活着的 clipx 持有锁文件：不认领也不删。
+            return None;
+        }
+    }
+    if !pid_alive(info.daemon_pid) || !pid_is_bw(info.daemon_pid) {
+        // daemon 已死 / pid 已被复用成别的程序：清掉陈旧锁文件。
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    let base = format!("http://127.0.0.1:{port}");
+    let base = format!("http://127.0.0.1:{}", info.port);
     let agent = agent(Duration::from_millis(800));
     let ok = agent
         .get(&format!("{base}/status"))
@@ -461,8 +719,10 @@ fn adopt_lockfile(data_dir: &Path) -> Option<(String, u32)> {
         .and_then(|t| envelope(&t).ok())
         .is_some();
     if ok {
-        Some((base, daemon))
+        Some((base, info.daemon_pid))
     } else {
+        // 锁文件登记的 bw 进程活着但 HTTP 不通：按孤儿回收，避免残留。
+        kill_process(info.daemon_pid);
         let _ = std::fs::remove_file(&path);
         None
     }
@@ -526,6 +786,37 @@ fn pid_is_bw(pid: u32) -> bool {
         .stderr(std::process::Stdio::null())
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("bw"))
+        .unwrap_or(false)
+}
+
+/// 进程是否是另一个 clipx（用于锁文件 app_pid 归属校验，防抢正在运行的实例）。
+#[cfg(windows)]
+fn pid_is_clipx(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let first = s.split(',').next().unwrap_or("").trim().trim_matches('"');
+            first.to_ascii_lowercase().contains("clipx")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn pid_is_clipx(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("clipx"))
         .unwrap_or(false)
 }
 
@@ -612,6 +903,90 @@ mod live_tests {
         let err = c.unlock("wrong-dummy-pw").expect_err("错密码应拒");
         println!("wrong unlock err: {err}");
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn lockfile_parse_validation_and_old_format() {
+        let cur = parse_lockfile(
+            r#"{"version":2,"port":8087,"app_pid":123,"pid":123,"daemon":456}"#,
+        )
+        .unwrap();
+        assert_eq!(cur.port, 8087);
+        assert_eq!(cur.app_pid, Some(123));
+        assert_eq!(cur.daemon_pid, 456);
+        // 旧格式（只有 pid，无 daemon）一律拒绝。
+        assert!(parse_lockfile(r#"{"port":8087,"pid":123}"#).is_none());
+        // 旧格式带 daemon 但无 app_pid 仍可解析（后验进程名）。
+        assert_eq!(
+            parse_lockfile(r#"{"port":8090,"pid":9,"daemon":77}"#).unwrap().app_pid,
+            Some(9)
+        );
+        // 端口越界 / daemon=0 / 非 JSON / 数组 全部拒绝。
+        assert!(parse_lockfile(r#"{"port":80,"daemon":1}"#).is_none());
+        assert!(parse_lockfile(r#"{"port":8100,"daemon":1}"#).is_none());
+        assert!(parse_lockfile(r#"{"port":8087,"daemon":0}"#).is_none());
+        assert!(parse_lockfile("not json").is_none());
+        assert!(parse_lockfile("[]").is_none());
+    }
+
+    #[test]
+    fn write_lockfile_is_roundtrip_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipx-lockfile-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        write_lockfile(&dir, 8087, 4242);
+        let text = std::fs::read_to_string(lockfile_path(&dir)).expect("锁文件应写出");
+        let info = parse_lockfile(&text).expect("锁文件应可解析");
+        assert_eq!(info.port, 8087);
+        assert_eq!(info.app_pid, Some(std::process::id()));
+        assert_eq!(info.daemon_pid, 4242);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件应已 rename");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backoff_schedule_and_health_summary() {
+        assert_eq!(backoff_secs(0), 0);
+        assert_eq!(backoff_secs(1), 5);
+        assert_eq!(backoff_secs(2), 15);
+        assert_eq!(backoff_secs(3), 30);
+        assert_eq!(backoff_secs(4), 60);
+        assert_eq!(backoff_secs(99), 60);
+        let h = VaultHealth {
+            running: true,
+            base: "http://127.0.0.1:8087".into(),
+            port: Some(8087),
+            daemon_pid: Some(456),
+            owned: true,
+            restart_backoff_secs: 0,
+            last_error: String::new(),
+        };
+        assert_eq!(
+            h.summary(),
+            "serve=running port=8087 pid=456 owned=true backoff=0s"
+        );
+        let h2 = VaultHealth {
+            running: false,
+            base: String::new(),
+            port: None,
+            daemon_pid: None,
+            owned: false,
+            restart_backoff_secs: 5,
+            last_error: "bw serve 启动即退出".into(),
+        };
+        assert!(h2.summary().contains("serve=stopped"));
+        assert!(h2.summary().contains("last_error=bw serve 启动即退出"));
     }
 
     #[test]

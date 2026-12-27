@@ -23,3 +23,4 @@ pub use client::{
     format_vault_status, normalize_server_url, valid_server_url, valid_vault_email,
 };
 pub use model::VaultItem;
+pub use serve::VaultHealth;
