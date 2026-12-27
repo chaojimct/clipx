@@ -129,7 +129,7 @@
   - 内容：新增 `vault_auto_lock_minutes`（0=关闭，默认如 10 分钟；归一 clamp）；空闲计时与系统休眠/锁屏后自动 `bw lock`（Windows 至少覆盖锁屏/会话切换，macOS 按现有平台能力）；锁定后清缓存/会话并隐藏填充窗；设置页可配。
   - 验收：单测覆盖计时/clamp/配置兼容；真机锁屏或模拟锁屏 30s 内状态转 Locked；密码库日志无秘密。
 
-- [ ] **WP2.6 填充兜底与路径诊断**
+- [x] **WP2.6 填充兜底与路径诊断**（2026-12-27：`vault_inline.rs` 新增 `uia_focused_is_role` / `focused_field_is_role` 与 macOS `focused_is_role`，`focus_login_field` 落焦后二次确认角色，`resolve_tree_only`/`set_single_field_with`/`setvalue_fill_with` 拒绝把密码写入非密码框、用户名写入密码框，`try_setvalue_fill` 仍对所有写入做角色守卫；`logic.rs` 在 SetValue 账号落地后与回落剪贴板填完用户名后各补一次 `reprobe`（多步登录先账号后密码），所有剪贴板/逐字粘贴前再确认焦点角色，失败立即中断并恢复/清空剪贴板（`restore_clipboard_text` 恢复失败再兜底写空），`fill_failure_message` 按原因给下一步且分步登录页给「先下一步/回车再按热键」指引；新增 `fill_log_line`/`fill_log` 结构化日志（仅 `branch/result/app` basename，过滤换行/等号等），覆盖 setvalue/reprobe/morph/fallback/single-pw/alt1 分支；补齐填充窗快照（`上下选择…`、`Enter 解锁…`、`密码库已锁定`、`无匹配候选`、`锁`/`搜`/`去搜索`）以及 `已为 {} 直填/自动填充`、`vault 取密码/TOTP 失败` 动态文案 i18n；`grep` 审计 `crates/clipx-app/src/*vault*.rs` 残留硬编码中文仅剩注释与测试断言（`vault_fill.rs:115` 测试数据），实际 UI 文案均已接入 i18n；新增单测 `vault_fill_failure_messages_are_actionable_by_reason`、`vault_fill_log_line_is_structured_and_sanitized`，app 384 passed / 6 ignored。）
   - 改动：`logic.rs` / `vault_inline.rs` / `gpui_vaultfill.rs` / `vault_fill.rs`。
   - 内容：
     1. 填充前严格字段角色确认（密码只进密码框）；失败中断并恢复剪贴板，不留秘密；

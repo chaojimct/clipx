@@ -3703,15 +3703,15 @@ fn handle(
             let (mode, state_text, state_icon, state_btn) = match kind.as_str() {
                 "locked" => (
                     "locked",
-                    "密码库已锁定".to_string(),
-                    "锁".to_string(),
-                    "解锁".to_string(),
+                    crate::i18n::t("密码库已锁定").to_string(),
+                    crate::i18n::t("锁").to_string(),
+                    crate::i18n::t("解锁").to_string(),
                 ),
                 "empty" => (
                     "empty",
-                    "无匹配候选".to_string(),
-                    "搜".to_string(),
-                    "去搜索".to_string(),
+                    crate::i18n::t("无匹配候选").to_string(),
+                    crate::i18n::t("搜").to_string(),
+                    crate::i18n::t("去搜索").to_string(),
                 ),
                 _ => ("list", String::new(), String::new(), String::new()),
             };
@@ -3731,7 +3731,7 @@ fn handle(
                     rows,
                     selected: 0,
                     mode,
-                    hint: "上下选择 · Enter 填充 · Esc 关闭".into(),
+                    hint: crate::i18n::t("上下选择 · Enter 填充 · Esc 关闭").into(),
                     state_text,
                     state_icon,
                     state_btn,
@@ -8588,19 +8588,19 @@ fn fill_push(state: &mut State, deps: &LogicDeps) {
     let h = h_log as f32;
     let (hint, state_text, state_icon, state_btn) = match mode {
         "locked" => (
-            "Enter 解锁 · Esc 关闭".to_string(),
-            "密码库已锁定".to_string(),
-            "锁".to_string(),
-            "解锁".to_string(),
+            crate::i18n::t("Enter 解锁 · Esc 关闭").to_string(),
+            crate::i18n::t("密码库已锁定").to_string(),
+            crate::i18n::t("锁").to_string(),
+            crate::i18n::t("解锁").to_string(),
         ),
         "empty" => (
-            "上下选择 · Enter 填充 · Esc 关闭".to_string(),
-            "无匹配候选".to_string(),
-            "搜".to_string(),
-            "去搜索".to_string(),
+            crate::i18n::t("上下选择 · Enter 填充 · Esc 关闭").to_string(),
+            crate::i18n::t("无匹配候选").to_string(),
+            crate::i18n::t("搜").to_string(),
+            crate::i18n::t("去搜索").to_string(),
         ),
         _ => (
-            "上下选择 · Enter 填充 · Esc 关闭".to_string(),
+            crate::i18n::t("上下选择 · Enter 填充 · Esc 关闭").to_string(),
             String::new(),
             String::new(),
             String::new(),
@@ -9736,15 +9736,17 @@ fn fill_vault_secret_item(
             // 锁过期等：清缓存，下次重查即显示锁定提示行。
             state.vault_cache.items.clear();
             state.vault_cache.at = None;
-            return Err(format!("vault 取密码失败：{e}"));
+            return Err(crate::i18n::fill("vault 取密码失败：{e}", &[("{e}", &e.to_string())]));
         }
     };
     // 密码单填先走 SetValue 直写（不碰剪贴板；找不到框就地用焦点——
     // Alt+2 / 回车单填是显式意图，消解歧义）；都不行才走剪贴板，
     // 且先 SetFocus 到密码框——绝不在用户名框里贴密码。
     use crate::vault_inline::{FieldFill as FF2, LoginField as LF2};
+    let assoc_exe = crate::win_popup::foreground_exe_base();
     match crate::vault_inline::set_single_field(LF2::Password, password.as_str()) {
         FF2::Done => {
+            fill_log("single-pw", "setvalue-ok", &assoc_exe);
             drop(password);
             state.last_paste_at = Some(std::time::Instant::now());
             notify(state, deps, crate::i18n::f1("已填充 {} 的密码", &cached.name));
@@ -9760,18 +9762,29 @@ fn fill_vault_secret_item(
         }
         FF2::Failed => {}
         FF2::Skipped => {
+            fill_log("single-pw", "no-field", &assoc_exe);
             drop(password);
             return Err("没找到密码框：在密码框点一下再试".into());
         }
     }
     if !crate::vault_inline::focus_login_field(LF2::Password) {
+        fill_log("single-pw", "focus-fail", &assoc_exe);
         drop(password);
-        return Err("没找到密码框：在密码框点一下再试".into());
+        return Err(fill_failure_message(FillFailKind::NoPasswordField, false).into());
+    }
+    // 严格角色确认：焦点必须是密码框，否则不碰剪贴板、不粘贴。
+    if !crate::vault_inline::focused_field_is_role(LF2::Password) {
+        fill_log("single-pw", "role-mismatch", &assoc_exe);
+        drop(password);
+        return Err(fill_failure_message(FillFailKind::RoleMismatchPassword, false).into());
     }
     // 备份用户剪贴板（文本；其它格式尽力而为，恢复失败则提示）。
     let saved = ctx.get_text().ok();
     deps.gate.arm();
     if paste::write_text(ctx, password.as_str()).is_err() {
+        fill_log("single-pw", "write-clipboard-fail", &assoc_exe);
+        drop(password);
+        let _ = restore_clipboard_text(deps, ctx, &saved);
         return Err("vault 填充失败：剪贴板没写进去".into());
     }
     drop(password);
@@ -9792,18 +9805,14 @@ fn fill_vault_secret_item(
         // 给 Electron 类目标留出异步读剪贴板的时间，再恢复（太早恢复会粘出旧内容）。
         std::thread::sleep(Duration::from_millis(150));
     }
-    match saved {
-        Some(t) => {
-            deps.gate.arm();
-            if paste::write_text(ctx, &t).is_err() {
-                notify_error(state, deps, "vault 填充成功，但剪贴板恢复失败（请手动复制）");
-            }
-        }
-        // 之前没有文本：清掉秘密，不留密码在剪贴板里。
-        None => {
-            deps.gate.arm();
-            let _ = paste::write_text(ctx, "");
-        }
+    let restored = restore_clipboard_text(deps, ctx, &saved);
+    fill_log(
+        "single-pw",
+        if restored { "clipboard-ok" } else { "clipboard-restore-fail" },
+        &assoc_exe,
+    );
+    if !restored {
+        notify_error(state, deps, "vault 填充成功，但剪贴板恢复失败（请手动复制）");
     }
     // TOTP 续拷（Bitwarden 官方行为）：输完密码紧接着就是验证码，直接续进剪贴板。
     // 注意此时 Gate 仍在 600ms 窗口内，监听侧 suppressed，不会把 TOTP 记进历史。
@@ -9852,11 +9861,62 @@ fn restore_clipboard_text(
     saved: &Option<String>,
 ) -> bool {
     deps.gate.arm();
-    match saved {
+    let ok = match saved {
         Some(t) => paste::write_text(ctx, t).is_ok(),
         // 之前没有文本：清掉秘密，不留密码在剪贴板里。
         None => paste::write_text(ctx, "").is_ok(),
+    };
+    if !ok {
+        // 恢复失败兜底：至少把秘密清掉，避免残留在系统剪贴板里。
+        deps.gate.arm();
+        let _ = paste::write_text(ctx, "");
     }
+    ok
+}
+
+/// 填充失败原因（纯分类；提示文案统一由 [`fill_failure_message`] 给出动作）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillFailKind {
+    NoPasswordField,
+    NoUsernameField,
+    RoleMismatchPassword,
+    RoleMismatchUsername,
+}
+
+/// 兜底提示按原因给出可执行下一步（has_username 时对分步登录页补「先下一步再试」指引）。
+fn fill_failure_message(kind: FillFailKind, has_username: bool) -> &'static str {
+    match kind {
+        FillFailKind::NoPasswordField if has_username => {
+            "没找到密码框：若是分步登录，先点下一步/回车，再按一次热键；否则在密码框点一下再回车（或 Alt+2 单填）"
+        }
+        FillFailKind::NoPasswordField => "没找到密码框：在密码框点一下再回车（或 Alt+2 单填）",
+        FillFailKind::NoUsernameField => "没找到用户名框：在用户名框点一下再回车（或 Alt+1 单填）",
+        FillFailKind::RoleMismatchPassword => {
+            "已中止填充：焦点不在密码框（密码未写入，剪贴板已恢复）；请在密码框点一下再试"
+        }
+        FillFailKind::RoleMismatchUsername => {
+            "已中止填充：焦点不在用户名框（剪贴板已恢复）；请在用户名框点一下再试"
+        }
+    }
+}
+
+/// 结构化日志行（纯函数，单测锁定格式）：只含分支/结果/应用名 basename；
+/// 应用名做字符白名单与长度截断，防换行注入或意外拼入其它字段。
+fn fill_log_line(branch: &str, result: &str, app: &str) -> String {
+    let app: String = app
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(48)
+        .collect();
+    format!("fill branch={branch} result={result} app={app}")
+}
+
+/// 结构化填充日志：只记分支/结果/应用名（basename），绝不记用户名/密码/TOTP/host。
+fn fill_log(branch: &str, result: &str, app: &str) {
+    crate::win_popup::append_debug_log(
+        "vaultkey_watch.log",
+        &fill_log_line(branch, result, app),
+    );
 }
 
 /// Vault 自动填充序列（M1 Auto-Type）：用户名 → Tab → 密码 →（TOTP 续拷）。
@@ -9929,7 +9989,7 @@ fn autotype_fill_item(
         Err(e) => {
             state.vault_cache.items.clear();
             state.vault_cache.at = None;
-            return Err(format!("vault 取密码失败：{e}"));
+            return Err(crate::i18n::fill("vault 取密码失败：{e}", &[("{e}", &e.to_string())]));
         }
     };
     let username = cached.username.trim().to_string();
@@ -9964,11 +10024,33 @@ fn autotype_fill_item(
             rep.user, rep.pw, rep.totp
         ),
     );
+    fill_log(
+        "setvalue",
+        &format!("user={:?} pw={:?}", rep.user, rep.pw),
+        &assoc_exe,
+    );
+    // 多步登录页（先账号后密码）：账号直填成功后页面可能异步露出密码框，
+    // 补一次重新探测（只重试一次，不循环；SetValue 不改焦点）。
+    let mut rep = rep;
+    if rep.user == FieldFill::Done && rep.pw != FieldFill::Done {
+        std::thread::sleep(Duration::from_millis(180));
+        let retry = crate::vault_inline::try_setvalue_fill("", &password, totp.as_ref());
+        fill_log(
+            "reprobe",
+            if retry.pw == FieldFill::Done { "ok" } else { "none" },
+            &assoc_exe,
+        );
+        if retry.pw == FieldFill::Done {
+            rep.pw = FieldFill::Done;
+            rep.totp = rep.totp || retry.totp;
+        }
+    }
     if rep.pw == FieldFill::Done
         && (rep.user == FieldFill::Done || rep.user == FieldFill::Skipped)
     {
         drop(password);
         state.last_paste_at = Some(std::time::Instant::now());
+        fill_log("setvalue", "ok", &assoc_exe);
         // 给目标一点时间吃值（部分框架校验是异步的）。
         std::thread::sleep(Duration::from_millis(150));
         autotype_tail(state, deps, ctx, &cached, &assoc_exe, true, None, rep.totp);
@@ -9992,6 +10074,7 @@ fn autotype_fill_item(
         );
         match decision {
             crate::ux_status::MorphFillDecision::Complete => {
+                fill_log("morph", "ok", &assoc_exe);
                 drop(password);
                 state.last_paste_at = Some(std::time::Instant::now());
                 std::thread::sleep(Duration::from_millis(150));
@@ -9999,6 +10082,7 @@ fn autotype_fill_item(
                 return Ok(());
             }
             crate::ux_status::MorphFillDecision::PasswordOnly => {
+                fill_log("morph", "password-only", &assoc_exe);
                 drop(password);
                 state.last_paste_at = Some(std::time::Instant::now());
                 std::thread::sleep(Duration::from_millis(150));
@@ -10016,12 +10100,14 @@ fn autotype_fill_item(
             }
             crate::ux_status::MorphFillDecision::UsernameOnlyStop => {
                 // 半填：不走剪贴板回落，避免密码贴进未知焦点。
+                fill_log("morph", "username-only-stop", &assoc_exe);
                 remember_assoc(state, deps, &cached.name, &assoc_exe);
                 drop(password);
                 return Err(crate::ux_status::morph_fill_message(decision, &cached.name)
                     .expect("UsernameOnlyStop 必有提示"));
             }
             crate::ux_status::MorphFillDecision::UnrecognizedStop => {
+                fill_log("morph", "unrecognized-stop", &assoc_exe);
                 drop(password);
                 return Err(crate::ux_status::morph_fill_message(decision, &cached.name)
                     .expect("UnrecognizedStop 必有提示"));
@@ -10031,57 +10117,95 @@ fn autotype_fill_item(
     }
     // 受约束回落（剪贴板/逐字）：只重填 Failed 的字段，每个字段先 SetFocus
     // 到对角色的框再写——焦点在密码框也不会把用户名怼进去（旧盲打序列
-    // "用户名→Tab→密码"的病根：Tab 落点全靠猜）。Done 的字段不动，
-    // Skipped 的不管（无框硬填就是乱填）。
-    // 逐字模式（RDP/禁粘贴框/剪贴板被劫持）同样走聚焦路由，只是不经剪贴板
-    // （旧 autotype_type_sequence / tab_until_password 已退役）。
+    // "用户名→Tab→密码"的病根：Tab 落点全靠猜）。Done 的字段不动；
+    // 密码字段未 Done 即继续（Skipped 可能是多步登录页暂未露出密码框）。
+    // 逐字模式（RDP/禁粘贴框/剪贴板被劫持）同样走聚焦路由，只是不经剪贴板。
     use crate::vault_inline::{FieldFill as FF, LoginField};
     let type_mode = state.settings.vault_type_mode;
     let need_user = rep.user == FF::Failed;
-    let need_pw = rep.pw == FF::Failed;
-    if !need_user && !need_pw {
-        // 两个字段都没认出来：拒填并指路（不乱贴）。
-        drop(password);
-        return Err(if cached.username.trim().is_empty() {
-            "没找到密码框：在密码框点一下，确认解锁后再回车".into()
-        } else {
-            "没认出登录框：在账号框点一下再回车（或 Alt+1/Alt+2 分字段填）".into()
-        });
-    }
+    let mut pw_pending = rep.pw != FF::Done;
     let saved = ctx.get_text().ok();
+    let mut used_clipboard = false;
     let mode = paste::paste_mode_for_target(target, &state.settings.paste_mode);
+    let mut user_filled = rep.user == FF::Done;
     if need_user {
         if !crate::vault_inline::focus_login_field(LoginField::Username) {
+            fill_log("fallback", "focus-user-fail", &assoc_exe);
             drop(password);
-            restore_clipboard_text(deps, ctx, &saved);
-            return Err("没找到用户名框：在用户名框点一下再回车（或 Alt+1 单填）".into());
+            return Err(fill_failure_message(FillFailKind::NoUsernameField, false).into());
+        }
+        // 严格角色确认：焦点必须确在非密码文本框，否则绝不打字/粘贴。
+        if !crate::vault_inline::focused_field_is_role(LoginField::Username) {
+            fill_log("fallback", "role-user-mismatch", &assoc_exe);
+            drop(password);
+            return Err(fill_failure_message(FillFailKind::RoleMismatchUsername, false).into());
         }
         if type_mode {
             paste::send_unicode_text(username.trim());
         } else {
             deps.gate.arm();
+            used_clipboard = true;
             if paste::write_text(ctx, &username).is_err() {
+                fill_log("fallback", "write-clipboard-user-fail", &assoc_exe);
                 drop(password);
-                restore_clipboard_text(deps, ctx, &saved);
+                let _ = restore_clipboard_text(deps, ctx, &saved);
                 return Err("自动填充失败：用户名没写进剪贴板".into());
             }
             paste::send_paste(mode);
         }
+        user_filled = true;
         std::thread::sleep(Duration::from_millis(150));
     }
-    if need_pw {
-        if !crate::vault_inline::focus_login_field(LoginField::Password) {
+    // 多步登录页（先账号后密码）：账号已落地后补一次重新探测（只一次），
+    // 若密码框此时才露出，直接 SetValue 落密码，不再走焦点/剪贴板。
+    if pw_pending && user_filled {
+        let retry = crate::vault_inline::try_setvalue_fill("", &password, totp.as_ref());
+        fill_log(
+            "reprobe-after-user",
+            if retry.pw == FieldFill::Done { "ok" } else { "none" },
+            &assoc_exe,
+        );
+        if retry.pw == FieldFill::Done {
+            rep.pw = FieldFill::Done;
+            rep.totp = rep.totp || retry.totp;
+            pw_pending = false;
             drop(password);
-            restore_clipboard_text(deps, ctx, &saved);
-            return Err("没找到密码框：在密码框点一下再回车（或 Alt+2 单填）".into());
+            state.last_paste_at = Some(std::time::Instant::now());
+            if used_clipboard && !restore_clipboard_text(deps, ctx, &saved) {
+                notify_error(state, deps, "自动填充成功，但剪贴板恢复失败（请手动复制）");
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            autotype_tail(state, deps, ctx, &cached, &assoc_exe, false, None, rep.totp);
+            return Ok(());
+        }
+    }
+    if pw_pending {
+        if !crate::vault_inline::focus_login_field(LoginField::Password) {
+            fill_log("fallback", "focus-pw-fail", &assoc_exe);
+            drop(password);
+            if used_clipboard {
+                let _ = restore_clipboard_text(deps, ctx, &saved);
+            }
+            return Err(fill_failure_message(FillFailKind::NoPasswordField, user_filled).into());
+        }
+        // 严格角色确认：密码只允许进入密码框；不满足立即中断（不碰剪贴板）。
+        if !crate::vault_inline::focused_field_is_role(LoginField::Password) {
+            fill_log("fallback", "role-pw-mismatch", &assoc_exe);
+            drop(password);
+            if used_clipboard {
+                let _ = restore_clipboard_text(deps, ctx, &saved);
+            }
+            return Err(fill_failure_message(FillFailKind::RoleMismatchPassword, user_filled).into());
         }
         if type_mode {
             paste::send_unicode_text(password.as_str());
         } else {
             deps.gate.arm();
+            used_clipboard = true;
             if paste::write_text(ctx, password.as_str()).is_err() {
+                fill_log("fallback", "write-clipboard-pw-fail", &assoc_exe);
                 drop(password);
-                restore_clipboard_text(deps, ctx, &saved);
+                let _ = restore_clipboard_text(deps, ctx, &saved);
                 return Err("自动填充失败：密码没写进剪贴板".into());
             }
             paste::send_paste(mode);
@@ -10090,9 +10214,14 @@ fn autotype_fill_item(
         std::thread::sleep(Duration::from_millis(150));
     }
     drop(password);
-    // 剪贴板恢复一次（备份在两个字段之前，恢复点在两个字段之后）。
+    // 剪贴板恢复一次（备份在写入之前，恢复点在所有字段之后）。
     state.last_paste_at = Some(std::time::Instant::now());
-    if !restore_clipboard_text(deps, ctx, &saved) {
+    fill_log(
+        "fallback",
+        if type_mode { "typed" } else { "clipboard" },
+        &assoc_exe,
+    );
+    if used_clipboard && !restore_clipboard_text(deps, ctx, &saved) {
         notify_error(state, deps, "自动填充成功，但剪贴板恢复失败（请手动复制）");
     }
     autotype_tail(state, deps, ctx, &cached, &assoc_exe, false, None, rep.totp);
@@ -10118,9 +10247,9 @@ fn autotype_tail(
     // 已进表单的码再进剪贴板是双份暴露面。
     let done_word = done_override.unwrap_or_else(|| {
         if direct {
-            format!("已为 {} 直填（未经过剪贴板）", cached.name)
+            crate::i18n::f1("已为 {} 直填（未经过剪贴板）", &cached.name)
         } else {
-            format!("已为 {} 自动填充", cached.name)
+            crate::i18n::f1("已为 {} 自动填充", &cached.name)
         }
     });
     if cached.has_totp && !totp_done {
@@ -10201,7 +10330,7 @@ fn copy_vault_password(
     let password = match vault_secret(state, "password", &cached.id) {
         Ok(p) => p,
         Err(e) => {
-            notify_error(state, deps, crate::i18n::tf("vault 取密码失败：{e}").replace("{e}", &e.to_string()));
+            notify_error(state, deps, crate::i18n::fill("vault 取密码失败：{e}", &[("{e}", &e.to_string())]));
             return;
         }
     };
@@ -10284,6 +10413,12 @@ fn vault_fill_field(
                 );
                 return;
             }
+            // 严格角色确认：用户名绝不进密码框。
+            if !crate::vault_inline::focused_field_is_role(LF1::Username) {
+                fill_log("alt1-user", "role-mismatch", &crate::win_popup::foreground_exe_base());
+                notify_error(state, deps, fill_failure_message(FillFailKind::RoleMismatchUsername, false));
+                return;
+            }
             // 逐字模式：直打用户名，不碰剪贴板（焦点已在用户名框）。
             if state.settings.vault_type_mode {
                 let target = {
@@ -10296,6 +10431,10 @@ fn vault_fill_field(
                 std::thread::sleep(Duration::from_millis(80));
                 win_popup::restore_foreground(target);
                 std::thread::sleep(Duration::from_millis(30));
+                if !crate::vault_inline::focused_field_is_role(LF1::Username) {
+                    notify_error(state, deps, fill_failure_message(FillFailKind::RoleMismatchUsername, false));
+                    return;
+                }
                 state.last_paste_at = Some(std::time::Instant::now());
                 paste::send_unicode_text(&username);
                 notify(state, deps, crate::i18n::f1("已逐字填充 {} 的用户名", &cached.name));
@@ -10317,6 +10456,12 @@ fn vault_fill_field(
             std::thread::sleep(Duration::from_millis(80));
             win_popup::restore_foreground(target);
             std::thread::sleep(Duration::from_millis(30));
+            // 藏窗/还原前台后再确认一次角色，避免焦点漂移后贴错框。
+            if !crate::vault_inline::focused_field_is_role(LF1::Username) {
+                fill_log("alt1-user", "role-mismatch-after-restore", &crate::win_popup::foreground_exe_base());
+                notify_error(state, deps, fill_failure_message(FillFailKind::RoleMismatchUsername, false));
+                return;
+            }
             deps.gate.arm();
             if paste::write_text(ctx, &username).is_err() {
                 restore_clipboard_text(deps, ctx, &saved);
@@ -10350,7 +10495,7 @@ fn vault_fill_field(
                     notify(state, deps, "TOTP 已复制，15 秒后自动清除（直接粘贴）");
                     spawn_clipboard_clear(deps.gate.clone(), t, 15);
                 }
-                Err(e) => notify_error(state, deps, crate::i18n::tf("vault 取 TOTP 失败：{e}").replace("{e}", &e.to_string())),
+                Err(e) => notify_error(state, deps, crate::i18n::fill("vault 取 TOTP 失败：{e}", &[("{e}", &e.to_string())])),
             }
         }
         _ => {}
@@ -19059,6 +19204,30 @@ mod tests {
         assert!(vault_autolock_due(10, 600, false, true, false));
         // 系统锁屏无视空闲时长直接触发。
         assert!(vault_autolock_due(10, 0, true, true, false));
+    }
+
+    #[test]
+    fn vault_fill_failure_messages_are_actionable_by_reason() {
+        // 分步登录页：账号已填但没看到密码框 → 指引先下一步/回车再按热键。
+        let staged = fill_failure_message(FillFailKind::NoPasswordField, true);
+        assert!(staged.contains("分步登录") && staged.contains("下一步"));
+        assert!(staged.contains("Alt+2"));
+        let plain = fill_failure_message(FillFailKind::NoPasswordField, false);
+        assert!(!plain.contains("分步登录") && plain.contains("Alt+2"));
+        assert!(fill_failure_message(FillFailKind::NoUsernameField, false).contains("Alt+1"));
+        assert!(fill_failure_message(FillFailKind::RoleMismatchPassword, true).contains("密码框"));
+        assert!(fill_failure_message(FillFailKind::RoleMismatchUsername, true).contains("用户名框"));
+    }
+
+    #[test]
+    fn vault_fill_log_line_is_structured_and_sanitized() {
+        let line = fill_log_line("fallback", "role-pw-mismatch", "Chrome.EXE");
+        assert_eq!(line, "fill branch=fallback result=role-pw-mismatch app=Chrome.EXE");
+        // 换行/等号/空格等不允许进入 app 字段，避免日志注入或伪装成其它字段。
+        let dirty = fill_log_line("setvalue", "ok", "evil.exe\nresult=password=hunter2");
+        assert!(!dirty.contains('\n'));
+        assert_eq!(dirty.matches(" result=").count(), 1);
+        assert_eq!(dirty.matches(" branch=").count(), 1);
     }
 
     #[test]

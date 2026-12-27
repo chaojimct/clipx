@@ -1511,6 +1511,11 @@ unsafe fn resolve_tree_only(
             pw_el = None;
         }
     }
+    if let Some(u) = user_el.as_ref() {
+        if is_password_field(u) {
+            user_el = None;
+        }
+    }
     // 账号框结构兜底：密码框上方最近的可见文本框（placeholder 无关键词时）。
     if user_el.is_none() {
         if let Some(p) = pw_el.as_ref() {
@@ -1643,8 +1648,8 @@ unsafe fn set_single_field_with(
     }
     let resolved = resolve_login_fields(auto, HWND(fg.0));
     let el = match (&resolved, which) {
-        (Some(f), LoginField::Username) => f.user.clone(),
-        (Some(f), LoginField::Password) => f.pw.clone(),
+        (Some(f), LoginField::Username) => f.user.clone().filter(|e| !is_password_field(e)),
+        (Some(f), LoginField::Password) => f.pw.clone().filter(|e| is_password_field(e)),
         (None, _) => None,
     };
     if let Some(el) = el {
@@ -1663,7 +1668,7 @@ unsafe fn set_single_field_with(
         return FieldFill::Skipped;
     };
     let suitable = match which {
-        LoginField::Username => is_text_control(&focused) && !is_password(&focused),
+        LoginField::Username => is_text_control(&focused) && !is_password_field(&focused),
         LoginField::Password => is_password_field(&focused),
     };
     if !suitable {
@@ -1730,22 +1735,73 @@ unsafe fn focus_login_field_with(
     if fg.0.is_null() {
         return false;
     }
+    let focused_ok = uia_focused_is_role(auto, which);
     if let Some(f) = resolve_login_fields(auto, HWND(fg.0)) {
         let el = match which {
             LoginField::Username => f.user,
             LoginField::Password => f.pw,
         };
         if let Some(el) = el {
-            return focus_element(auto, &el);
+            if !focus_element(auto, &el) {
+                return false;
+            }
+            // 严格角色确认：落焦后必须确认焦点确在该角色框，才允许后续粘贴。
+            return uia_focused_is_role(auto, which);
         }
     }
-    // 无框：已在对角色焦点上即算成功（免移动）。
+    // 无框：已在对角色焦点上即算成功（免移动）；否则拒绝。
+    focused_ok
+}
+
+/// 当前焦点是否确实是目标角色（密码只接受密码框；用户名只接受非密码文本框）。
+#[cfg(windows)]
+unsafe fn uia_focused_is_role(
+    auto: &windows::Win32::UI::Accessibility::IUIAutomation,
+    which: LoginField,
+) -> bool {
     let Ok(focused) = auto.GetFocusedElement() else {
         return false;
     };
     match which {
-        LoginField::Username => is_text_control(&focused) && !is_password(&focused),
+        LoginField::Username => is_text_control(&focused) && !is_password_field(&focused),
         LoginField::Password => is_password_field(&focused),
+    }
+}
+
+/// 填充前最后一道角色确认（剪贴板/逐字粘贴前调用；非 Windows/非 macOS 恒 false）。
+pub fn focused_field_is_role(which: LoginField) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return mac_probe::focused_is_role(which);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = which;
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+        let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        {
+            Ok(v) => v,
+            Err(_) => {
+                if co.is_ok() {
+                    CoUninitialize();
+                }
+                return false;
+            }
+        };
+        let r = uia_focused_is_role(&auto, which);
+        if co.is_ok() {
+            CoUninitialize();
+        }
+        r
     }
 }
 
@@ -1850,30 +1906,44 @@ unsafe fn setvalue_fill_with(
             f.pw.is_some()
         ),
     );
-    // 用户名：有框就写（SetValue 不需焦点）；无框记 Skipped。
+    // 用户名：只写非密码文本框（SetValue 不需焦点）；同元素命中密码框则不写。
     let want_user = !username.trim().is_empty();
     if want_user {
         if let Some(el) = f.user.as_ref() {
-            rep.user = if set_verified(el, username.trim()) {
+            if is_password_field(el) {
+                crate::win_popup::append_debug_log(
+                    "vaultkey_watch.log",
+                    "sv: role-guard skip user (target is password)",
+                );
+            } else {
+                rep.user = if set_verified(el, username.trim()) {
+                    FieldFill::Done
+                } else {
+                    crate::win_popup::append_debug_log("vaultkey_watch.log", "sv: set_verified(user) FAIL");
+                    FieldFill::Failed
+                };
+            }
+        }
+    }
+    // 密码：只写真密码/密码名框；有框就写；真密码框读回恒空即信任
+    //（Chromium 安全语义），伪密码框（字体掩码类）读回必须对上。
+    if let Some(el) = f.pw.as_ref() {
+        if !is_password_field(el) {
+            crate::win_popup::append_debug_log(
+                "vaultkey_watch.log",
+                "sv: role-guard reject pw (target is not password)",
+            );
+        } else {
+            rep.pw = if set_password_verified(el, password.as_str()) {
                 FieldFill::Done
             } else {
-                crate::win_popup::append_debug_log("vaultkey_watch.log", "sv: set_verified(user) FAIL");
+                crate::win_popup::append_debug_log(
+                    "vaultkey_watch.log",
+                    &format!("sv: set_password FAIL real_pw={}", is_password(el)),
+                );
                 FieldFill::Failed
             };
         }
-    }
-    // 密码：有框就写；真密码框读回恒空即信任（Chromium 安全语义），
-    // 伪密码框（字体掩码类）读回必须对上。
-    if let Some(el) = f.pw.as_ref() {
-        rep.pw = if set_password_verified(el, password.as_str()) {
-            FieldFill::Done
-        } else {
-            crate::win_popup::append_debug_log(
-                "vaultkey_watch.log",
-                &format!("sv: set_password FAIL real_pw={}", is_password(el)),
-            );
-            FieldFill::Failed
-        };
     }
     // TOTP 顺位键入（G）：找邻近验证码框（名关键词命中 + 不是刚用过的
     // 账号/密码框）；普通文本框可读回验证。找不到就不写——调用方回落
@@ -2210,13 +2280,24 @@ mod mac_probe {
             return false;
         };
         if el.same(&f.focused) {
-            return true;
+            return focused_is_role(which);
         }
         if !el.focus() {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(80));
-        mac_ax::focused_element().is_some_and(|now| now.same(el))
+        mac_ax::focused_element().is_some_and(|now| now.same(el)) && focused_is_role(which)
+    }
+
+    /// 焦点角色确认（与 Windows uia_focused_is_role 同口径：密码只认 secure 框）。
+    pub fn focused_is_role(which: LoginField) -> bool {
+        let Some(focused) = mac_ax::focused_element() else {
+            return false;
+        };
+        match which {
+            LoginField::Username => mac_ax::is_text_input(&focused) && !mac_ax::is_secure(&focused),
+            LoginField::Password => mac_ax::is_secure(&focused),
+        }
     }
 }
 
