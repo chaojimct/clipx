@@ -144,19 +144,19 @@
 
 ### 阶段 3：验收、发版与收尾
 
-- [ ] **WP3.1 回归与真机验收**
+- [x] **WP3.1 回归与真机验收**（2026-12-27：`cargo check --workspace --all-targets` exit 0；`cargo test --workspace --locked --quiet` exit 0；`cargo test -p clipx-app --bin clipx --quiet` 384 passed / 0 failed / 6 ignored；release 构建 exit 0，`target\release\clipx.exe` 86,980,096 B。本机部署：经既有 `clipx-autostart` 最高权限任务引导替换成功，旧 PID 84752 / bw 5172 已退出，新实例 PID 55488 存活，部署文件 SHA256 与 release 产物一致，`tray.log` 末行 `NIM_ADD ok icon=64x64 src=asset`，`bw_serve.json` 为 v2 `port=8096 app_pid=55488 daemon=98424`。隔离目录 v0.15.0 真机抽检实拍：`--onb-demo upgrade:7` 引导第 8/10 步插件双卡与开关（`E:\clipx-shots\raw\v150\onb-plugins-v0150.png`）、`--plugin-demo 6` 行内补全设置（`inline-settings-v0150.png`）、`--plugin-demo 7` 密码库状态向导/自检（`vault-settings-v0150.png`，高级配置折叠态见 `vault-settings-autolock-v0150.png`）。**未测并如实记录**：行内补全合成键盘端到端未通过——`keyboard_hook.rs` 的 `inline_handle` 按防自触发设计忽略 `LLKHF_INJECTED`，WinForms + `keybd_event` 合成输入后 DB `use_count` 仍 0、`inline_focus.log` 为空，需真人键盘验证；密码库真实锁屏 30s 自动锁定与成功/失败/多步登录填充、剪贴板恢复本轮未做真机手工操作，仅有 WP2.5/WP2.6 单测与状态探测覆盖。CI 复核发现 Ubuntu 偶发失败 `space_and_pane_preview_use_independent_channels`（误把窗格自身异步完成帧当异常），已在测试中允许同 pane_gen 的窗格 Frame/PaneRaise/PanePlace，提交 `48b55b8` 并推送，app 全量单测复跑 384 passed。）
   - 内容：`cargo check --workspace --all-targets`、`cargo test --workspace --locked`、`cargo test -p clipx-app --bin clipx --quiet`；构建 release；本机部署 `C:\Users\Mact\AppData\Local\clipx\clipx.exe` 并启动验证；行内补全与密码库真机抽检（记录实测步骤与结果，不写的当未测）。
   - 验收：命令全绿；本机进程存活、tray.log 正常；验收记录写入日志。
 
-- [ ] **WP3.2 文档、官网与截图同步**
+- [x] **WP3.2 文档、官网与截图同步**（2026-12-27：`README.md` 重写行内补全/密码库能力边界、状态向导、自动锁定、匹配填充、兜底安全与平台支持；`CHANGELOG.md` 增 v0.15.0 段；`docs/ROADMAP.md` 里程碑与 v2.7/v0.15.0 行、`docs/PRD.md` 能力行、`docs/INTERACTIONS.md` v2.4 行内规范、`CLAUDE.md` 当前版本同步；官网 `site/index.html` / `site/app.js` 中英文同步插件能力边界、平台口径与引导入口，`node --check site/app.js` 通过；`site-i18n-check.js` 输出 `html keys 236 missing zh [] missing en []`；`check-onb-i18n.js` 输出 `onb CJK t() keys: 184 missing EN: 0`；本轮真机抽检截图归档 `E:\clipx-shots\raw\v150\` 作为验收证据，未新增官网截图资产（页面无视觉改版）。）
   - 内容：README、`site/`、`docs/INTERACTIONS.md`、`docs/ROADMAP.md`、`CHANGELOG.md`、`CLAUDE.md`（如口径变化）同步；如需新截图则实拍并压缩 webp 接入；官网双语脚本、`node --check site/app.js`。
   - 验收：文档与实现一致；官网 zh/en 覆盖检查通过；无死链。
 
-- [ ] **WP3.3 v0.15.0 版本收尾与发布**
+- [x] **WP3.3 v0.15.0 版本收尾与发布**（2026-12-27：`Cargo.toml` / `Cargo.lock`（13 个 workspace 包）/ `scripts\clipx.iss` / `.github\workflows\release.yml` / `site\index.html` / `site\app.js` 全部同步 0.15.0；`CHANGELOG.md` 增 v0.15.0 段；发布提交 `387b43c`、annotated tag `v0.15.0` 已推送；补丁 `48b55b8`（仅测试竞态修复）推送 main。核验：main CI run `52074999448` **success**（Linux/macOS/Windows 测试 + 两个 cross-check 全绿）；Release run `52074353413` **success**，GitHub Release v0.15.0 非草稿、5 个资产齐全：`clipx-0.15.0-setup.exe` 38,063,476 B、`clipx-0.15.0-win-x64-portable.zip` 51,136,440 B、`clipx-0.15.0-macos.dmg` 30,077,223 B、`clipx_0.15.0_amd64.deb` 28,822,844 B、`clipx-0.15.0-linux-x64.tar.gz` 38,025,743 B；Pages run `52074327415` success，线上 `https://chaojimct.github.io/clipx/` 已含 v0.15.0（index 9 处 / app.js 3 处）。后续仅台账文档提交不改变代码/产物。）
   - 内容：版本号同步 `Cargo.toml` / `Cargo.lock` / `scripts/clipx.iss` / `.github/workflows/release.yml`；CHANGELOG；提交推送（代理按仓库既有方式）；annotated tag `v0.15.0`；观察 CI / Release / Pages 成功并记录。
   - 验收：三平台 CI 绿；Release v0.15.0 产物齐全；Pages 可访问；工作区干净。
 
-- [ ] **WP3.4 完成后删除推进定时任务**
+- [x] **WP3.4 完成后删除推进定时任务**（2026-12-27：全部 WP 完成并交付后已调用删除工具，标题「clipx 插件产品化持续推进」的推进定时任务已从系统移除并停止后续调度；列表复核已不存在。按经验不保留只读巡检。）
   - 内容：全部 WP 完成并交付后，按经验直接删除本轮创建的推进用定时任务，不保留只读巡检；在回复中说明已删除及原因。
 
 ## 3. 验收矩阵（总）
@@ -180,3 +180,7 @@
 | 基线 | 2026-12-27 13:41 | WP0.1 | `main @ 6962ad0`，工作区干净；v0.14.0 本机已部署 | WP1.1 |
 | 第 1 轮 | 2026-12-27 13:50–14:00 | WP1.1–WP1.5 | 行内设置补齐（排除应用 + 匹配方式 + 死配置清理 + i18n）；store/app 候选模式与排序过滤；自适应跟随 120/280/650ms；剪贴板备份恢复 + 高权限/失败可见提示；守卫原因/接受结果诊断日志；`cargo check --workspace --all-targets` exit 0，`cargo test -p clipx-app --bin clipx` 376 passed / 6 ignored，`cargo test -p clipx-store --lib` 48 passed / 3 ignored（含新增 store 模式测试） | WP1.6 行内引导展示 |
 | 第 1 轮（续） | 2026-12-27 14:00 | WP1.6 | 引导新增「可选插件：行内补全与密码库」步骤（首次/升级均 10 步，默认关闭，介绍触发/操作/试用 + 即时开关，中英 i18n）；升级亮点与 Features 卡补齐；README / 官网 feat.5 / feat.8 / 引导步数 / 三语同步更新；`node --check` 与 site/onboarding i18n 检查全绿；app 单测 376 passed | 进入 WP2 密码库产品化 |
+| 第 2 轮 | 2026-12-27 14:00–15:00 | WP2.1–WP2.7 | 密码库全链路产品化：只读登录条目模型与 host 强/弱匹配（WP2.1）；CLI 阶段与自检（WP2.4）、只读状态向导与自检（`VaultStage::Error`、`VaultSelfCheckDone`）；自动锁定 `vault_auto_lock_minutes` + 空闲/锁屏检测（WP2.5）；填充角色守卫、多步登录 reprobe、剪贴板恢复、结构化脱敏日志与失败动作提示（WP2.6）；引导/设置/官网/README 能力边界与平台口径（WP2.7）。期间 app 单测由 379 / 380 / 382 递增至 384 passed / 6 ignored，vault 28 passed | WP3 验收 |
+| 第 3 轮 | 2026-12-27 15:00–15:30 | WP3.1–WP3.2 | 全量 `cargo check --workspace --all-targets` / `cargo test --workspace --locked --quiet` exit 0；release 构建成功（86,980,096 B）；经 `clipx-autostart` 提权引导完成本机 v0.15.0 部署（新 PID 55488，bw daemon 98424，`bw_serve.json` v2，SHA256 一致，`NIM_ADD ok`）；隔离目录真机抽检 v0.15.0 引导插件步骤/行内设置/密码库状态向导并实拍 4 张（归档 `E:\clipx-shots\raw\v150\`）；明确记录行内合成输入被 `LLKHF_INJECTED` 过滤未测、密码库真实锁屏/手工填充未测；文档/官网/i18n 检查全绿；发现并修复 Ubuntu CI `space_and_pane_preview_use_independent_channels` 偶发竞态（`48b55b8`），本机 app 单测 384 passed | 核验 Release/CI 与 WP3.3 |
+| 第 3 轮（续） | 2026-12-27 15:30 | WP3.1 | 复跑 `cargo test -p clipx-app --bin clipx --quiet` → 384 passed / 0 failed / 6 ignored；`space_and_pane_preview_use_independent_channels` 定向测试通过；提交 `48b55b8` 推送 main，触发新一轮 main CI（`52074999448`）；Release v0.15.0 run `52074353413` 构建中 | 等待 CI/Release 全绿并勾选 WP3.3/WP3.4 |
+| 第 3 轮（收尾） | 2026-12-27 15:50 | WP3.3–WP3.4 | main CI `52074999448` success（5/5 作业全绿）；Release `52074353413` success，GitHub Release v0.15.0 非草稿 5 资产齐全；Pages `52074327415` success 且线上已为 v0.15.0；已删除推进定时任务「clipx 插件产品化持续推进」（列表复核已不存在）；台账最终提交推送，WP0–WP3 全部完成 | 交付用户本机测试 |
