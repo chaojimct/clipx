@@ -1013,7 +1013,8 @@ fn main() -> Result<()> {
                 if let Some(spec) = onb_demo {
                     let trial_shot = spec.contains('@');
                     let _ = tx.send(AppEvt::OnbDemo(spec));
-                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    // 冷启动建窗 + OnbDemo 的 Open/Patch 两帧落地需要几秒；多留拍摄窗口。
+                    std::thread::sleep(std::time::Duration::from_millis(5000));
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     if trial_shot {
                         // 试用态要等模式切换 + 队列注入 + 快照回推跑到，多留几秒供抓拍。

@@ -4,9 +4,9 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>clipx — 快、轻、悦目的原生剪贴板与输入增强工具</title>
-<meta name="description" content="clipx 是一个快、轻、悦目的原生剪贴板管理器与输入增强工具：全局悬浮球与 FIFO / LIFO 两种特殊队列模式，Rust + GPUI 原生渲染，呼出不抢焦点，SQLite 本地存储，支持拼音搜索、图片 OCR、富文档预览、文件夹快速跳转、文件快搜、资源管理器预览窗格替代与空格预览、密码库只读填充，简体中文 / 繁體中文 / English 全界面多语言。" />
+<meta name="description" content="clipx 是一个快、轻、悦目的原生剪贴板管理器与输入增强工具：全局悬浮球与 FIFO / LIFO 两种特殊队列模式，Rust + GPUI 原生渲染，呼出不抢焦点，SQLite 本地存储，支持拼音搜索、图片 OCR 与二维码、富文档预览、快捷短语、数字快贴与多选、右键菜单与粘贴为文件 / JSON、隐私与数据管理、文件夹快速跳转、文件快搜、资源管理器预览窗格替代与空格预览、Bitwarden / Vaultwarden 密码库只读填充，简体中文 / 繁體中文 / English 全界面多语言。" />
 <meta property="og:title" content="clipx — 快、轻、悦目的原生剪贴板与输入增强工具" />
-<meta property="og:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：全局悬浮球、FIFO / LIFO 两种特殊队列模式、不抢焦点的呼出面板、拼音搜索、OCR、文件夹快速跳转、文件快搜、预览窗格替代与空格预览。" />
+<meta property="og:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：全局悬浮球、FIFO / LIFO 两种特殊队列模式、不抢焦点的呼出面板、拼音搜索、OCR、快捷短语、多选与粘贴为文件、文件夹快速跳转、文件快搜、预览窗格替代与空格预览、密码库只读填充。" />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://chaojimct.github.io/clipx/" />
 <meta property="og:image" content="https://chaojimct.github.io/clipx/assets/shots/og-cover.png" />
@@ -15,7 +15,7 @@
 <meta property="og:image:alt" content="clipx — 剪贴板，快人一步。深色主题真实界面：主面板与 Markdown 富文档预览" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="clipx — 快、轻、悦目的原生剪贴板与输入增强工具" />
-<meta name="twitter:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：全局悬浮球、FIFO / LIFO 两种特殊队列模式、不抢焦点的呼出面板、拼音搜索、OCR、文件夹快速跳转、文件快搜、预览窗格替代与空格预览。" />
+<meta name="twitter:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：全局悬浮球、FIFO / LIFO 两种特殊队列模式、不抢焦点的呼出面板、拼音搜索、OCR、快捷短语、多选与粘贴为文件、文件夹快速跳转、文件快搜、预览窗格替代与空格预览、密码库只读填充。" />
 <meta name="twitter:image" content="https://chaojimct.github.io/clipx/assets/shots/og-cover.png" />
 <meta name="theme-color" content="#060b14" />
 <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
@@ -57,7 +57,7 @@
   <section class="hero" style="padding-top:64px">
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <span class="eyebrow"><i class="dot"></i><b>v0.13.1</b><span data-i18n="hero.eyebrow">Windows · macOS · Linux · 开源 MIT</span></span>
+        <span class="eyebrow"><i class="dot"></i><b>v0.14.0</b><span data-i18n="hero.eyebrow">Windows · macOS · Linux · 开源 MIT</span></span>
         <h1><span data-i18n="hero.h1a">剪贴板，</span><span class="grad" data-i18n="hero.h1b">快人一步。</span></h1>
         <p class="lead" data-i18n="hero.lead">一个快、轻、悦目的原生剪贴板管理器与输入增强工具。全局悬浮球常驻桌面，FIFO / LIFO 两种特殊队列模式按序连贴；热键呼出不抢焦点，拼音模糊搜索即刻命中，文档预览、图片 OCR 一应俱全——全界面三语，全部数据留在本机。</p>
         <div class="hero-cta">
@@ -76,10 +76,10 @@
         </div>
       </div>
 
-      <!-- Real screenshot (v0.13.1, dark theme) -->
+      <!-- Real screenshot (v0.14.0, dark theme) -->
       <figure class="hero-shot">
         <img src="assets/shots/hero-main.webp" width="1600" height="1000" fetchpriority="high" decoding="async"
-             alt="clipx v0.13.1 dark theme: main panel with Markdown document preview" data-i18n-alt="hero.imgalt" />
+             alt="clipx v0.14.0 dark theme: main panel with Markdown document preview" data-i18n-alt="hero.imgalt" />
       </figure>
     </div>
 
@@ -111,7 +111,7 @@
       <div class="sec-head reveal">
         <div class="sec-tag" data-i18n="shots.tag">界面预览 · REAL SCREENSHOTS</div>
         <h2 data-i18n="shots.h2">真机实拍，所见即所得</h2>
-        <p data-i18n="shots.p">以下全部取自 v0.13.1 正式版在 Windows 上的真实界面（深色主题 · 亚克力材质 · 含中文与英文界面），未做任何界面重绘；点击任意一张可放大查看。</p>
+        <p data-i18n="shots.p">以下均为 clipx 正式版（含 v0.14.0 最新引导页）在 Windows 上的真实界面实拍（深色主题 · 亚克力材质 · 含中文与英文界面），未做任何界面重绘；点击任意一张可放大查看。</p>
       </div>
       <div class="shots-grid">
 
@@ -133,7 +133,7 @@
           </button>
           <figcaption>
             <b data-i18n="shots.0bt">引导页 · 全局悬浮球与 FIFO / LIFO 队列（紧跟欢迎页）</b>
-            <span data-i18n="shots.0bd">首次安装 9 步、升级 8 步，欢迎页之后立刻是悬浮球与队列：当场开关悬浮球、选三档尺寸与环心预览；队列步默认保持普通模式、不做选择，只介绍 FIFO / LIFO 两种特殊模式并各带「试用一下」（自动放入 3 条示例，结束试用或离开即恢复普通模式）；每一步都附「如何触发 / 如何操作 / 快速试用」，所选即时保存生效。</span>
+            <span data-i18n="shots.0bd">首次安装与升级均为 9 步，欢迎 / 版本亮点之后立刻是悬浮球与队列：当场开关悬浮球、选三档尺寸与环心预览；队列步默认保持普通模式、不做选择，只介绍 FIFO / LIFO 两种特殊模式并各带「试用一下」（自动放入 3 条示例，结束试用或离开即恢复普通模式）；每一步都附「如何触发 / 如何操作 / 快速试用」，所选即时保存生效。</span>
           </figcaption>
         </figure>
 
@@ -156,6 +156,17 @@
           <figcaption>
             <b data-i18n="shots.0dt">英文界面 · 引导页第 2–3 步</b>
             <span data-i18n="shots.0dd">引导页全部步骤、开关与「Trigger / How / Try it」操作指引均提供 English，与简体中文、繁體中文一起覆盖主弹窗、悬浮球、设置窗口与全部对话框。</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot wide reveal">
+          <button class="shot-media" type="button" data-shot="assets/shots/shot-onboarding-features.webp" aria-label="Zoom: Onboarding — productivity inside the panel">
+            <img src="assets/shots/shot-onboarding-features.webp" width="1600" height="1000" loading="lazy" decoding="async"
+                 alt="引导页「主面板里的效率操作」中英文实拍" data-i18n-alt="shots.0ealt" />
+          </button>
+          <figcaption>
+            <b data-i18n="shots.0et">引导页 · 主面板效率巡礼（中 / 英）</b>
+            <span data-i18n="shots.0ed">数字快贴与多选、快捷短语、快捷键与类型筛选、右键菜单与粘贴为文件、隐私与数据、外观与可选增强六张卡；升级引导同样包含本页，首次与升级各 9 步。呼出热键步还讲清「按住方向键 / 连点轮选，松开直接粘贴」，粘贴步补充富文本还原与「粘贴到文件」说明。</span>
           </figcaption>
         </figure>
 
@@ -210,7 +221,7 @@
           </button>
           <figcaption>
             <b data-i18n="shots.6t">引导页 · 一切就绪</b>
-            <span data-i18n="shots.6d">收尾给出当前配置摘要（呼出键、粘贴方式、外观与输入增强 5 / 5 项已启用），可直达设置或立即开始；之后也能从托盘右键「新手引导」随时重看。</span>
+            <span data-i18n="shots.6d">收尾给出当前配置摘要（呼出键、粘贴方式、外观主题、全局悬浮球、队列模式与输入增强 5 / 5 项已启用），可直达设置或立即开始；之后也能从托盘右键「新手引导」随时重看。</span>
           </figcaption>
         </figure>
 
@@ -265,7 +276,37 @@
         <article class="card reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="4"/></svg></div>
           <h3 data-i18n="feat.8t">全界面多语言与新手引导</h3>
-          <p data-i18n="feat.8d">简体中文 / 繁體中文 / English 覆盖主弹窗、悬浮球、设置与引导页，切换即时生效；首次安装 9 步、升级 8 步引导，悬浮球与队列排在最前，五件套逐项讲清触发 / 操作 / 快速试用并能当场开关。</p>
+          <p data-i18n="feat.8d">简体中文 / 繁體中文 / English 覆盖主弹窗、悬浮球、设置与引导页，切换即时生效；首次安装与升级均为 9 步引导：悬浮球与队列排在最前，主面板效率巡礼讲清数字快贴、快捷短语、右键转换、隐私数据、外观与可选增强，五件套逐项讲清触发 / 操作 / 快速试用并能当场开关。</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h7"/><path d="m16 15 2 2 4-4"/></svg></div>
+          <h3 data-i18n="feat.9t">快捷短语与面板效率</h3>
+          <p data-i18n="feat.9d">历史条目右键「设为快捷短语」，或在 设置 → 记录与检索 管理；<code>Tab</code> 循环筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语，<code>Space</code> 预览、<code>Ctrl+Space</code> 强制预览、<code>Ctrl+P</code> 置顶、<code>Del×2</code> 删除、<code>主键+Tab</code> 只看短语。链接自动抓标题 / 概述 / 图标，颜色条目直接出色块。</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h2M11 10h2M15 10h2M7 14h2M11 14h6"/></svg></div>
+          <h3 data-i18n="feat.10t">数字快贴与多选</h3>
+          <p data-i18n="feat.10d">面板主键（默认 Ctrl）+ <code>1…9</code> 按当前可见序号快贴；<code>Shift+↑↓</code> / <code>Shift·Ctrl+单击</code> 多选后 <code>Enter</code> 一次连贴；<code>Alt+单击</code> 入队、中键预览；<code>Shift+Enter</code> 把图片 OCR 文字直接贴到当前窗口。</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4z"/><path d="M8 9h8M8 13h5M8 17h3"/></svg></div>
+          <h3 data-i18n="feat.11t">右键菜单与粘贴为文件</h3>
+          <p data-i18n="feat.11d">右键条目可编辑文本、OCR 粘贴 / 复制、另存图片、复制路径、只看来自某应用、批量粘贴；也能作为文件或 JSON 文件粘贴。在桌面 / 资源管理器直接粘贴文字或图片时，自动落成时间戳文件；富文本按原 HTML 格式粘回 Word / 浏览器。</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/><path d="M9 12h6"/></svg></div>
+          <h3 data-i18n="feat.12t">隐私与数据可控</h3>
+          <p data-i18n="feat.12d">托盘一键暂停采集；退出可清空历史（保留短语）；支持标题 / 内容关键词过滤、排除应用（前台不触发热键），密码管理器等敏感剪贴板格式自动跳过；历史可导出 / 导入 JSON（按内容去重合并）、打开数据目录、清理非固定条目。</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20 20 4M9 4H4v5M15 20h5v-5"/></svg></div>
+          <h3 data-i18n="feat.13t">外观与个性化</h3>
+          <p data-i18n="feat.13d">面板右上角外观菜单：液态玻璃 / 亚克力材质、列表 / 平铺布局、三档密度、6 种主题色与透明度滑杆；面板宽高、弹出位置（光标处 / 鼠标处）、点击外部隐藏与双击间隔等细节也能调。</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v2"/></svg></div>
+          <h3 data-i18n="feat.7t">密码库只读填充</h3>
+          <p data-i18n="feat.7d">可选接入 Bitwarden / Vaultwarden（<code>bw</code> CLI）：主密码永不落盘、会话仅留内存，Windows Hello / Touch ID 快速解锁；登录框自动弹出候选，<code>Ctrl+Alt+L</code> 自动填充，<code>Alt+1/2/3</code> 分填用户名 / 密码 / TOTP、<code>Alt+Enter</code> 全填，支持逐字打出模式。</p>
         </article>
       </div>
     </div>
@@ -453,7 +494,7 @@
         <div>
           <div class="sec-tag" data-i18n="inter.tag">新交互 · R2 延伸</div>
           <h2 data-i18n="inter.h2">按住功能键，方向键选起来</h2>
-          <p data-i18n="inter.p">面板呼出后不用离开手位：按住呼出时的功能键，上下选、左右翻，松开直接粘贴——带功能键的方向键被面板整体吞掉，绝不会穿透给系统。</p>
+          <p data-i18n="inter.p">面板呼出后不用离开手位：按住呼出时的功能键，上下选、左右翻，松开直接粘贴；也可以按住功能键连点呼出键循环选下一条。带功能键的按键被面板整体吞掉，绝不会穿透给系统。</p>
           <ol>
             <li><span><b data-i18n="inter.s1t">呼出面板</b><small data-i18n="inter.s1d">Alt + ` / Ctrl + ` / Win + V，呼出时的功能键继续按住</small></span></li>
             <li><span><b data-i18n="inter.s2t">方向键导航</b><small data-i18n="inter.s2d">↑↓ 上下选择 · ←→ 左右翻页（多文件预览逐文件切换）</small></span></li>
@@ -492,6 +533,16 @@
         <div class="sc-row"><div class="desc"><span data-i18n="sc.8t">全局批量粘贴队列</span><small data-i18n="sc.8d">任何应用里都能触发</small></div><span class="kbd">Ctrl + Shift + V</span></div>
         <div class="sc-row"><div class="desc"><span data-i18n="sc.9t">文件对话框跳转</span><small data-i18n="sc.9d">收藏 / 最近文件夹 + 模糊搜索</small></div><span class="kbd">Ctrl + G</span></div>
         <div class="sc-row"><div class="desc"><span data-i18n="sc.10t">资源管理器空格预览</span><small data-i18n="sc.10d">再按空格或 Esc 关闭</small></div><span class="kbd" data-i18n="sc.10k">Space</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.11t">预览当前条目</span><small data-i18n="sc.11d">空查询按 Space · 检索中 Ctrl+Space 强制预览 · 中键亦可</small></div><span class="kbd">Space · Ctrl + Space</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.12t">置顶 / 取消置顶</span><small data-i18n="sc.12d">置顶条目永不被容量裁剪</small></div><span class="kbd">Ctrl + P</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.13t">删除当前条目</span><small data-i18n="sc.13d">两段确认，再按一次 Del 即删除</small></div><span class="kbd">Del × 2</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.14t">循环切换类型筛选</span><small data-i18n="sc.14d">全部 / 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语</small></div><span class="kbd">Tab</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.15t">按可见序号数字快贴</span><small data-i18n="sc.15d">面板主键默认 Ctrl，可改为 Alt / Win / CapsLock</small></div><span class="kbd" data-i18n="sc.15k">主键 + 1…9</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.16t">只看快捷短语</span><small data-i18n="sc.16d">再按一次恢复全部；短语在 设置 → 记录与检索 管理</small></div><span class="kbd" data-i18n="sc.16k">主键 + Tab</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.17t">多选并一次连贴</span><small data-i18n="sc.17d">Shift+↑↓ / Shift·Ctrl+单击 加减选，Enter 连贴</small></div><span class="kbd">Shift + ↑↓ · Click</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.18t">粘贴图片 OCR 文字</span><small data-i18n="sc.18d">把当前图片识别到的文字直接贴到前台窗口</small></div><span class="kbd">Shift + Enter</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.19t">FIFO / LIFO 入队 · 出队</span><small data-i18n="sc.19d">双击始终直接粘贴，不入队</small></div><span class="kbd" data-i18n="sc.19k">Alt + 点击</span></div>
+        <div class="sc-row"><div class="desc"><span data-i18n="sc.20t">条目右键菜单</span><small data-i18n="sc.20d">编辑 / 设为短语 / 作为文件或 JSON 粘贴 / 只看来自</small></div><span class="kbd" data-i18n="sc.20k">右键条目</span></div>
       </div>
     </div>
   </section>
@@ -502,7 +553,7 @@
       <div class="sec-head reveal">
         <div class="sec-tag" data-i18n="dl.tag">下载</div>
         <h2 data-i18n="dl.h2">选择你的平台，三十秒开始使用</h2>
-        <p data-i18n="dl.p">全部产物由 GitHub Actions 从源码构建；当前最新版本 v0.13.1，完整历史见 Release 页面。</p>
+        <p data-i18n="dl.p">全部产物由 GitHub Actions 从源码构建；当前最新版本 v0.14.0，完整历史见 Release 页面。</p>
       </div>
       <div class="download">
         <div class="dl-card primary reveal">
@@ -513,10 +564,10 @@
           <div class="dl-note" data-i18n="dl.win">主力平台，全部功能可用。推荐安装版；也可选免安装的便携版。</div>
           <div class="dl-links">
             <a id="dl-win-setup" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.win1">安装版</span><small data-asset="setup">clipx-0.13.1-setup.exe</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.win1">安装版</span><small data-asset="setup">clipx-0.14.0-setup.exe</small></span><span class="arrow">↓</span>
             </a>
             <a id="dl-win-portable" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.win2">便携版（解压即用）</span><small data-asset="portable">clipx-0.13.1-win-x64-portable.zip</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.win2">便携版（解压即用）</span><small data-asset="portable">clipx-0.14.0-win-x64-portable.zip</small></span><span class="arrow">↓</span>
             </a>
           </div>
         </div>
@@ -528,7 +579,7 @@
           <div class="dl-note" data-i18n="dl.mac">核心链路可用（ad-hoc 签名，未公证）。首次需右键打开并在系统设置里授予辅助功能权限。</div>
           <div class="dl-links">
             <a id="dl-mac-dmg" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.mac1">磁盘映像</span><small data-asset="macos">clipx-0.13.1-macos.dmg</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.mac1">磁盘映像</span><small data-asset="macos">clipx-0.14.0-macos.dmg</small></span><span class="arrow">↓</span>
             </a>
           </div>
         </div>
@@ -540,16 +591,16 @@
           <div class="dl-note" data-i18n="dl.linux">目前为构建骨架：纯 Rust 部分三平台通过编译与测试，桌面后端待落地。</div>
           <div class="dl-links">
             <a id="dl-linux-tar" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.linux1">压缩包</span><small data-asset="linux">clipx-0.13.1-linux-x64.tar.gz</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.linux1">压缩包</span><small data-asset="linux">clipx-0.14.0-linux-x64.tar.gz</small></span><span class="arrow">↓</span>
             </a>
             <a id="dl-linux-deb" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.linux2">Debian 包</span><small data-asset="deb">clipx_0.13.1_amd64.deb</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.linux2">Debian 包</span><small data-asset="deb">clipx_0.14.0_amd64.deb</small></span><span class="arrow">↓</span>
             </a>
           </div>
         </div>
       </div>
       <div class="dl-foot reveal">
-        <span data-i18n="dl.foot">首次启动即进入新手引导：先选语言，再配置全局悬浮球与 FIFO / LIFO 队列，然后定热键、配粘贴方式与主题，还能逐项了解并开关输入增强五件套。</span>
+        <span data-i18n="dl.foot">首次启动与升级均进入 9 步新手引导：先选语言，再配置全局悬浮球与 FIFO / LIFO 队列，定热键与粘贴方式，过一遍主面板效率巡礼（数字快贴、快捷短语、右键转换、隐私数据、外观与可选增强）与输入增强五件套，最后配外观与开机自启。</span>
         <a href="https://github.com/chaojimct/clipx/releases" target="_blank" rel="noopener" style="color:var(--teal);font-weight:600" data-i18n="dl.more">全部版本与更新日志 →</a>
       </div>
     </div>

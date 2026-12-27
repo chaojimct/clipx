@@ -38,7 +38,8 @@ pub enum Step {
     Hotkey,
     /// 粘贴方式：粘贴键 / 双击才粘贴 / 模拟粘贴 / 粘贴后置顶。
     Paste,
-    /// 核心功能巡礼（只读卡片）。
+    /// 主面板效率巡礼（只读卡片）：数字快贴与多选、快捷短语、筛选与识别、
+    /// 右键转换与粘贴为文件、隐私与数据、外观与可选增强；首次与升级引导均包含。
     Features,
     /// 输入增强五件套：文件夹快速跳转 / 文件快搜 / 预览窗格替代 / 空格预览 / OCR。
     /// 逐项说明如何触发、如何操作、如何快速试用，并带启用开关（即时落盘生效）。
@@ -67,6 +68,7 @@ const UPGRADE_STEPS: &[Step] = &[
     Step::Queue,
     Step::Hotkey,
     Step::Paste,
+    Step::Features,
     Step::Enhancers,
     Step::Appearance,
     Step::Done,
@@ -308,7 +310,7 @@ mod tests {
             < first.iter().position(|s| *s == Step::Hotkey).unwrap());
 
         let up = steps(Mode::Upgrade);
-        assert_eq!(up.len(), 8);
+        assert_eq!(up.len(), 9);
         assert_eq!(up[0], Step::WhatsNew);
         // 升级引导同样把悬浮球、队列模式排在最前（紧跟版本亮点）。
         assert_eq!(up[1], Step::FloatingBall);
@@ -316,8 +318,13 @@ mod tests {
         assert_eq!(*up.last().unwrap(), Step::Done);
         assert!(up.contains(&Step::Hotkey) && up.contains(&Step::Paste) && up.contains(&Step::Appearance));
         assert!(up.contains(&Step::Enhancers));
+        // 升级引导也带精简版主面板效率巡礼（与首次引导同一页）。
+        assert!(up.contains(&Step::Features));
+        assert_eq!(
+            up.iter().position(|s| *s == Step::Features),
+            first.iter().position(|s| *s == Step::Features)
+        );
         assert!(!up.contains(&Step::Welcome));
-        assert!(!up.contains(&Step::Features));
     }
 
     #[test]

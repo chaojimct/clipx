@@ -195,7 +195,7 @@ impl OnboardingWindow {
                 } else {
                     (
                         tf("你已成功升级到 v{v}").replace("{v}", &snap.version),
-                        t("本次更新带来全局悬浮球与 FIFO / LIFO 两种特殊队列模式，并把界面语言接入每一个窗口。下面先带你快速配置，再逐项了解输入增强五件套。").to_string(),
+                        t("本次更新把主面板里的效率操作全部讲清：数字快贴与多选、快捷短语、右键转换、粘贴为文件、隐私与数据，以及外观与可选增强。下面先带你快速配置，再逐项过一遍。").to_string(),
                     )
                 };
                 let mut col = div().flex().flex_col().gap(px(12.)).child(
@@ -205,10 +205,10 @@ impl OnboardingWindow {
                 );
                 if !first {
                     let bullets = [
-                        t("全局悬浮球：桌面常驻队列环，单击呼出、双击直接粘贴、右键切换模式，不占任务栏也不抢焦点"),
-                        t("FIFO / LIFO 两种特殊队列模式：Alt+/ 循环切换，Alt+点击 入队，Enter 贴一条、Ctrl+Enter 一次贴完全部"),
-                        t("全界面多语言：主弹窗、悬浮球、引导页与设置统一支持 简体中文 / 繁體中文 / English，切换即时生效"),
-                        t("输入增强五件套：文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 继续逐项说明并当场开关"),
+                        t("主面板效率：主键+数字快贴、Shift/Ctrl 多选连贴、Space 预览、Ctrl+P 置顶、Del×2 删除、主键+Tab 只看短语"),
+                        t("快捷短语与右键转换：历史条目右键设为短语或编辑文本；作为文件 / JSON 粘贴；桌面与资源管理器直接粘贴文字或图片会自动落成时间戳文件"),
+                        t("隐私与数据：托盘暂停采集、退出清空历史（保留短语）、标题 / 内容关键词过滤、排除应用不触发热键、历史导出 / 导入 JSON，敏感剪贴板格式自动跳过"),
+                        t("外观与可选增强：面板右上角调材质 / 布局 / 密度 / 主题色 / 透明度；行内补全与密码库只读填充在 设置 → 行内补全 / 密码库 开启"),
                     ];
                     let mut card = div()
                         .w_full()
@@ -235,7 +235,7 @@ impl OnboardingWindow {
                         (t("全局悬浮球"), t("桌面常驻的队列环：单击呼出剪贴板、双击直接粘贴、右键切换队列模式与预览，不占任务栏也不抢焦点。")),
                         (t("FIFO / LIFO 批量队列"), t("Alt+/ 循环切换普通 → LIFO → FIFO；Alt+点击 入队，Enter 贴下一条，Ctrl+Enter 一次贴完全部。")),
                         (t("呼出面板"), t("任意应用里按热键呼出面板，焦点不丢；直接打字即可用拼音/首字母模糊搜索。")),
-                        (t("按住功能键 + 方向键"), t("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴。按键被面板吞掉，不会穿透给系统。")),
+                        (t("按住功能键 + 方向键"), t("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴；连点呼出键也能循环选下一条。按键被面板吞掉，不会穿透给系统。")),
                         (t("输入增强五件套"), t("文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR——后面可以逐项了解、启用并试用。")),
                     ];
                     let mut card = div()
@@ -537,7 +537,15 @@ impl OnboardingWindow {
                         div().flex().flex_col().gap(px(4.))
                             .child(div().text_size(px(12.)).text_color(accent).child(tf("当前生效：{hk}").replace("{hk}", &snap.hotkey_text)))
                             .child(div().text_size(px(11.5)).text_color(muted).child(t("之后可在 设置 → 剪贴板 → 呼出快捷键 录制任意组合键。"))),
-                    );
+                    )
+                    .child(self.guide_card(
+                        pal,
+                        t("按住方向键 · 连点轮选"),
+                        t("呼出面板后不用离开手位：继续按住功能键，↑↓ 上下选择、←→ 左右翻页，松开直接粘贴当前条；也可以按住功能键连点呼出键循环选下一条。"),
+                        t("按住功能键点 ↑↓←→ / PgUp·PgDn，或按住功能键连点呼出键（Alt+` / Ctrl+` / Win+V 均适用）"),
+                        t("导航或轮选即算选过，松开功能键直接粘贴并关窗；带功能键的按键全部由面板吞掉，不会穿透给系统"),
+                        t("呼出面板，按住 Alt 点几下 ↓，再松开 Alt 看它直接粘贴到当前窗口"),
+                    ));
                 col
             }
             Step::Paste => {
@@ -593,109 +601,77 @@ impl OnboardingWindow {
                         t("贴过的条目回到列表最上方"),
                         snap.paste_touch_top,
                         "touch",
-                    ));
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .child(t("小贴士：富文本会按原 HTML 格式粘回 Word / 浏览器；在桌面或资源管理器直接粘贴文字 / 图片会自动落成时间戳文件（右键可随时改选「作为文件粘贴」或「粘贴为 JSON 文件」）。")),
+                    );
                 col
             }
             Step::Features => {
                 let mut col = Self::head(
-                    t("认识几个核心功能"),
-                    t("这些是日常最常用的能力，记住快捷键就够用了。"),
+                    t("主面板里的效率操作"),
+                    t("除了呼出与粘贴，这些能力都在面板里直接完成——不用进设置，也不用死记快捷键。"),
                     text,
                     secondary,
                 );
-                let cards: [(&str, &str, &str, Option<&str>); 6] = [
+                // 两列 × 三行：只讲前面步骤没提过的能力（悬浮球 / 队列 / 热键 / 输入增强各有专页）。
+                let cards: [(&str, &str, &str, &str); 6] = [
                     (
-                        "◍",
-                        t("全局悬浮球"),
-                        t("桌面常驻的队列环：不占任务栏、不抢焦点；单击呼出、双击直接粘贴、右键切换模式与预览。"),
-                        Some(t("单击呼出 · 双击粘贴 · 右键菜单")),
+                        "键",
+                        t("数字快贴与多选"),
+                        t("主键+数字快贴第 N 条；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。"),
+                        "Ctrl + 1…9",
                     ),
                     (
-                        "◉",
-                        t("呼出面板"),
-                        t("任意应用里按热键呼出面板，焦点不丢；直接打字即可用拼音/首字母模糊搜索。"),
-                        Some(t("↑↓ 选择 · Enter 粘贴 · Tab 预览 · Esc 关闭")),
+                        "短",
+                        t("快捷短语"),
+                        t("右键历史条目「设为快捷短语」，或到 设置 → 记录与检索 管理；主键+Tab 只看短语。"),
+                        t("主键 + Tab"),
                     ),
                     (
-                        "↕",
-                        t("按住功能键 + 方向键"),
-                        t("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴。按键被面板吞掉，不会穿透给系统。"),
-                        Some("Alt + ` + ↑ ↓ ← →"),
+                        "速",
+                        t("快捷键与类型筛选"),
+                        t("方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语。"),
+                        "Space · Tab",
                     ),
                     (
-                        "≣",
-                        t("FIFO / LIFO 批量队列"),
-                        t("Alt+/ 循环切换普通 → LIFO → FIFO；Alt+点击入队，Enter 贴下一条，Ctrl+Enter 一次贴完全部。"),
-                        Some("Alt + /  ·  Alt + 点击  ·  Ctrl + Enter"),
+                        "文",
+                        t("右键菜单与粘贴为文件"),
+                        t("右键可编辑文本、OCR 粘贴、另存图片、复制路径、只看来自；可作文件 / JSON 粘贴，桌面或资源管理器直接粘贴自动落成时间戳文件。"),
+                        t("右键条目"),
                     ),
                     (
-                        "▤",
-                        t("预览与资源管理器"),
-                        t("Word / Excel / PPT / Markdown / PDF 与图片原生预览、OCR 可搜；资源管理器里按空格快速预览。"),
-                        Some("Space"),
+                        "隐",
+                        t("隐私与数据尽在掌控"),
+                        t("托盘一键暂停采集；退出可清空历史；支持标题 / 内容关键词过滤、排除应用不触发热键、历史导出 / 导入 JSON；敏感格式自动跳过。"),
+                        t("托盘右键"),
                     ),
                     (
-                        "◈",
-                        t("文件夹快速跳转 / 文件快搜"),
-                        t("文件对话框里按 Ctrl+G 直达收藏与常用目录；资源管理器里直接打字，当前文件夹优先、再搜全盘。"),
-                        Some("Ctrl + G"),
+                        "饰",
+                        t("外观与可选增强"),
+                        t("面板右上角调材质、布局、密度、主题色与透明度；行内补全与密码库只读填充在 设置 → 行内补全 / 密码库 开启。"),
+                        t("面板右上角"),
                     ),
                 ];
-                let mut list = div().flex().flex_col().gap(px(8.));
-                for (glyph, title, desc, keys) in cards {
-                    let mut card = div()
-                        .w_full()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.))
-                        .p(px(12.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(border)
-                        .bg(paint(pal.surface))
-                        .child(
-                            div()
-                                .w(px(30.))
-                                .h(px(30.))
-                                .flex_shrink_0()
-                                .rounded(px(8.))
-                                .bg(rgba_hex(pal.mode, 0x1E))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(15.))
-                                .text_color(accent)
-                                .child(glyph.to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(text).child(title.to_string()))
-                                .child(div().text_size(px(12.)).text_color(secondary).child(desc.to_string())),
-                        );
-                    if let Some(k) = keys {
-                        card = card.child(
-                            div()
-                                .flex_shrink_0()
-                                .h(px(24.))
-                                .px(px(8.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.))
-                                .text_color(accent)
-                                .child(k.to_string()),
-                        );
+                let mut grid = div().w_full().flex().flex_col().gap(px(6.));
+                for pair in cards.chunks(2) {
+                    let mut row = div().w_full().flex().items_stretch().gap(px(8.));
+                    for &(glyph, title, desc, keys) in pair {
+                        row = row.child(Self::feature_card(pal, glyph, title, desc, keys));
                     }
-                    list = list.child(card);
+                    grid = grid.child(row);
                 }
-                col = col.child(list);
+                col = col
+                    .child(grid)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(muted)
+                            .child(t("更多细节：链接抓标题 / 图标 · 颜色条目出色块 · 多文件逐文件切换 · 文档正文可拖选 · 二维码本地识别 · 富文本按原 HTML 粘回。")),
+                    );
                 col
             }
             Step::Enhancers => {
@@ -759,9 +735,9 @@ impl OnboardingWindow {
                         glyph: "字",
                         title: t("OCR 图片文字识别"),
                         platform: "Windows / macOS",
-                        desc: t("本地识别截图与图片中的文字：可搜索、可选词复制，不联网。"),
+                        desc: t("本地识别截图与图片中的文字和二维码：可搜索、可选词复制，不联网。"),
                         trigger: t("复制截图或图片（文件条目里的图片也会自动识别）"),
-                        how: t("在面板直接搜索图中文字；预览里单击选词、框选多行按阅读顺序复制"),
+                        how: t("在面板直接搜索图中文字；预览里单击选词、框选多行按阅读顺序复制，或按 Shift+Enter 把 OCR 文字贴到当前窗口"),
                         trial: t("截一张带字的图，呼出面板搜图里的词，或在预览里选词"),
                         note: None,
                         on: snap.ocr_enabled,
@@ -776,7 +752,7 @@ impl OnboardingWindow {
                     div()
                         .text_size(px(11.5))
                         .text_color(muted)
-                        .child(t("所有开关都会即时保存，之后可在 设置 → 插件 中随时调整或查看详细选项。")),
+                        .child(t("预览窗格与空格预览还支持多文件逐文件切换、文档正文拖选复制（Ctrl+C 入历史）；所有开关都会即时保存，之后可在 设置 的对应插件页随时调整或查看详细选项。")),
                 );
                 col
             }
@@ -813,7 +789,13 @@ impl OnboardingWindow {
                         t("发现新版本会提示你，点一下即可下载安装"),
                         snap.check_updates,
                         "updates",
-                    ));
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .child(t("更多外观在面板右上角的外观菜单：液态玻璃 / 亚克力材质、列表 / 平铺布局、三档密度、6 种主题色与透明度；行内补全与密码库只读填充在 设置 → 行内补全 / 密码库 开启。")),
+                    );
                 col
             }
             Step::Done => {
@@ -1131,7 +1113,66 @@ impl OnboardingWindow {
             )
     }
 
-    /// 引导卡片：标题 + 简述 + 「如何触发 / 如何操作 / 快速试用」三行（悬浮球与队列步骤共用）。
+    /// 「效率操作」两列卡片：左侧字形 + 标题 / 说明 / 键位胶囊（胶囊在卡片底部，窄列也放得下）。
+    fn feature_card(pal: Pal, glyph: &str, title: &str, desc: &str, keys: &str) -> Div {
+        let text = paint(pal.text);
+        let secondary = paint(pal.secondary);
+        let accent = paint(pal.mode);
+        let border = rgba_hex(pal.border, 0x88);
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .p(px(8.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(border)
+            .bg(paint(pal.surface))
+            .child(
+                div()
+                    .w(px(24.))
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .rounded(px(7.))
+                    .bg(rgba_hex(pal.mode, 0x1E))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(accent)
+                    .child(glyph.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(text).child(title.to_string()))
+                    .child(div().text_size(px(11.)).text_color(secondary).child(desc.to_string()))
+                    .child(
+                        div().flex().child(
+                            div()
+                                .h(px(17.))
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.))
+                                .text_color(accent)
+                                .child(keys.to_string()),
+                        ),
+                    ),
+            )
+    }
+
+    /// 引导卡片：标题 + 简述 + 「如何触发 / 如何操作 / 快速试用」三行（悬浮球、热键与队列步骤共用）。
     fn guide_card(
         &self,
         pal: Pal,
