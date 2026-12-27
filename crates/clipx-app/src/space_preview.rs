@@ -1028,10 +1028,16 @@ mod tests {
         }
         assert_eq!(PANE_CHILD.load(Ordering::SeqCst), child);
         assert_eq!(PANE_GEN.load(Ordering::SeqCst), pane_gen);
-        // 窗格 watcher 可能发 PanePlace，但绝不能收到 Frame/Hide/PaneHide。
+        // 窗格通道仍会收到自身加载完成帧（Frame + PaneDock，同一 pane_gen）与定位心跳；
+        // 但绝不能收到空格帧、Hide 或 PaneHide。
+        let pane_owned_or_place = |msg: &SpacePreviewMsg| match msg {
+            SpacePreviewMsg::PanePlace { .. } | SpacePreviewMsg::PaneRaise { .. } => true,
+            SpacePreviewMsg::Frame(f) => f.pane.is_some() && f.gen == pane_gen,
+            _ => false,
+        };
         while let Ok(msg) = prx.try_recv() {
             assert!(
-                matches!(msg, SpacePreviewMsg::PanePlace { .. }),
+                pane_owned_or_place(&msg),
                 "空格预览打开时窗格通道收到意外消息"
             );
         }
@@ -1044,7 +1050,7 @@ mod tests {
         assert_eq!(PANE_GEN.load(Ordering::SeqCst), pane_gen);
         while let Ok(msg) = prx.try_recv() {
             assert!(
-                matches!(msg, SpacePreviewMsg::PanePlace { .. }),
+                pane_owned_or_place(&msg),
                 "关闭空格预览不应隐藏窗格"
             );
         }
