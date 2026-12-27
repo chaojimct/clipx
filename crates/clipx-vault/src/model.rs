@@ -105,6 +105,24 @@ impl VaultItem {
         base
     }
 
+    /// 浏览器页面 host 严格匹配分：精确 host=3，同可注册域/子域=2，其余 0。
+    /// 浏览器场景只信地址栏 host，绝不回落到标题/名称/弱词元或自定义弱词；
+    /// 地址栏读取失败（空 host）时一律 0，自动弹出随之关闭，手动仍可搜索。
+    pub fn host_match_score(&self, page_host: &str) -> u8 {
+        let page = normalize_host(page_host);
+        if page.is_empty() {
+            return 0;
+        }
+        let hosts = self.hosts();
+        if hosts.iter().any(|h| h == &page) {
+            return 3;
+        }
+        if hosts.iter().any(|h| same_site(h, &page)) {
+            return 2;
+        }
+        0
+    }
+
     fn match_score_base(&self, exe: &str, title: &str, page_host: &str) -> u8 {
         let exe = exe.trim().to_lowercase();
         let title = title.trim().to_lowercase();
@@ -176,6 +194,30 @@ pub fn split_match_words(s: &str) -> Vec<String> {
 /// 小写、去尾点与 `www.` 前缀；畸形或空串返回空串。IPv6 `[::1]` 保留地址本体。
 pub fn uri_host(uri: &str) -> String {
     normalize_host(uri)
+}
+
+/// 地址栏文本 → 页面 host（只取 host，不保留路径/查询/标题）。
+/// 支持无 scheme 的 `github.com/login`；搜索词/单裸词/伪协议一律返回 None。
+pub fn host_from_address_bar(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let candidate = if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
+    let host = normalize_host(&candidate);
+    if host.is_empty() {
+        return None;
+    }
+    let ip_ok = host.parse::<std::net::IpAddr>().is_ok();
+    if host == "localhost" || host.contains('.') || ip_ok {
+        Some(host)
+    } else {
+        None
+    }
 }
 
 fn normalize_host(raw: &str) -> String {
@@ -590,6 +632,36 @@ mod tests {
         assert_eq!(www.match_score_with_host("chrome", "", "example.com", &[]), 3);
         // 空上下文仍是 0，不因空 host 误报。
         assert_eq!(gh.match_score_with_host("", "", "", &[]), 0);
+    }
+
+    #[test]
+    fn host_from_address_bar_strict_parsing() {
+        assert_eq!(host_from_address_bar("https://github.com/a/b?q=1#x"), Some("github.com".into()));
+        assert_eq!(host_from_address_bar("github.com/login"), Some("github.com".into()));
+        assert_eq!(host_from_address_bar("www.Example.com"), Some("example.com".into()));
+        assert_eq!(host_from_address_bar("http://localhost:3000/x"), Some("localhost".into()));
+        assert_eq!(host_from_address_bar("http://[::1]:8080/x"), Some("::1".into()));
+        assert_eq!(host_from_address_bar("Search or type URL"), None);
+        assert_eq!(host_from_address_bar("github"), None);
+        assert_eq!(host_from_address_bar("chrome://settings"), None);
+        assert_eq!(host_from_address_bar("about:blank"), None);
+        assert_eq!(host_from_address_bar(""), None);
+    }
+
+    #[test]
+    fn host_match_score_is_strict_and_ignores_title_weak_words() {
+        let gh = scored("GitHub", "https://github.com");
+        assert_eq!(gh.host_match_score("github.com"), 3);
+        assert_eq!(gh.host_match_score("gist.github.com"), 2);
+        assert_eq!(gh.host_match_score("github.com.evil.example"), 0);
+        // 浏览器严格判定：空 host / 标题相同词 / 自定义弱词都不能救。
+        assert_eq!(gh.host_match_score(""), 0);
+        assert_eq!(gh.host_match_score("gitlab.com"), 0);
+        let named = scored("Sign in", "https://github.com");
+        assert_eq!(named.host_match_score("login.example.com"), 0);
+        // 同站子域：条目 login.github.com 在 github.com 上为 2 分。
+        let login = scored("GitHub Login", "https://login.github.com");
+        assert_eq!(login.host_match_score("github.com"), 2);
     }
 
     #[test]

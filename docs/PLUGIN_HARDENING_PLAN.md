@@ -105,7 +105,7 @@
   - 验收：单测覆盖锁文件异常/旧格式/进程校验；手工 `Get-Process bw` / 端口检查无残留；日志脱敏。
   - 备注：锁文件 v2 原子写（临时文件 + rename），`app_pid`/`daemon` 校验 + 端口范围校验，旧格式（仅 `pid`）拒绝并清理；`pid_is_clipx` 防抢占另一活实例，`app_pid` 存活时保留锁文件；daemon pid 复用/失联孤儿回收（pkill 前校验 `pid_is_bw`）；`daemon_alive` + 崩溃后指数退避 5/15/30/60s；新增 `VaultHealth`/`health()`/`summary()`（端口/pid/owned/退避/最近错误，无秘密）；`mark_serve_ok` 清失败计数/退避/错误；`try_client` 对自有子进程退出即时失效。单测 26 passed / 2 ignored。人工核对本机发现历史 v0.14.0 及更早遗留 10 个 elevated `bw serve` 孤儿（8087–8098，另 5172 属当前运行中的 clipx 84752）：当前非提权 shell `taskkill` 返回 Access denied，待重启/提权清理；新版本退出/锁文件回收链路已修复。
 
-- [ ] **WP2.3 站点匹配与自动弹出策略收紧**
+- [x] **WP2.3 站点匹配与自动弹出策略收紧**
   - 改动：`crates/clipx-app/src/logic.rs` / `vault_fill.rs` / `vault_inline.rs` / `crates/clipx-vault/src/model.rs`。
   - 内容：
     1. 浏览器场景尽量读取地址栏 host（只取 host，不落盘、不记日志原文）；匹配按 host 精确/主域优先；
@@ -113,6 +113,7 @@
     3. 站点/应用关联记忆支持查看与清除（优先复用 `vault_assoc` 或新增设置项，补 i18n）；
     4. 自动弹窗去抖：焦点短抖动不隐藏不重弹。
   - 验收：单测覆盖强/弱匹配、host 归一、`open` 不命中 `opencode` 类误伤；本机在浏览器登录页实测自动弹出与 Esc 抑制。
+  - 备注：`model.rs` 新增 `host_match_score`（浏览器严格 host 精确 3 / 同可注册域 2，空 host=0，不看标题/自定义弱词）与 `host_from_address_bar`（只取 host，拒绝搜索词/伪协议）；`vault_inline.rs` 新增 `foreground_browser_host`（Windows UIA 读 Chrome/Edge/Firefox 地址栏，200ms hwnd 缓存，不落盘/不写日志）+ `is_omnibox_metadata`；`logic.rs` 新增 `VaultCtx`（exe/title/page_host/browser）贯穿建议缓存/填充下拉/主窗建议，缓存按上下文指纹失效；浏览器 host 未知自动弹出关闭（含锁态不自动弹）、手动空过滤可浏览全量且过滤仍可搜；自动弹出增加探针上下文 3s 新鲜度；`vault_assoc` 高级设置展示与一键清除（i18n）；焦点短抖动 350ms 去抖（`fill_hide_at` + tick），`fill_hide` 幂等清 pending；单测 vault 28 passed / app 379 passed（+2）；真机浏览器实测归入 WP3.1。
 
 - [ ] **WP2.4 设置页状态向导与自检入口**
   - 改动：`section.rs`（vault_plugin）/ `gpui_settings.rs`（如需）/ `logic.rs` / `i18n.rs`。

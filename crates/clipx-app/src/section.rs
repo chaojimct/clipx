@@ -1094,6 +1094,38 @@ fn vault_plugin(
                 "typemode",
                 s.vault_type_mode,
             ));
+            // 应用关联记忆（vault_assoc）：可查看、可清除（不展示任何秘密字段）。
+            let assoc_info = if s.vault_assoc.is_empty() {
+                crate::i18n::t("应用关联记忆：暂无（填充成功一次后自动记住应用→条目）").to_string()
+            } else {
+                let mut pairs: Vec<(&String, &String)> = s.vault_assoc.iter().collect();
+                pairs.sort_by(|a, b| a.0.cmp(b.0));
+                let total = pairs.len();
+                let shown: Vec<String> = pairs
+                    .iter()
+                    .take(6)
+                    .map(|(app, item)| format!("{app} → {item}"))
+                    .collect();
+                let more = if total > 6 {
+                    format!(
+                        " {}",
+                        crate::i18n::tf("等 {n} 项").replace("{n}", &total.to_string())
+                    )
+                } else {
+                    String::new()
+                };
+                crate::i18n::tf("应用关联记忆：{items}{more}")
+                    .replace("{items}", &shown.join("；"))
+                    .replace("{more}", &more)
+            };
+            adv.push(info(assoc_info));
+            adv.push(act_en(
+                "清除关联记忆",
+                "清空已记住的应用→条目关系，下次填充会重新记录",
+                "vault-clear-assoc",
+                "清除".to_string(),
+                !s.vault_assoc.is_empty(),
+            ));
         }
         rows.extend(with_group("高级配置", adv));
     }
@@ -1449,6 +1481,40 @@ mod tests {
         for k in ["vault", "hello", "fillauto", "vaultsearch", "typemode"] {
             assert!(toggles.contains(&k), "展开后缺开关 {k}");
         }
+    }
+
+    #[test]
+    fn vault_assoc_memory_visible_and_clearable_in_advanced() {
+        use crate::ux_status::VaultStage as VS;
+        let dir = std::env::temp_dir();
+        let mut s = settings();
+        s.vault_enabled = true;
+        s.vault_assoc.insert("weixin".into(), "微信支付".into());
+        s.vault_assoc.insert("qq".into(), "QQ".into());
+        let mut w = win();
+        w.set_vault_stage(VS::Unlocked);
+        w.set_vault_adv_open(true);
+        let secs = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "");
+        let v = secs.into_iter().find(|x| x.id == "vault").unwrap();
+        let keys = row_keys(&v);
+        assert!(keys.contains(&"vault-clear-assoc"), "展开后应有清除关联记忆动作");
+        assert!(v.rows.iter().any(|r| matches!(
+            &r.kind,
+            CfgKind::Action { key: "vault-clear-assoc", enabled: true, .. }
+        )));
+        assert!(v
+            .rows
+            .iter()
+            .any(|r| matches!(&r.kind, CfgKind::Info { text, .. } if text.contains("weixin → 微信支付") && text.contains("qq → QQ"))));
+        // 空记忆时动作禁用（不留可点死按钮），并有空态说明。
+        let mut empty = settings();
+        empty.vault_enabled = true;
+        let secs = sections(&empty, &w, &dir.join("settings.json"), false, false, "", false, "");
+        let v = secs.into_iter().find(|x| x.id == "vault").unwrap();
+        assert!(v.rows.iter().any(|r| matches!(
+            &r.kind,
+            CfgKind::Action { key: "vault-clear-assoc", enabled: false, .. }
+        )));
     }
 
     #[test]

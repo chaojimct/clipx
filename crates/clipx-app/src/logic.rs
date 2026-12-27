@@ -406,7 +406,7 @@ pub enum AppEvt {
     /// 后台 vault 建议拉取完成（无前缀融合 D）：过代丢弃由 fg 一致性门做
     ///（渲染时前台变了即弃）；存入缓存，弹窗开着就刷新置顶。
     VaultSuggestReady {
-        fg: (String, String),
+        ctx: VaultCtx,
         items: Vec<VaultItem>,
     },
     /// 账号填充下拉窗：打开（钥匙点击/热键字段上下文/自动出现/自检）。
@@ -500,6 +500,58 @@ fn resolve_vault_exe(settings: &Settings, settings_path: &std::path::Path) -> St
     settings.vault_exe.clone()
 }
 
+/// 一次前台匹配上下文：进程/标题（非浏览器）+ 浏览器地址栏 host（严格模式）。
+/// 浏览器场景只取地址栏 host（不落盘/不日志），不匹配标题/弱词；切前台、
+/// 标题变化或 host 变化时上下文指纹随之变化，缓存与下拉排序即时失效重算。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct VaultCtx {
+    exe: String,
+    title: String,
+    page_host: String,
+    browser: bool,
+}
+
+impl VaultCtx {
+    fn from_fg(exe: String, title: String) -> Self {
+        let browser = clipx_host::quirks::is_browser_stem(&exe);
+        let page_host = if browser {
+            crate::vault_inline::foreground_browser_host().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Self {
+            exe,
+            title,
+            page_host,
+            browser,
+        }
+    }
+
+    fn current() -> Self {
+        let (exe, title) = vault_foreground_ctx();
+        Self::from_fg(exe, title)
+    }
+
+    #[cfg(test)]
+    fn for_test(exe: &str, title: &str, page_host: &str) -> Self {
+        let browser = clipx_host::quirks::is_browser_stem(exe);
+        Self {
+            exe: exe.to_string(),
+            title: title.to_string(),
+            page_host: if browser { page_host.to_string() } else { String::new() },
+            browser,
+        }
+    }
+
+    fn score(&self, it: &VaultItem, words: &[String]) -> u8 {
+        if self.browser {
+            it.host_match_score(&self.page_host)
+        } else {
+            it.match_score_with(&self.exe, &self.title, words)
+        }
+    }
+}
+
 /// 密码库查询缓存：精确 query 命中 + TTL，避免每键 spawn `bw` 子进程。
 /// `suggest*` 三字段是无前缀融合（D）的建议缓存——与查询缓存同生共死
 ///（解锁/锁定/同步等清缓存的点一并覆盖，不另设失效路径）。
@@ -510,8 +562,8 @@ struct VaultCache {
     at: Option<std::time::Instant>,
     /// 空查询时按前台匹配挑出的置顶建议（全量列表拉取一次）。
     suggest: Vec<VaultItem>,
-    /// 建议对应的前台 (exe, title)：渲染时前台已变即弃用。
-    suggest_fg: (String, String),
+    /// 建议对应的前台上下文（exe/title/浏览器 host）：渲染时变了即弃用。
+    suggest_ctx: VaultCtx,
     suggest_at: Option<std::time::Instant>,
 }
 
@@ -613,11 +665,12 @@ fn vault_suggest_row(idx: usize, item: &VaultItem) -> ListItem {
 
 /// 建议排序（纯函数，单测锁定）：按前台匹配分降序取前 N、只留 ≥2 分
 ///（host 落标题 = 3，名字落标题/核心词命中 = 2；0 = 无信号不上）。
-fn suggest_rank(items: &[VaultItem], exe: &str, title: &str, extra: &[String]) -> Vec<usize> {
+/// 浏览器上下文只认地址栏 host 精确/同站（`host_match_score`），空 host 不上。
+fn suggest_rank(items: &[VaultItem], ctx: &VaultCtx, extra: &[String]) -> Vec<usize> {
     let mut scored: Vec<(usize, u8)> = items
         .iter()
         .enumerate()
-        .map(|(i, it)| (i, it.match_score_with(exe, title, extra)))
+        .map(|(i, it)| (i, ctx.score(it, extra)))
         .filter(|(_, s)| *s >= 2)
         .collect();
     scored.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
@@ -647,12 +700,12 @@ fn vault_rows_from_cache(state: &State) -> Vec<ListItem> {
     if state.vault_cache.items.is_empty() {
         return vec![vault_hint("vault 无匹配")];
     }
-    let (exe, title) = vault_foreground_ctx();
+    let ctx = VaultCtx::current();
     let extra = clipx_vault::model::split_match_words(&state.settings.vault_match_words);
     let mut order: Vec<usize> = (0..state.vault_cache.items.len()).collect();
-    if !exe.is_empty() || !title.is_empty() {
+    if !ctx.exe.is_empty() || !ctx.title.is_empty() || ctx.browser {
         order.sort_by_key(|&i| {
-            std::cmp::Reverse(state.vault_cache.items[i].match_score_with(&exe, &title, &extra))
+            std::cmp::Reverse(ctx.score(&state.vault_cache.items[i], &extra))
         });
     }
     order
@@ -2229,15 +2282,17 @@ struct State {
     fill_items: Vec<VaultItem>,
     fill_selected: usize,
     fill_filter: String,
-    /// 下拉窗打开时的输入框矩形（物理像素，探针侧来源）与前台指纹。
+    /// 下拉窗打开时的输入框矩形（物理像素，探针侧来源）与前台上下文。
     fill_rect: Option<(i32, i32, i32, i32)>,
-    fill_fg: (String, String),
+    fill_ctx: VaultCtx,
     /// 等待建议回填后开窗（VaultFillOpen/自动出现走后台拉取，不堵逻辑线程）。
     fill_pending_open: bool,
     /// pend 起源：true=探针自动出现（≥2 分门控），false=钥匙/热键手动（不设限）。
     fill_pending_auto: bool,
     /// pend 发起时刻（拉取静默失败即永无回填；超 10s 的回填不再开窗）。
     fill_pending_at: Option<std::time::Instant>,
+    /// 焦点短暂离开输入框后的延迟隐藏时刻（350ms 去抖；回来即取消）。
+    fill_hide_at: Option<std::time::Instant>,
     /// Esc 手动关窗时刻（5s 内不再自动弹出；误弹点 Esc 即藏一次）.
     fill_esc_at: Option<std::time::Instant>,
     /// 锁态直开（锁定时无需拉取，直接开窗；解锁成功后重拉）。
@@ -2405,10 +2460,11 @@ impl State {
             fill_selected: 0,
             fill_filter: String::new(),
             fill_rect: None,
-            fill_fg: (String::new(), String::new()),
+            fill_ctx: VaultCtx::default(),
             fill_pending_open: false,
             fill_pending_auto: false,
             fill_pending_at: None,
+            fill_hide_at: None,
             fill_locked: false,
             fill_esc_at: None,
             vault_refresh_popup: false,
@@ -3468,9 +3524,15 @@ fn handle(
                 return;
             }
             set_vaultkey_visible(state, deps, show, x, y);
+            if show {
+                // 焦点回来（含 350ms 内的短抖动）：取消待隐藏，已显示不重弹。
+                state.fill_hide_at = None;
+            }
             if show
+                && !state.fill_visible
                 && state.settings.vault_fill_auto
                 && vault_is_unlocked(state)
+                && state.fill_hide_at.is_none()
                 && !state
                     .fill_esc_at
                     .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
@@ -3480,9 +3542,9 @@ fn handle(
                 // Esc 手动关窗后 5s 内不再自动弹（否则 500ms 后探针重发就顶回来）。
                 fill_open_request(state, deps, true);
             }
-            if !show {
-                // 焦点离开输入框：下拉窗跟随关闭。
-                fill_hide(state, deps);
+            if !show && state.fill_hide_at.is_none() {
+                // 焦点短暂抖动不立刻隐藏（350ms 去抖）；真正离开由周期 tick 收尾。
+                state.fill_hide_at = Some(std::time::Instant::now());
             }
         }
         AppEvt::VaultFillOpen => {
@@ -4281,9 +4343,9 @@ fn handle(
         },
         // 无前缀融合建议回投：存缓存；弹窗开着刷一次（渲染门在
         // `vault_suggest_rows` 里：前台已变即弃，不会给错建议）。
-        AppEvt::VaultSuggestReady { fg, items } => {
+        AppEvt::VaultSuggestReady { ctx, items } => {
             state.vault_cache.suggest = items;
-            state.vault_cache.suggest_fg = fg;
+            state.vault_cache.suggest_ctx = ctx;
             state.vault_cache.suggest_at = Some(std::time::Instant::now());
             // 填充窗等回填：自动出现（≥2 分门控）或钥匙/热键手动打开。
             if state.fill_pending_open
@@ -4577,6 +4639,16 @@ fn handle(
             "vault-adv" => {
                 let v = !state.settings_win.vault_adv_open();
                 state.settings_win.set_vault_adv_open(v);
+                push_vault(state, deps);
+            }
+            "vault-clear-assoc" => {
+                if state.settings.vault_assoc.is_empty() {
+                    notify(state, deps, "应用关联记忆已是空的");
+                } else {
+                    state.settings.vault_assoc.clear();
+                    let _ = crate::settings::save(&deps.settings_path, &state.settings);
+                    notify(state, deps, "已清除应用关联记忆");
+                }
                 push_vault(state, deps);
             }
             "releases" => {
@@ -5877,8 +5949,7 @@ fn handle_key(
             let n = fill_view_rows(
                 &state.fill_items,
                 &state.fill_filter,
-                &state.fill_fg.0,
-                &state.fill_fg.1,
+                &state.fill_ctx,
                 &vault_words(state),
             )
             .len();
@@ -8080,15 +8151,15 @@ fn open_vault_quickpick(
     }
 }
 
-/// 账号填充下拉窗：视图行（过滤 + 按前台匹配分排序，上限 6 行）。
-/// 空过滤串 = suggest 排序（match_score 降序，只留 ≥1 分防全库噪音）；
-/// 有过滤串 = 子串命中（名/用户名/uri，不分大小写）再按分排序。
-/// 纯函数，单测锁定。
+/// 账号填充下拉窗：视图行（过滤 + 按前台上下文排序，上限 6 行）。
+/// 空过滤串 = suggest 排序：非浏览器只留 ≥1 分；浏览器只留 host 匹配
+/// （≥2 分），地址栏 host 未知时手动浏览全量（自动弹出另行禁用）；
+/// 有过滤串 = 子串命中（名/用户名/uri，不分大小写）再按分排序，保证
+/// 浏览器地址栏读不到时手动仍可搜索。纯函数，单测锁定。
 fn fill_view_rows(
     items: &[VaultItem],
     filter: &str,
-    exe: &str,
-    title: &str,
+    ctx: &VaultCtx,
     extra: &[String],
 ) -> Vec<usize> {
     let f = filter.trim().to_lowercase();
@@ -8096,13 +8167,28 @@ fn fill_view_rows(
         .iter()
         .enumerate()
         .filter_map(|(i, it)| {
+            let s = ctx.score(it, extra);
             if f.is_empty() {
-                let s = it.match_score_with(exe, title, extra);
-                (s >= 1).then_some((i, s))
+                let show = if ctx.browser {
+                    if ctx.page_host.is_empty() {
+                        true
+                    } else {
+                        s >= 2
+                    }
+                } else {
+                    s >= 1
+                };
+                show.then_some((i, s))
             } else {
-                let hay = format!("{} {} {}", it.name, it.username, it.uri).to_lowercase();
-                hay.contains(&f)
-                    .then_some((i, it.match_score_with(exe, title, extra)))
+                let hay = format!(
+                    "{} {} {} {}",
+                    it.name,
+                    it.username,
+                    it.uri,
+                    it.uris.join(" ")
+                )
+                .to_lowercase();
+                hay.contains(&f).then_some((i, s))
             }
         })
         .collect();
@@ -8117,7 +8203,7 @@ fn fill_view_rows(
 /// false=手动（不设限）。返回 true = 已处理（直开或已挂起拉取）。
 fn fill_open_request(state: &mut State, deps: &LogicDeps, auto: bool) -> bool {
     use crate::win_popup::append_debug_log as dlog;
-    let Some((rect, fg, _at)) = crate::vault_inline::last_field_ctx() else {
+    let Some((rect, fg, at)) = crate::vault_inline::last_field_ctx() else {
         dlog("vaultkey_watch.log", "fill: no-field-ctx>big");
         return false;
     };
@@ -8126,9 +8212,20 @@ fn fill_open_request(state: &mut State, deps: &LogicDeps, auto: bool) -> bool {
         dlog("vaultkey_watch.log", "fill: fg-moved>big");
         return false;
     }
+    // 探针上下文超过 3s 不再新鲜：禁止拿旧输入框位置/旧上下文弹窗。
+    if at.elapsed() > std::time::Duration::from_secs(3) {
+        dlog("vaultkey_watch.log", "fill: ctx-stale>big");
+        return false;
+    }
     let (exe, title) = vault_foreground_ctx();
+    let ctx = VaultCtx::from_fg(exe, title);
+    // 浏览器地址栏读不到 host：自动弹出必须关闭（手动仍可搜）。
+    if auto && ctx.browser && ctx.page_host.is_empty() {
+        dlog("vaultkey_watch.log", "fill: auto browser-no-host>no");
+        return false;
+    }
     state.fill_rect = Some(rect);
-    state.fill_fg = (exe, title);
+    state.fill_ctx = ctx.clone();
     state.fill_filter.clear();
     state.fill_selected = 0;
     // 锁态判定（serve 热时 46ms 读状态；serve 不热走内存会话兜底）：
@@ -8139,8 +8236,18 @@ fn fill_open_request(state: &mut State, deps: &LogicDeps, auto: bool) -> bool {
     };
     dlog(
         "vaultkey_watch.log",
-        &format!("fill: req auto={auto} unlocked={unlocked}"),
+        &format!(
+            "fill: req auto={auto} unlocked={unlocked} browser={} host_known={}",
+            ctx.browser,
+            !ctx.page_host.is_empty()
+        ),
     );
+    // 自动出现只针对已解锁且匹配判据足够的密码/账号上下文；锁态保留钥匙
+    // 按钮手动点开，不自动顶出锁态行（陌生页/通用登录页不弹）。
+    if auto && !unlocked {
+        dlog("vaultkey_watch.log", "fill: auto locked>no");
+        return false;
+    }
     if !unlocked {
         state.fill_items.clear();
         state.fill_locked = true;
@@ -8148,25 +8255,26 @@ fn fill_open_request(state: &mut State, deps: &LogicDeps, auto: bool) -> bool {
         return true;
     }
     state.fill_locked = false;
-    // 去重：建议缓存新鲜（同前台 30s 内）直接开窗，不再 spawn 全量拉取——
+    // 去重：建议缓存新鲜（同前台上下文 30s 内）直接开窗，不再 spawn 全量拉取——
     // 探针 show/hide 翻转时会高频触发请求，不去重等于每拍全量 list（985 条
     // 级别），daemon + 主线程 JSON 解析双双被打满，"很慢很卡"的主因之一。
     let fresh_cache = state
         .vault_cache
         .suggest_at
         .is_some_and(|t| t.elapsed() < VAULT_SUGGEST_TTL)
-        && state.vault_cache.suggest_fg == state.fill_fg;
+        && state.vault_cache.suggest_ctx == ctx;
     if fresh_cache {
         state.fill_items = state.vault_cache.suggest.clone();
         state.fill_selected = 0;
         state.fill_filter.clear();
         if auto {
             let words = vault_words(state);
-            let idx = suggest_rank(&state.fill_items, &state.fill_fg.0, &state.fill_fg.1, &words);
+            let idx = suggest_rank(&state.fill_items, &ctx, &words);
             let ok = idx.first().is_some_and(|&i| {
-                state.fill_items.get(i).is_some_and(|it| {
-                    it.match_score_with(&state.fill_fg.0, &state.fill_fg.1, &words) >= 2
-                })
+                state
+                    .fill_items
+                    .get(i)
+                    .is_some_and(|it| ctx.score(it, &words) >= 2)
             });
             dlog(
                 "vaultkey_watch.log",
@@ -8189,7 +8297,7 @@ fn fill_open_request(state: &mut State, deps: &LogicDeps, auto: bool) -> bool {
         state.fill_pending_auto = auto;
         state.fill_pending_at = Some(std::time::Instant::now());
         let tx = deps.evt_tx.clone();
-        let fg = state.fill_fg.clone();
+        let bg_ctx = ctx.clone();
         let _ = std::thread::Builder::new()
             .name("clipx-vault-fill".into())
             .spawn(move || {
@@ -8199,7 +8307,7 @@ fn fill_open_request(state: &mut State, deps: &LogicDeps, auto: bool) -> bool {
                     &format!("fill: fetch done ok={}", r.is_some()),
                 );
                 if let Some(items) = r {
-                    let _ = tx.send(AppEvt::VaultSuggestReady { fg, items });
+                    let _ = tx.send(AppEvt::VaultSuggestReady { ctx: bg_ctx, items });
                 }
             });
         return true;
@@ -8215,6 +8323,11 @@ fn fill_open_from_cache(state: &mut State, deps: &LogicDeps, auto: bool) -> bool
     if !state.fill_pending_open {
         return false;
     }
+    // 焦点正在 350ms 去抖窗口里（刚离开输入框）：先不弹；若焦点回来再弹，
+    // 真离开则由 fill_focus_tick 过期清 pending。
+    if state.fill_hide_at.is_some() {
+        return false;
+    }
     // 拉取静默失败（无回填）后残留的 pend：超 10s 不再开窗，防误弹。
     let fresh_pend = state
         .fill_pending_at
@@ -8225,28 +8338,33 @@ fn fill_open_from_cache(state: &mut State, deps: &LogicDeps, auto: bool) -> bool
     if !fresh_pend {
         return false;
     }
-    let (exe, title) = vault_foreground_ctx();
-    if exe.is_empty() && title.is_empty() {
+    let ctx = VaultCtx::current();
+    if ctx.exe.is_empty() && ctx.title.is_empty() && !ctx.browser {
         return false;
     }
-    if exe != state.fill_fg.0 || title != state.fill_fg.1 {
+    if ctx != state.fill_ctx {
+        return false;
+    }
+    if auto && ctx.browser && ctx.page_host.is_empty() {
         return false;
     }
     let words = vault_words(state);
-    let idx = suggest_rank(&state.vault_cache.suggest, &exe, &title, &words);
+    let idx = suggest_rank(&state.vault_cache.suggest, &ctx, &words);
     let top = idx.first().copied().and_then(|i| {
         state.vault_cache.suggest.get(i).map(|it| {
             (
                 it.name.clone(),
-                it.match_score_with(&exe, &title, &words),
+                ctx.score(it, &words),
             )
         })
     });
     crate::win_popup::append_debug_log(
         "vaultkey_watch.log",
         &format!(
-            "fill: gate auto={auto} n={} top={:?}",
+            "fill: gate auto={auto} n={} browser={} host_known={} top={:?}",
             state.vault_cache.suggest.len(),
+            ctx.browser,
+            !ctx.page_host.is_empty(),
             top.map(|(n, s)| format!("{n}:{s}")),
         ),
     );
@@ -8255,7 +8373,7 @@ fn fill_open_from_cache(state: &mut State, deps: &LogicDeps, auto: bool) -> bool
             .vault_cache
             .suggest
             .get(i)
-            .is_none_or(|it| it.match_score_with(&exe, &title, &words) < 2)
+            .is_none_or(|it| ctx.score(it, &words) < 2)
     }) {
         return false;
     }
@@ -8280,11 +8398,18 @@ fn fill_push(state: &mut State, deps: &LogicDeps) {
     let Some(rect) = state.fill_rect else {
         return;
     };
+    // 标题/站点/前台变化后即时刷新排序（不长期缓存旧上下文）；
+    // 地址栏 host 只放在内存上下文里，不写日志。
+    let cur_ctx = VaultCtx::current();
+    if cur_ctx != state.fill_ctx
+        && (!cur_ctx.exe.is_empty() || !cur_ctx.title.is_empty() || cur_ctx.browser)
+    {
+        state.fill_ctx = cur_ctx;
+    }
     let view = fill_view_rows(
         &state.fill_items,
         &state.fill_filter,
-        &state.fill_fg.0,
-        &state.fill_fg.1,
+        &state.fill_ctx,
         &vault_words(state),
     );
     if state.fill_selected >= view.len().max(1) {
@@ -8379,6 +8504,7 @@ fn fill_push(state: &mut State, deps: &LogicDeps) {
 
 /// 下拉窗显示（开窗 + 钩子吞键策略同步 + 藏钥匙按钮防重叠）。
 fn fill_show(state: &mut State, deps: &LogicDeps) {
+    state.fill_hide_at = None;
     if state.fill_visible {
         fill_push(state, deps);
         return;
@@ -8392,18 +8518,46 @@ fn fill_show(state: &mut State, deps: &LogicDeps) {
 
 /// 下拉窗隐藏（清过滤串 + 钩子策略复位；探针记忆不动，下次焦点事件重发）。
 fn fill_hide(state: &mut State, deps: &LogicDeps) {
+    state.fill_hide_at = None;
+    state.fill_pending_open = false;
+    state.fill_pending_auto = false;
+    state.fill_pending_at = None;
     if !state.fill_visible {
         return;
     }
     state.fill_visible = false;
     state.fill_filter.clear();
     state.fill_selected = 0;
-    state.fill_pending_open = false;
-    state.fill_pending_auto = false;
-    state.fill_pending_at = None;
     state.fill_locked = false;
     crate::keyboard_hook::set_fill_visible(false);
     crate::vault_fill::hide();
+}
+
+/// 焦点短抖动去抖窗口：350ms 内回来不隐藏、不重弹。
+const FILL_HIDE_DEBOUNCE: Duration = Duration::from_millis(350);
+
+/// 纯函数：去抖时刻是否已到（单测锁定）。
+fn fill_hide_debounce_elapsed(at: Option<std::time::Instant>) -> bool {
+    at.is_some_and(|t| t.elapsed() >= FILL_HIDE_DEBOUNCE)
+}
+
+/// 焦点离开输入框后的周期收尾（由 check_foreground 200ms tick 驱动）：
+/// 超过去抖窗口才真正隐藏下拉窗并取消未完成的自动开窗。
+fn fill_focus_tick(state: &mut State, deps: &LogicDeps) {
+    let Some(at) = state.fill_hide_at else {
+        return;
+    };
+    if !fill_hide_debounce_elapsed(Some(at)) {
+        return;
+    }
+    if state.fill_visible {
+        fill_hide(state, deps);
+    } else {
+        state.fill_hide_at = None;
+        state.fill_pending_open = false;
+        state.fill_pending_auto = false;
+        state.fill_pending_at = None;
+    }
 }
 
 /// 下拉窗确认填充（鼠标点行 / 回车当前行）：锁态走解锁弹窗，
@@ -8425,8 +8579,7 @@ fn fill_pick(
     let view = fill_view_rows(
         &state.fill_items,
         &state.fill_filter,
-        &state.fill_fg.0,
-        &state.fill_fg.1,
+        &state.fill_ctx,
         &vault_words(state),
     );
     let Some(&item_idx) = view.get(view_idx) else {
@@ -11413,6 +11566,8 @@ fn check_foreground(
     // FileJump 贴框随动：对话框移动/缩放时 Picker 平移相同差量；
     // 对话框已销毁则 Picker 跟着关闭（200ms 粒度，与 trim 同 tick）。
     fj_follow_tick(state, deps);
+    // 密码库填充窗：焦点短抖动 350ms 去抖后的隐藏收尾。
+    fill_focus_tick(state, deps);
 }
 
 /// Picker 跟随兜底 tick（WPF 500ms timer 的轻量版，200ms 粒度）：
@@ -15737,38 +15892,39 @@ fn vault_suggest_rows(state: &mut State, deps: &LogicDeps, out: &mut Vec<ListIte
     if !state.settings.vault_enabled {
         return;
     }
-    let (exe, title) = vault_foreground_ctx();
-    if exe.is_empty() && title.is_empty() {
+    let ctx = VaultCtx::current();
+    if ctx.exe.is_empty() && ctx.title.is_empty() && !ctx.browser {
         return;
     }
     let fresh = state
         .vault_cache
         .suggest_at
         .is_some_and(|t| t.elapsed() < VAULT_SUGGEST_TTL)
-        && state.vault_cache.suggest_fg == (exe.clone(), title.clone());
+        && state.vault_cache.suggest_ctx == ctx;
     if !fresh {
         // 只在 daemon 热时拉（46ms 级）：冷启动 4s 不该挡在呼出路径上。
         if clipx_vault::serve::try_client_fast().is_some() {
             let tx = deps.evt_tx.clone();
-            let fg = (exe, title);
+            let bg_ctx = ctx.clone();
             let _ = std::thread::Builder::new()
                 .name("clipx-vault-suggest".into())
                 .spawn(move || {
                     // 空查询 = 全量列表（与 `bw ` 通道同源同口径，秘密永不进列表）。
                     let r = clipx_vault::serve::try_client_fast().and_then(|c| c.list("").ok());
                     if let Some(items) = r {
-                        let _ = tx.send(AppEvt::VaultSuggestReady { fg, items });
+                        let _ = tx.send(AppEvt::VaultSuggestReady { ctx: bg_ctx, items });
                     }
                 });
         }
         return;
     }
     let words = vault_words(state);
-    let ranked = suggest_rank(&state.vault_cache.suggest, &exe, &title, &words);
+    let ranked = suggest_rank(&state.vault_cache.suggest, &ctx, &words);
     #[cfg(windows)]
     {
         // 诊断：为什么这些条目会出现在列表顶部（前台 exe/title + 每条得分）。
-        // 只在 CLIPX_DEBUG=1 时落盘；name/username 非秘密（Bitwarden UI 同展示）。
+        // 只在 CLIPX_DEBUG=1 时落盘；name/username 非秘密（Bitwarden UI 同展示）；
+        // 浏览器地址栏 host 不落盘，只记 browser/host_known 标志。
         let detail: Vec<String> = ranked
             .iter()
             .map(|&i| {
@@ -15777,13 +15933,21 @@ fn vault_suggest_rows(state: &mut State, deps: &LogicDeps, out: &mut Vec<ListIte
                     "{:?}/{:?} score={}",
                     it.name,
                     it.username,
-                    it.match_score_with(&exe, &title, &words)
+                    ctx.score(it, &words)
                 )
             })
             .collect();
         crate::win_popup::append_debug_log(
             "vaultkey_watch.log",
-            &format!("suggest fg=({exe:?},{title:?}) n={} [{}]", ranked.len(), detail.join("; ")),
+            &format!(
+                "suggest fg=({:?},{:?}) browser={} host_known={} n={} [{}]",
+                ctx.exe,
+                ctx.title,
+                ctx.browser,
+                !ctx.page_host.is_empty(),
+                ranked.len(),
+                detail.join("; ")
+            ),
         );
     }
     for idx in ranked {
@@ -18192,22 +18356,39 @@ mod tests {
             mk("阿里云", "https://account.aliyun.com", "dev02"),
             mk("邮箱", "https://mail.example.com", "dev01"),
         ];
-        // 空过滤：全量按分排序（前台 chrome + github 标题 → GitHub 首位）。
-        let r = fill_view_rows(&items, "", "chrome", "GitHub — Chrome", &[]);
+        // 非浏览器：空过滤按分排序（标题命中 → GitHub 首位）。
+        let native = VaultCtx::for_test("notepad", "GitHub — Notepad", "");
+        let r = fill_view_rows(&items, "", &native, &[]);
         assert_eq!(r[0], 0);
         assert!(r.len() <= 6);
-        // 过滤：子串命中（用户名/uri 维度也算）。
-        assert_eq!(fill_view_rows(&items, "dev01", "", "", &[]), vec![0, 2]);
-        assert_eq!(fill_view_rows(&items, "aliyun", "", "", &[]), vec![1]);
-        assert_eq!(fill_view_rows(&items, "GITHUB", "", "", &[]), vec![0]);
+        // 过滤：子串命中（用户名/uri 维度也算），任意上下文可搜。
+        let neutral = VaultCtx::for_test("", "", "");
+        assert_eq!(fill_view_rows(&items, "dev01", &neutral, &[]), vec![0, 2]);
+        assert_eq!(fill_view_rows(&items, "aliyun", &neutral, &[]), vec![1]);
+        assert_eq!(fill_view_rows(&items, "GITHUB", &neutral, &[]), vec![0]);
         // 无命中：空（调用方渲染 empty 态）。
-        assert!(fill_view_rows(&items, "zzz", "", "", &[]).is_empty());
+        assert!(fill_view_rows(&items, "zzz", &neutral, &[]).is_empty());
         // 大小写/首尾空白容忍。
-        assert_eq!(fill_view_rows(&items, "  Dev01 ", "", "", &[]), vec![0, 2]);
+        assert_eq!(fill_view_rows(&items, "  Dev01 ", &neutral, &[]), vec![0, 2]);
         // 自定义匹配词：默认 0 分的条目被抬成强匹配（中文名 vs 英文标题）。
         let words = clipx_vault::model::split_match_words("aliyun");
-        let r = fill_view_rows(&items, "", "msedge", "RAM 登录", &words);
+        let editor = VaultCtx::for_test("notepad", "RAM 登录", "");
+        let r = fill_view_rows(&items, "", &editor, &words);
         assert!(r.contains(&1), "自定义词应把阿里云抬上来：{r:?}");
+        // 浏览器严格模式：只按地址栏 host 匹配，标题/自定义词一律不看。
+        let gh_ctx = VaultCtx::for_test("chrome", "GitHub — Chrome", "github.com");
+        assert_eq!(fill_view_rows(&items, "", &gh_ctx, &[]), vec![0]);
+        let unknown_ctx = VaultCtx::for_test("chrome", "GitHub — Chrome", "");
+        // 地址栏读不到 host：空过滤手动可浏览全量，但标题不参与匹配/自动弹出。
+        assert_eq!(fill_view_rows(&items, "", &unknown_ctx, &[]), vec![0, 1, 2]);
+        assert_eq!(fill_view_rows(&items, "dev01", &unknown_ctx, &[]), vec![0, 2]);
+        // 同可注册域条目也算同站（aliyun.com 的 account 子域命中 aliyun.com 条目）。
+        let ali_ctx = VaultCtx::for_test("chrome", "登录", "aliyun.com");
+        assert_eq!(fill_view_rows(&items, "", &ali_ctx, &[]), vec![1]);
+        // 浏览器内自定义词不能把无关站点抬进来。
+        let words_ali = clipx_vault::model::split_match_words("aliyun");
+        let evil_ctx = VaultCtx::for_test("chrome", "RAM 登录", "evil.example");
+        assert!(fill_view_rows(&items, "", &evil_ctx, &words_ali).is_empty());
     }
 
     #[test]
@@ -18228,29 +18409,56 @@ mod tests {
             folder_id: String::new(),
             revision_date: String::new(),
         };
-        // 前台 chrome + 标题含 github.com：
+        // 浏览器严格按地址栏 host 匹配，标题不参与：
         let items = vec![
             mk("无关条目", "https://example.com"),      // 0 分，不上
-            mk("GitHub", "https://github.com"),          // host 落标题 → 3
-            mk("GitHub 备用", "https://github.com/u"),   // host 落标题 → 3（同分取原序）
-            mk("Git笔记", "https://gitlab.com"),          // 名落 exe？exe=chrome 不含 → 需标题: "github" 不含 "git笔记" → 0
+            mk("GitHub", "https://github.com"),          // 精确 host → 3
+            mk("GitHub 备用", "https://github.com/u"),   // 精确 host → 3（同分取原序）
+            mk("Git笔记", "https://gitlab.com"),          // 不同站点 → 0
         ];
-        let r = suggest_rank(&items, "chrome", "GitHub · Build — Google Chrome", &[]);
+        let gh = VaultCtx::for_test("chrome", "GitHub · Build — Google Chrome", "github.com");
+        let r = suggest_rank(&items, &gh, &[]);
         assert!(r.contains(&1) && r.contains(&2), "两个强匹配都该上：{r:?}");
         assert!(!r.contains(&0) && !r.contains(&3), "无信号不上：{r:?}");
         assert!(r.len() <= VAULT_SUGGEST_MAX, "最多两条：{r:?}");
+        // 浏览器地址栏读不到 host：禁止用标题兜底，一条不上。
+        let no_host = VaultCtx::for_test("chrome", "GitHub · Build — Google Chrome", "");
+        assert!(suggest_rank(&items, &no_host, &[]).is_empty());
+        // 非浏览器：标题仍可匹配（保持原能力）。
+        let native = VaultCtx::for_test("notepad", "GitHub · Build", "");
+        assert!(suggest_rank(&items, &native, &[]).contains(&1));
         // 空上下文：全部 0 分，一条不上。
-        assert!(suggest_rank(&items, "", "", &[]).is_empty());
+        assert!(suggest_rank(&items, &VaultCtx::default(), &[]).is_empty());
         // 强匹配超过上限时只留分最高的前 N。
         let many: Vec<VaultItem> = (0..5)
             .map(|i| mk(&format!("gh{i}"), "https://github.com"))
             .collect();
-        let r = suggest_rank(&many, "chrome", "github.com — Chrome", &[]);
+        let r = suggest_rank(&many, &gh, &[]);
         assert_eq!(r.len(), VAULT_SUGGEST_MAX);
-        // 自定义词抬升：默认 0 分的条目，有词即上榜。
+        // 非浏览器自定义词抬升：默认 0 分的条目，有词即上榜。
         let words = clipx_vault::model::split_match_words("Git笔记");
-        let r = suggest_rank(&items, "chrome", "某编辑器", &words);
+        let editor = VaultCtx::for_test("notepad", "某编辑器", "");
+        let r = suggest_rank(&items, &editor, &words);
         assert!(r.contains(&3), "自定义词命中条目名应上榜：{r:?}");
+        // 浏览器内自定义词也不能救不匹配站点的条目。
+        let r = suggest_rank(&items, &gh, &words);
+        assert!(!r.contains(&3), "浏览器严格模式忽略自定义弱词：{r:?}");
+        // 上下文指纹包含 host/标题/前台：任一变即缓存失效重排。
+        let a = VaultCtx::for_test("chrome", "GitHub", "github.com");
+        let b = VaultCtx::for_test("chrome", "GitHub", "gitlab.com");
+        let c = VaultCtx::for_test("chrome", "GitHub - 2", "github.com");
+        let d = VaultCtx::for_test("notepad", "GitHub", "");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+    }
+
+    #[test]
+    fn fill_hide_debounce_window_350ms() {
+        assert!(!fill_hide_debounce_elapsed(None));
+        assert!(!fill_hide_debounce_elapsed(Some(std::time::Instant::now())));
+        let past = std::time::Instant::now() - FILL_HIDE_DEBOUNCE - Duration::from_millis(10);
+        assert!(fill_hide_debounce_elapsed(Some(past)));
     }
 
     #[test]

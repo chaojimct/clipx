@@ -39,6 +39,135 @@ pub fn last_field_ctx() -> Option<((i32, i32, i32, i32), isize, std::time::Insta
     FIELD_CTX.lock().ok().and_then(|g| *g)
 }
 
+/// 只取浏览器地址栏 host（不保留路径/查询，不落盘、不写日志）。
+/// 非 Windows/非浏览器/UIA 读取失败一律返回 None；Windows 侧带 200ms
+/// 前台 hwnd 级缓存，避免主弹窗每次键入都跨进程查 UIA。
+/// 调用方需自行判断前台是否浏览器（`clipx_host::quirks::is_browser_stem`）。
+pub fn foreground_browser_host() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_browser_host()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 地址栏控件元数据判定（纯函数，单测锁定；兼容 Chrome/Edge/Firefox 中英文）。
+pub(crate) fn is_omnibox_metadata(name: &str, automation_id: &str, help: &str) -> bool {
+    let s = format!("{name} {automation_id} {help}").to_lowercase();
+    if s.contains("password") || s.contains("密码") || s.contains("密碼") {
+        return false;
+    }
+    [
+        "address and search",
+        "address bar",
+        "addresseditbox",
+        "omnibox",
+        "urlbar",
+        "url bar",
+        "搜索或输入",
+        "搜尋或輸入",
+        "地址栏",
+        "地址欄",
+        "地址和搜索",
+        "网址",
+        "網址",
+        "search with",
+        "enter address",
+        "search or enter",
+    ]
+    .iter()
+    .any(|k| s.contains(k))
+}
+
+#[cfg(windows)]
+fn windows_browser_host() -> Option<String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    static CACHE: Mutex<Option<(isize, Instant, Option<String>)>> = Mutex::new(None);
+    let fg = unsafe { GetForegroundWindow() };
+    let hwnd = fg.0 as isize;
+    if hwnd == 0 {
+        return None;
+    }
+    if let Ok(g) = CACHE.lock() {
+        if let Some((h, at, val)) = g.as_ref() {
+            if *h == hwnd && at.elapsed() < Duration::from_millis(200) {
+                return val.clone();
+            }
+        }
+    }
+    let co = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let found = unsafe {
+        let auto: Option<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        auto.and_then(|auto| read_address_bar_host(&auto, fg))
+    };
+    if co.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((hwnd, Instant::now(), found.clone()));
+    }
+    found
+}
+
+#[cfg(windows)]
+unsafe fn read_address_bar_host(
+    auto: &windows::Win32::UI::Accessibility::IUIAutomation,
+    fg: windows::Win32::Foundation::HWND,
+) -> Option<String> {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationValuePattern, TreeScope_Descendants, UIA_ControlTypePropertyId,
+        UIA_EditControlTypeId, UIA_ValuePatternId,
+    };
+    let root = auto.ElementFromHandle(fg).ok()?;
+    let cond = auto
+        .CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_EditControlTypeId.0 as i32),
+        )
+        .ok()?;
+    let found = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+    let n = found.Length().unwrap_or(0).min(64);
+    let mut i = 0;
+    while i < n {
+        if let Ok(el) = found.GetElement(i) {
+            let name = el.CurrentName().map(|h| h.to_string()).unwrap_or_default();
+            let aid = el
+                .CurrentAutomationId()
+                .map(|h| h.to_string())
+                .unwrap_or_default();
+            let help = el.CurrentHelpText().map(|h| h.to_string()).unwrap_or_default();
+            if is_omnibox_metadata(&name, &aid, &help) {
+                if let Ok(pat) =
+                    el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                {
+                    if let Ok(v) = pat.CurrentValue() {
+                        if let Some(host) =
+                            clipx_vault::model::host_from_address_bar(&v.to_string())
+                        {
+                            return Some(host);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// 记录密码上下文（探针在确认密码框/账号框上下文的分支调用）。
 /// macOS：`rect` 为 CG 全局坐标（pt），`fg` 为前台 pid（与 `foreground_hwnd()` 同口径）。
 #[cfg(any(windows, target_os = "macos"))]
@@ -2108,6 +2237,19 @@ mod tests {
             let st = VaultKeyState { show: true, x: 1, y: 2 };
             assert_eq!(st, VaultKeyState { show: true, x: 1, y: 2 });
         }
+    }
+
+    #[test]
+    fn omnibox_metadata_matches_browsers_and_rejects_password_or_generic_fields() {
+        assert!(is_omnibox_metadata("Address and search bar", "", ""));
+        assert!(is_omnibox_metadata("", "addressEditBox", ""));
+        assert!(is_omnibox_metadata("搜索或输入网址", "", ""));
+        assert!(is_omnibox_metadata("", "urlbar-input", ""));
+        assert!(is_omnibox_metadata("Enter address", "", ""));
+        assert!(!is_omnibox_metadata("Password", "", ""));
+        assert!(!is_omnibox_metadata("支付密码地址", "", ""));
+        assert!(!is_omnibox_metadata("Username", "username", ""));
+        assert!(!is_omnibox_metadata("Email", "", ""));
     }
 
     #[test]
