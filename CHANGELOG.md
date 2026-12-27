@@ -2,6 +2,26 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.0 — 2026-12-27
+
+**对外 MCP 服务：把本机剪贴板历史以只读工具开放给 Agent，含入口、状态展示与一键接入**
+
+- **本机 MCP 服务端（`crates/clipx-app/src/mcp.rs`）**：
+  - Streamable HTTP：仅绑定 `127.0.0.1`（默认端口 `52888`，可改 `1024–65535`），`POST /mcp`；JSON-RPC 2.0 支持 `initialize`（协商 `2025-06-18` / `2025-03-26` / `2024-11-05`，返回 `Mcp-Session-Id`）、`ping`、`tools/list`、`tools/call`、`notifications/initialized`（`202`）、`resources/list`、`prompts/list`、`logging/setLevel`；`GET /mcp` 返回 `405`，`GET /` 与 `GET /health` 返回服务信息（不含令牌），`DELETE /mcp` 返回 `204`；请求体上限 2 MiB，拒绝 chunked；Bearer 令牌认证失败返回 `401` + `WWW-Authenticate`；仅对 `localhost` / `127.0.0.1` / `[::1]` Origin 放行 CORS。
+  - 5 个只读工具：`list_recent_clipboard`（置顶优先、类型 / 置顶筛选、游标分页）、`search_clipboard`（`deep=true` 深度搜索：正文 / 富文本 / 文件名 / 全文 / OCR 文字，支持中文与拼音）、`get_clipboard_item`（文本截断、HTML、文件路径、图片尺寸 / MIME / 字节数 + OCR 文本，不返回图片二进制）、`get_clipboard_stats`（`text` 与 `rich_text` 精确拆分）、`list_clipboard_sources`；全部标注 `readOnlyHint` / `destructiveHint: false`，不写剪贴板、不写数据库；未知方法 `-32601`、参数错误 `-32602`、条目不存在或不可读 `isError: true`。
+  - `clipx.exe --mcp-stdio`：逐行 stdin/stdout JSON-RPC，stdout 只写协议 JSON；在打开数据库后、单实例锁与 GUI 之前处理，不触发保留期清理。
+  - 运行态与配置：`mcp_enabled`（默认 `false`）、`mcp_port`（默认 `52888`）、`mcp_token`（默认空，首次开启自动生成 32 位十六进制令牌并落盘；关闭再开启沿用同一令牌）；`normalize` 端口 `<1024` 回默认、令牌 trim 限长 128；同配置不重启、改端口 / 重启按钮强制重建监听；全局指标记录请求数、工具调用数、会话数与最近请求时间。
+- **设置入口、信息展示与托盘直达**：
+  - 设置新增「MCP 服务」分组（位于「空格预览」与「关于」之间），三组内容：**服务状态**（开关、端口输入、运行中 / 未启用 / 失败原因、端点、重启服务、请求 / 工具调用 / 会话 / 最近请求统计；令牌保存于本机设置、不在界面明文展示）、**工具一览**（5 个工具及只读说明）、**一键添加**（Claude Desktop / Cursor / VS Code / Windsurf / Claude Code / 复制 HTTP 配置 / 复制 stdio 配置，自动带上端点与令牌）；关闭态仅展示开关、端口、未启用说明、工具清单与安全说明。
+  - Windows 托盘菜单与 macOS 菜单栏新增「MCP 服务」直达入口；中 / 繁 / 英三语覆盖全部标签、帮助、toast 与错误提示。
+- **Agent 一键接入**：
+  - Claude Desktop 写入 `claude_desktop_config.json`（`mcpServers.clipx` = `command` 当前 clipx + `args: ["--mcp-stdio"]`，stdio 无需令牌）；Cursor 写入 `~/.cursor/mcp.json`（`mcpServers.clipx` = `url` + `headers.Authorization`）；VS Code 写入用户级 `mcp.json`（`servers.clipx` = `type: "http"` + `url` + `headers`）；Windsurf 写入 `~/.codeium/windsurf/mcp_config.json`（`mcpServers.clipx` = `serverUrl` + `headers`）；Claude Code 复制 `claude mcp add --transport http clipx <url> --header "Authorization: Bearer <token>"` 命令；另提供通用 HTTP / stdio JSON 片段复制。
+  - 写入时合并并保留其他 MCP 服务与原有顶层字段；配置目录不存在或现有 JSON 非法 / 容器不是对象时不改动原文件，仅复制片段并提示原因；复制含令牌的内容前先武装剪贴板历史门控，配置片段不进入历史。
+- **引导、文档与官网**：
+  - 引导页「可选插件」步骤扩展为行内补全、密码库与 MCP 服务三张卡（默认关闭、开关即时保存）：讲清 MCP 的 5 个只读工具、HTTP / stdio 与触发 / 操作 / 快速试用，未安装客户端会改为复制片段，并带「去 设置 → MCP 服务 查看端点 / 一键添加 →」直达入口（`Nav::McpSettings`）；同步更新多语言词条与升级亮点 / 外观步中的插件提示。
+  - 新增 [`docs/MCP.md`](docs/MCP.md)：协议端点、工具参数、客户端配置路径与格式、安全边界、故障排查与验证记录；README、官网中文与英文特性卡同步 MCP 能力，版本号统一升至 **v0.16.0**。
+- **测试与验收**：新增 12 项 MCP 相关单测（令牌、工具 schema、版本协商、HTTP 401 → initialize → 通知 202 → search → 未知工具 → 405 → health、只读保证、富文本 / 文件 / 图片 OCR 形状、配置合并与非法 JSON 不改文件、客户端条目格式与平台路径、设置归一化）；`cargo test -p clipx-app --bin clipx --quiet` → 396 passed / 0 failed / 6 ignored；`cargo check --workspace --all-targets` 通过；隔离数据目录用 release 构建验证 `--mcp-stdio` 逐行 JSON-RPC 与 GUI 实例 HTTP 鉴权、初始化、深度搜索真实剪贴板记录。
+
 ## v0.15.0 — 2026-12-27
 
 **两个半成品插件产品化：行内补全与 Bitwarden / Vaultwarden 只读密码库**

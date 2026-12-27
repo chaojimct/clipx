@@ -17,6 +17,7 @@ mod space_preview;
 mod keymap;
 mod legacy_wpf;
 mod link_meta;
+mod mcp;
 mod sys_notify;
 mod logic;
 mod mouse_hook;
@@ -293,7 +294,12 @@ fn main() -> Result<()> {
     let seed = parse_seed_arg();
     let db_path = default_db_path()?;
     let settings_path = default_settings_path()?;
-    let settings = settings::load(&settings_path);
+    let mut settings = settings::load(&settings_path);
+    // MCP 开启但令牌缺失（手工改配置/旧数据）：补生成并落盘，保证每次启动令牌稳定。
+    if settings.mcp_enabled && settings.mcp_token.is_empty() {
+        settings.mcp_token = crate::mcp::generate_token();
+        let _ = crate::settings::save(&settings_path, &settings);
+    }
     // 界面语言：尽早生效（托盘首帧、设置窗口标题、引导页都读全局语言）。
     crate::i18n::set_from_setting(&settings.language);
 
@@ -458,6 +464,11 @@ fn main() -> Result<()> {
         max_image_items: settings.max_image_items,
     };
     let store = Store::open(&db_path, limits).context("打开数据库失败")?;
+    // `--mcp-stdio`：不启动 GUI、不抢单实例锁，直接用 stdin/stdout 提供只读 MCP 工具
+    // （Claude Desktop 等只支持 stdio 的客户端由配置一键接入）。
+    if std::env::args().any(|a| a == "--mcp-stdio") {
+        return crate::mcp::run_stdio(store);
+    }
     // 历史保留期限：启动时清一次（0 = 不限制）。
     let pruned = store.enforce_retention(settings.retention_days);
     if pruned > 0 {
@@ -493,6 +504,13 @@ fn main() -> Result<()> {
         eprintln!("clipx 已在运行，退出本实例");
         return Ok(());
     }
+    // MCP HTTP 服务：启用时随主进程启动（只监听 127.0.0.1）；失败原因在设置页「MCP 服务」展示。
+    let _ = crate::mcp::apply_settings(
+        store.clone(),
+        settings.mcp_enabled,
+        settings.mcp_port,
+        &settings.mcp_token,
+    );
 
     // 自愈历史遗留的信标 TIP 注册：旧版/旧 spike 把它注册成键盘 TIP，
     // 用户误选后 DLL 缺失会把该应用输入法永久卡在英文直通态。只清 HKCU，

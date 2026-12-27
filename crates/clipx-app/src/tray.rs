@@ -135,6 +135,7 @@ mod win {
     const ID_ABOUT: usize = 5;
     const ID_QUIT: usize = 6;
     const ID_ONBOARDING: usize = 7;
+    const ID_MCP: usize = 8;
 
     struct Shared {
         evt_tx: Sender<AppEvt>,
@@ -337,6 +338,7 @@ mod win {
         append(menu, clear_flags, ID_CLEAR, &st.clear_label);
         append(menu, MF_SEPARATOR, 0, "");
         append(menu, MF_STRING, ID_SETTINGS, crate::i18n::t("设置"));
+        append(menu, MF_STRING, ID_MCP, crate::i18n::t("MCP 服务"));
         append(menu, MF_STRING, ID_ONBOARDING, crate::i18n::t("新手引导"));
         append(menu, MF_STRING, ID_ABOUT, &st.about_label);
         append(menu, MF_SEPARATOR, 0, "");
@@ -370,6 +372,9 @@ mod win {
             }
             ID_SETTINGS => {
                 let _ = sh.evt_tx.send(AppEvt::OpenPlugin);
+            }
+            ID_MCP => {
+                let _ = sh.evt_tx.send(AppEvt::OpenPluginAt("mcp".to_string()));
             }
             ID_ONBOARDING => {
                 let _ = sh.evt_tx.send(AppEvt::OnboardingOpen);

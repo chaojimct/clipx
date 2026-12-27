@@ -105,6 +105,7 @@ pub fn sections(
         ocr_plugin(s, win, settings_path),
         shell_preview_plugin(s),
         space_preview_plugin(s),
+        mcp_plugin(s),
         about_section(s, win, settings_path),
     ];
     localize_sections(&mut secs);
@@ -246,6 +247,18 @@ fn info(text: String) -> CfgRow {
         help: "",
         group: "",
         kind: CfgKind::Info { text, warn: false },
+    }
+}
+
+fn info_warn(text: String) -> CfgRow {
+    CfgRow {
+        label: "",
+        help: "",
+        group: "",
+        kind: CfgKind::Info {
+            text,
+            warn: true,
+        },
     }
 }
 
@@ -1218,6 +1231,155 @@ fn advanced_section(s: &Settings, win: &WinState) -> SectionInfo {
     }
 }
 
+fn mcp_plugin(s: &Settings) -> SectionInfo {
+    let st = crate::mcp::status();
+    let port = if st.running { st.port } else { s.mcp_port };
+    let url = crate::mcp::http_url(port);
+    let enabled = s.mcp_enabled;
+    let mut rows: Vec<CfgRow> = Vec::new();
+
+    let mut status_rows = vec![
+        tg(
+            "启用 MCP 服务",
+            "开启本机只读 MCP HTTP 端点（Streamable HTTP + Bearer 令牌）；仅监听 127.0.0.1，不写剪贴板与数据库。",
+            "mcp",
+            enabled,
+        ),
+        tx(
+            "监听端口",
+            "1024–65535，默认 52888；保存后立即按新端口重启 HTTP 服务。",
+            "mcpport",
+            s.mcp_port.to_string(),
+            96,
+        ),
+    ];
+    if !enabled {
+        status_rows.push(info(crate::i18n::fill(
+            "当前未启用。开启后在本机 127.0.0.1:{port} 启动只读 MCP 端点（/mcp），自动生成访问令牌。",
+            &[("{port}", &s.mcp_port.to_string())],
+        )));
+    } else if let Some(err) = st.error.as_deref() {
+        status_rows.push(info_warn(crate::i18n::fill(
+            "启动失败：{err}。HTTP 服务未运行；请检查端口是否被占用，或更换端口 / 点击下方「重启服务」。",
+            &[("{err}", err)],
+        )));
+    } else if st.running {
+        status_rows.push(info(crate::i18n::fill(
+            "运行中 · {url} · 仅本机回环 · Bearer 令牌认证",
+            &[("{url}", &url)],
+        )));
+        status_rows.push(info(crate::i18n::fill(
+            "本进程 HTTP 服务统计：请求 {requests} 次 · 工具调用 {calls} 次 · 会话 {sessions} 个",
+            &[
+                ("{requests}", &st.requests.to_string()),
+                ("{calls}", &st.tool_calls.to_string()),
+                ("{sessions}", &st.sessions.to_string()),
+            ],
+        )));
+    } else {
+        status_rows.push(info_warn(crate::i18n::fill(
+            "服务尚未运行：点击「重启服务」重试（端点 {url}）。",
+            &[("{url}", &url)],
+        )));
+    }
+    if enabled {
+        status_rows.push(act(
+            "重启服务",
+            "立即重启 MCP HTTP 服务（不改变端口与令牌）。",
+            "mcp-retry",
+            "重启服务".to_string(),
+        ));
+    }
+    status_rows.push(info(
+        "安全说明：只监听 127.0.0.1，不对局域网开放；访问令牌自动生成并保存在本机设置中，仅在写入客户端配置或复制配置时出现，不在界面明文展示。".to_string(),
+    ));
+    rows.extend(with_group("服务状态", status_rows));
+
+    rows.extend(with_group(
+        "工具一览",
+        vec![
+            info("list_recent_clipboard — 最近条目（limit / kind / pinned_only / cursor）".to_string()),
+            info("search_clipboard — 全文与 OCR 检索（query / kind / limit / pinned_only / source_app）".to_string()),
+            info("get_clipboard_item — 条目详情：全文/富文本、文件列表、图片尺寸与 OCR 文本（id / max_chars）".to_string()),
+            info("get_clipboard_stats — 总数、置顶数、各类型数量与来源数".to_string()),
+            info("list_clipboard_sources — 历史中出现过的来源应用".to_string()),
+            info(
+                "全部工具只读：不修改剪贴板、不写入或删除历史；正文默认截断到 8000 字符（max_chars 可调，上限 50000），图片只返回尺寸/类型/字节数与 OCR 文本。".to_string(),
+            ),
+        ],
+    ));
+
+    if enabled {
+        rows.extend(with_group(
+            "一键添加",
+            vec![
+                info(
+                    "已安装对应客户端时直接写入或合并配置（保留其他 MCP 服务）；配置目录不存在或现有 JSON 无法安全合并时，自动改为复制配置片段，不改动原文件。写入后请重启客户端。".to_string(),
+                ),
+                act(
+                    "Claude Desktop",
+                    "一键写入 claude_desktop_config.json：通过 stdio 启动 clipx.exe --mcp-stdio，无需令牌。",
+                    "mcp-claude",
+                    "写入配置".to_string(),
+                ),
+                act(
+                    "Cursor",
+                    "一键写入 ~/.cursor/mcp.json：Streamable HTTP + Authorization 请求头。",
+                    "mcp-cursor",
+                    "写入配置".to_string(),
+                ),
+                act(
+                    "VS Code",
+                    "一键写入当前用户 mcp.json（servers.clipx）：Streamable HTTP + Authorization 请求头。",
+                    "mcp-vscode",
+                    "写入配置".to_string(),
+                ),
+                act(
+                    "Windsurf",
+                    "一键写入 ~/.codeium/windsurf/mcp_config.json：serverUrl + Authorization 请求头。",
+                    "mcp-windsurf",
+                    "写入配置".to_string(),
+                ),
+                act(
+                    "Claude Code",
+                    "复制 claude mcp add 命令到剪贴板；粘贴到终端执行即可接入。",
+                    "mcp-claude-code",
+                    "复制命令".to_string(),
+                ),
+                act(
+                    "复制 HTTP 配置",
+                    "复制通用 Streamable HTTP JSON 配置（url + Authorization 请求头）。",
+                    "mcp-copy-http",
+                    "复制".to_string(),
+                ),
+                act(
+                    "复制 stdio 配置",
+                    "复制通用 stdio JSON 配置（command 为当前 clipx.exe，args 为 --mcp-stdio）。",
+                    "mcp-copy-stdio",
+                    "复制".to_string(),
+                ),
+            ],
+        ));
+    }
+
+    SectionInfo {
+        id: "mcp",
+        name: "MCP 服务",
+        note: "把本机剪贴板历史以只读 MCP 工具提供给 Claude Desktop、Cursor、VS Code、Windsurf 等 Agent；支持本机 HTTP 与 stdio，并可一键写入客户端配置。",
+        pack: None,
+        rows,
+        phrases: false,
+        group: NavGroup::Plugins,
+        dot: if !enabled {
+            "off"
+        } else if st.running {
+            "ok"
+        } else {
+            "warn"
+        },
+    }
+}
+
 fn about_section(
     s: &Settings,
     win: &WinState,
@@ -1364,9 +1526,10 @@ mod tests {
                 "ocr",
                 "shellpreview",
                 "spacepreview",
+                "mcp",
                 "about"
             ],
-            "顺序即导航顺序：设置4 + 插件7 + 其他1，改了同步改快照"
+            "顺序即导航顺序：设置4 + 插件8 + 其他1，改了同步改快照"
         );
         let groups: Vec<_> = secs.iter().map(|s| s.group).collect();
         assert_eq!(
@@ -1376,6 +1539,7 @@ mod tests {
                 NavGroup::Settings,
                 NavGroup::Settings,
                 NavGroup::Settings,
+                NavGroup::Plugins,
                 NavGroup::Plugins,
                 NavGroup::Plugins,
                 NavGroup::Plugins,
@@ -1565,7 +1729,7 @@ mod tests {
     #[test]
     fn plugin_rows_start_with_toggle() {
         // 开关位置统一：插件行第一行必须是启用开关。
-        for id in ["filejump", "qf", "inline", "vault", "ocr", "shellpreview", "spacepreview"] {
+        for id in ["filejump", "qf", "inline", "vault", "ocr", "shellpreview", "spacepreview", "mcp"] {
             let sec = secs().into_iter().find(|s| s.id == id).unwrap();
             assert!(
                 matches!(sec.rows.first(), Some(CfgRow { kind: CfgKind::Toggle { .. }, .. })),
@@ -1667,8 +1831,18 @@ mod tests {
             collect_keys(&secs, &mut once);
             keys.extend(once);
         }
+        // MCP 开启态独有键（端口 + 重启 + 七个一键接入/复制动作；关闭态只有开关和端口）。
+        {
+            let mut st = settings();
+            st.mcp_enabled = true;
+            let w = win();
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "已锁定", false, "");
+            let mut once = std::collections::HashSet::<String>::new();
+            collect_keys(&secs, &mut once);
+            keys.extend(once);
+        }
         // spot check：关键键必须存在。
-        for k in ["capture", "dblclick", "dblms", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "fillauto", "vaultsearch", "typemode"] {
+        for k in ["capture", "dblclick", "dblms", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "mcp", "mcpport", "mcp-retry", "mcp-claude", "mcp-cursor", "mcp-vscode", "mcp-windsurf", "mcp-claude-code", "mcp-copy-http", "mcp-copy-stdio", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "fillauto", "vaultsearch", "typemode"] {
             assert!(keys.contains(k), "缺键：{k}");
         }
     }
@@ -1730,6 +1904,86 @@ mod tests {
         if v.contains('-') {
             assert!(ver.contains("开发版") && ver.contains("非正式发版"), "{ver}");
         }
+    }
+
+    #[test]
+    fn mcp_section_exposes_status_tools_and_one_click_clients() {
+        let secs = secs();
+        let m = secs.iter().find(|s| s.id == "mcp").expect("缺 mcp 组");
+        assert_eq!(m.group, NavGroup::Plugins);
+        assert_eq!(m.dot, "off");
+        assert!(matches!(
+            m.rows.first(),
+            Some(CfgRow { kind: CfgKind::Toggle { key: "mcp", on: false }, .. })
+        ));
+        // 关闭态：只有开关 + 端口/状态/工具展示，不留一键接入按钮。
+        assert!(!m.rows.iter().any(|r| matches!(r.kind, CfgKind::Action { .. })));
+        let infos: Vec<&str> = m
+            .rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                CfgKind::Info { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(infos.iter().any(|t| t.contains("未启用")));
+        for tool in crate::mcp::TOOL_NAMES {
+            assert!(
+                infos.iter().any(|t| t.contains(tool)),
+                "工具一览缺 {tool}"
+            );
+        }
+        for info in infos {
+            assert!(
+                !info.chars().any(|c| matches!(c, '\u{0}'..='\u{1f}')),
+                "Info 文案含控制字符：{info:?}"
+            );
+        }
+
+        // 开启态：出现重启 + 7 个一键接入/复制动作，覆盖全部 ClientId。
+        let dir = std::env::temp_dir();
+        let mut s = settings();
+        s.mcp_enabled = true;
+        s.mcp_port = 52999;
+        let secs = sections(&s, &win(), &dir.join("settings.json"), false, false, "已锁定", false, "");
+        let m = secs.into_iter().find(|x| x.id == "mcp").unwrap();
+        let keys: Vec<&str> = m
+            .rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                CfgKind::Action { key, enabled, .. } => {
+                    assert!(*enabled, "开启后动作 {key} 应可点");
+                    Some(*key)
+                }
+                _ => None,
+            })
+            .collect();
+        for k in [
+            "mcp-retry",
+            "mcp-claude",
+            "mcp-cursor",
+            "mcp-vscode",
+            "mcp-windsurf",
+            "mcp-claude-code",
+            "mcp-copy-http",
+            "mcp-copy-stdio",
+        ] {
+            assert!(keys.contains(&k), "开启态缺动作 {k}");
+        }
+        let infos: Vec<&str> = m
+            .rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                CfgKind::Info { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(infos.iter().any(|t| t.contains("127.0.0.1:52999")));
+        // 端口是 Text 行，回显当前设置值。
+        assert!(m.rows.iter().any(|r| matches!(
+            &r.kind,
+            CfgKind::Text { key: "mcpport", value, .. } if value == "52999"
+        )));
     }
 
     #[test]

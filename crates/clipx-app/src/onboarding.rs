@@ -115,6 +115,8 @@ pub enum Nav {
     Settings,
     /// 插件步骤「去密码库设置」：关引导并直达 设置 → 密码库（启用/下载/登录入口）。
     VaultSettings,
+    /// 插件步骤「去 MCP 服务」：关引导并直达 设置 → MCP 服务（端点、令牌、一键添加）。
+    McpSettings,
 }
 
 pub fn parse_nav(s: &str) -> Option<Nav> {
@@ -125,6 +127,7 @@ pub fn parse_nav(s: &str) -> Option<Nav> {
         "done" => Some(Nav::Done),
         "settings" => Some(Nav::Settings),
         "vault-settings" => Some(Nav::VaultSettings),
+        "mcp-settings" => Some(Nav::McpSettings),
         _ => None,
     }
 }
@@ -184,6 +187,8 @@ pub struct OnboardingSnapshot {
     pub inline_enabled: bool,
     /// 密码库只读填充（`vault_enabled`）。
     pub vault_enabled: bool,
+    /// 对外 MCP 只读服务（`mcp_enabled`）。
+    pub mcp_enabled: bool,
     // ---- 窗口外观 ----
     pub dark: bool,
     pub glass: bool,
@@ -379,6 +384,7 @@ mod tests {
             ocr_enabled: true,
             inline_enabled: false,
             vault_enabled: false,
+            mcp_enabled: false,
             dark: true,
             glass: false,
         };
@@ -430,6 +436,7 @@ mod tests {
             ocr_enabled: true,
             inline_enabled: false,
             vault_enabled: false,
+            mcp_enabled: false,
             dark: true,
             glass: false,
         };
@@ -451,6 +458,7 @@ mod tests {
         assert_eq!(parse_nav("done"), Some(Nav::Done));
         assert_eq!(parse_nav("settings"), Some(Nav::Settings));
         assert_eq!(parse_nav("vault-settings"), Some(Nav::VaultSettings));
+        assert_eq!(parse_nav("mcp-settings"), Some(Nav::McpSettings));
         assert_eq!(parse_nav("bogus"), None);
         assert_eq!(parse_nav(""), None);
     }

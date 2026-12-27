@@ -788,6 +788,11 @@ define_class!(
             send_evt(AppEvt::OnboardingOpen);
         }
 
+        #[unsafe(method(mcp:))]
+        fn mcp(&self, _sender: Option<&AnyObject>) {
+            send_evt(AppEvt::OpenPluginAt("mcp".to_string()));
+        }
+
         #[unsafe(method(about:))]
         fn about(&self, _sender: Option<&AnyObject>) {
             send_evt(AppEvt::OpenPluginAt("about".to_string()));
@@ -882,6 +887,7 @@ pub fn install_status_item(evt_tx: mpsc::Sender<AppEvt>) {
     add(crate::i18n::t("清空历史"), sel!(clear:), TAG_CLEAR);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     add(crate::i18n::t("设置…"), sel!(settings:), 4);
+    add(crate::i18n::t("MCP 服务"), sel!(mcp:), 8);
     add(crate::i18n::t("新手引导"), sel!(onboarding:), 7);
     add(crate::i18n::t("关于 clipx"), sel!(about:), TAG_ABOUT);
     menu.addItem(&NSMenuItem::separatorItem(mtm));

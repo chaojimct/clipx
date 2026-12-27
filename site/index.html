@@ -4,9 +4,9 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>clipx — 快、轻、悦目的原生剪贴板与输入增强工具</title>
-<meta name="description" content="clipx 是一个快、轻、悦目的原生剪贴板管理器与输入增强工具：全局悬浮球与 FIFO / LIFO 两种特殊队列模式，Rust + GPUI 原生渲染，呼出不抢焦点，SQLite 本地存储，支持拼音搜索、图片 OCR 与二维码、富文档预览、快捷短语、数字快贴与多选、右键菜单与粘贴为文件 / JSON、隐私与数据管理、文件夹快速跳转、文件快搜、资源管理器预览窗格替代与空格预览、Bitwarden / Vaultwarden 密码库只读填充，简体中文 / 繁體中文 / English 全界面多语言。" />
+<meta name="description" content="clipx 是一个快、轻、悦目的原生剪贴板管理器与输入增强工具：全局悬浮球与 FIFO / LIFO 两种特殊队列模式，Rust + GPUI 原生渲染，呼出不抢焦点，SQLite 本地存储，支持拼音搜索、图片 OCR 与二维码、富文档预览、快捷短语、数字快贴与多选、右键菜单与粘贴为文件 / JSON、隐私与数据管理、文件夹快速跳转、文件快搜、资源管理器预览窗格替代与空格预览、Bitwarden / Vaultwarden 密码库只读填充、面向 Agent 的只读 MCP 服务（一键接入 Claude Desktop / Cursor / VS Code / Windsurf），简体中文 / 繁體中文 / English 全界面多语言。" />
 <meta property="og:title" content="clipx — 快、轻、悦目的原生剪贴板与输入增强工具" />
-<meta property="og:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：全局悬浮球、FIFO / LIFO 两种特殊队列模式、不抢焦点的呼出面板、拼音搜索、OCR、快捷短语、多选与粘贴为文件、文件夹快速跳转、文件快搜、预览窗格替代与空格预览、密码库只读填充。" />
+<meta property="og:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：全局悬浮球、FIFO / LIFO 两种特殊队列模式、不抢焦点的呼出面板、拼音搜索、OCR、快捷短语、多选与粘贴为文件、文件夹快速跳转、文件快搜、预览窗格替代与空格预览、密码库只读填充，以及可一键接入各类 Agent 的只读 MCP 服务。" />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://chaojimct.github.io/clipx/" />
 <meta property="og:image" content="https://chaojimct.github.io/clipx/assets/shots/og-cover.png" />
@@ -15,7 +15,7 @@
 <meta property="og:image:alt" content="clipx — 剪贴板，快人一步。深色主题真实界面：主面板与 Markdown 富文档预览" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="clipx — 快、轻、悦目的原生剪贴板与输入增强工具" />
-<meta name="twitter:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：全局悬浮球、FIFO / LIFO 两种特殊队列模式、不抢焦点的呼出面板、拼音搜索、OCR、快捷短语、多选与粘贴为文件、文件夹快速跳转、文件快搜、预览窗格替代与空格预览、密码库只读填充。" />
+<meta name="twitter:description" content="Rust + GPUI 原生剪贴板管理器与输入增强工具：全局悬浮球、FIFO / LIFO 两种特殊队列模式、不抢焦点的呼出面板、拼音搜索、OCR、快捷短语、多选与粘贴为文件、文件夹快速跳转、文件快搜、预览窗格替代与空格预览、密码库只读填充，以及可一键接入各类 Agent 的只读 MCP 服务。" />
 <meta name="twitter:image" content="https://chaojimct.github.io/clipx/assets/shots/og-cover.png" />
 <meta name="theme-color" content="#060b14" />
 <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
@@ -57,7 +57,7 @@
   <section class="hero" style="padding-top:64px">
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <span class="eyebrow"><i class="dot"></i><b>v0.15.0</b><span data-i18n="hero.eyebrow">Windows · macOS · Linux · 开源 MIT</span></span>
+        <span class="eyebrow"><i class="dot"></i><b>v0.16.0</b><span data-i18n="hero.eyebrow">Windows · macOS · Linux · 开源 MIT</span></span>
         <h1><span data-i18n="hero.h1a">剪贴板，</span><span class="grad" data-i18n="hero.h1b">快人一步。</span></h1>
         <p class="lead" data-i18n="hero.lead">一个快、轻、悦目的原生剪贴板管理器与输入增强工具。全局悬浮球常驻桌面，FIFO / LIFO 两种特殊队列模式按序连贴；热键呼出不抢焦点，拼音模糊搜索即刻命中，文档预览、图片 OCR 一应俱全——全界面三语，全部数据留在本机。</p>
         <div class="hero-cta">
@@ -76,10 +76,10 @@
         </div>
       </div>
 
-      <!-- Real screenshot (v0.15.0, dark theme) -->
+      <!-- Real screenshot (v0.16.0, dark theme) -->
       <figure class="hero-shot">
         <img src="assets/shots/hero-main.webp" width="1600" height="1000" fetchpriority="high" decoding="async"
-             alt="clipx v0.15.0 dark theme: main panel with Markdown document preview" data-i18n-alt="hero.imgalt" />
+             alt="clipx v0.16.0 dark theme: main panel with Markdown document preview" data-i18n-alt="hero.imgalt" />
       </figure>
     </div>
 
@@ -210,7 +210,18 @@
           </button>
           <figcaption>
             <b data-i18n="shots.5t">设置 · 插件逐项可控</b>
-            <span data-i18n="shots.5d">12 个分组集中在一个设置窗：OCR 精度引擎模型按需下载、离线可用；预览窗格注册为系统 IPreviewHandler，覆盖 74 种格式，可一键恢复。</span>
+            <span data-i18n="shots.5d">13 个分组集中在一个设置窗：OCR 精度引擎模型按需下载、离线可用；预览窗格注册为系统 IPreviewHandler，覆盖 74 种格式，可一键恢复；MCP 服务页集中展示运行状态、端点、统计、工具清单与 Agent 一键添加。</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot wide reveal">
+          <button class="shot-media" type="button" data-shot="assets/shots/shot-mcp-settings.webp" aria-label="Zoom: MCP server — status, tools and one-click agent setup">
+            <img src="assets/shots/shot-mcp-settings.webp" width="1600" height="760" loading="lazy" decoding="async"
+                 alt="MCP 服务设置页实拍：服务状态、5 个只读工具与 Agent 一键添加" data-i18n-alt="shots.7alt" />
+          </button>
+          <figcaption>
+            <b data-i18n="shots.7t">MCP 服务：运行状态 · 5 个只读工具 · Agent 一键添加</b>
+            <span data-i18n="shots.7d">设置 → MCP 服务 三组界面实拍：服务状态与实时请求统计（令牌自动生成并本机保存、不明文展示）、5 个只读工具与安全说明、Claude Desktop / Cursor / VS Code / Windsurf / Claude Code 及 HTTP / stdio 片段的一键写入 / 合并与复制；未安装客户端或配置无法安全合并时只复制片段、不改原文件。</span>
           </figcaption>
         </figure>
 
@@ -274,9 +285,14 @@
           <p data-i18n="feat.6d">文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR 五大输入增强，下面一一展开。</p>
         </article>
         <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3H5a2 2 0 0 0-2 2v4M15 3h4a2 2 0 0 1 2 2v4M9 21H5a2 2 0 0 1-2-2v-4M15 21h4a2 2 0 0 0 2-2v-4"/><rect x="8" y="8" width="8" height="8" rx="1.5"/></svg></div>
+          <h3 data-i18n="feat.mcpt">MCP 服务：给 Agent 的只读剪贴板接口</h3>
+          <p data-i18n="feat.mcpd">默认关闭的本机只读 MCP 服务：5 个工具——<code>list_recent_clipboard</code> 列最近、<code>search_clipboard</code> 全文与 OCR 深度搜索、<code>get_clipboard_item</code> 读单条（文本 / HTML / 文件列表 / 图片元信息与 OCR）、<code>get_clipboard_stats</code> 与 <code>list_clipboard_sources</code>；Streamable HTTP + Bearer 令牌仅监听 <code>127.0.0.1</code>，另支持 <code>--mcp-stdio</code>。设置页集中展示运行状态、端点、请求统计与工具清单，并为 Claude Desktop / Cursor / VS Code / Windsurf / Claude Code 提供一键写入或合并配置（自动带上令牌、保留其他 MCP 服务），未安装或配置无法安全合并时只复制片段、不改原文件；令牌不在界面明文展示，全部工具只读，不写剪贴板与数据库。</p>
+        </article>
+        <article class="card reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="4"/></svg></div>
           <h3 data-i18n="feat.8t">全界面多语言与新手引导</h3>
-          <p data-i18n="feat.8d">简体中文 / 繁體中文 / English 覆盖主弹窗、悬浮球、设置与引导页，切换即时生效；首次安装与升级均为 10 步引导：悬浮球与队列排在最前，主面板效率巡礼讲清数字快贴、快捷短语、右键转换、隐私数据、外观与可选增强，输入增强五件套与可选插件（行内补全 / 密码库只读填充：仅登录类条目、未启用不拉起进程，可直达 设置 → 密码库 启用 / 下载 / 登录）逐项讲清触发 / 操作 / 快速试用并能当场开关。</p>
+          <p data-i18n="feat.8d">简体中文 / 繁體中文 / English 覆盖主弹窗、悬浮球、设置与引导页，切换即时生效；首次安装与升级均为 10 步引导：悬浮球与队列排在最前，主面板效率巡礼讲清数字快贴、快捷短语、右键转换、隐私数据、外观与可选增强，输入增强五件套与可选插件（行内补全 / 密码库只读填充：仅登录类条目、未启用不拉起进程，可直达 设置 → 密码库 启用 / 下载 / 登录 / MCP 服务：5 个只读工具、HTTP 与 stdio、Agent 一键添加，可直达 设置 → MCP 服务）逐项讲清触发 / 操作 / 快速试用并能当场开关。</p>
         </article>
         <article class="card reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h7"/><path d="m16 15 2 2 4-4"/></svg></div>
@@ -553,7 +569,7 @@
       <div class="sec-head reveal">
         <div class="sec-tag" data-i18n="dl.tag">下载</div>
         <h2 data-i18n="dl.h2">选择你的平台，三十秒开始使用</h2>
-        <p data-i18n="dl.p">全部产物由 GitHub Actions 从源码构建；当前最新版本 v0.15.0，完整历史见 Release 页面。</p>
+        <p data-i18n="dl.p">全部产物由 GitHub Actions 从源码构建；当前最新版本 v0.16.0，完整历史见 Release 页面。</p>
       </div>
       <div class="download">
         <div class="dl-card primary reveal">
@@ -564,10 +580,10 @@
           <div class="dl-note" data-i18n="dl.win">主力平台，全部功能可用。推荐安装版；也可选免安装的便携版。</div>
           <div class="dl-links">
             <a id="dl-win-setup" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.win1">安装版</span><small data-asset="setup">clipx-0.15.0-setup.exe</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.win1">安装版</span><small data-asset="setup">clipx-0.16.0-setup.exe</small></span><span class="arrow">↓</span>
             </a>
             <a id="dl-win-portable" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.win2">便携版（解压即用）</span><small data-asset="portable">clipx-0.15.0-win-x64-portable.zip</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.win2">便携版（解压即用）</span><small data-asset="portable">clipx-0.16.0-win-x64-portable.zip</small></span><span class="arrow">↓</span>
             </a>
           </div>
         </div>
@@ -579,7 +595,7 @@
           <div class="dl-note" data-i18n="dl.mac">核心链路可用（ad-hoc 签名，未公证）。首次需右键打开并在系统设置里授予辅助功能权限。</div>
           <div class="dl-links">
             <a id="dl-mac-dmg" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.mac1">磁盘映像</span><small data-asset="macos">clipx-0.15.0-macos.dmg</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.mac1">磁盘映像</span><small data-asset="macos">clipx-0.16.0-macos.dmg</small></span><span class="arrow">↓</span>
             </a>
           </div>
         </div>
@@ -591,10 +607,10 @@
           <div class="dl-note" data-i18n="dl.linux">目前为构建骨架：纯 Rust 部分三平台通过编译与测试，桌面后端待落地。</div>
           <div class="dl-links">
             <a id="dl-linux-tar" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.linux1">压缩包</span><small data-asset="linux">clipx-0.15.0-linux-x64.tar.gz</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.linux1">压缩包</span><small data-asset="linux">clipx-0.16.0-linux-x64.tar.gz</small></span><span class="arrow">↓</span>
             </a>
             <a id="dl-linux-deb" href="https://github.com/chaojimct/clipx/releases/latest">
-              <span><span data-i18n="dl.linux2">Debian 包</span><small data-asset="deb">clipx_0.15.0_amd64.deb</small></span><span class="arrow">↓</span>
+              <span><span data-i18n="dl.linux2">Debian 包</span><small data-asset="deb">clipx_0.16.0_amd64.deb</small></span><span class="arrow">↓</span>
             </a>
           </div>
         </div>

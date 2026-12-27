@@ -612,6 +612,21 @@ pub struct Settings {
     /// 新手引导已完成到的应用版本号（空 = 从未走过；不等于当前版本 → 启动时展示升级引导）。
     #[serde(default)]
     pub onboarding_version: String,
+
+    // ===== MCP 对外服务（默认关；仅本机回环 HTTP + stdio 只读工具）=====
+    /// 是否启用本机 HTTP MCP 服务（`POST /mcp`，Streamable HTTP + Bearer 令牌）。
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// MCP HTTP 监听端口（仅绑定 127.0.0.1；1024–65535，默认 52888）。
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    /// MCP 访问令牌（首次开启自动生成；仅写入客户端配置/复制片段，不在界面明文展示）。
+    #[serde(default)]
+    pub mcp_token: String,
+}
+
+fn default_mcp_port() -> u16 {
+    crate::mcp::DEFAULT_PORT
 }
 
 fn default_language() -> String {
@@ -820,6 +835,9 @@ impl Settings {
             explorer_space_preview_enabled: false,
             language: default_language(),
             onboarding_version: String::new(),
+            mcp_enabled: false,
+            mcp_port: default_mcp_port(),
+            mcp_token: String::new(),
         }
     }
 
@@ -952,6 +970,11 @@ impl Settings {
         self.retention_days = self.retention_days.clamp(0, 3650);
         // 定时类：非负且封顶 24h；旧配置缺字段由 serde default 补 10。
         self.vault_auto_lock_minutes = self.vault_auto_lock_minutes.clamp(0, 1440);
+        // MCP：端口越界（0/特权端口）回落默认；令牌去空白并限长（生成值为 32 位 hex）。
+        if self.mcp_port < crate::mcp::MIN_PORT {
+            self.mcp_port = default_mcp_port();
+        }
+        self.mcp_token = self.mcp_token.trim().chars().take(128).collect();
         // 上下翻页键相同 → 下翻回退默认（WPF 回退语义）。
         if self.page_up == self.page_down {
             self.page_down = default_page_down();
@@ -1014,6 +1037,9 @@ impl Settings {
         }
         if !(0..=1440).contains(&self.vault_auto_lock_minutes) {
             errs.push("密码库自动锁定须在 0~1440 分钟（0=关闭）".to_string());
+        }
+        if self.mcp_port < crate::mcp::MIN_PORT {
+            errs.push("MCP 服务端口须在 1024~65535".to_string());
         }
         errs
     }
@@ -1084,6 +1110,32 @@ mod tests {
         assert_eq!(s.popup_opacity, 1.0);
         assert_ne!(s.page_down, s.page_up);
         assert_eq!(s.explorer_quickfind_follow_mode, "Mouse");
+    }
+
+    #[test]
+    fn mcp_defaults_clamp_and_legacy_compat() {
+        let mut s = Settings::default();
+        assert!(!s.mcp_enabled);
+        assert_eq!(s.mcp_port, crate::mcp::DEFAULT_PORT);
+        assert!(s.mcp_token.is_empty());
+        // 旧版 settings.json 没有 MCP 字段 → 回落默认，不整份重置。
+        let mut v = serde_json::to_value(&Settings::default()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("mcp_enabled");
+        obj.remove("mcp_port");
+        obj.remove("mcp_token");
+        let legacy: Settings = serde_json::from_value(v).expect("旧配置必须兼容");
+        assert!(!legacy.mcp_enabled);
+        assert_eq!(legacy.mcp_port, 52888);
+        assert!(legacy.mcp_token.is_empty());
+        // 越界端口加载时回落默认；令牌去空白+限长。
+        s.mcp_port = 80;
+        s.mcp_token = format!("  {}  ", "a".repeat(200));
+        s.normalize();
+        assert_eq!(s.mcp_port, 52888);
+        assert_eq!(s.mcp_token.len(), 128);
+        s.mcp_port = 52999;
+        assert!(s.validate().is_empty());
     }
 
     #[test]

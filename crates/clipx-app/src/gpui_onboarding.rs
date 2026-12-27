@@ -143,6 +143,7 @@ impl OnboardingWindow {
                 ocr_enabled: true,
                 inline_enabled: false,
                 vault_enabled: false,
+                mcp_enabled: false,
                 dark: true,
                 glass: false,
             },
@@ -197,7 +198,7 @@ impl OnboardingWindow {
                 } else {
                     (
                         tf("你已成功升级到 v{v}").replace("{v}", &snap.version),
-                        t("本次更新把主面板里的效率操作全部讲清：数字快贴与多选、快捷短语、右键转换、粘贴为文件、隐私与数据，以及外观与可选增强。下面先带你快速配置，再逐项过一遍。").to_string(),
+                        t("本次更新带来面向 Agent 的只读 MCP 服务：把本机剪贴板历史开放给 Claude Desktop / Cursor / VS Code / Windsurf / Claude Code，并补齐设置入口、状态展示与一键接入。下面先带你快速配置，再逐项过一遍。").to_string(),
                     )
                 };
                 let mut col = div().flex().flex_col().gap(px(12.)).child(
@@ -207,10 +208,10 @@ impl OnboardingWindow {
                 );
                 if !first {
                     let bullets = [
-                        t("主面板效率：主键+数字快贴、Shift/Ctrl 多选连贴、Space 预览、Ctrl+P 置顶、Del×2 删除、主键+Tab 只看短语"),
-                        t("快捷短语与右键转换：历史条目右键设为短语或编辑文本；作为文件 / JSON 粘贴；桌面与资源管理器直接粘贴文字或图片会自动落成时间戳文件"),
-                        t("隐私与数据：托盘暂停采集、退出清空历史（保留短语）、标题 / 内容关键词过滤、排除应用不触发热键、历史导出 / 导入 JSON，敏感剪贴板格式自动跳过"),
-                        t("外观与可选增强：面板右上角调材质 / 布局 / 密度 / 主题色 / 透明度；下一步介绍行内补全与密码库只读填充两个可选插件"),
+                        t("MCP 服务：设置 → MCP 服务 或托盘菜单直达；默认关闭，开启后仅监听 127.0.0.1 并需 Bearer 令牌，支持 Streamable HTTP 与 --mcp-stdio"),
+                        t("5 个只读工具：list_recent_clipboard / search_clipboard（全文与 OCR 深度搜索）/ get_clipboard_item / get_clipboard_stats / list_clipboard_sources；不写剪贴板与数据库"),
+                        t("Agent 一键添加：Claude Desktop / Cursor / VS Code / Windsurf / Claude Code 一键写入或合并配置（保留其他 MCP 服务），未安装或配置异常时只复制片段不改原文件"),
+                        t("状态与安全：服务状态、端点、请求 / 工具调用 / 会话统计、重启服务与工具清单一屏展示；令牌本机保存不在界面明文展示，复制配置不进入剪贴板历史"),
                     ];
                     let mut card = div()
                         .w_full()
@@ -654,7 +655,7 @@ impl OnboardingWindow {
                     (
                         "饰",
                         t("外观与可选增强"),
-                        t("面板右上角调材质、布局、密度、主题色与透明度；行内补全与密码库只读填充在下一步介绍，可即时启用。"),
+                        t("面板右上角调材质、布局、密度、主题色与透明度；行内补全、密码库与 MCP 服务在下一步介绍，可即时启用。"),
                         t("面板右上角"),
                     ),
                 ];
@@ -765,8 +766,8 @@ impl OnboardingWindow {
             }
             Step::Plugins => {
                 let mut col = Self::head(
-                    t("可选插件：行内补全与密码库（只读）"),
-                    t("两个默认关闭的进阶能力，平时不开也不影响主剪贴板流程；未启用时不会安装或拉起任何 bw 进程。下面说明如何触发、如何操作、如何快速试用——需要哪项再打开，开关立即生效。"),
+                    t("可选插件：行内补全、密码库与 MCP 服务"),
+                    t("三个默认关闭的进阶能力，平时不开也不影响主剪贴板流程；未启用时不会安装或拉起任何 bw 进程，也不会监听任何 MCP 端口。下面说明如何触发、如何操作、如何快速试用——需要哪项再打开，开关立即生效。"),
                     text,
                     secondary,
                 );
@@ -797,6 +798,19 @@ impl OnboardingWindow {
                         key: "vault",
                         action: Some((t("去 设置 → 密码库 启用 / 下载 / 登录 →"), "vault-settings")),
                     },
+                    EnhCard {
+                        glyph: "M",
+                        title: t("MCP 服务（Agent 接入）"),
+                        platform: "本地只读 · HTTP / stdio",
+                        desc: t("把本机剪贴板历史以 5 个只读工具开放给 Claude Desktop、Cursor、VS Code、Windsurf 等 Agent：列最近记录、全文与 OCR 搜索、读单条、看统计与来源。"),
+                        trigger: t("开启后，在 设置 → MCP 服务 直接点对应客户端的一键添加，或复制 HTTP / stdio 配置片段（自动带上端点与令牌）；命令行 Agent 也可用内置 stdio 模式接入"),
+                        how: t("一键添加会写入或合并客户端配置并保留其他 MCP 服务；重启客户端后，直接让 AI「搜索我剪贴板里的…」即可。工具只读，不写剪贴板与数据库"),
+                        trial: t("开启 MCP 服务 → 点 Claude Desktop / Cursor / VS Code / Windsurf 一键添加（未安装的客户端会改为复制配置片段），或复制 stdio JSON 片段"),
+                        note: Some(t("默认关闭；仅监听 127.0.0.1 并需 Bearer 令牌，不暴露到局域网；未安装对应客户端或配置无法安全合并时只复制片段，不改动原文件。")),
+                        on: snap.mcp_enabled,
+                        key: "mcp",
+                        action: Some((t("去 设置 → MCP 服务 查看端点 / 一键添加 →"), "mcp-settings")),
+                    },
                 ];
                 let mut list = div().flex().flex_col().gap(px(8.));
                 for c in cards {
@@ -806,7 +820,7 @@ impl OnboardingWindow {
                     div()
                         .text_size(px(11.5))
                         .text_color(muted)
-                        .child(t("两个插件默认关闭，不启用完全不影响日常剪贴板；所有开关都会即时保存，之后可在 设置 的对应插件页调整详细选项。")),
+                        .child(t("三个插件默认关闭，不启用完全不影响日常剪贴板；所有开关都会即时保存，之后可在 设置 的对应插件页调整详细选项。")),
                 );
                 col
             }
@@ -848,7 +862,7 @@ impl OnboardingWindow {
                         div()
                             .text_size(px(11.5))
                             .text_color(muted)
-                            .child(t("更多外观在面板右上角的外观菜单：液态玻璃 / 亚克力材质、列表 / 平铺布局、三档密度、6 种主题色与透明度；行内补全与密码库只读填充在 设置 → 行内补全 / 密码库 开启。")),
+                            .child(t("更多外观在面板右上角的外观菜单：液态玻璃 / 亚克力材质、列表 / 平铺布局、三档密度、6 种主题色与透明度；行内补全、密码库与 MCP 服务在 设置 → 行内补全 / 密码库 / MCP 服务 开启。")),
                     );
                 col
             }

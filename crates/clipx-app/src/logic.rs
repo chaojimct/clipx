@@ -2795,6 +2795,13 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         "evsearch" => s.filejump_everything_search ^= true,
         "qf" => s.explorer_everything_quickfind_enabled ^= true,
         "vault" => s.vault_enabled ^= true,
+        "mcp" => {
+            s.mcp_enabled ^= true;
+            // 首次开启自动生成访问令牌；之后一直沿用，保证已写入的客户端配置有效。
+            if s.mcp_enabled && s.mcp_token.is_empty() {
+                s.mcp_token = crate::mcp::generate_token();
+            }
+        }
         "hello" => s.vault_hello_remember ^= true,
         "typemode" => s.vault_type_mode ^= true,
         "fillauto" => s.vault_fill_auto ^= true,
@@ -2893,6 +2900,14 @@ fn cfg_text_apply(settings: &mut crate::settings::Settings, key: &str, text: &st
         "retention" => match t.parse::<i64>() {
             Ok(v) if (0..=3650).contains(&v) => {
                 s.retention_days = v;
+                true
+            }
+            _ => false,
+        },
+        // MCP 监听端口：只收 1024–65535；非法/特权端口拒收（界面保留原输入，live 不变）。
+        "mcpport" => match t.parse::<u16>() {
+            Ok(v) if (crate::mcp::MIN_PORT..=crate::mcp::MAX_PORT).contains(&v) => {
+                s.mcp_port = v;
                 true
             }
             _ => false,
@@ -3209,6 +3224,7 @@ fn onboarding_snapshot(state: &State) -> crate::onboarding::OnboardingSnapshot {
         ocr_enabled: s.image_ocr_enabled,
         inline_enabled: s.inline_enabled,
         vault_enabled: s.vault_enabled,
+        mcp_enabled: s.mcp_enabled,
         dark: theme_dark(&state.settings),
         glass: theme_glass(&state.settings),
     }
@@ -3355,6 +3371,10 @@ fn onboarding_action(state: &mut State, deps: &LogicDeps, action: &str) {
         Some(Nav::VaultSettings) => {
             finish_onboarding(state, deps);
             open_unified_window_at(state, deps, "vault");
+        }
+        Some(Nav::McpSettings) => {
+            finish_onboarding(state, deps);
+            open_unified_window_at(state, deps, "mcp");
         }
         None => {}
     }
@@ -4649,6 +4669,29 @@ fn handle(
                     if key == "hello" && !state.settings.vault_hello_remember {
                         crate::hello::clear_session(&data_dir_of(deps));
                     }
+                    if key == "mcp" {
+                        if !state.settings.mcp_enabled {
+                            notify(state, deps, "MCP 服务已停用");
+                        } else if let Some(err) = crate::mcp::status().error {
+                            notify_error(
+                                state,
+                                deps,
+                                crate::i18n::fill(
+                                    "MCP 服务启动失败：{err}",
+                                    &[("{err}", &err)],
+                                ),
+                            );
+                        } else {
+                            notify(
+                                state,
+                                deps,
+                                crate::i18n::fill(
+                                    "MCP 服务已启动：{url}（仅本机 127.0.0.1 可访问）",
+                                    &[("{url}", &crate::mcp::http_url(state.settings.mcp_port))],
+                                ),
+                            );
+                        }
+                    }
                     crate::plugin_win::push(plugin_win_snapshot(state, deps), state.plugin_selected);
                     // 引导页可能正开着（如切语言/切主题/开关悬浮球）→ 顺带刷新一帧。
                     push_onboarding(state);
@@ -4670,6 +4713,36 @@ fn handle(
                     // 成功不 push（光标会跳）。
                     if let Some(err) = apply_live_settings(state, deps) {
                         notify_error(state, deps, err);
+                    }
+                    // MCP 端口变更需要刷新状态行（新端点 / 启动失败原因）；其余文本行不 push。
+                    if key == "mcpport" {
+                        let port = state.settings.mcp_port;
+                        let st = crate::mcp::status();
+                        if state.settings.mcp_enabled {
+                            if let Some(err) = st.error {
+                                notify_error(
+                                    state,
+                                    deps,
+                                    crate::i18n::fill(
+                                        "MCP 服务端口 {port} 启动失败：{err}",
+                                        &[("{port}", &port.to_string()), ("{err}", &err)],
+                                    ),
+                                );
+                            } else if st.running {
+                                notify(
+                                    state,
+                                    deps,
+                                    crate::i18n::fill(
+                                        "MCP 服务已切换端口：{url}",
+                                        &[("{url}", &crate::mcp::http_url(port))],
+                                    ),
+                                );
+                            }
+                        }
+                        crate::plugin_win::push(
+                            plugin_win_snapshot(state, deps),
+                            state.plugin_selected,
+                        );
                     }
                 }
             }
@@ -4788,6 +4861,7 @@ fn handle(
             }
             "clear" => plugin_clear_flow(state, deps),
             "clear_unpinned" => plugin_clear_unpinned_flow(state, deps),
+            k if k.starts_with("mcp-") => mcp_action(state, deps, k),
             _ => {}
         },
         // 快捷键录制（后端复用 WinState，无头调用；overlay 显隐读 recording）。
@@ -14539,6 +14613,139 @@ fn fj_key(k: KeyEvt, state: &mut State, deps: &LogicDeps) {
 /// 调用方只需先改字段再落盘。
 /// `vault_exe` 对照的是会话现用路径（UI 不改它，恒相等，分支留作保险）。
 /// 返回 Some(err) = 开机自启注册失败（调用方 toast 提示）。
+/// MCP 设置页动作：重启服务 / 一键写入或复制各 Agent 客户端配置。
+fn mcp_action(state: &mut State, deps: &LogicDeps, key: &str) {
+    if key == "mcp-retry" {
+        if !state.settings.mcp_enabled {
+            return;
+        }
+        let err = crate::mcp::restart_settings(
+            deps.store.clone(),
+            true,
+            state.settings.mcp_port,
+            &state.settings.mcp_token,
+        );
+        match err {
+            None => {
+                let url = crate::mcp::http_url(state.settings.mcp_port);
+                notify(
+                    state,
+                    deps,
+                    crate::i18n::fill(
+                        "MCP 服务已重启：{url}（仅本机可访问）",
+                        &[("{url}", &url)],
+                    ),
+                );
+            }
+            Some(e) => notify_error(
+                state,
+                deps,
+                crate::i18n::fill("MCP 服务重启失败：{err}", &[("{err}", &e)]),
+            ),
+        }
+        push_plugin(state, deps);
+        return;
+    }
+    let Some(client) = crate::mcp::ClientId::from_action_key(key) else {
+        return;
+    };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            let es = e.to_string();
+            notify_error(
+                state,
+                deps,
+                crate::i18n::fill(
+                    "无法定位当前 clipx 程序路径：{err}",
+                    &[("{err}", &es)],
+                ),
+            );
+            return;
+        }
+    };
+    let outcome = crate::mcp::apply_client(
+        client,
+        &exe,
+        state.settings.mcp_port,
+        &state.settings.mcp_token,
+    );
+    let label = crate::i18n::tf(client.label());
+    match outcome {
+        Ok(crate::mcp::ApplyOutcome::Written { path, created }) => {
+            let path_s = path.to_string_lossy().into_owned();
+            let template = if created {
+                "已创建 {client} 配置：{path}。重启 {client} 后即可使用。"
+            } else {
+                "已更新 {client} 配置：{path}。重启 {client} 后即可使用。"
+            };
+            let msg = crate::i18n::fill(
+                template,
+                &[("{client}", label.as_str()), ("{path}", &path_s)],
+            );
+            notify(state, deps, msg);
+        }
+        Ok(crate::mcp::ApplyOutcome::Copied { text, reason }) => {
+            // 写入系统剪贴板前先武装门控：配置片段含访问令牌，不进入剪贴板历史。
+            deps.gate.arm();
+            let copied = clipboard_rs::ClipboardContext::new()
+                .ok()
+                .map(|ctx| crate::paste::write_text(&ctx, &text).is_ok())
+                .unwrap_or(false);
+            if !copied {
+                notify_error(
+                    state,
+                    deps,
+                    "复制到剪贴板失败，请检查剪贴板是否被占用后重试",
+                );
+            } else {
+                let msg = match reason {
+                    crate::mcp::CopyReason::CopyOnly => {
+                        if matches!(client, crate::mcp::ClientId::ClaudeCode) {
+                            crate::i18n::fill(
+                                "已将 {client} 接入命令复制到剪贴板，粘贴到终端执行即可。",
+                                &[("{client}", label.as_str())],
+                            )
+                        } else {
+                            crate::i18n::fill(
+                                "已将 {client} 复制到剪贴板。",
+                                &[("{client}", label.as_str())],
+                            )
+                        }
+                    }
+                    crate::mcp::CopyReason::ClientDirMissing(dir) => {
+                        let d = dir.to_string_lossy().into_owned();
+                        crate::i18n::fill(
+                            "未检测到 {client} 配置目录（{path}），已将配置片段复制到剪贴板；安装后粘贴到对应配置文件即可。",
+                            &[("{client}", label.as_str()), ("{path}", &d)],
+                        )
+                    }
+                    crate::mcp::CopyReason::ConfigInvalid(path) => {
+                        let p = path.to_string_lossy().into_owned();
+                        crate::i18n::fill(
+                            "{client} 现有配置无法安全合并（{path}），已改为复制配置片段到剪贴板，原文件未改动。",
+                            &[("{client}", label.as_str()), ("{path}", &p)],
+                        )
+                    }
+                    crate::mcp::CopyReason::NoHome => crate::i18n::fill(
+                        "无法定位用户配置目录，已将 {client} 复制到剪贴板。",
+                        &[("{client}", label.as_str())],
+                    ),
+                };
+                notify(state, deps, msg);
+            }
+        }
+        Err(e) => {
+            let msg = crate::i18n::fill(
+                "写入 {client} 配置失败：{err}",
+                &[("{client}", label.as_str()), ("{err}", &e)],
+            );
+            notify_error(state, deps, msg);
+        }
+    }
+    push_plugin(state, deps);
+}
+
 fn apply_live_settings(
     state: &mut State,
     deps: &LogicDeps,
@@ -14546,6 +14753,9 @@ fn apply_live_settings(
     let vault_enabled = state.settings.vault_enabled;
     let want_shell_preview = state.settings.explorer_preview_handler_enabled;
     let want_space_preview = state.settings.explorer_space_preview_enabled;
+    let mcp_enabled = state.settings.mcp_enabled;
+    let mcp_port = state.settings.mcp_port;
+    let mcp_token = state.settings.mcp_token.clone();
     let s = &state.settings;
     // 界面语言：每次保存设置都重算一次（切语言 / 跟随系统都走这里），
     // 之后的 refresh_tray 与下次 push 的 sections() 即按新语言出文案。
@@ -14657,6 +14867,13 @@ fn apply_live_settings(
     if !want_shell_preview {
         crate::space_preview::clear_pane();
     }
+    // MCP 对外服务：随设置即时启停/换端口；启动失败原因写入运行态，由设置页状态行展示。
+    let _ = crate::mcp::apply_settings(
+        deps.store.clone(),
+        mcp_enabled,
+        mcp_port,
+        &mcp_token,
+    );
     // 开关/主题/队列相关的设置变化即时反映到 HUD（关掉就消失，换材质就换肤）。
     queue_hud_sync(state);
     None
@@ -19043,6 +19260,7 @@ mod tests {
             ("evsearch", |s| s.filejump_everything_search),
             ("qf", |s| s.explorer_everything_quickfind_enabled),
             ("vault", |s| s.vault_enabled),
+            ("mcp", |s| s.mcp_enabled),
             ("pt", |s| s.passthrough_enabled),
             ("inline", |s| s.inline_enabled),
             ("inlineterm", |s| s.inline_in_terminal),
@@ -19058,6 +19276,15 @@ mod tests {
             assert!(cfg_bool_apply(&mut s, key));
             assert_eq!(read(&s), before, "{key} 没翻回来");
         }
+        // MCP 首次开启生成 32 位令牌；关掉再开必须沿用同一令牌（否则已配客户端全部失效）。
+        let mut m = crate::settings::Settings::default();
+        assert!(m.mcp_token.is_empty());
+        assert!(cfg_bool_apply(&mut m, "mcp"));
+        let tok = m.mcp_token.clone();
+        assert_eq!(tok.len(), 32);
+        assert!(cfg_bool_apply(&mut m, "mcp"));
+        assert!(cfg_bool_apply(&mut m, "mcp"));
+        assert_eq!(m.mcp_token, tok);
         // mask 位各自独立。
         let m0 = s.passthrough_mask;
         for key in ["mask-caps", "mask-shift", "mask-ctrl", "mask-alt", "mask-win"] {
@@ -19150,6 +19377,13 @@ mod tests {
         assert_eq!(s.retention_days, 90);
         assert!(!cfg_text_apply(&mut s, "retention", "99999"));
         assert_eq!(s.retention_days, 90);
+        // MCP 端口只接受 1024–65535；非法/特权端口不落盘也不改 live。
+        assert!(cfg_text_apply(&mut s, "mcpport", "52999"));
+        assert_eq!(s.mcp_port, 52999);
+        assert!(!cfg_text_apply(&mut s, "mcpport", "80"));
+        assert!(!cfg_text_apply(&mut s, "mcpport", "65536"));
+        assert!(!cfg_text_apply(&mut s, "mcpport", "abc"));
+        assert_eq!(s.mcp_port, 52999);
     }
 
     #[test]

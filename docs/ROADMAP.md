@@ -1,6 +1,6 @@
 # clipx 路线图
 
-> 状态：v2.7 · 2026-12-27 · 当前版本 **v0.15.0**（行内补全与只读密码库两个可选插件产品化：配置 / 候选排序 / 跟随与接受兜底 / 诊断日志、登录条目模型与严格 host 匹配、`bw serve` 生命周期与健康自检、350ms 去抖与自动弹出收紧、设置页状态向导与自检、空闲 / 锁屏自动锁定、填充角色守卫与多步骤重探、引导与官网 / README 能力边界同步）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 状态：v2.8 · 2026-12-27 · 当前版本 **v0.16.0**（面向 Agent 的只读 MCP 服务：Streamable HTTP `127.0.0.1:52888` + `--mcp-stdio`、Bearer 令牌、5 个只读工具、设置页服务状态 / 工具清单 / 一键添加至 Claude Desktop·Cursor·VS Code·Windsurf·Claude Code、托盘直达、引导页插件步骤与 `docs/MCP.md` 同步）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 1. 当前状态
 
@@ -14,6 +14,7 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 - **Windows 增强**：文件对话框跳转（ShellNavigate）、Everything/FindX 快速查找、Bitwarden/Vaultwarden 只读填充（登录类条目 + 多 URI、严格 host 匹配与自动弹出收紧、`bw serve` 锁文件 / 孤儿回收 / 健康自检、空闲与锁屏自动锁定、填充角色守卫与多步骤重探、Windows Hello / 内置 `bw` 下载）；macOS 为识别与填充（自动弹出与自动锁定以 Windows 为主）。
 - **macOS 核心支持**：AppKit/GPUI 无焦点浮层与菜单栏、CGEventTap 键盘/鼠标（Cmd 重路由 Ctrl、修饰键放行）、AX 光标与文件跳转（`Cmd+Shift+G`）、Cmd+V/AX 直填、Vision OCR、Spotlight（`mdfind`）、Touch ID/钥匙串快速解锁、登录项自启、ad-hoc 签名 dmg。
 - **界面语言与新手引导**：`i18n` 模块（`ZhCn` / `ZhTw` / `En`，Windows 按 `GetUserDefaultUILanguage`、其他平台按 `LC_ALL`/`LC_MESSAGES`/`LANG` 解析「跟随系统」，繁中经词表 + 字表转换）；设置、托盘菜单、主面板关键 chrome、引导页均已本地化；`onboarding` 状态机区分首次安装 / 升级 / 手动三种模式与步骤表；`gpui_onboarding` 引导窗逐步引导关键功能并即时写回配置，其中「输入增强五件套」专页逐项说明触发 / 操作 / 快速试用并提供即时生效的启用开关。项目官网（`site/`）经 GitHub Pages 发布。
+- **只读 MCP 服务**：`crates/clipx-app/src/mcp.rs` 提供 Streamable HTTP（默认 `127.0.0.1:52888`，`POST /mcp`）与 `clipx --mcp-stdio` 逐行 JSON-RPC；Bearer 令牌认证、Origin 白名单、只读工具 `list_recent_clipboard` / `search_clipboard` / `get_clipboard_item` / `get_clipboard_stats` / `list_clipboard_sources`；设置页「MCP 服务」展示状态 / 端点 / 统计 / 工具清单并支持客户端配置一键写入或复制片段；托盘 / 菜单栏直达；`docs/MCP.md` 说明协议、安全边界与排障。
 - **系统集成**：托盘/菜单栏、热键、自启（Windows 计划任务 / macOS 登录项）、通知、更新检查/自动更新、便携数据目录。
 
 老版 Windows ClipboardX（WPF）历史库已支持首启自动导入 / `--import-wpf` 手动重跑，不再维护迁移专项路线。
@@ -43,6 +44,7 @@ clipx 已形成以 Windows 为主力、macOS 核心链路可用的完整日用�
 | 全界面多语言与悬浮球 / 队列前置引导（2026-12-26，v0.13.0） | 主弹窗 / 悬浮球 / 引导 / 设置 / 对话框接入简中 / 繁中 / English 三语并即时切换；首次与升级引导把全局悬浮球与 FIFO / LIFO 队列步骤排到欢迎页后最前，队列步骤改为「默认普通模式 + 两种特殊模式介绍 + 一键试用并自动恢复」；官网与 README 同步 |
 | 引导页效率巡礼（2026-12-27，v0.14.0） | 引导页 Features 页重构为两列六卡（数字快贴与多选、快捷短语、快捷键与类型筛选、右键菜单与粘贴为文件、隐私与数据、外观与可选增强），升级引导扩为 10 步；呼出热键步补「按住方向键 · 连点轮选，松开直接粘贴且不穿透」；官网 / README 接入实拍组图与完整特色功能 |
 | 行内补全与只读密码库产品化（2026-12-27，v0.15.0） | WP1.1–WP1.6 + WP2.1–WP2.7：行内补全设置补齐（排除应用、三档匹配）、store 召回与稳定排序过滤、120/280/650ms 自适应跟随、剪贴板备份恢复与高权限提示、诊断日志与引导卡；密码库登录条目与多 URI 模型、严格 host 匹配与自动弹出收紧、`bw serve` 锁文件 v2 / 孤儿回收 / 健康摘要、状态向导与只读自检、空闲 / 锁屏自动锁定、填充角色守卫 / 多步重探 / 剪贴板恢复 / 结构化日志、引导直达入口与 README / 官网能力边界同步 |
+| 只读 MCP 服务（2026-12-27，v0.16.0） | `mcp.rs` 实现 Streamable HTTP（默认 `127.0.0.1:52888`）与 `--mcp-stdio`、Bearer 令牌、会话 / 统计与重启；5 个只读工具覆盖历史、深度搜索、条目详情（含 OCR 摘要）、统计与来源；Claude Desktop / Cursor / VS Code / Windsurf / Claude Code 一键写入合并配置或复制片段；设置页「MCP 服务」状态 / 工具清单 / 一键添加，托盘与 macOS 菜单栏直达；引导页第三张插件卡、升级 What's New、`docs/MCP.md`、README、官网与 `shot-mcp-settings.webp` 同步 |
 
 ## 3. 后续计划
 
