@@ -2660,6 +2660,8 @@ mod floatball_tests {
 
     #[test]
     fn center_type_shows_kind_name_or_file_extension() {
+        // 与 i18n 动态语言切换用例互斥，避免并行测试看到英文词典。
+        let _g = crate::i18n::test_lang_lock();
         let file = |ext: &str| BallHead {
             kind: BallKind::File,
             ext: ext.to_string(),

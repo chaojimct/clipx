@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="site/assets/shots/hero-main.webp" alt="clipx v0.14.0 深色主题真实界面：主面板与 Markdown 富文档预览" width="100%" />
+<img src="site/assets/shots/hero-main.webp" alt="clipx v0.15.0 深色主题真实界面：主面板与 Markdown 富文档预览" width="100%" />
 
 <br/>
 
@@ -15,7 +15,7 @@ Windows 为主力平台（完整能力），macOS 核心链路可用，Linux 构
 
 [🌐 官网 / 介绍页](https://chaojimct.github.io/clipx/) · [⬇️ 下载最新版](https://github.com/chaojimct/clipx/releases/latest) · [📜 更新日志](CHANGELOG.md) · [📚 文档索引](#文档索引)
 
-<sub>当前版本 **v0.14.0**（2026-12-27） · 数据库 schema **v13**</sub>
+<sub>当前版本 **v0.15.0**（2026-12-27） · 数据库 schema **v13**</sub>
 
 </div>
 
@@ -41,7 +41,7 @@ Windows 为主力平台（完整能力），macOS 核心链路可用，Linux 构
 
 ## 📸 界面预览
 
-> 以下均为 **clipx 正式版在 Windows 上的真实界面实拍**（深色主题 · 亚克力材质；v0.14.0 最新引导页实拍已更新），未做界面重绘；官网另有[完整画廊，支持点击放大](https://chaojimct.github.io/clipx/#shots)。
+> 以下均为 **clipx 正式版在 Windows 上的真实界面实拍**（深色主题 · 亚克力材质；引导页实拍沿用 v0.14.0 界面），未做界面重绘；官网另有[完整画廊，支持点击放大](https://chaojimct.github.io/clipx/#shots)。
 
 <p align="center">
   <img src="site/assets/shots/shot-floatball-queue.webp" alt="全局悬浮球 × FIFO / LIFO 两种特殊队列模式：真实界面实拍" width="100%" />

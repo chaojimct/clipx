@@ -70,7 +70,7 @@ clipx 是常驻系统托盘的剪贴板管理器与输入增强工具：持续�
 
 | 功能 | 优先级 | 说明 |
 |---|---|---|
-| 行内补全 | P2 | 默认关闭；输入前缀/拼音匹配剪贴板或短语，就地预览卡片，`Tab` 补全/展开导航；终端可单独开关 |
+| 行内补全 | P2 | 默认关闭；支持 `smart`（前缀优先 + 拼音 / 包含辅助）/ `prefix` / `contains` 三档匹配与排除应用；输入时就地预览卡片，`Tab` 补全 / 展开导航；候选过滤长文本 / 多行并按应用亲和与使用频率排序；接受补全备份并恢复原剪贴板，高权限窗口只复制并提示；终端可单独开关 |
 | 卡片与 HUD 并排 | P0 | 补全卡片从 HUD 右侧出现（右侧放不下翻左侧），HUD 位置保持不变 |
 | TSF 真光标 | P0 | 注入 x64/x86 信标 DLL 获取 `ITfContextView::GetTextExt` 插入点（覆盖 32 位宿主如企业微信） |
 | 通用定位回退链 | P0 | UIA / 传统 GetCaretPos / 控件几何回退；输入法组合期间与失焦时不显示幽灵浮窗 |
@@ -107,7 +107,7 @@ clipx 是常驻系统托盘的剪贴板管理器与输入增强工具：持续�
 | 文件对话框跳转 | P0 | 热键呼出；收藏/最近文件夹与模糊搜索。Windows：对话框检测、路径采集与 `ClipboardXShellNavigate` 注入（WPS 消息框误判排除）；macOS：AX 识别 `open-panel`/`save-panel`，Finder 目录采集，`Cmd+Shift+G` 跳转 |
 | 全盘/快速查找 | P1 | Windows：资源管理器/桌面快速定位，Everything WM_COPYDATA、FindX 与当前目录降级；macOS：Spotlight `mdfind`（单次 200–400ms，预算下限 1.5s）与 `read_dir` |
 | OCR 平台引擎 | P0 | Windows：Media OCR + RapidOCR（默认）；macOS：Vision `VNRecognizeTextRequest`（行框 + 词框） |
-| 密码库只读填充 | P2 | 默认关闭；Bitwarden/Vaultwarden `bw` CLI 登录/解锁/同步/检索/填充；会话 `Zeroizing`、输出上限、超时；Windows Hello（DPAPI）/ macOS Touch ID（`LAContext` + 登录钥匙串）；内置 `bw` 下载 |
+| 密码库只读填充 | P2 | 默认关闭；只读取登录类条目及多 URI，Bitwarden/Vaultwarden `bw` CLI 登录/解锁/同步/检索/填充；浏览器按地址栏 host 严格匹配且弱匹配只手动呼出，350ms 焦点去抖；设置页按未装 CLI / 未登录 / 已锁定 / 已解锁 / 异常给出下一步与只读自检；会话 `Zeroizing`、输出上限、超时；Windows Hello（DPAPI）/ macOS Touch ID（`LAContext` + 登录钥匙串）；内置 `bw` 下载；空闲 / 锁屏自动锁定（默认 10 分钟，Windows 完整）；填充前字段角色守卫、多步登录重探与剪贴板恢复 |
 | 快速检索前缀 | P2 | 主面板输入 `bw ` 进入密码库通道（与历史/短语互斥） |
 | macOS 输入/窗口 | P0 | 会话级主动 `CGEventTap` 键盘与 listen-only 鼠标、AppKit 无焦点浮层、AX 光标、Cmd+V/AX 直填、菜单栏状态项、登录项自启 |
 
