@@ -592,6 +592,10 @@ pub struct Settings {
     /// 与「贴框自动弹出」（填充窗）、行内联想各自独立，可单独开关。
     #[serde(default = "default_true")]
     pub vault_search: bool,
+    /// 密码库自动锁定（分钟；0=关闭，默认 10；normalize clamp 0..=1440）。
+    /// 空闲达到该时长或系统锁屏/会话切换后自动 `bw lock` 并清缓存/关闭填充窗。
+    #[serde(default = "default_vault_auto_lock_minutes")]
+    pub vault_auto_lock_minutes: i64,
 
     // ===== 系统预览插件（默认关；设置页可启停）=====
     /// 注册为 Windows Shell 预览处理器（`IPreviewHandler`），接管资源管理器预览窗格。
@@ -616,6 +620,10 @@ fn default_language() -> String {
 
 fn default_bw() -> String {
     "bw".into()
+}
+
+fn default_vault_auto_lock_minutes() -> i64 {
+    10
 }
 
 fn default_inline_min() -> i64 {
@@ -807,6 +815,7 @@ impl Settings {
             vault_match_words: String::new(),
             vault_fill_auto: true,
             vault_search: true,
+            vault_auto_lock_minutes: default_vault_auto_lock_minutes(),
             explorer_preview_handler_enabled: false,
             explorer_space_preview_enabled: false,
             language: default_language(),
@@ -941,6 +950,8 @@ impl Settings {
         self.ignore_title_keywords.retain(|a| !a.trim().is_empty());
         self.ignore_content_keywords.retain(|a| !a.trim().is_empty());
         self.retention_days = self.retention_days.clamp(0, 3650);
+        // 定时类：非负且封顶 24h；旧配置缺字段由 serde default 补 10。
+        self.vault_auto_lock_minutes = self.vault_auto_lock_minutes.clamp(0, 1440);
         // 上下翻页键相同 → 下翻回退默认（WPF 回退语义）。
         if self.page_up == self.page_down {
             self.page_down = default_page_down();
@@ -1000,6 +1011,9 @@ impl Settings {
         }
         if !(0..=3650).contains(&self.retention_days) {
             errs.push("历史保留天数须在 0~3650（0=不限制）".to_string());
+        }
+        if !(0..=1440).contains(&self.vault_auto_lock_minutes) {
+            errs.push("密码库自动锁定须在 0~1440 分钟（0=关闭）".to_string());
         }
         errs
     }
@@ -1091,6 +1105,28 @@ mod tests {
             serde_json::from_str(r#"["C:\\a", {"phrase":"w","path":"C:\\b"}]"#).unwrap();
         assert_eq!(v[0].path(), "C:\\a");
         assert_eq!(v[1].phrase(), "w");
+    }
+
+    #[test]
+    fn vault_auto_lock_defaults_clamps_and_legacy_compat() {
+        let mut s = Settings::default();
+        assert_eq!(s.vault_auto_lock_minutes, 10);
+        // 旧版 settings.json 没有该字段：serde default 补 10，不能回落整份默认。
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("vault_auto_lock_minutes");
+        let legacy: Settings = serde_json::from_value(v).expect("旧配置必须兼容");
+        assert_eq!(legacy.vault_auto_lock_minutes, 10);
+        s.vault_auto_lock_minutes = -5;
+        s.normalize();
+        assert_eq!(s.vault_auto_lock_minutes, 0);
+        s.vault_auto_lock_minutes = 1441;
+        assert!(s.validate().iter().any(|e| e.contains("自动锁定")));
+        s.vault_auto_lock_minutes = 99999;
+        s.normalize();
+        assert_eq!(s.vault_auto_lock_minutes, 1440);
+        assert!(!s.validate().iter().any(|e| e.contains("自动锁定")));
+        s.vault_auto_lock_minutes = 15;
+        assert!(!s.validate().iter().any(|e| e.contains("自动锁定")));
     }
 
     #[test]

@@ -1985,6 +1985,8 @@ fn vault_lock_flow(state: &mut State, deps: &LogicDeps,
     if !begin_vault_op(state, deps, VaultOp::Lock) {
         return;
     }
+    // 锁定即隐私闭环：先关填充下拉窗与待开请求，再清会话/缓存。
+    fill_hide(state, deps);
     let exe = state.vault.exe().to_path_buf();
     state.vault = Vault::new(&exe);
     state.vault_cache = VaultCache::default();
@@ -2364,6 +2366,8 @@ struct State {
     vault_autotype: bool,
     /// Vault 热键上次触发时刻（WM_HOTKEY 按住连发去抖，与 Toggle 的表分开记）。
     vault_show_at: Option<std::time::Instant>,
+    /// 自动锁定最近一次触发时刻（失败/状态未刷新时 60s 内不重复触发）。
+    vault_autolock_cooldown_at: Option<std::time::Instant>,
     /// 钥匙按钮当前态（show + 锚点；探针重复投递去重 + 跟随移动用）。
     vaultkey_state: (bool, i32, i32),
     /// 账号填充下拉窗会话态（独立于主弹窗；贴输入框下沿）。
@@ -2546,6 +2550,7 @@ impl State {
             vault_msg: String::new(),
             vault_autotype: false,
             vault_show_at: None,
+            vault_autolock_cooldown_at: None,
             vaultkey_state: (false, 0, 0),
             fill_visible: false,
             fill_items: Vec::new(),
@@ -2968,6 +2973,10 @@ fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str, value: &str) -
         },
         "inlinemode" => match one_of(value, &["smart", "prefix", "contains"]) {
             Some(v) => s.inline_match_mode = v.to_string(),
+            None => return false,
+        },
+        "vault-autolock" => match one_of(value, &["0", "5", "10", "15", "30", "60"]) {
+            Some(v) => s.vault_auto_lock_minutes = v.parse().unwrap_or(10),
             None => return false,
         },
         // 界面语言：即时生效（apply_live_settings 里同步 i18n 全局语言）。
@@ -4464,6 +4473,7 @@ fn handle(
                         fill_hide(state, deps);
                     }
                     VaultOp::Login | VaultOp::Unlock | VaultOp::HelloUnlock => {
+                        state.vault_autolock_cooldown_at = None;
                         if let Some(s) = res.session {
                             // 记住设备开着：会话顺手存 DPAPI（防后台线程存失败漏网）。
                             if state.settings.vault_hello_remember {
@@ -8671,6 +8681,140 @@ fn fill_focus_tick(state: &mut State, deps: &LogicDeps) {
     }
 }
 
+/// 纯函数：自动锁定是否到点（minutes=0 关闭；仅已解锁且空闲/锁屏触发）。
+/// `busy=true`（正在登录/解锁/同步等）时不抢锁，避免打断操作。
+fn vault_autolock_due(
+    minutes: i64,
+    idle_secs: u64,
+    session_locked: bool,
+    unlocked: bool,
+    busy: bool,
+) -> bool {
+    if minutes <= 0 || !unlocked || busy {
+        return false;
+    }
+    session_locked || idle_secs >= (minutes as u64).saturating_mul(60)
+}
+
+/// 系统级空闲秒数（Windows GetLastInputInfo；非 Windows 返回 0，由平台能力扩展）。
+#[cfg(windows)]
+fn system_idle_secs() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let ok = unsafe { GetLastInputInfo(&mut lii) };
+    if ok.as_bool() {
+        let now = unsafe { GetTickCount() };
+        return (now.wrapping_sub(lii.dwTime) / 1000) as u64;
+    }
+    0
+}
+
+#[cfg(not(windows))]
+fn system_idle_secs() -> u64 {
+    0
+}
+
+/// 当前会话是否处于锁屏/切换状态（Windows WTS SessionFlags；无法判断返回 None）。
+/// 直接链接 wtsapi32，避免为一个只读探测引入额外 windows feature。
+#[cfg(windows)]
+fn system_session_locked() -> Option<bool> {
+    use std::ffi::c_void;
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQuerySessionInformationW(
+            hserver: *mut c_void,
+            sessionid: u32,
+            wtsinfoclass: i32,
+            ppbuffer: *mut *mut u16,
+            pbytesreturned: *mut u32,
+        ) -> i32;
+        fn WTSFreeMemory(pmemory: *mut c_void);
+    }
+    const WTS_CURRENT_SERVER_HANDLE: *mut c_void = std::ptr::null_mut();
+    const WTS_CURRENT_SESSION: u32 = 0xFFFF_FFFF;
+    const WTS_SESSION_INFO_EX: i32 = 25;
+    let mut buf: *mut u16 = std::ptr::null_mut();
+    let mut bytes: u32 = 0;
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTS_SESSION_INFO_EX,
+            &mut buf,
+            &mut bytes,
+        )
+    };
+    if ok == 0 || buf.is_null() || bytes < 20 {
+        return None;
+    }
+    // WTSINFOEXW：DWORD Level + 4 字节对齐填充，Data.Level1 的 SessionId 在
+    // 偏移 8、SessionState 12、SessionFlags 16（实测本机解锁态=1）。
+    let flags = unsafe { std::ptr::read_unaligned(buf.add(8) as *const i32) };
+    unsafe { WTSFreeMemory(buf as *mut c_void) };
+    match flags {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn system_session_locked() -> Option<bool> {
+    None
+}
+
+/// 自动锁定周期检查（check_foreground 200ms tick 驱动）：
+/// 空闲超时或系统锁屏 → 自动走 `vault_lock_flow`（清缓存/会话/隐藏填充窗）。
+/// 60s 冷却防锁失败/状态刷新滞后导致每拍重入；日志只记原因与空闲秒数。
+fn vault_autolock_tick(state: &mut State, deps: &LogicDeps) {
+    if !state.settings.vault_enabled {
+        return;
+    }
+    let minutes = state.settings.vault_auto_lock_minutes;
+    if minutes <= 0 {
+        return;
+    }
+    if state.vault_busy || state.vault_check_busy {
+        return;
+    }
+    if !vault_is_unlocked(state) {
+        state.vault_autolock_cooldown_at = None;
+        return;
+    }
+    if state
+        .vault_autolock_cooldown_at
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+    {
+        return;
+    }
+    let locked = system_session_locked().unwrap_or(false);
+    let idle = system_idle_secs();
+    if vault_autolock_due(minutes, idle, locked, true, false) {
+        state.vault_autolock_cooldown_at = Some(std::time::Instant::now());
+        crate::win_popup::append_debug_log(
+            "vaultkey_watch.log",
+            &format!(
+                "autolock reason={} idle_secs={idle}",
+                if locked { "session-lock" } else { "idle" }
+            ),
+        );
+        vault_lock_flow(state, deps);
+        notify(
+            state,
+            deps,
+            crate::i18n::t(if locked {
+                "密码库已自动锁定（系统锁屏）"
+            } else {
+                "密码库已自动锁定（空闲超时）"
+            }),
+        );
+    }
+}
+
 /// 下拉窗确认填充（鼠标点行 / 回车当前行）：锁态走解锁弹窗，
 /// 否则全填序列（UIA 直填优先，回落剪贴板；与 `bw ` 行同一条通道）。
 fn fill_pick(
@@ -11679,6 +11823,8 @@ fn check_foreground(
     fj_follow_tick(state, deps);
     // 密码库填充窗：焦点短抖动 350ms 去抖后的隐藏收尾。
     fill_focus_tick(state, deps);
+    // 密码库自动锁定：空闲超时或系统锁屏/会话切换（200ms tick 轮询）。
+    vault_autolock_tick(state, deps);
 }
 
 /// Picker 跟随兜底 tick（WPF 500ms timer 的轻量版，200ms 粒度）：
@@ -18889,7 +19035,30 @@ mod tests {
         assert_eq!(s.inline_match_mode, "prefix");
         assert!(cfg_choice_apply(&mut s, "inlinemode", "contains"));
         assert_eq!(s.inline_match_mode, "contains");
+        // 密码库自动锁定：仅接受预设分钟档位，非法值拒收。
+        assert_eq!(s.vault_auto_lock_minutes, 10);
+        assert!(cfg_choice_apply(&mut s, "vault-autolock", "30"));
+        assert_eq!(s.vault_auto_lock_minutes, 30);
+        assert!(cfg_choice_apply(&mut s, "vault-autolock", "0"));
+        assert_eq!(s.vault_auto_lock_minutes, 0);
+        assert!(!cfg_choice_apply(&mut s, "vault-autolock", "7"));
+        assert!(!cfg_choice_apply(&mut s, "vault-autolock", "-1"));
+        assert_eq!(s.vault_auto_lock_minutes, 0);
         assert!(!cfg_choice_apply(&mut s, "nope", "x"));
+    }
+
+    #[test]
+    fn vault_autolock_due_rules() {
+        // 0 = 关闭，即使锁屏也不触发。
+        assert!(!vault_autolock_due(0, 99999, true, true, false));
+        // 未解锁/忙碌中不抢锁。
+        assert!(!vault_autolock_due(10, 99999, false, false, false));
+        assert!(!vault_autolock_due(10, 99999, true, true, true));
+        // 空闲不到阈值不锁；到点即锁。
+        assert!(!vault_autolock_due(10, 599, false, true, false));
+        assert!(vault_autolock_due(10, 600, false, true, false));
+        // 系统锁屏无视空闲时长直接触发。
+        assert!(vault_autolock_due(10, 0, true, true, false));
     }
 
     #[test]

@@ -124,7 +124,7 @@
   - 验收：各状态下设置页入口/文案正确；自检结果可见；i18n 覆盖。
   - 备注：`ux_status.rs` 新增 `VaultStage::Error`（探活 Err/未知 status 直入 Error，不再伪装 Locked）；`section.rs` 每阶段补状态摘要+下一步，Error 阶段主操作「重试」+「运行自检」，所有启用阶段常驻「运行自检」只读动作；`logic.rs` 新增 `VaultSelfCheckDone` 异步自检（CLI `--version`、bw 状态、`VaultHealth` serve 健康/最近错误，结果写入 `vault_msg` 常驻显示 + toast，后台线程不堵 UI），`vault-retry` 重试探活；新文案补英文词条；单测新增 `vault_selfcheck_summary_is_complete_and_redacted`、Error 阶段行快照与自检行断言，app 380 passed。
 
-- [ ] **WP2.5 自动锁定与隐私闭环**
+- [x] **WP2.5 自动锁定与隐私闭环**（2026-12-27：`vault_auto_lock_minutes` 默认 10 / clamp 0..=1440 / validate 卡线 + 旧配置 serde 兼容；`section.rs` 高级配置新增「自动锁定」下拉（0/5/10/15/30/60 分钟）+ i18n；`logic.rs` `vault_autolock_tick` 随 `check_foreground` 200ms tick 轮询，`vault_autolock_due` 纯函数判定空闲超时/系统锁屏，Windows `GetLastInputInfo` + `wtsapi32!WTSQuerySessionInformationW(WTSSessionInfoEx)` 直读 SessionFlags（实测本机解锁态偏移 16=1，锁屏=0），触发后走 `vault_lock_flow` 且立即 `fill_hide` + 清缓存/会话，60s 冷却防重入，日志只记 reason/idle_secs；VaultOpDone 登录/解锁成功清冷却；新增单测 `vault_auto_lock_defaults_clamps_and_legacy_compat`/`vault_autolock_due_rules` + cfg choice 白名单测试，app 382 passed / 6 ignored。真实锁屏/会话切换 30s 内实机验收归入 WP3.2。）
   - 改动：`settings.rs` / `section.rs` / `logic.rs` / `i18n.rs`。
   - 内容：新增 `vault_auto_lock_minutes`（0=关闭，默认如 10 分钟；归一 clamp）；空闲计时与系统休眠/锁屏后自动 `bw lock`（Windows 至少覆盖锁屏/会话切换，macOS 按现有平台能力）；锁定后清缓存/会话并隐藏填充窗；设置页可配。
   - 验收：单测覆盖计时/clamp/配置兼容；真机锁屏或模拟锁屏 30s 内状态转 Locked；密码库日志无秘密。
