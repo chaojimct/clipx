@@ -64,6 +64,7 @@ mod i18n;
 mod onboarding;
 mod vault_key;
 mod win_popup;
+mod win_icon;
 #[cfg(target_os = "macos")]
 mod mac_win;
 #[cfg(target_os = "macos")]

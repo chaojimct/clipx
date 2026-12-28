@@ -9714,7 +9714,14 @@ pub(crate) fn hwnd_raw(window: &Window) -> Option<isize> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let handle = HasWindowHandle::window_handle(window).ok()?;
         match handle.as_raw() {
-            RawWindowHandle::Win32(raw) => Some(raw.hwnd.get() as isize),
+            RawWindowHandle::Win32(raw) => {
+                let raw_hwnd = raw.hwnd.get() as isize;
+                // 这里是全库窗口句柄的唯一出口：顺手把标题栏/Alt-Tab/任务栏要的
+                // 图标挂上（每个 hwnd 只做一次，内部有缓存）。否则窗口没有图标，
+                // 任务栏和 Alt-Tab 里都是一张白纸。
+                crate::win_icon::apply_once(raw_hwnd);
+                Some(raw_hwnd)
+            }
             _ => None,
         }
     }

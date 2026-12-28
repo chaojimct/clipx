@@ -2,6 +2,20 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.2 — 2026-12-28
+
+**安装后终于有图标了（exe 资源 + 每个窗口 + 安装包）**
+
+- **根因（三处都缺，不是一处）**：
+  - 仓库里早有 `crates/clipx-app/app.rc`（`1 ICON "assets/clipboard.ico"`，WPF 时代的图标），但当年负责编译它的 build 脚本在后续重构里被删掉了 —— `app.rc` 从此是孤儿文件，**exe 根本没编进图标资源**，于是资源管理器、Windows 搜索、任务栏、文件属性全是系统默认的空白图标；exe 也没有 VERSIONINFO（文件说明 / 产品名称 / 版本全空）。
+  - 运行期从未设过 `WM_SETICON`，即便 exe 有图标，窗口标题栏 / Alt-Tab / 任务栏按钮也拿不到。
+  - `scripts/clipx.iss` 没有 `SetupIconFile`，快捷方式也没有 `IconFilename`，所以安装器本身、开始菜单 / 桌面快捷方式、控制面板「应用」列表同样是空白图标。
+- **修复**：
+  - 新增 `crates/clipx-app/build.rs`：按 `CARGO_PKG_VERSION` **生成** `.rc`（`1 ICON` 与 `app.rc` 同一 id）+ VERSIONINFO（FileDescription / ProductName / FileVersion / OriginalFilename），再交给 `embed-resource`（workspace 已有依赖，不新增 crate）编译进 exe；`#[cfg(windows)]` 门控，mac/Linux 构建不碰资源编译器。版本号由 Cargo.toml 派生，不再手抄；`.rc` 里路径统一换正斜杠（反斜杠是 rc 的转义符，`\t` 会被吃成 TAB，rc 报 `RC2135` 找不到文件）。
+  - 新增 `crates/clipx-app/src/win_icon.rs`：自带 ICO 目录解析（不依赖 `image` 的 ico feature），按 16 / 48 各取最合适尺寸，用 `CreateIconFromResourceEx` 造 HICON，并挂在全库窗口句柄唯一出口 `gpui_popup::hwnd_raw()` 上（`WM_SETICON` 大/小图标，同一 hwnd 只做一次；HICON 进程内常驻，因为 `WM_SETICON` 不接管所有权）。3 项单测：真解析自带 ico（含 PNG 载荷与 256 的宽度 0 约定）、尺寸选择不许把小图标选成大的、坏容器（空 / 光标类型 / 偏移越界）拒绝且不 panic。
+  - `scripts/clipx.iss`：`[Setup]` 加 `SetupIconFile=..\crates\clipx-app\assets\clipboard.ico`；`[Icons]` 给开始菜单与桌面快捷方式加 `IconFilename: "{app}\clipx.exe"`；`#ifndef AppVersion` / `VersionInfoVersion` 默认值同步到 0.16.2。
+- **测试与验收**：`cargo test -p clipx-app --bin clipx --quiet` → **406 passed / 0 failed / 6 ignored**（原 403 + 3 项图标）；`cargo check --workspace --all-targets` 通过；构建后 `ExtractIconEx` 从 exe 取到图标句柄、`VersionInfo` 有 FileDescription / ProductName / FileVersion，说明资源真的进了二进制（不是改完就算）。
+
 ## v0.16.1 — 2026-12-28
 
 **托盘「修复剪贴板」+ 检查更新两个体验硬伤（黑窗、进度提示反复弹起）**
