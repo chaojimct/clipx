@@ -864,6 +864,55 @@ const EN: &[(&str, &str)] = &[
     ("再点一次确认清空", "Click again to clear"),
     ("关于 clipx", "About clipx"),
     ("新手引导", "Feature tour"),
+    // ---- 托盘：修复剪贴板（clip_repair）----
+    ("修复剪贴板", "Repair clipboard"),
+    ("正在检查剪贴板…", "Checking clipboard…"),
+    (
+        "剪贴板正常：复制 / 粘贴都能用，不需要修复",
+        "Clipboard is healthy: copy / paste work, no repair needed",
+    ),
+    (
+        "已修复：结束卡死的 {} 后剪贴板恢复正常",
+        "Repaired: clipboard works again after ending the stuck {}",
+    ),
+    (
+        "剪贴板被 {}（PID {}）占着，可能它卡住了：30 秒内再点一次托盘「修复剪贴板」，将强制结束它并修复",
+        "Clipboard is held by {} (PID {}), which may be stuck: click “Repair clipboard” in the tray again within 30 seconds to force it closed and repair.",
+    ),
+    ("正在结束占用的 {}…", "Ending the holder {}…"),
+    (
+        "剪贴板已经恢复正常，不需要再结束任何程序",
+        "Clipboard is healthy again; nothing needs to be ended",
+    ),
+    ("已修复：结束 {} 后剪贴板恢复正常", "Repaired: clipboard works again after ending {}"),
+    (
+        "剪贴板仍被 {}（PID {}）占着；先关掉该程序再试一次",
+        "Clipboard is still held by {} (PID {}); close that app and try again",
+    ),
+    ("强制修复失败：{}", "Force repair failed: {}"),
+    (
+        "占用者已变化（现在是 {}），请重新点一次「修复剪贴板」",
+        "The holder changed (now {}); click “Repair clipboard” again",
+    ),
+    ("修复失败：{}", "Repair failed: {}"),
+    (
+        "当前平台不需要剪贴板修复（独占问题只出现在 Windows）",
+        "No clipboard repair needed on this platform (exclusive locking is Windows-only)",
+    ),
+    (
+        "找不到占用进程，但剪贴板仍然打不开",
+        "No holder found, but the clipboard still cannot be opened",
+    ),
+    (
+        "占用者就是 clipx 自己（请重开一次 clipx）",
+        "The holder is clipx itself (please restart clipx)",
+    ),
+    ("打不开进程 {}：{}", "Cannot open process {}: {}"),
+    ("结束进程 {} 失败：{}", "Failed to end process {}: {}"),
+    (
+        "已结束 {}，但剪贴板仍被占用（可能还有另一个占用者）",
+        "Ended {}, but the clipboard is still held (there may be another holder)",
+    ),
 ];
 
 /// 新手引导（onboarding）英文词典：键是引导页里的中文原文。
@@ -1621,6 +1670,31 @@ mod tests {
         assert_eq!(tf("未收录的动态文本"), "未收录的动态文本");
         set_lang(Lang::ZhCn);
         assert_eq!(t("剪贴板"), "剪贴板");
+    }
+
+    #[test]
+    fn clipboard_repair_strings_are_localized() {
+        // 托盘「修复剪贴板」这一组（clip_repair + logic）必须有简/繁/英三套。
+        assert_eq!(tr(Lang::En, "修复剪贴板"), "Repair clipboard");
+        assert_eq!(
+            tr(Lang::En, "正在检查剪贴板…"),
+            "Checking clipboard…"
+        );
+        assert_eq!(
+            tr(Lang::En, "剪贴板正常：复制 / 粘贴都能用，不需要修复"),
+            "Clipboard is healthy: copy / paste work, no repair needed"
+        );
+        assert!(to_tw("修复剪贴板").contains("剪貼簿"));
+        // 模板词条填充：{}/占位按顺序落位。
+        let _g = test_lang_lock();
+        set_lang(Lang::ZhCn);
+        assert_eq!(f1("已修复：结束卡死的 {} 后剪贴板恢复正常", "rdpclip.exe"), "已修复：结束卡死的 rdpclip.exe 后剪贴板恢复正常");
+        set_lang(Lang::En);
+        assert_eq!(
+            f2("剪贴板被 {}（PID {}）占着，可能它卡住了：30 秒内再点一次托盘「修复剪贴板」，将强制结束它并修复", "a.exe", 7),
+            "Clipboard is held by a.exe (PID 7), which may be stuck: click “Repair clipboard” in the tray again within 30 seconds to force it closed and repair."
+        );
+        set_lang(Lang::ZhCn);
     }
 }
 

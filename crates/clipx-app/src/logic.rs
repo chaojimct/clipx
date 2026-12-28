@@ -205,6 +205,12 @@ pub enum AppEvt {
     TrayPause,
     /// 托盘：清空历史（两段确认）
     TrayClear,
+    /// 托盘：修复剪贴板（体检 + 结束卡死的剪贴板链，见 clip_repair）
+    TrayRepairClipboard,
+    /// 后台体检/修复完成回投
+    ClipRepairDone(crate::clip_repair::RepairOutcome),
+    /// 两段确认的第二段：强制结束指定的占用进程（后台执行，结果走 ClipRepairForced）
+    ClipRepairForced(crate::clip_repair::RepairOutcome),
     /// 后台进程枚举完成（统一窗口排除区；旧窗分支已删除）
     SettingProcs(Vec<String>),
     ExclAdd,
@@ -2280,6 +2286,9 @@ struct State {
     toast_visible: bool,
     /// 提示条自动收起时刻（None = 常驻，等流程自己收，如下载中）
     toast_hide_at: Option<std::time::Instant>,
+    /// 「修复剪贴板」两段确认：上次报告的普通占用者（pid + 报告时刻）。
+    /// 30 秒内再点一次同一占用者才强杀，避免一键误杀用户正在用的程序。
+    clip_repair_armed: Option<(u32, std::time::Instant)>,
     /// 设置窗口草稿态（Phase A）
     settings_win: crate::settings_win::WinState,
     /// 老版 WPF 现状（迁移收尾：「设置 → 关于」页展示与停用入口）。
@@ -2494,6 +2503,7 @@ impl State {
             notice: String::new(),
             toast_visible: false,
             toast_hide_at: None,
+            clip_repair_armed: None,
             clear_armed_at: None,
             qf: crate::explorer_quickfind::QfPlugin::default(),
             fj: crate::filejump::FjState::default(),
@@ -4326,6 +4336,123 @@ fn handle(
         }
         AppEvt::TrayClear => {
             tray_clear_flow(state, deps);
+        }
+        AppEvt::TrayRepairClipboard => {
+            // 体检 + 修复放后台（最坏约 3 秒，含进程结束后的复检），先给个「在查」的反馈。
+            toast(
+                state,
+                deps,
+                "clipx",
+                crate::i18n::t("正在检查剪贴板…"),
+                None,
+                false,
+            );
+            let tx = deps.evt_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(AppEvt::ClipRepairDone(crate::clip_repair::repair()));
+            });
+        }
+        AppEvt::ClipRepairDone(outcome) => {
+            use crate::clip_repair::RepairOutcome as R;
+            match outcome {
+                R::Healthy => {
+                    state.clip_repair_armed = None;
+                    notify_always(
+                        state,
+                        deps,
+                        "剪贴板正常：复制 / 粘贴都能用，不需要修复",
+                        false,
+                    );
+                }
+                R::Repaired { name } => {
+                    state.clip_repair_armed = None;
+                    notify_always(
+                        state,
+                        deps,
+                        crate::i18n::f1("已修复：结束卡死的 {} 后剪贴板恢复正常", name),
+                        false,
+                    );
+                }
+                R::Locked { name, pid } => {
+                    // 普通应用占着剪贴板：第一次只报告 + 武装，30 秒内再点一次才强杀。
+                    let armed = state
+                        .clip_repair_armed
+                        .map(|(p, at)| p == pid && at.elapsed() < std::time::Duration::from_secs(30))
+                        .unwrap_or(false);
+                    if armed {
+                        state.clip_repair_armed = None;
+                        let ending = crate::i18n::f1("正在结束占用的 {}…", &name);
+                        toast(state, deps, "clipx", &ending, None, false);
+                        let tx = deps.evt_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(AppEvt::ClipRepairForced(
+                                crate::clip_repair::force_kill(pid),
+                            ));
+                        });
+                    } else {
+                        state.clip_repair_armed = Some((pid, std::time::Instant::now()));
+                        notify_always(
+                            state,
+                            deps,
+                            crate::i18n::f2(
+                                "剪贴板被 {}（PID {}）占着，可能它卡住了：30 秒内再点一次托盘「修复剪贴板」，将强制结束它并修复",
+                                name,
+                                pid,
+                            ),
+                            true,
+                        );
+                    }
+                }
+                R::Failed { reason } => {
+                    state.clip_repair_armed = None;
+                    notify_always(state, deps, crate::i18n::f1("修复失败：{}", reason), true)
+                }
+                R::Unsupported => {
+                    state.clip_repair_armed = None;
+                    notify_always(
+                        state,
+                        deps,
+                        "当前平台不需要剪贴板修复（独占问题只出现在 Windows）",
+                        false,
+                    )
+                }
+            }
+        }
+        AppEvt::ClipRepairForced(outcome) => {
+            use crate::clip_repair::RepairOutcome as R;
+            match outcome {
+                R::Healthy => notify_always(
+                    state,
+                    deps,
+                    "剪贴板已经恢复正常，不需要再结束任何程序",
+                    false,
+                ),
+                R::Repaired { name } => notify_always(
+                    state,
+                    deps,
+                    crate::i18n::f1("已修复：结束 {} 后剪贴板恢复正常", name),
+                    false,
+                ),
+                R::Locked { name, pid } => notify_always(
+                    state,
+                    deps,
+                    crate::i18n::f2(
+                        "剪贴板仍被 {}（PID {}）占着；先关掉该程序再试一次",
+                        name,
+                        pid,
+                    ),
+                    true,
+                ),
+                R::Failed { reason } => {
+                    notify_always(state, deps, crate::i18n::f1("强制修复失败：{}", reason), true)
+                }
+                R::Unsupported => notify_always(
+                    state,
+                    deps,
+                    "当前平台不需要剪贴板修复（独占问题只出现在 Windows）",
+                    false,
+                ),
+            }
         }
         AppEvt::SettingProcs(names) => {
             // 统一窗口排除区进程拾取（旧窗分支已随旧窗删除）。
@@ -15056,6 +15183,23 @@ fn notify_error(state: &mut State, deps: &LogicDeps, msg: impl Into<String>) {
     let msg = crate::i18n::tf(&raw);
     state.notice = msg.clone();
     toast(state, deps, crate::i18n::t("操作失败"), &msg, None, true);
+    refresh_tray(state, deps);
+}
+
+/// 托盘动作的「一定有反馈」提示：跳过系统通知，直接落到自绘提示条。
+///
+/// 托盘点完没有任何可见反应是最糟的体验，而系统通知可能被系统设置关掉、
+/// 或被「专注助手」折进通知中心，所以这类结果一律自绘。
+fn notify_always(state: &mut State, deps: &LogicDeps, msg: impl Into<String>, is_error: bool) {
+    let raw: String = msg.into();
+    let msg = crate::i18n::tf(&raw);
+    state.notice = msg.clone();
+    let title = if is_error {
+        crate::i18n::t("操作失败")
+    } else {
+        "clipx"
+    };
+    toast(state, deps, title, &msg, None, is_error);
     refresh_tray(state, deps);
 }
 

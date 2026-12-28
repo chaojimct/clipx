@@ -11014,6 +11014,40 @@ const TOAST_H: f32 = 96.0;
 const TOAST_ANIM: f32 = 0.22;
 const TOAST_INNER_W: f32 = TOAST_W - 24.0;
 
+/// 一条新的提示消息进来后，窗口该怎么处理。
+///
+/// 拆成纯函数是为了能单测：更新下载每 tick 都会发一条 `Show`，如果每条都
+/// 「重置入场动画 + 重铺窗口」，用户看到的就是提示条在右下角反复弹起 / 一直闪
+/// （2026-12-28 用户报的第二个问题）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastPlan {
+    /// 从没显示过（或正在退场）：播入场动画 + 重铺窗口
+    Enter,
+    /// 同一个进度提示续推：只换文字/进度，不动位置和动画
+    InPlace,
+    /// 已显示时被新内容替换：只换内容，不重播动画、不重铺
+    Replace,
+    /// 已显示但要换明暗/材质：换内容 + 重铺窗口（不重播动画）
+    ReplaceAndRestyle,
+}
+
+/// 决定提示条窗口的处理方式（纯判定，逐组合单测）。
+pub(crate) fn plan_toast(was_shown: bool, same_progress: bool, theme_changed: bool) -> ToastPlan {
+    if !was_shown {
+        ToastPlan::Enter
+    } else if same_progress {
+        if theme_changed {
+            ToastPlan::ReplaceAndRestyle
+        } else {
+            ToastPlan::InPlace
+        }
+    } else if theme_changed {
+        ToastPlan::ReplaceAndRestyle
+    } else {
+        ToastPlan::Replace
+    }
+}
+
 struct Toast {
     title: String,
     body: String,
@@ -11089,6 +11123,15 @@ impl Toast {
     }
 
     fn apply(&mut self, req: logic::ToastReq, cx: &mut Context<Self>, ops: &mut Vec<ToastOp>) {
+        // 先把「这一条属于什么情况」判断出来，再改自身字段。
+        // - `was_shown`：提示条正稳定显示（既没隐藏也没在退场）
+        // - `same_progress`：同一个带进度的提示在续推（更新下载每 tick 来一条）
+        // - `theme_changed`：明暗/材质变了，窗口必须重铺亚克力
+        let was_shown = self.visible && !self.leaving;
+        let same_progress = was_shown && self.progress.is_some() && req.progress.is_some();
+        let theme_changed = self.dark != req.dark || self.glass != req.glass;
+        let plan = plan_toast(was_shown, same_progress, theme_changed);
+
         self.title = req.title;
         self.body = req.body;
         self.progress = req.progress;
@@ -11099,12 +11142,39 @@ impl Toast {
         self.gen = self.gen.wrapping_add(1);
         self.leaving = false;
         self.visible = true;
-        self.t = 0.0;
-        self.started = std::time::Instant::now();
-        ops.push(ToastOp::Place {
-            dark: self.dark,
-            glass: self.glass,
-        });
+
+        if same_progress {
+            // 原地续推：不动 `t` / `started`（否则入场动画每 tick 从头播一遍，
+            // 视觉上就是提示条在右下角一直闪），也不重铺窗口（每次重铺都会
+            // SetWindowPos + ShowWindow + 重设亚克力，看起来像反复弹起）。
+            match plan {
+                ToastPlan::ReplaceAndRestyle => ops.push(ToastOp::Place {
+                    dark: self.dark,
+                    glass: self.glass,
+                }),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 新提示：只有窗口本来没显示（或正在退场）才重播入场动画并重铺窗口；
+        // 已稳定显示时替换内容即可，避免同一个位置反复「弹」。
+        match plan {
+            ToastPlan::Enter => {
+                self.t = 0.0;
+                self.started = std::time::Instant::now();
+                ops.push(ToastOp::Place {
+                    dark: self.dark,
+                    glass: self.glass,
+                });
+            }
+            ToastPlan::ReplaceAndRestyle => ops.push(ToastOp::Place {
+                dark: self.dark,
+                glass: self.glass,
+            }),
+            ToastPlan::InPlace | ToastPlan::Replace => {}
+        }
         cx.notify();
 
         // 普通提示 4.2s 自动收起；带进度的由逻辑层显式 Hide。
@@ -11406,3 +11476,31 @@ fn place_toast(_raw: isize, _dark: bool, _glass: bool) {}
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn hide_toast(_raw: isize) {}
+
+#[cfg(test)]
+mod toast_plan_tests {
+    // 不用 `use super::*`：本模块的父级 `use gpui::*` 会把 gpui 的 `test`
+    // 属性宏带进作用域，`#[test]` 会解析成它并无限展开（recursion limit）。
+    use super::{plan_toast, ToastPlan};
+
+    /// 更新下载每 tick 一条 `Show`：真机上是「提示条一直闪 / 反复弹起」，
+    /// 这里把这几种组合固化成契约。
+    #[test]
+    fn toast_plan_keeps_progress_updates_in_place() {
+        // 从没显示 → 入场（只有这一次播动画 + 重铺窗口）
+        assert_eq!(plan_toast(false, false, false), ToastPlan::Enter);
+        assert_eq!(plan_toast(false, false, true), ToastPlan::Enter);
+        // 正在显示的进度条续推 → 原地改文字，不动动画、不重铺
+        assert_eq!(plan_toast(true, true, false), ToastPlan::InPlace);
+        // 明暗/材质变了才重铺（亚克力必须重设），但**不**重播入场
+        assert_eq!(plan_toast(true, true, true), ToastPlan::ReplaceAndRestyle);
+        // 已显示时换成别的提示 → 只换内容，不重播
+        assert_eq!(plan_toast(true, false, false), ToastPlan::Replace);
+    }
+
+    /// 退场中来的新提示要重新入场（`was_shown` 为 false 的那一支）。
+    #[test]
+    fn leaving_toast_reenters() {
+        assert_eq!(plan_toast(false, false, false), ToastPlan::Enter);
+    }
+}

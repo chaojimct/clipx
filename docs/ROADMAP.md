@@ -1,6 +1,6 @@
 # clipx 路线图
 
-> 状态：v2.8 · 2026-12-27 · 当前版本 **v0.16.0**（面向 Agent 的只读 MCP 服务：Streamable HTTP `127.0.0.1:52888` + `--mcp-stdio`、Bearer 令牌、5 个只读工具、设置页服务状态 / 工具清单 / 一键添加至 Claude Desktop·Cursor·VS Code·Windsurf·Claude Code、托盘直达、引导页插件步骤与 `docs/MCP.md` 同步）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 状态：v2.8 · 2026-12-27 · 当前版本 **v0.16.1**（托盘一键修复剪贴板 + 更新器黑窗/进度提示闪烁修复；0.16.0 为面向 Agent 的只读 MCP 服务：Streamable HTTP `127.0.0.1:52888` + `--mcp-stdio`、Bearer 令牌、5 个只读工具、设置页服务状态 / 工具清单 / 一键添加至 Claude Desktop·Cursor·VS Code·Windsurf·Claude Code、托盘直达、引导页插件步骤与 `docs/MCP.md` 同步）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 1. 当前状态
 

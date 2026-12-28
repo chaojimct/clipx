@@ -2,6 +2,19 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.1 — 2026-12-28
+
+**托盘「修复剪贴板」+ 检查更新两个体验硬伤（黑窗、进度提示反复弹起）**
+
+- **托盘「修复剪贴板」（新模块 `crates/clipx-app/src/clip_repair.rs`）**：
+  - 系统剪贴板是进程间**独占句柄**：只要有程序 `OpenClipboard` 后没 `CloseClipboard`（远程桌面重定向进程 `rdpclip.exe` 卡死最常见），全系统复制 / 粘贴同时失效，Win32 只回 `ERROR_ACCESS_DENIED`，用户看不出是谁占着。
+  - 菜单项位于「清空历史」之下：体检用「轮询 `OpenClipboard`」判定（240ms 起，交接瞬间的单次失败不算坏），占用者按 `GetOpenClipboardWindow` → `GetClipboardOwner` → hwnd → pid → 进程名 + 窗口类定位；**只有进程名是 `rdpclip(.exe)`（远程桌面剪贴板重定向）才结束它**并在 1.6s 内复检——窗口类 `CLIPBRDWNDCLASS` 不算判据（实测微信也用它注册监听窗，按类名杀会杀掉用户正在用的程序）；普通应用只如实报告「谁（PID 多少）占着」，**绝不自动强杀**：第一次点击只报告并「武装」该 pid，30 秒内再点一次同一占用者才走 `force_kill(pid)`（执行前重新确认占用者仍是这个 pid，避免误杀别的程序）；结果（健康 / 已修复 / 待确认 / 强制已修复 / 失败原因）走自绘提示条（`notify_always`，跳过可能被系统关掉的系统通知），并用 `Data/clip_repair.log` 留痕。
+  - 三语覆盖菜单、进行中、四类结果与两条失败模板；`clip_repair` 新增 3 项单测（链判定、探针不 panic、结果可记录）。
+- **检查更新不再弹 curl 黑窗**：`update.rs::download()` 的 `Command::new("curl")` 之前漏了 `CREATE_NO_WINDOW`（同文件其它 spawn 站点都已带），整个下载过程会开一个黑框 cmd 窗口。现补 `creation_flags(0x0800_0000)`，并新增真跑一遍 `download()` 的单测（用 `file://` 当源，走同一段 spawn + stderr 进度解析 + 落盘校验，无 curl 环境自动跳过，不假成功）。
+- **右下角进度提示不再反复弹起 / 一直闪**：根因是 `Toast::apply` 每次收到 `Show` 都重置 `t` / `started` 并重铺窗口（`SetWindowPos` + `ShowWindow` + 重设亚克力），而更新下载每 tick 都发一条 `Show`。现把判定抽成纯函数 `plan_toast()` 并固化 4 种处理：**入场**（仅首次或退场中：播动画 + 重铺）、**原地续推**（同一条进度提示：只换文字/进度，动画与位置都不动）、**替换**（已显示时换新内容：不重播）、**换明暗/材质**（只重铺不重播）。同时在下载侧做进度节流（百分比跨 1% 或 ≥250ms 才回投一条），把每秒几十次的刷新压到肉眼需要的频率。`gpui_popup` 新增 2 项计划单测。
+- **测试与验收**：`cargo test -p clipx-app --bin clipx --quiet` → **403 passed / 0 failed / 6 ignored**（原 400 + 新增 6 项里 3 项计入本版：链判定 + 探针 + 下载路径；i18n 与提示条计划用例同步补齐）；`cargo check -p clipx-app --bin clipx` 通过；本机 release 构建并热替换部署，验证托盘菜单出现「修复剪贴板」、点击后按预期给出「剪贴板正常」结果。
+
+
 ## v0.16.0 — 2026-12-27
 
 **对外 MCP 服务：把本机剪贴板历史以只读工具开放给 Agent，含入口、状态展示与一键接入**
