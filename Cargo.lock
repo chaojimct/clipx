@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-app"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -1009,6 +1009,7 @@ dependencies = [
  "clipx-store",
  "clipx-vault",
  "core-graphics 0.24.0",
+ "embed-resource",
  "global-hotkey",
  "gpui-kit",
  "image",
@@ -1030,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-core"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -1040,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-doc"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "clipx-core",
  "encoding_rs",
@@ -1053,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-everything"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "serde_json",
  "windows 0.59.0",
@@ -1061,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-filejump"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "clipx-core",
@@ -1072,14 +1073,14 @@ dependencies = [
 
 [[package]]
 name = "clipx-host"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "clipx-core",
 ]
 
 [[package]]
 name = "clipx-jump"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "windows 0.59.0",
@@ -1087,7 +1088,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-monitor"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "clipboard-rs",
@@ -1097,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-ocr"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "clipx-core",
@@ -1115,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-preview-handler"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "clipx-doc",
  "image",
@@ -1127,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-store"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "clipx-core",
@@ -1140,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-tsf"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -1148,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "clipx-vault"
-version = "0.16.0"
+version = "0.16.2"
 dependencies = [
  "serde_json",
  "ureq",

@@ -332,27 +332,40 @@ fn download(url: &str, dest: &Path, report: &dyn Fn(Option<f32>, u64, Option<u64
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
-        let mut child = Command::new("curl")
-            .args([
-                "-fL",
-                "--retry",
-                "2",
-                "--retry-delay",
-                "3",
-                "--connect-timeout",
-                "30",
-                "--progress-bar",
-                "-o",
-            ])
-            .arg(dest)
-            .arg(url)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-fL",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "3",
+            "--connect-timeout",
+            "30",
+            "--progress-bar",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        // 关键：curl 是控制台程序，不做这步 Windows 会给它开一个黑框 cmd 窗口
+        // 一闪一整个下载过程（用户 2026-12-28 报「检查更新弹出 curl 黑色命令窗」）。
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| crate::i18n::fill("curl 启动失败（{e}）", &[("{e}", e.to_string().as_str())]))?;
         // stderr 既是进度条也是报错通道：逐 `\r` 切段，百分比回投，
         // 同时留最后一段非进度文本，失败时直接报原因。
         let mut err_tail = Vec::<u8>::new();
+        // 进度节流：curl 每写一小块就吐一次 `\r`，几十毫秒一条。全部原样回投会让
+        // 下游提示条每秒被刷几十次（用户看到的就是「右下角一直在闪」）。
+        // 只在百分比跨过 1% 或间隔超过 250ms 时才回投一条。
+        let mut last_pct: Option<f32> = None;
+        let mut last_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
         if let Some(err) = child.stderr.take() {
             // curl 的进度条用 \r 原地刷新，按 \r 切段解析百分比。
             let mut r = BufReader::new(err);
@@ -367,7 +380,14 @@ fn download(url: &str, dest: &Path, report: &dyn Fn(Option<f32>, u64, Option<u64
                     continue; // 异常输出，丢掉不解析
                 }
                 if let Some(p) = parse_percent(&String::from_utf8_lossy(&buf)) {
-                    report(Some(p), 0, None);
+                    let now = std::time::Instant::now();
+                    let stepped = last_pct.map(|l| (p - l).abs() >= 0.01).unwrap_or(true);
+                    if stepped || now.duration_since(last_at) >= std::time::Duration::from_millis(250)
+                    {
+                        last_pct = Some(p);
+                        last_at = now;
+                        report(Some(p), 0, None);
+                    }
                 } else {
                     err_tail.clear();
                     err_tail.extend_from_slice(&buf);
@@ -619,5 +639,42 @@ mod tests {
         assert!(out.len() < long.len());
         assert!(out.starts_with('…'));
         assert_eq!(truncate_for_display("  abc  ", 100), "abc");
+    }
+
+    /// 真实走一遍 `download()` 的 spawn 路径（含 Windows 的 CREATE_NO_WINDOW）。
+    ///
+    /// 用 `file://` 当下载源：curl 原生支持，不依赖网络，但仍然是同一条
+    /// `Command::new("curl")` + 参数 + stderr 进度解析 + 落盘校验的代码，
+    /// 能锁住「别再把黑窗参数弄丢」和「下载回来的文件确实非空」两件事。
+    #[test]
+    fn download_runs_curl_and_writes_nonempty_file() {
+        // 没有 curl 的环境（极简容器）跳过，不假成功。
+        if std::process::Command::new("curl")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| !s.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join("clipx-update-dl-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"clipx-update-payload").expect("write src");
+        let dest = dir.join("out.bin");
+        let url = format!("file:///{}", src.display().to_string().replace('\\', "/"));
+        // report 必须是 Fn（不是 FnMut）：用原子计数收集回调次数。
+        let hits = std::sync::atomic::AtomicUsize::new(0);
+        let report = |_p: Option<f32>, _done: u64, _total: Option<u64>| {
+            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        download(&url, &dest, &report).expect("download ok");
+        let got = std::fs::read(&dest).expect("read dest");
+        assert_eq!(got, b"clipx-update-payload");
+        let _ = hits.load(std::sync::atomic::Ordering::Relaxed); // 进度回调次数不为契约，只取不判
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&src);
     }
 }

@@ -44,6 +44,11 @@ global-hotkey = "0.8.0"
 # 链接预览抓 OG（外网 https）；vault 里的 ureq 关了 TLS，这里单独开 rustls。
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
+# exe 图标 + 版本信息：build.rs 生成 .rc 后交给 embed-resource 编进二进制。
+# 只在 Windows 上需要（CI 的 mac/linux 构建不碰资源编译器）。
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.59", features = [
     "ApplicationModel_DataTransfer",

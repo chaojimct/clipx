@@ -1,14 +1,14 @@
 ; clipx Inno Setup（便携 Data/ 与 exe 同级）
 ; 先 cargo build -p clipx-app --release，再：
-;   iscc /DAppVersion=0.16.0 /DPublishDir=..\target\release scripts\clipx.iss
+;   iscc /DAppVersion=0.16.2 /DPublishDir=..\target\release scripts\clipx.iss
 ; AppVersion 可以带 SemVer 预发布后缀（开发树用 -dev，非正式发版）。
 ; Windows 文件版本（VersionInfoVersion）只能是 x.y.z.w 数字。
 
 #ifndef AppVersion
-  #define AppVersion "0.16.0"
+  #define AppVersion "0.16.2"
 #endif
 #ifndef VersionInfoVersion
-  #define VersionInfoVersion "0.16.0.0"
+  #define VersionInfoVersion "0.16.2.0"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\target\release"
@@ -26,7 +26,8 @@ AppVerName=clipx {#AppVersion}
 VersionInfoVersion={#VersionInfoVersion}
 VersionInfoProductVersion={#AppVersion}
 AppPublisher=clipx
-AppPublisherURL=https://github.com/chaojimct/clipboardx
+AppPublisherURL=https://chaojimct.github.io/clipx/
+AppSupportURL=https://github.com/chaojimct/clipx
 DefaultDirName={localappdata}\clipx
 DefaultGroupName=clipx
 DisableProgramGroupPage=yes
@@ -41,6 +42,9 @@ CloseApplications=force
 ; 不靠用户手动退托盘。注意它管不了「注入到别家对话框里」的 DLL，那是 restartreplace 的活。
 AppMutex=clipx-single-instance
 UninstallDisplayIcon={app}\clipx.exe
+; 安装器 / 控制面板「应用」列表 / 安装向导窗口的图标。
+; 之前没写这一项，安装包自己就是一张白纸图标（2026-12-28 用户报「没有图标」）。
+SetupIconFile=..\crates\clipx-app\assets\clipboard.ico
 MinVersion=10.0
 
 [Languages]
@@ -76,9 +80,11 @@ Source: "{#PublishDir}\DirectML.dll"; DestDir: "{app}"; Flags: ignoreversion ski
 Source: "{#PublishDir}\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist restartreplace uninsrestartdelete
 
 [Icons]
-Name: "{group}\clipx"; Filename: "{app}\clipx.exe"
+; IconFilename 显式指到 exe：exe 现在自带图标资源（build.rs 编进去），
+; 快捷方式不再退化成空白图标。
+Name: "{group}\clipx"; Filename: "{app}\clipx.exe"; IconFilename: "{app}\clipx.exe"
 Name: "{group}\卸载 clipx"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\clipx"; Filename: "{app}\clipx.exe"; Tasks: desktopicon
+Name: "{autodesktop}\clipx"; Filename: "{app}\clipx.exe"; IconFilename: "{app}\clipx.exe"; Tasks: desktopicon
 
 [Run]
 ; 静默安装（自动更新）也要启动新版本 → 去掉 skipifsilent，实现"更新后自动重启"。

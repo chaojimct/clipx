@@ -136,6 +136,7 @@ mod win {
     const ID_QUIT: usize = 6;
     const ID_ONBOARDING: usize = 7;
     const ID_MCP: usize = 8;
+    const ID_REPAIR: usize = 9;
 
     struct Shared {
         evt_tx: Sender<AppEvt>,
@@ -336,6 +337,7 @@ mod win {
             MF_STRING
         };
         append(menu, clear_flags, ID_CLEAR, &st.clear_label);
+        append(menu, MF_STRING, ID_REPAIR, crate::i18n::t("修复剪贴板"));
         append(menu, MF_SEPARATOR, 0, "");
         append(menu, MF_STRING, ID_SETTINGS, crate::i18n::t("设置"));
         append(menu, MF_STRING, ID_MCP, crate::i18n::t("MCP 服务"));
@@ -369,6 +371,9 @@ mod win {
             }
             ID_CLEAR => {
                 let _ = sh.evt_tx.send(AppEvt::TrayClear);
+            }
+            ID_REPAIR => {
+                let _ = sh.evt_tx.send(AppEvt::TrayRepairClipboard);
             }
             ID_SETTINGS => {
                 let _ = sh.evt_tx.send(AppEvt::OpenPlugin);

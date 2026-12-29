@@ -3,6 +3,7 @@
 mod tray;
 mod autostart;
 mod bw_pack;
+mod clip_repair;
 mod explorer_quickfind;
 mod explorer_shell;
 mod filejump;
@@ -63,6 +64,7 @@ mod i18n;
 mod onboarding;
 mod vault_key;
 mod win_popup;
+mod win_icon;
 #[cfg(target_os = "macos")]
 mod mac_win;
 #[cfg(target_os = "macos")]
@@ -305,6 +307,40 @@ fn main() -> Result<()> {
 
     if std::env::args().any(|a| a == "--bench") {
         return bench();
+    }
+
+    // 剪贴板体检（自检 / 支持用；窗口版没有控制台，结论落 Data\clip_probe.log）：
+    //   `--clip-probe`  只诊断，不改系统状态（打印是否可打开 + 占用者）
+    //   `--clip-repair` 走托盘同一条修复路径（只结束 rdpclip 这类系统剪贴板链）
+    //   `--clip-force`  连同 `--clip-repair` 使用 = 托盘第二段确认后的强制修复
+    //                   （结束当前占用者；仅供自检 / 支持，托盘里要用户二次点击）
+    if std::env::args().any(|a| a == "--clip-probe" || a == "--clip-repair") {
+        use crate::clip_repair::{current_holder, force_kill, probe_open, repair};
+        let free = probe_open(std::time::Duration::from_millis(240));
+        let holder = current_holder();
+        let holder_txt = holder
+            .as_ref()
+            .map(|h| format!("{} pid={} class={} kind={:?}", h.name, h.pid, h.class, h.kind))
+            .unwrap_or_else(|| "<none>".to_string());
+        crate::win_popup::write_data_log(
+            "clip_probe.log",
+            &format!("probe free={free} holder={holder_txt}"),
+        );
+        if std::env::args().any(|a| a == "--clip-repair") {
+            let outcome = if std::env::args().any(|a| a == "--clip-force") {
+                match holder {
+                    Some(h) => force_kill(h.pid),
+                    None => repair(),
+                }
+            } else {
+                repair()
+            };
+            crate::win_popup::write_data_log(
+                "clip_probe.log",
+                &format!("repair after: {outcome:?} free_now={}", probe_open(std::time::Duration::from_millis(240))),
+            );
+        }
+        return Ok(());
     }
 
     // mac AX 自检：`--ax-probe [秒]` 等待后打印前台应用焦点窗口的 AX 子树 + 焦点控件 + 光标矩形。
