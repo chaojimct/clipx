@@ -490,6 +490,9 @@ pub fn drain_mod_ring() -> String {
 /// 呼出时若修饰键仍按着，必须先松开再按下，鼠标多选才生效。
 static SHIFT_CLICK_OK: AtomicBool = AtomicBool::new(true);
 static CTRL_CLICK_OK: AtomicBool = AtomicBool::new(true);
+/// mac：呼出时已按着的 Cmd 要先松开，之后的 Cmd+单击才算多选。
+#[cfg(target_os = "macos")]
+static CMD_CLICK_OK: AtomicBool = AtomicBool::new(true);
 // 这里曾经有一个 `IGNORE_PHYS_MOD`（「呼出修饰键在 keyup 前忽略其物理态」）。
 // 2026-12-15 整块删除，原因是它把同一份真相用到了两个相反方向：
 //   - `hotkey_modifiers()` 把忽略位**并进**修饰键（"呼出键还没真松，轮选得认出 Alt"）；
@@ -530,6 +533,8 @@ static CLIPVK_TRACE: AtomicU32 = AtomicU32::new(0);
 pub fn arm_click_modifiers() {
     SHIFT_CLICK_OK.store(!SHIFT_HELD.load(Ordering::SeqCst), Ordering::SeqCst);
     CTRL_CLICK_OK.store(!CTRL_HELD.load(Ordering::SeqCst), Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    CMD_CLICK_OK.store(phys_mask() & crate::settings::MOD_WIN == 0, Ordering::SeqCst);
 }
 
 pub fn click_shift() -> bool {
@@ -537,6 +542,12 @@ pub fn click_shift() -> bool {
 }
 
 pub fn click_ctrl() -> bool {
+    #[cfg(all(target_os = "macos", not(test)))]
+    if CMD_CLICK_OK.load(Ordering::SeqCst)
+        && crate::modifier::held_any(crate::settings::MOD_WIN, 0, phys_mask())
+    {
+        return true;
+    }
     CTRL_HELD.load(Ordering::SeqCst) && CTRL_CLICK_OK.load(Ordering::SeqCst)
 }
 
@@ -740,7 +751,13 @@ mod mac_keycode_tests {
 ///
 /// 隐藏态（`modifier` 会话未开）恒 false，所以只有「弹窗可见 + 点行」有意义。
 pub fn summon_modifier_held() -> bool {
-    crate::modifier::held_any(crate::settings::MOD_ALT | crate::settings::MOD_WIN, latch_mask(), phys_mask())
+    // macOS：Option+单击入队；Cmd+单击留给多选（Control+单击在 mac 上是右键）。
+    let bits = if cfg!(target_os = "macos") {
+        crate::settings::MOD_ALT
+    } else {
+        crate::settings::MOD_ALT | crate::settings::MOD_WIN
+    };
+    crate::modifier::held_any(bits, latch_mask(), phys_mask())
 }
 
 /// 行点击是否走「入队 / 出队」手势（R5）：功能键还按着。
@@ -806,6 +823,8 @@ fn note_modifier(vk: u32, down: bool, injected: bool) {
                 }
             } else {
                 WIN_HELD.store(false, Ordering::SeqCst);
+                #[cfg(target_os = "macos")]
+                CMD_CLICK_OK.store(true, Ordering::SeqCst);
             }
         }
         _ => {}
@@ -818,6 +837,8 @@ fn clear_all_mod_latches() {
     WIN_HELD.store(false, Ordering::SeqCst);
     CTRL_CLICK_OK.store(true, Ordering::SeqCst);
     SHIFT_CLICK_OK.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    CMD_CLICK_OK.store(true, Ordering::SeqCst);
 }
 
 /// 弹窗标成可见之前调用。
@@ -1072,7 +1093,12 @@ pub fn cycle_nav_evt(vk: u32) -> Option<KeyEvt> {
 /// 重新按下也立即生效」同口径。
 pub fn cycle_nav_mod_held() -> bool {
     let clip_mod = CLIP_MOD.load(Ordering::SeqCst);
-    let bits = clip_mod | crate::settings::MOD_WIN;
+    // macOS 没有 Win+V 接管，MOD_WIN 即 Cmd：只认呼出热键自己的修饰键。
+    let bits = if cfg!(target_os = "macos") {
+        clip_mod
+    } else {
+        clip_mod | crate::settings::MOD_WIN
+    };
     bits != 0 && crate::modifier::held_any(bits, latch_mask(), phys_mask())
 }
 
@@ -1086,6 +1112,9 @@ fn cycle_nav_combo_mod() -> u32 {
         if (cur & clip_mod) == clip_mod {
             return clip_mod;
         }
+    }
+    if cfg!(target_os = "macos") {
+        return clip_mod;
     }
     crate::settings::MOD_WIN
 }

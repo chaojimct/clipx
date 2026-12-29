@@ -228,9 +228,15 @@ fn mode_line_a(dark: bool, m: BallMode) -> f32 {
 }
 
 fn font_ui() -> &'static str {
+    if cfg!(target_os = "macos") {
+        return ".SystemUIFont";
+    }
     "Segoe UI"
 }
 fn font_mono() -> &'static str {
+    if cfg!(target_os = "macos") {
+        return "Menlo";
+    }
     "Cascadia Mono"
 }
 
@@ -1489,6 +1495,9 @@ pub struct FloatBall {
     press_scale: f32,
     press_size: BallSize,
     press_win_origin: (i32, i32),
+    /// mac：本次拖动的弹窗跟随基准，松手时补最后一帧。
+    #[cfg(target_os = "macos")]
+    press_popup_base: Option<((i32, i32), (i32, i32))>,
     /// 本次按压是否已越过点击容差（由拖动轮询写入；拖动又拖回原处也算拖动）。
     press_moved: Option<Arc<AtomicBool>>,
     /// 本次按压会话是否仍有效：抬起结算或隐藏/菜单打开后置 false，旧轮询不得再结算。
@@ -1558,6 +1567,11 @@ impl FloatBall {
             crate::gpui_float::install_ball_hit_subclass(raw);
             crate::gpui_float::set_ball_hit_size(BallSize::Medium);
             // 先默认整窗穿透：显示时 `show_balloon_at_ball` 会按光标位置立即重新同步。
+            crate::gpui_float::set_ball_click_through(raw, true);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::gpui_float::set_ball_hit_size(BallSize::Medium);
             crate::gpui_float::set_ball_click_through(raw, true);
         }
 
@@ -1656,6 +1670,8 @@ impl FloatBall {
             press_scale: 1.0,
             press_size: BallSize::Medium,
             press_win_origin: (0, 0),
+            #[cfg(target_os = "macos")]
+            press_popup_base: None,
             press_moved: None,
             press_alive: None,
             hovered: false,
@@ -1823,7 +1839,7 @@ impl FloatBall {
         if prev.popup_open != frame.popup_open {
             self.pending_click = None;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::gpui_float::set_ball_hit_size(frame.size);
 
         if !show {
@@ -2052,6 +2068,14 @@ impl FloatBall {
         self.press_t = self.press_t.retarget(now, 0.0, 200.0);
         self.kick_animation(cx);
         cx.notify();
+        #[cfg(target_os = "macos")]
+        if let Some((base_ball, base_popup)) = self.press_popup_base.take() {
+            if dragged && click_ball != base_ball {
+                let (px_, py_) =
+                    crate::float_ball::popup_follow_pos(base_ball, base_popup, click_ball);
+                crate::gpui_popup::queue_popup_follow_move(px_, py_);
+            }
+        }
         if dragged {
             let _ = self.evt_tx.send(AppEvt::FloatBallMoved(click_ball.0, click_ball.1));
         } else if double_click {
@@ -2115,6 +2139,10 @@ impl FloatBall {
         self.press_scale = press_scale;
         self.press_size = size;
         self.press_win_origin = (ox, oy);
+        #[cfg(target_os = "macos")]
+        {
+            self.press_popup_base = popup_base;
+        }
         let moved_flag = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         self.press_moved = Some(moved_flag.clone());
@@ -2129,6 +2157,8 @@ impl FloatBall {
         let evt_tx = self.evt_tx.clone();
         cx.spawn(async move |this, cx| {
             let mut last_queued: Option<crate::gpui_float::DragBallTarget> = None;
+            #[cfg(target_os = "macos")]
+            let mut last_follow: Option<(i32, i32)> = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
@@ -2156,6 +2186,18 @@ impl FloatBall {
                             )
                         });
                         crate::gpui_float::queue_ball_drag_move(raw, target, size, popup_target);
+                    }
+                }
+                // mac：球窗由窗口服务器原生拖动，这里按球窗实际位移带动剪贴板弹窗。
+                #[cfg(target_os = "macos")]
+                if let Some((base_ball, base_popup)) = popup_base {
+                    let (wx, wy) = crate::gpui_float::window_origin(raw);
+                    if (wx, wy) != (ox, oy) && last_follow != Some((wx, wy)) {
+                        last_follow = Some((wx, wy));
+                        let ball = crate::gpui_float::ball_origin_from_window(raw, wx, wy, size);
+                        let (px_, py_) =
+                            crate::float_ball::popup_follow_pos(base_ball, base_popup, ball);
+                        crate::gpui_popup::queue_popup_follow_move(px_, py_);
                     }
                 }
                 if !crate::gpui_float::left_button_down() {

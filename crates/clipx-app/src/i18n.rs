@@ -65,7 +65,37 @@ fn system_lang() -> Lang {
     lang_from_win_id(unsafe { GetUserDefaultUILanguage() })
 }
 
-#[cfg(not(windows))]
+/// BCP-47 / POSIX 语言标签 → 三语（`zh-Hans-CN`、`zh-Hant-TW`、`zh_HK`、`en-US`）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn lang_from_tag(tag: &str) -> Lang {
+    let l = tag.trim().to_ascii_lowercase().replace('_', "-");
+    let mut parts = l.split('-');
+    if parts.next() != Some("zh") {
+        return Lang::En;
+    }
+    let rest: Vec<&str> = parts.collect();
+    if rest.contains(&"hans") {
+        Lang::ZhCn
+    } else if rest.iter().any(|p| matches!(*p, "hant" | "tw" | "hk" | "mo")) {
+        Lang::ZhTw
+    } else {
+        Lang::ZhCn
+    }
+}
+
+/// macOS：读系统首选语言（`CFLocaleCopyPreferredLanguages`）。
+/// 从 Finder / 登录项启动的 GUI 应用没有 `LANG` 环境变量，只能走系统接口。
+#[cfg(target_os = "macos")]
+fn system_lang() -> Lang {
+    static CACHED: OnceLock<Lang> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        crate::mac_ax::preferred_language()
+            .map(|tag| lang_from_tag(&tag))
+            .unwrap_or(Lang::ZhCn)
+    })
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn system_lang() -> Lang {
     // 非 Windows：环境变量兜底（macOS 的 AppleLanguages 需要 plist 读取，这里用 LANG 足够）。
     for k in ["LC_ALL", "LC_MESSAGES", "LANG"] {
@@ -119,6 +149,13 @@ pub fn t(zh: &'static str) -> &'static str {
 /// 翻译动态/拼接文案（模板、`format!` 出来的串、状态行）。
 /// 整串在词典里就整串翻译；否则繁中做字词转换，英文原样回退。
 pub fn tf(zh: &str) -> String {
+    if let Some((mz, me)) = mac_text(zh) {
+        return match current() {
+            Lang::ZhCn => mz.to_string(),
+            Lang::En => me.to_string(),
+            Lang::ZhTw => to_tw(mz),
+        };
+    }
     match current() {
         Lang::ZhCn => zh.to_string(),
         Lang::En => en_map()
@@ -161,11 +198,29 @@ pub fn fill(zh: &str, pairs: &[(&str, &str)]) -> String {
 
 /// 显式指定语言的静态翻译（单测 / 与当前语言无关的场合）。
 pub fn tr(lang: Lang, zh: &'static str) -> &'static str {
+    if let Some((mz, me)) = mac_text(zh) {
+        return match lang {
+            Lang::ZhCn => mz,
+            Lang::En => me,
+            Lang::ZhTw => tw_static(mz),
+        };
+    }
     match lang {
         Lang::ZhCn => zh,
         Lang::En => en_map().get(zh).copied().unwrap_or(zh),
         Lang::ZhTw => tw_static(zh),
     }
+}
+
+/// macOS 平台文案覆盖；其他平台与单测恒为 None。
+fn mac_text(zh: &str) -> Option<(&'static str, &'static str)> {
+    if !cfg!(all(target_os = "macos", not(test))) {
+        return None;
+    }
+    static MAP: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
+    MAP.get_or_init(|| MAC_TEXT.iter().map(|(k, z, e)| (*k, (*z, *e))).collect())
+        .get(zh)
+        .copied()
 }
 
 fn en_map() -> &'static HashMap<&'static str, &'static str> {
@@ -432,7 +487,267 @@ const TW_CHARS: &[(char, char)] = &[
 ];
 
 /// 设置窗 / 托盘 / 设置项英文词典（zh → en）。键为源码里的中文原文。
+/// macOS 平台文案覆盖：（原文键, mac 中文, mac 英文）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAC_TEXT: &[(&str, &str, &str)] = &[
+    ("穿透 Win", "穿透 Cmd", "Pass Cmd"),
+    (
+        "主面板：Ctrl+` 呼出 · ↑↓ 选择 · Enter 粘贴 · Space 预览 / 检索态分词 · Del 删除 · Ctrl+P 置顶 · Tab 切换模式。托盘图标左键单击 = 显示 / 隐藏。",
+        "主面板：Control+` 呼出 · ↑↓ 选择 · Enter 粘贴 · Space 预览 / 检索态分词 · fn+Delete 删除 · Cmd+P 置顶 · Tab 切换模式。菜单栏图标可显示 / 隐藏面板。",
+        "Panel: Control+` opens · ↑↓ select · Enter pastes · Space previews / tokenizes · fn+Delete deletes · Cmd+P pins · Tab switches mode. Use the menu bar icon to show / hide the panel.",
+    ),
+    (
+        "从资源管理器打开",
+        "从访达打开",
+        "Open in Finder",
+    ),
+    (
+        "跟随资源管理器",
+        "跟随访达",
+        "Follow Finder",
+    ),
+    (
+        "关则停新入库（托盘暂停/继续同效）",
+        "关则停新入库（菜单栏暂停/继续同效）",
+        "Off stops recording new items (same as menu bar Pause / Resume)",
+    ),
+    (
+        "桌面/资源管理器无输入框时，文本图片落成时间戳文件再粘",
+        "桌面/访达无输入框时，文本图片落成时间戳文件再粘",
+        "When desktop/Finder has no input box, save text or images as timestamped files and paste them",
+    ),
+    (
+        "立即生效，也决定新手引导与托盘菜单的语言",
+        "立即生效，也决定新手引导与菜单栏菜单的语言",
+        "Applies immediately; also used by onboarding and the menu bar menu",
+    ),
+    (
+        "关则资源管理器内打字无反应",
+        "关则访达内打字无反应",
+        "Off = typing in Finder does nothing",
+    ),
+    (
+        "资源管理器快速查找",
+        "访达快速查找",
+        "Finder quick find",
+    ),
+    (
+        "资源管理器内键入即搜（Everything / FindX）。",
+        "访达内键入即搜（Spotlight）。",
+        "Type in Finder to search instantly (Spotlight).",
+    ),
+    (
+        "逗号或空格分隔，命中进程名时不弹出（如 WeChat, code）",
+        "逗号分隔，命中应用名时不弹出（如 WeChat, Google Chrome）",
+        "Comma separated; never pop up in matching app names (e.g. WeChat, Google Chrome)",
+    ),
+    (
+        "排查：Data/inline_focus.log 记录守卫原因/锚点耗时/接受结果（需 CLIPX_DEBUG=1，不含键入原文）。",
+        "排查：数据目录下的 inline_focus.log  记录守卫原因/锚点耗时/接受结果（需 CLIPX_DEBUG=1，不含键入原文）。",
+        "Troubleshooting: inline_focus.log in the data folder records guard reasons / anchor latency / accept results (requires CLIPX_DEBUG=1; typed text is never logged).",
+    ),
+    (
+        "穿透 Ctrl",
+        "穿透 Control",
+        "Pass Control",
+    ),
+    (
+        "穿透 Alt",
+        "穿透 Option",
+        "Pass Option",
+    ),
+    (
+        "一键写入 claude_desktop_config.json：通过 stdio 启动 clipx.exe --mcp-stdio，无需令牌。",
+        "一键写入 claude_desktop_config.json：通过 stdio 启动 clipx --mcp-stdio，无需令牌。",
+        "Writes claude_desktop_config.json: launches clipx --mcp-stdio over stdio; no token needed.",
+    ),
+    (
+        "复制通用 stdio JSON 配置（command 为当前 clipx.exe，args 为 --mcp-stdio）。",
+        "复制通用 stdio JSON 配置（command 为当前 clipx，args 为 --mcp-stdio）。",
+        "Copies a generic stdio JSON config (command points to this clipx, args is --mcp-stdio).",
+    ),
+    (
+        "Rust + GPUI 写成的 Windows 剪贴板管理器，支持文本/图片/文件历史、批量队列、行内补全与 OCR；老数据可在首次启动时自动导入。",
+        "Rust + GPUI 写成的 原生剪贴板管理器，支持文本/图片/文件历史、批量队列、行内补全与 OCR；老数据可在首次启动时自动导入。",
+        "A native clipboard manager written in Rust + GPUI, with text/image/file history, batch queue, inline completion and OCR; legacy data can be imported automatically on first launch.",
+    ),
+    (
+        "MCP 服务：设置 → MCP 服务 或托盘菜单直达；默认关闭，开启后仅监听 127.0.0.1 并需 Bearer 令牌，支持 Streamable HTTP 与 --mcp-stdio",
+        "MCP 服务：设置 → MCP 服务 或菜单栏菜单直达；默认关闭，开启后仅监听 127.0.0.1 并需 Bearer 令牌，支持 Streamable HTTP 与 --mcp-stdio",
+        "MCP server: open Settings → MCP Server or the menu bar menu; off by default, listens on 127.0.0.1 only with a Bearer token, supports Streamable HTTP and --mcp-stdio",
+    ),
+    (
+        "桌面常驻的队列环：单击呼出剪贴板、双击直接粘贴、右键切换队列模式与预览，不占任务栏也不抢焦点。",
+        "桌面常驻的队列环：单击呼出剪贴板、双击直接粘贴、右键切换队列模式与预览，不占程序坞也不抢焦点。",
+        "An always-on-desktop queue ring: click to open the clipboard, double-click to paste directly, right-click to switch queue modes and preview — no Dock clutter, no focus stealing.",
+    ),
+    (
+        "Alt+/ 循环切换普通 → LIFO → FIFO；Alt+点击 入队，Enter 贴下一条，Ctrl+Enter 一次贴完全部。",
+        "Option+/ 循环切换普通 → LIFO → FIFO；Option+点击 入队，Enter 贴下一条，Cmd+Enter 一次贴完全部。",
+        "Option+/ cycles Normal → LIFO → FIFO; Option+Click to enqueue, Enter pastes the next item, Cmd+Enter pastes the whole queue.",
+    ),
+    (
+        "输入增强五件套",
+        "输入增强三件套",
+        "Three system enhancers",
+    ),
+    (
+        "文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR——后面可以逐项了解、启用并试用。",
+        "文件夹快速跳转、文件快搜与 OCR——后面可以逐项了解、启用并试用。",
+        "Folder jump, file quick search and OCR — each covered later so you can enable and try them.",
+    ),
+    (
+        "桌面常驻的队列环：不占任务栏、不抢焦点，随时掌握剪贴板状态，点一下就能呼出面板。",
+        "桌面常驻的队列环：不占程序坞、不抢焦点，随时掌握剪贴板状态，点一下就能呼出面板。",
+        "An always-on-desktop queue ring: no Dock clutter, no focus stealing — see your clipboard status at a glance and open the panel with one click.",
+    ),
+    (
+        "开启后常驻桌面右下角，可拖到任意顺手的位置；托盘右键菜单也能随时显示或隐藏。",
+        "开启后常驻桌面右侧，可拖到任意顺手的位置；之后可在 设置 → 常规 里随时显示或隐藏。",
+        "Once enabled it stays on the right side of the desktop and can be dragged anywhere handy; show or hide it anytime in Settings → General.",
+    ),
+    (
+        "试用中：{m} 已开启并放入 {n} 条示例。按 Enter 逐条贴、Ctrl+Enter 一次贴完；点「结束试用」回到普通模式。",
+        "试用中：{m} 已开启并放入 {n} 条示例。按 Enter 逐条贴、Cmd+Enter 一次贴完；点「结束试用」回到普通模式。",
+        "Trying {m}: {n} samples queued. Enter pastes next, Cmd+Enter pastes all; “End trial” → Normal.",
+    ),
+    (
+        "试用中：{m} 已开启（剪贴板暂无记录，无示例）。复制几条后 Alt+点击 入队试试，或点「结束试用」返回普通模式。",
+        "试用中：{m} 已开启（剪贴板暂无记录，无示例）。复制几条后 Option+点击 入队试试，或点「结束试用」返回普通模式。",
+        "Trying {m} (clipboard empty). Copy a few items and Option+Click to enqueue, or click “End trial”.",
+    ),
+    (
+        "正常使用完全不用管它；想一次连续贴多条时再切过来：Alt+点击条目即可入队或出队，FIFO 取最早加入的一条，LIFO 取最新加入的一条，队首变化时自动预写回剪贴板。",
+        "正常使用完全不用管它；想一次连续贴多条时再切过来：Option+点击条目即可入队或出队，FIFO 取最早加入的一条，LIFO 取最新加入的一条，队首变化时自动预写回剪贴板。",
+        "You never need to touch it for everyday use. When you want to paste several items in a row, switch over: Option+Click an item to enqueue or dequeue it; FIFO takes the earliest added item and LIFO the latest, and the next item is pre-written to the clipboard whenever the head changes.",
+    ),
+    (
+        "Alt+/ 循环切换 普通 → LIFO → FIFO，或在面板顶栏点模式标签；右键悬浮球也能切模式；双击条目始终直接粘贴、不入队",
+        "Option+/ 循环切换 普通 → LIFO → FIFO，或在面板顶栏点模式标签；右键悬浮球也能切模式；双击条目始终直接粘贴、不入队",
+        "Option+/ cycles Normal → LIFO → FIFO, or click the mode chips in the panel header; the floating ball's right-click menu switches modes too; double-clicking an item always pastes directly without enqueuing",
+    ),
+    (
+        "Enter 粘贴下一条并出队 · Ctrl+Enter（或 Ctrl+Shift+V）按顺序一次贴完全部 · 贴完（开启自动回普通时）自动回到普通模式",
+        "Enter 粘贴下一条并出队 · Cmd+Enter（或 Cmd+Shift+V）按顺序一次贴完全部 · 贴完（开启自动回普通时）自动回到普通模式",
+        "Enter pastes the next item and dequeues it · Cmd+Enter (or Cmd+Shift+V) pastes the whole queue in order · once empty it returns to Normal automatically (when that option is on)",
+    ),
+    (
+        "呼出剪贴板面板的全局热键。推荐 Alt+`，避开与系统 Win+V 的冲突。",
+        "呼出剪贴板面板的全局热键。推荐 Control+`，不占用常用的 Cmd 快捷键。",
+        "The global hotkey that opens the clipboard panel. Control+` is recommended and leaves common Cmd shortcuts free.",
+    ),
+    (
+        "Alt + `（推荐）",
+        "Option + `",
+        "Option + `",
+    ),
+    (
+        "Ctrl + `（默认）",
+        "Control + `（默认 · 推荐）",
+        "Control + ` (default · recommended)",
+    ),
+    (
+        "按住功能键点 ↑↓←→ / PgUp·PgDn，或按住功能键连点呼出键（Alt+` / Ctrl+` / Win+V 均适用）",
+        "按住功能键点 ↑↓←→ / PgUp·PgDn，或按住功能键连点呼出键（Control+` / Option+` 均适用）",
+        "Hold the modifier and press ↑↓←→ / PgUp·PgDn, or hold it and tap the summon key (Control+` and Option+` both work)",
+    ),
+    (
+        "呼出面板，按住 Alt 点几下 ↓，再松开 Alt 看它直接粘贴到当前窗口",
+        "呼出面板，按住呼出键的修饰键点几下 ↓，再松开看它直接粘贴到当前窗口",
+        "Open the panel, keep holding the hotkey modifier and tap ↓ a few times, then release it and watch it paste straight into your window",
+    ),
+    (
+        "小贴士：富文本会按原 HTML 格式粘回 Word / 浏览器；在桌面或资源管理器直接粘贴文字 / 图片会自动落成时间戳文件（右键可随时改选「作为文件粘贴」或「粘贴为 JSON 文件」）。",
+        "小贴士：富文本会按原 HTML 格式粘回 Word / 浏览器；在桌面或访达直接粘贴文字 / 图片会自动落成时间戳文件（右键可随时改选「作为文件粘贴」或「粘贴为 JSON 文件」）。",
+        "Tip: rich text pastes back in its original HTML format into Word / browsers; pasting text or images on the desktop or in Finder automatically creates a timestamped file (right-click an item to pick “Paste as file” or “Paste as JSON file” instead).",
+    ),
+    (
+        "主键+数字快贴第 N 条；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。",
+        "主键+数字快贴第 N 条；Shift+↑↓ 或 Shift/Cmd+单击多选，Enter 一次连贴；Option+单击入队，中键预览。",
+        "Modifier + number pastes the Nth item; Shift+↑↓ or Shift/Cmd+click selects many, Enter pastes all; Option+click queues, middle-click previews.",
+    ),
+    (
+        "方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语。",
+        "方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Cmd+P 置顶、fn+Delete×2 删除；Tab 筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语。",
+        "Arrows / PgUp·PgDn / Home·End move; Space previews, Cmd+P pins, fn+Delete×2 deletes; Tab filters Text / Code / Image / Link / Color / File / Snippet.",
+    ),
+    (
+        "右键可编辑文本、OCR 粘贴、另存图片、复制路径、只看来自；可作文件 / JSON 粘贴，桌面或资源管理器直接粘贴自动落成时间戳文件。",
+        "右键可编辑文本、OCR 粘贴、另存图片、复制路径、只看来自；可作文件 / JSON 粘贴，桌面或访达直接粘贴自动落成时间戳文件。",
+        "Right-click to edit text, paste OCR, save image, copy path or filter by app; paste as file / JSON — pasting on desktop or Finder drops a timestamped file.",
+    ),
+    (
+        "托盘一键暂停采集；退出可清空历史；支持标题 / 内容关键词过滤、排除应用不触发热键、历史导出 / 导入 JSON；敏感格式自动跳过。",
+        "菜单栏一键暂停采集；退出可清空历史；支持标题 / 内容关键词过滤、排除应用不触发热键、历史导出 / 导入 JSON；敏感格式自动跳过。",
+        "Pause capture from the menu bar; clear history on exit; title / content keyword filters, exclude apps from the hotkey, JSON export / import; sensitive formats skipped.",
+    ),
+    (
+        "托盘右键",
+        "菜单栏图标",
+        "Menu bar",
+    ),
+    (
+        "clipx 除了剪贴板，还内置五项系统级增强。下面逐项说明如何触发、如何操作、如何快速试用——需要哪项就打开哪项，开关立即生效。",
+        "clipx 除了剪贴板，还内置三项系统级增强。下面逐项说明如何触发、如何操作、如何快速试用——需要哪项就打开哪项，开关立即生效。",
+        "Beyond the clipboard, clipx ships three system-level enhancers. For each one below you'll see how to trigger it, how to use it and how to try it in seconds — turn on the ones you need; toggles apply immediately.",
+    ),
+    (
+        "在任意打开 / 保存对话框里按 Ctrl+G",
+        "在任意打开 / 保存对话框里按 Control+G",
+        "Press Control+G in any Open / Save dialog",
+    ),
+    (
+        "打开记事本「另存为」，按 Ctrl+G 输入「桌面」回车",
+        "打开文本编辑「存储」，按 Control+G 输入「桌面」回车",
+        "Open TextEdit → Save, press Control+G, type \"Desktop\" and hit Enter",
+    ),
+    (
+        "在资源管理器里直接打字：当前文件夹优先，再搜全盘。",
+        "在访达里直接打字：当前文件夹优先，再搜全盘。",
+        "Just start typing in Finder: the current folder first, then the whole disk.",
+    ),
+    (
+        "打开资源管理器窗口，直接敲中英文、拼音或首字母",
+        "打开访达窗口，直接敲中英文、拼音或首字母",
+        "Open a Finder window and type letters, pinyin or initials",
+    ),
+    (
+        "↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭",
+        "↑↓ 选择 · ←→ 翻页 · Cmd+数字 快选 · Enter 定位 · Esc 关闭",
+        "↑↓ select · ←→ page · Cmd+number quick pick · Enter reveal · Esc close",
+    ),
+    (
+        "预览窗格与空格预览还支持多文件逐文件切换、文档正文拖选复制（Ctrl+C 入历史）；所有开关都会即时保存，之后可在 设置 的对应插件页随时调整或查看详细选项。",
+        "所有开关都会即时保存，之后可在 设置 的对应插件页随时调整或查看详细选项。",
+        "Every toggle saves instantly; fine-tune or read more later on the matching plugin page in Settings.",
+    ),
+    (
+        "先复制一句常用文字，启用后到记事本输入它的前 3 个字符，按 Tab 补全",
+        "先复制一句常用文字，启用后到文本编辑输入它的前 3 个字符，按 Tab 补全",
+        "Copy a phrase you use often, enable it, type its first 3 characters in TextEdit and press Tab to complete",
+    ),
+    (
+        "↑↓ 选择 · Enter 全填 · Alt+1/2/3 分别填账号 / 密码 / 验证码 · Esc 关闭；Windows 支持空闲超时 / 系统锁屏自动锁定",
+        "↑↓ 选择 · Enter 全填 · Option+1/2/3 分别填账号 / 密码 / 验证码 · Esc 关闭；支持空闲超时 / 系统锁屏自动锁定",
+        "↑↓ select · Enter fill all · Option+1/2/3 fill username / password / code separately · Esc close; auto-lock on idle timeout or system lock",
+    ),
+    (
+        "仅支持登录类条目的只读填充（不支持新建 / 编辑 / 删除条目）；支持 Bitwarden 官方云与 Vaultwarden 自建服务器；Windows 完整支持（浏览器站点严格匹配、自动锁定），macOS 支持识别与填充。",
+        "仅支持登录类条目的只读填充（不支持新建 / 编辑 / 删除条目）；支持 Bitwarden 官方云与 Vaultwarden 自建服务器；支持浏览器站点严格匹配与自动锁定。",
+        "Read-only fill for login items only (creating / editing / deleting items is not supported); works with Bitwarden cloud and self-hosted Vaultwarden; with strict browser site matching and auto-lock.",
+    ),
+    (
+        "以后可在 托盘右键 → 新手引导 重新打开本页",
+        "以后可在 菜单栏 → 新手引导 重新打开本页",
+        "You can reopen this tour anytime from the menu bar → Feature tour",
+    ),
+];
+
 const EN: &[(&str, &str)] = &[
+    ("主面板：Ctrl+` 呼出 · ↑↓ 选择 · Enter 粘贴 · Space 预览 / 检索态分词 · Del 删除 · Ctrl+P 置顶 · Tab 切换模式。托盘图标左键单击 = 显示 / 隐藏。", "Panel: Ctrl+` opens · ↑↓ select · Enter pastes · Space previews / tokenizes · Del deletes · Ctrl+P pins · Tab switches mode. Left-click the tray icon to show / hide."),
+    ("Shift+Insert（macOS 同 Cmd+V）", "Shift+Insert (same as Cmd+V on macOS)"),
+    ("macOS 统一使用 Cmd+V 粘贴", "macOS always pastes with Cmd+V"),
+    ("此插件仅支持 Windows 资源管理器，macOS 上开启不会生效。", "This plugin only supports Windows Explorer and has no effect on macOS."),
     // ---- 下拉候选项 ----
     ("录制组合键…", "Record shortcut…"),
     ("跟随系统", "System"),
@@ -1576,6 +1891,36 @@ const EN_POPUP: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_lang_mapping() {
+        assert_eq!(lang_from_tag("zh-Hans-CN"), Lang::ZhCn);
+        assert_eq!(lang_from_tag("zh-Hant-TW"), Lang::ZhTw);
+        assert_eq!(lang_from_tag("zh-HK"), Lang::ZhTw);
+        assert_eq!(lang_from_tag("zh_CN"), Lang::ZhCn);
+        assert_eq!(lang_from_tag("en-US"), Lang::En);
+        assert_eq!(lang_from_tag("ja-JP"), Lang::En);
+    }
+
+    #[test]
+    fn mac_text_overrides_match_known_keys() {
+        for (k, z, e) in MAC_TEXT {
+            assert!(en_map().contains_key(k), "未知原文键：{k}");
+            assert!(!z.is_empty() && !e.is_empty());
+            for ph in ["{m}", "{n}", "{v}", "{hk}"] {
+                assert_eq!(k.contains(ph), z.contains(ph), "{k}");
+                assert_eq!(k.contains(ph), e.contains(ph), "{k}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_system_probes_respond() {
+        assert!(crate::mac_ax::preferred_language().is_some_and(|t| !t.is_empty()));
+        let _ = crate::mac_ax::system_idle_secs();
+        let _ = crate::mac_ax::session_locked();
+    }
 
     #[test]
     fn win_langid_mapping() {

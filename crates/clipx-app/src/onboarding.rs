@@ -199,6 +199,18 @@ impl OnboardingSnapshot {
         steps(self.mode).len()
     }
 
+    /// 当前平台可展示的输入增强计数 `(已启用, 总数)`：mac 不含两项 Windows 资源管理器预览。
+    pub fn platform_enhancers(&self) -> (usize, usize) {
+        if cfg!(target_os = "macos") {
+            let n = [self.filejump_enabled, self.quickfind_enabled, self.ocr_enabled]
+                .iter()
+                .filter(|v| **v)
+                .count();
+            return (n, 3);
+        }
+        (self.enhancers_enabled(), ENHANCER_TOTAL)
+    }
+
     /// 已启用的输入增强项数（完成页摘要用）。
     pub fn enhancers_enabled(&self) -> usize {
         [

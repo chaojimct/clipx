@@ -324,6 +324,12 @@ impl Elem {
         Some((r.location, r.length))
     }
 
+    /// 输入法是否正在组字（存在非空的标记文本区间；宿主不暴露该属性时为 false）。
+    pub fn is_composing(&self) -> bool {
+        self.value_struct::<CFRange>("AXTextInputMarkedRange", AX_VALUE_CFRANGE)
+            .is_some_and(|r| r.length > 0)
+    }
+
     /// 文本区间的屏幕矩形（`AXBoundsForRange`）。
     pub fn bounds_for_range(&self, loc: isize, len: isize) -> Option<(f64, f64, f64, f64)> {
         let range = CFRange {
@@ -555,6 +561,83 @@ pub fn display_bounds_at(x: f64, y: f64) -> Option<(f64, f64, f64, f64)> {
     // SAFETY: id 来自上面的系统查询。
     let r = unsafe { CGDisplayBounds(id) };
     Some((r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height))
+}
+
+/// 系统首选语言标签（如 `zh-Hans-CN`）。
+pub fn preferred_language() -> Option<String> {
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> CFTypeRef;
+    }
+    // SAFETY: 数组按 Copy 规则持有，Owned 负责释放；元素为借用。
+    unsafe {
+        let arr = CFLocaleCopyPreferredLanguages();
+        if arr.is_null() {
+            return None;
+        }
+        let arr = Owned(arr);
+        if CFArrayGetCount(arr.0) <= 0 {
+            return None;
+        }
+        cf_to_string(CFArrayGetValueAtIndex(arr.0, 0))
+    }
+}
+
+/// 距最近一次键鼠输入的秒数。
+pub fn system_idle_secs() -> u64 {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+    // kCGEventSourceStateCombinedSessionState = 0；kCGAnyInputEventType = !0
+    // SAFETY: 纯查询。
+    let s = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+    if s.is_finite() && s > 0.0 {
+        s as u64
+    } else {
+        0
+    }
+}
+
+/// 会话是否锁屏或已切到其他用户。
+pub fn session_locked() -> Option<bool> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    }
+    // SAFETY: 字典按 Copy 规则持有；值为借用并核对类型。
+    unsafe {
+        let d = CGSessionCopyCurrentDictionary();
+        if d.is_null() {
+            return None;
+        }
+        let d = Owned(d);
+        let flag = |key: &str| -> Option<bool> {
+            let k = cfstr(key);
+            let v = CFDictionaryGetValue(d.0, k.0);
+            if v.is_null() {
+                return None;
+            }
+            let t = CFGetTypeID(v);
+            if t == CFBooleanGetTypeID() {
+                return Some(CFBooleanGetValue(v));
+            }
+            if t == CFNumberGetTypeID() {
+                let mut n: i64 = 0;
+                if CFNumberGetValue(v, CF_NUMBER_SINT64, &mut n as *mut i64 as *mut c_void) {
+                    return Some(n != 0);
+                }
+            }
+            None
+        };
+        let locked = flag("CGSSessionScreenIsLocked").unwrap_or(false);
+        let on_console = flag("kCGSSessionOnConsoleKey").unwrap_or(true);
+        Some(locked || !on_console)
+    }
 }
 
 /// CG 纵坐标（顶边，y 向下）→ AppKit 纵坐标（顶边，y 向上）。

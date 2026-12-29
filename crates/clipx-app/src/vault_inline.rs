@@ -48,10 +48,25 @@ pub fn foreground_browser_host() -> Option<String> {
     {
         windows_browser_host()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac_probe::browser_host()
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         None
     }
+}
+
+/// 网页 URL → host：只认 http/https，file:// 与浏览器内部页一律不匹配。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn web_url_host(url: &str) -> Option<String> {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    clipx_vault::model::host_from_address_bar(u)
 }
 
 /// 地址栏控件元数据判定（纯函数，单测锁定；兼容 Chrome/Edge/Firefox 中英文）。
@@ -77,6 +92,10 @@ pub(crate) fn is_omnibox_metadata(name: &str, automation_id: &str, help: &str) -
         "search with",
         "enter address",
         "search or enter",
+        "web_browser_address_and_search_field",
+        "smart search field",
+        "智能搜索栏",
+        "智慧型搜尋欄位",
     ]
     .iter()
     .any(|k| s.contains(k))
@@ -579,7 +598,7 @@ const ACCT_NAME_KEYWORDS: [&str; 12] = [
 
 /// 验证码框名关键词（TOTP 顺位键入的目标判定；占位/label 会进 Name）。
 /// 动态码/一次性代码（one-time）变体都兜住；`2fa`/`otp` 独立词避免误伤。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const OTP_NAME_KEYWORDS: [&str; 7] = [
     "验证码", "动态码", "一次性", "code", "otp", "2fa", "auth",
 ];
@@ -595,7 +614,7 @@ unsafe fn element_name(
         .unwrap_or_default()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn name_has(lower_name: &str, kws: &[&str]) -> bool {
     !lower_name.is_empty() && kws.iter().any(|k| lower_name.contains(k))
 }
@@ -1415,8 +1434,7 @@ pub fn try_setvalue_fill(
 ) -> FillReport {
     #[cfg(target_os = "macos")]
     {
-        let _ = totp;
-        mac_probe::try_fill(username, password.as_str())
+        mac_probe::try_fill(username, password.as_str(), totp.map(|t| t.as_str()))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -2100,6 +2118,98 @@ mod mac_probe {
         e.elem("AXWindow")
     }
 
+    /// 控件标签元数据（标题/描述/占位/标识），绝不读 AXValue。
+    fn label_of(e: &Elem) -> String {
+        ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXIdentifier", "AXDOMIdentifier"]
+            .iter()
+            .filter_map(|k| e.string(k))
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+
+    fn is_omnibox(e: &Elem) -> bool {
+        let g = |k: &str| e.string(k).unwrap_or_default();
+        super::is_omnibox_metadata(
+            &format!("{} {}", g("AXTitle"), g("AXDescription")),
+            &g("AXIdentifier"),
+            &g("AXPlaceholderValue"),
+        )
+    }
+
+    /// 前台浏览器当前页面 host：优先顶层 AXWebArea 的 AXURL，其次地址栏。
+    /// 200ms pid 级缓存，只保留 host。
+    pub fn browser_host() -> Option<String> {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static CACHE: Mutex<Option<(isize, Instant, Option<String>)>> = Mutex::new(None);
+        let fg = crate::mac_win::frontmost_pid();
+        if fg == 0 || !mac_ax::trusted() {
+            return None;
+        }
+        if let Ok(g) = CACHE.lock() {
+            if let Some((p, at, v)) = g.as_ref() {
+                if *p == fg && at.elapsed() < Duration::from_millis(200) {
+                    return v.clone();
+                }
+            }
+        }
+        let found = read_browser_host(fg as i32);
+        if let Ok(mut g) = CACHE.lock() {
+            *g = Some((fg, Instant::now(), found.clone()));
+        }
+        found
+    }
+
+    fn read_browser_host(pid: i32) -> Option<String> {
+        // 从焦点向上找最外层网页根（iframe 内的登录框按顶层站点算）。
+        let mut top_web: Option<Elem> = None;
+        if let Some(f) = mac_ax::focused_element().filter(|f| f.pid() == pid) {
+            let mut cur = Some(f);
+            for _ in 0..64 {
+                let Some(e) = cur else { break };
+                let role = e.role();
+                if role == "AXWindow" || role == "AXApplication" {
+                    break;
+                }
+                cur = e.elem("AXParent");
+                if role == "AXWebArea" {
+                    top_web = Some(e);
+                }
+            }
+        }
+        if let Some(url) = top_web.and_then(|w| w.url_string("AXURL")) {
+            return super::web_url_host(&url);
+        }
+        let win = mac_ax::app(pid)?.elem("AXFocusedWindow")?;
+        // 只遍历浏览器外壳，不深入网页内容。
+        let mut queue: std::collections::VecDeque<Elem> = win.elems("AXChildren", 64).into();
+        let mut seen = 0usize;
+        let mut bar: Option<String> = None;
+        while let Some(e) = queue.pop_front() {
+            seen += 1;
+            if seen > 300 {
+                break;
+            }
+            let role = e.role();
+            if role == "AXWebArea" {
+                if let Some(url) = e.url_string("AXURL") {
+                    return super::web_url_host(&url);
+                }
+                continue;
+            }
+            if bar.is_none() && matches!(role.as_str(), "AXTextField" | "AXComboBox") && is_omnibox(&e) {
+                bar = e
+                    .string("AXValue")
+                    .and_then(|v| clipx_vault::model::host_from_address_bar(&v));
+                continue;
+            }
+            queue.extend(e.elems("AXChildren", 64));
+        }
+        bar
+    }
+
     fn find_secure(root: &Elem) -> Option<Elem> {
         root.find(SEARCH_BUDGET, &|e| mac_ax::is_secure(e) && field_rect(e).is_some())
     }
@@ -2150,6 +2260,13 @@ mod mac_probe {
         mem.show = false;
         let decision = match rect {
             None => (None, "not-text"),
+            Some(_)
+                if !is_pw
+                    && is_omnibox(&focused)
+                    && scope_root(&focused).is_some_and(|r| r.role() != "AXWebArea") =>
+            {
+                (None, "omnibox")
+            }
             Some(_) if !is_pw && scope_root(&focused).and_then(|r| find_secure(&r)).is_none() => {
                 (None, "hide-text-nopw")
             }
@@ -2179,7 +2296,11 @@ mod mac_probe {
         } else {
             root.as_ref().and_then(find_secure)
         };
-        let plain = |e: &Elem| mac_ax::is_text_input(e) && !mac_ax::is_secure(e);
+        // 网页树里没有地址栏，省掉逐框的元数据查询。
+        let in_web = root.as_ref().is_some_and(|r| r.role() == "AXWebArea");
+        let plain = |e: &Elem| {
+            mac_ax::is_text_input(e) && !mac_ax::is_secure(e) && (in_web || !is_omnibox(e))
+        };
         let mut user = None;
         if let (Some(root), Some(pw_rect)) = (root.as_ref(), pw.as_ref().and_then(field_rect)) {
             let cands = root.find_all(SEARCH_BUDGET, 24, &|e| plain(e) && field_rect(e).is_some());
@@ -2217,7 +2338,7 @@ mod mac_probe {
         }
     }
 
-    pub fn try_fill(username: &str, password: &str) -> FillReport {
+    pub fn try_fill(username: &str, password: &str, totp: Option<&str>) -> FillReport {
         let mut rep = FillReport::nothing();
         let Some(f) = resolve() else {
             return rep;
@@ -2241,6 +2362,22 @@ mod mac_probe {
             } else {
                 FieldFill::Failed
             };
+        }
+        // TOTP：同表单内按标签关键词找验证码框，排除账号/密码框。
+        if let (Some(code), Some(pw)) = (totp, f.pw.as_ref()) {
+            if let Some(root) = scope_root(pw) {
+                let in_web = root.role() == "AXWebArea";
+                let otp = root.find(SEARCH_BUDGET, &|e| {
+                    mac_ax::is_text_input(e)
+                        && !mac_ax::is_secure(e)
+                        && !e.same(pw)
+                        && !f.user.as_ref().is_some_and(|u| u.same(e))
+                        && field_rect(e).is_some()
+                        && super::name_has(&label_of(e), &super::OTP_NAME_KEYWORDS)
+                        && (in_web || !is_omnibox(e))
+                });
+                rep.totp = otp.is_some_and(|el| set_verified(&el, code.trim()));
+            }
         }
         rep
     }
@@ -2295,7 +2432,9 @@ mod mac_probe {
             return false;
         };
         match which {
-            LoginField::Username => mac_ax::is_text_input(&focused) && !mac_ax::is_secure(&focused),
+            LoginField::Username => {
+                mac_ax::is_text_input(&focused) && !mac_ax::is_secure(&focused) && !is_omnibox(&focused)
+            }
             LoginField::Password => mac_ax::is_secure(&focused),
         }
     }
@@ -2318,6 +2457,15 @@ mod tests {
             let st = VaultKeyState { show: true, x: 1, y: 2 };
             assert_eq!(st, VaultKeyState { show: true, x: 1, y: 2 });
         }
+    }
+
+    #[test]
+    fn web_url_host_only_accepts_http_pages() {
+        assert_eq!(web_url_host("https://github.com/login"), Some("github.com".into()));
+        assert_eq!(web_url_host("HTTP://localhost:3000/x"), Some("localhost".into()));
+        assert_eq!(web_url_host("file:///Users/a/login.html"), None);
+        assert_eq!(web_url_host("chrome://settings"), None);
+        assert_eq!(web_url_host(""), None);
     }
 
     #[test]

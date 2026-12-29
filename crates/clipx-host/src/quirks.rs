@@ -72,6 +72,13 @@ pub fn is_browser_stem(stem: &str) -> bool {
         stem.to_ascii_lowercase().as_str(),
         "chrome" | "msedge" | "firefox" | "brave" | "opera" | "vivaldi" | "arc"
             | "chromium" | "librewolf" | "waterfox" | "floorp" | "zen"
+            // macOS 可执行文件名
+            | "safari" | "safari technology preview" | "google chrome" | "google chrome beta"
+            | "google chrome dev" | "google chrome canary" | "microsoft edge"
+            | "microsoft edge beta" | "microsoft edge dev" | "microsoft edge canary"
+            | "brave browser" | "brave browser beta"
+            | "brave browser nightly" | "opera gx" | "orion" | "duckduckgo" | "dia"
+            | "comet" | "sidekick" | "whale" | "yandex" | "thorium" | "torbrowser" | "115browser"
     )
 }
 
@@ -195,6 +202,9 @@ mod tests {
         }
         assert!(is_browser_stem("Chrome"), "大小写不敏感");
         assert!(is_browser_stem("MSEDGE"));
+        for s in ["Safari", "Google Chrome", "Microsoft Edge", "Brave Browser", "Orion"] {
+            assert!(is_browser_stem(s), "{s} 应认作浏览器");
+        }
         assert!(!is_browser_stem("workbuddy"));
         assert!(!is_browser_stem("code"));
         assert!(!is_browser_stem("qq"));

@@ -323,6 +323,89 @@ pub fn show_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
     show(raw);
 }
 
+/// 悬浮球承载窗：按给定顶边左角落位，**不**把整窗钳进屏内（钳屏只针对球体本身），
+/// 并关掉系统阴影——透明承载窗开阴影会在透明区留下残影。
+pub fn show_ball(raw: isize, x: i32, top: i32, w: f32, h: f32) {
+    let Some(win) = as_window(raw) else {
+        return;
+    };
+    win.setStyleMask(NSWindowStyleMask::Borderless);
+    place_ball(raw, x, top, w, h);
+    show(raw);
+    win.setHasShadow(false);
+    win.setAcceptsMouseMovedEvents(true);
+    BALL_WINDOW_NO.store(win.windowNumber() as i32, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 悬浮球承载窗落位（不钳屏）。
+fn place_ball(raw: isize, x: i32, top: i32, w: f32, h: f32) {
+    let Some(win) = as_window(raw) else {
+        return;
+    };
+    let (pw, ph) = ((w as f64).max(1.0), (h as f64).max(1.0));
+    win.setFrame_display(
+        objc2_foundation::NSRect::new(NSPoint::new(x as f64, top as f64 - ph), NSSize::new(pw, ph)),
+        true,
+    );
+}
+
+/// 悬浮球承载窗的 CGWindowID（鼠标监听线程据此识别它，不直接碰 NSWindow）。
+pub static BALL_WINDOW_NO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// 整窗鼠标穿透开关（状态未变不重复设置）。
+pub fn set_ignores_mouse(raw: isize, ignore: bool) {
+    let Some(win) = as_window(raw) else {
+        return;
+    };
+    if win.ignoresMouseEvents() != ignore {
+        win.setIgnoresMouseEvents(ignore);
+    }
+}
+
+/// 光标在窗口内的位置（左上原点、y 向下，pt）与窗口尺寸。
+pub fn cursor_in_window(raw: isize) -> Option<(f64, f64, f64, f64)> {
+    let win = as_window(raw)?;
+    let f = win.frame();
+    let p = NSEvent::mouseLocation();
+    let lx = p.x - f.origin.x;
+    let ly = (f.origin.y + f.size.height) - p.y;
+    Some((lx, ly, f.size.width.max(1.0), f.size.height.max(1.0)))
+}
+
+/// 球体落点钳制：球心不在任何屏可见区内返回 None（调用方回默认落点），否则夹回可见区。
+pub fn clamp_ball(x: i32, top: i32, d: f32) -> Option<(i32, i32)> {
+    let d = d as f64;
+    let (cx, cy) = (x as f64 + d / 2.0, top as f64 - d / 2.0);
+    let Some((l, b, w, h)) = visible_frame_at(cx, cy) else {
+        return Some((x, top));
+    };
+    if cx < l || cx >= l + w || cy < b || cy >= b + h {
+        return None;
+    }
+    let nx = (x as f64).clamp(l, (l + w - d).max(l));
+    let nt = (top as f64).clamp((b + d).min(b + h), b + h);
+    Some((nx.round() as i32, nt.round() as i32))
+}
+
+pub fn is_visible(raw: isize) -> bool {
+    as_window(raw).map(|w| w.isVisible()).unwrap_or(false)
+}
+
+/// 按窗口中心所在屏钳制目标顶边左角（悬浮球拖动时弹窗跟随用）。
+pub fn clamp_follow(raw: isize, x: i32, top: i32) -> (i32, i32) {
+    let Some(win) = as_window(raw) else {
+        return (x, top);
+    };
+    let f = win.frame();
+    let (w, h) = (f.size.width, f.size.height);
+    let Some((l, b, vw, vh)) = visible_frame_at(x as f64 + w / 2.0, top as f64 - h / 2.0) else {
+        return (x, top);
+    };
+    let nx = (x as f64).clamp(l, (l + vw - w).max(l));
+    let nt = (top as f64).clamp((b + h).min(b + vh), b + vh);
+    (nx.round() as i32, nt.round() as i32)
+}
+
 pub fn move_float(raw: isize, x: i32, y: i32, w: f32, h: f32) {
     place(raw, w, h, x, y);
 }
@@ -419,8 +502,12 @@ pub fn default_ball_pos(size: f32) -> (i32, i32) {
     };
     let v = screen.visibleFrame();
     let s = size as f64;
-    let x = v.origin.x + v.size.width - s - 24.0;
-    let top = v.origin.y + v.size.height * 0.4 + s;
+    // 多屏时跟随光标所在屏（与 Windows 默认落点同口径）。
+    let p = NSEvent::mouseLocation();
+    let (l, b, w, h) = visible_frame_at(p.x, p.y)
+        .unwrap_or((v.origin.x, v.origin.y, v.size.width, v.size.height));
+    let x = l + w - s - 24.0;
+    let top = b + h * 0.4 + s;
     (x.round() as i32, top.round() as i32)
 }
 
@@ -685,7 +772,47 @@ pub fn frontmost_pid() -> isize {
     if pid <= 0 || pid as u32 == std::process::id() {
         return 0;
     }
+    LAST_FRONT_PID.store(pid as isize, std::sync::atomic::Ordering::Relaxed);
     pid as isize
+}
+
+/// 最近一次观察到的外部前台应用 pid。
+static LAST_FRONT_PID: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// 粘贴目标：当前外部前台；点悬浮球/填充窗把本应用激活时回退到最近一次外部前台。
+pub fn paste_target_pid() -> isize {
+    let fg = frontmost_pid();
+    if fg != 0 {
+        return fg;
+    }
+    let last = LAST_FRONT_PID.load(std::sync::atomic::Ordering::Relaxed);
+    if last > 0 && NSRunningApplication::runningApplicationWithProcessIdentifier(last as i32).is_some() {
+        last
+    } else {
+        0
+    }
+}
+
+/// 本地时区相对 UTC 的偏移秒数。
+pub fn local_utc_offset_secs() -> i64 {
+    // SAFETY: NSTimeZone 线程安全，只读查询。
+    unsafe {
+        let tz: *mut AnyObject = msg_send![objc2::class!(NSTimeZone), localTimeZone];
+        if tz.is_null() {
+            return 0;
+        }
+        let off: isize = msg_send![tz, secondsFromGMT];
+        off as i64
+    }
+}
+
+/// 指定 pid 的应用身份。
+pub fn app_of_pid(pid: isize) -> Option<FrontApp> {
+    if pid <= 0 {
+        return None;
+    }
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32)?;
+    Some(app_identity(&app))
 }
 
 /// 把前台还给呼出时的目标应用（粘贴前 / 关窗时）。
@@ -745,9 +872,6 @@ define_class!(
         /// 每次展开菜单前按逻辑线程推来的最新托盘状态改文案（暂停/继续、两段清空）。
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
-            let Some(st) = crate::tray::mac_latest() else {
-                return;
-            };
             let set = |tag: isize, text: &str| {
                 if text.is_empty() {
                     return;
@@ -755,6 +879,19 @@ define_class!(
                 if let Some(item) = menu.itemWithTag(tag) {
                     item.setTitle(&NSString::from_str(text));
                 }
+            };
+            // 固定项随界面语言切换刷新。
+            for (tag, key) in [
+                (1, "显示 / 隐藏剪贴板"),
+                (4, "设置…"),
+                (8, "MCP 服务"),
+                (7, "新手引导"),
+                (6, "退出 clipx"),
+            ] {
+                set(tag, crate::i18n::t(key));
+            }
+            let Some(st) = crate::tray::mac_latest() else {
+                return;
             };
             set(TAG_PAUSE, &st.pause_label);
             set(TAG_CLEAR, &st.clear_label);

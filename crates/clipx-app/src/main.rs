@@ -1487,7 +1487,11 @@ fn spawn_processor(
                 let src = crate::policy::foreground_app();
                 // 隐私规则（§5.5）：标题命中不记录名单 → 整条丢弃；
                 // 内容命中 → 仅文本类丢弃（图片/文件不检查内容）。
-                if crate::policy::is_ignored_title(&crate::win_popup::foreground_title()) {
+                #[cfg(target_os = "macos")]
+                let check_title = crate::policy::has_ignored_titles();
+                #[cfg(not(target_os = "macos"))]
+                let check_title = true;
+                if check_title && crate::policy::is_ignored_title(&crate::win_popup::foreground_title()) {
                     continue;
                 }
                 if let ClipEvent::Text(t) | ClipEvent::RichText { text: t, .. } = &event {

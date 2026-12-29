@@ -137,6 +137,8 @@ static FINDER_GRACE_MS: AtomicU64 = AtomicU64::new(0);
 static FINDER_WATCH: std::sync::Once = std::sync::Once::new();
 /// 前台应用 pid（前台是自己时为 0）：行内补全换应用即重置 buffer。
 static FRONT_PID: AtomicI32 = AtomicI32::new(-1);
+/// 前台是否终端应用（观察线程采样，回调只读）。
+static FRONT_TERMINAL: AtomicBool = AtomicBool::new(false);
 
 fn finder_watch_start() {
     FINDER_WATCH.call_once(|| {
@@ -146,6 +148,12 @@ fn finder_watch_start() {
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 let front = crate::mac_win::frontmost_pid() as i32;
                 let prev_front = FRONT_PID.swap(front, Ordering::SeqCst);
+                if prev_front != front {
+                    FRONT_TERMINAL.store(
+                        front != 0 && crate::mac_win::frontmost_is_terminal(),
+                        Ordering::SeqCst,
+                    );
+                }
                 if prev_front != front && super::INLINE_ENABLED.load(Ordering::SeqCst) {
                     send(KeyEvt::InlineReset);
                 }
@@ -262,6 +270,11 @@ fn qf_session_key(vk: u32, mods: u32, event: CGEventRef) -> bool {
 fn inline_handle(vk: u32, mods: u32, event: CGEventRef) -> bool {
     if FRONT_PID.load(Ordering::SeqCst) == 0 {
         // 前台是自己（设置窗等）：不参与。
+        return false;
+    }
+    // 关掉「终端里也启用」时，终端里的按键不进 buffer，也不被卡片接管。
+    if FRONT_TERMINAL.load(Ordering::SeqCst) && !super::INLINE_IN_TERMINAL.load(Ordering::SeqCst) {
+        send(KeyEvt::InlineReset);
         return false;
     }
     // Cmd/Ctrl/Option 组合：快捷键语义，重置不吞。

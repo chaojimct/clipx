@@ -108,8 +108,52 @@ pub fn sections(
         mcp_plugin(s),
         about_section(s, win, settings_path),
     ];
+    #[cfg(target_os = "macos")]
+    adapt_sections_mac(&mut secs);
     localize_sections(&mut secs);
     secs
+}
+
+/// macOS 设置树适配：去掉 Windows 专属开关，改用 mac 键名，标注仅 Windows 的插件。
+#[cfg(target_os = "macos")]
+fn adapt_sections_mac(secs: &mut [SectionInfo]) {
+    for sec in secs.iter_mut() {
+        sec.rows
+            .retain(|r| !matches!(r.kind, CfgKind::Toggle { key: "winv" | "admin", .. }));
+        for r in sec.rows.iter_mut() {
+            if let CfgKind::Choice { key, options, .. } = &mut r.kind {
+                match *key {
+                    "panel" => {
+                        for (_, l) in options.iter_mut() {
+                            *l = match l.as_str() {
+                                "Ctrl" => "Control".into(),
+                                "Alt" => "Option".into(),
+                                "Win" => "Cmd".into(),
+                                _ => continue,
+                            };
+                        }
+                    }
+                    "paste" => {
+                        r.help = "macOS 统一使用 Cmd+V 粘贴";
+                        for (v, l) in options.iter_mut() {
+                            *l = if v == "CtrlV" {
+                                "Cmd+V".into()
+                            } else {
+                                "Shift+Insert（macOS 同 Cmd+V）".into()
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if matches!(sec.id, "shellpreview" | "spacepreview") {
+            let group = sec.rows.first().map(|r| r.group).unwrap_or("");
+            let mut note = info_warn("此插件仅支持 Windows 资源管理器，macOS 上开启不会生效。".to_string());
+            note.group = group;
+            sec.rows.insert(1.min(sec.rows.len()), note);
+        }
+    }
 }
 
 /// 按当前界面语言（`crate::i18n::current()`）就地翻译整棵设置树。

@@ -509,6 +509,11 @@ fn finder_insertion_folder_script() -> Option<String> {
     (!p.is_empty() && std::path::Path::new(&p).is_dir()).then_some(p)
 }
 
+/// 指定 pid 是不是 Finder。
+pub fn is_finder_pid(pid: isize) -> bool {
+    crate::mac_win::app_of_pid(pid).is_some_and(|a| a.bundle_id == FINDER_BUNDLE)
+}
+
 /// 前台是不是 Finder（快速查找只在 Finder 里接管键盘）。
 pub fn finder_is_frontmost() -> bool {
     crate::mac_win::frontmost_app()

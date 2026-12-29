@@ -23,6 +23,9 @@ pub struct OnboardingWindow {
     glass: bool,
     drag_origin: Option<(i32, i32, i32, i32)>,
     evt_tx: mpsc::Sender<AppEvt>,
+    /// mac：根节点焦点，保证 Esc / Enter 能送到本窗。
+    #[cfg(target_os = "macos")]
+    focus: FocusHandle,
 }
 
 impl OnboardingWindow {
@@ -54,6 +57,9 @@ impl OnboardingWindow {
                     })
                     .await;
                 let Some(msg) = msg else { break };
+                // mac：窗口操作挪到 update_window 之外，避免 AppKit 回调重入 GPUI。
+                #[cfg(target_os = "macos")]
+                let mut mac_op: Option<Option<Option<(i32, i32)>>> = None;
                 let _ = cx.update_window(handle, |_, window, cx| {
                     this.update(cx, |ui, cx| match msg {
                         OnboardingMsg::Open(snap, anchor) => {
@@ -64,6 +70,12 @@ impl OnboardingWindow {
                             ui.glass = ui.snap.glass;
                             ui.visible = true;
                             let _ = theme_changed;
+                            #[cfg(target_os = "macos")]
+                            {
+                                mac_op = Some(Some(anchor));
+                                window.focus(&ui.focus, cx);
+                            }
+                            #[cfg(not(target_os = "macos"))]
                             crate::gpui_float::show_document(
                                 raw,
                                 W,
@@ -85,7 +97,8 @@ impl OnboardingWindow {
                             if theme_changed {
                                 ui.dark = ui.snap.dark;
                                 ui.glass = ui.snap.glass;
-                                if ui.visible {
+                                // mac 主题由渲染本身切换，重新 show_document 会把窗口拉回屏幕中央。
+                                if ui.visible && !cfg!(target_os = "macos") {
                                     crate::gpui_float::show_document(
                                         raw,
                                         W,
@@ -101,12 +114,23 @@ impl OnboardingWindow {
                         OnboardingMsg::Hide => {
                             if ui.visible {
                                 ui.visible = false;
+                                #[cfg(target_os = "macos")]
+                                {
+                                    mac_op = Some(None);
+                                }
+                                #[cfg(not(target_os = "macos"))]
                                 crate::gpui_float::hide_document(raw);
                                 cx.notify();
                             }
                         }
                     })
                 });
+                #[cfg(target_os = "macos")]
+                match mac_op {
+                    Some(Some(anchor)) => crate::mac_win::show_document(raw, W, H, anchor),
+                    Some(None) => crate::gpui_float::hide_document(raw),
+                    None => {}
+                }
             }
         })
         .detach();
@@ -152,6 +176,8 @@ impl OnboardingWindow {
             glass: false,
             drag_origin: None,
             evt_tx,
+            #[cfg(target_os = "macos")]
+            focus: cx.focus_handle(),
         }
     }
 
@@ -167,6 +193,13 @@ impl OnboardingWindow {
         let Some(raw) = hwnd_raw(window) else { return };
         let (cx, cy) = crate::gpui_float::cursor_pos();
         crate::gpui_float::queue_window_move(raw, ox + (cx - sx), oy + (cy - sy));
+    }
+
+    fn mac_focus(&self) -> Option<FocusHandle> {
+        #[cfg(target_os = "macos")]
+        return Some(self.focus.clone());
+        #[cfg(not(target_os = "macos"))]
+        None
     }
 
     fn send(&self, evt: AppEvt) {
@@ -510,7 +543,7 @@ impl OnboardingWindow {
                         div().flex().flex_col().gap(px(8.))
                             .child(option_row(
                                 t("Alt + `（推荐）"),
-                                "Alt + `",
+                                if cfg!(target_os = "macos") { "⌥ + `" } else { "Alt + `" },
                                 preset == "Alt",
                                 accent, text, secondary, border, pal,
                                 move |cx| {
@@ -520,7 +553,7 @@ impl OnboardingWindow {
                             ))
                             .child(option_row(
                                 t("Ctrl + `（默认）"),
-                                "Ctrl + `",
+                                if cfg!(target_os = "macos") { "⌃ + `" } else { "Ctrl + `" },
                                 preset == "Ctrl",
                                 accent, text, secondary, border, pal,
                                 move |cx| {
@@ -529,13 +562,15 @@ impl OnboardingWindow {
                                 },
                             )),
                     )
-                    .child(self.toggle_row(
-                        pal,
-                        t("接管系统 Win+V"),
-                        t("开启后按 Win+V 会直接打开 clipx，而不是 Windows 自带的剪贴板历史。"),
-                        snap.replace_win_v,
-                        "winv",
-                    ))
+                    .when(!cfg!(target_os = "macos"), |this| {
+                        this.child(self.toggle_row(
+                            pal,
+                            t("接管系统 Win+V"),
+                            t("开启后按 Win+V 会直接打开 clipx，而不是 Windows 自带的剪贴板历史。"),
+                            snap.replace_win_v,
+                            "winv",
+                        ))
+                    })
                     .child(
                         div().flex().flex_col().gap(px(4.))
                             .child(div().text_size(px(12.)).text_color(accent).child(tf("当前生效：{hk}").replace("{hk}", &snap.hotkey_text)))
@@ -563,25 +598,29 @@ impl OnboardingWindow {
                 let mode = snap.paste_mode.as_str();
                 let mut row = div().w_full().flex().items_center().gap(px(8.))
                     .child(Self::eyebrow(t("粘贴按键"), muted));
+                let mac = cfg!(target_os = "macos");
                 row = row
                     .child(chip(
-                        "Ctrl+V",
-                        mode == "CtrlV",
+                        if mac { "Cmd+V" } else { "Ctrl+V" },
+                        mac || mode == "CtrlV",
                         accent, text, border, pal,
                         move |cx| {
                             let _ = tx0.send(AppEvt::CfgChoice("paste".into(), "CtrlV".into()));
                             cx.stop_propagation();
                         },
                     ))
-                    .child(chip(
-                        "Shift+Insert",
-                        mode == "ShiftInsert",
-                        accent, text, border, pal,
-                        move |cx| {
-                            let _ = tx1.send(AppEvt::CfgChoice("paste".into(), "ShiftInsert".into()));
-                            cx.stop_propagation();
-                        },
-                    ));
+                    // mac 统一用 Cmd+V，没有 Shift+Insert 粘贴。
+                    .when(!mac, |this| {
+                        this.child(chip(
+                            "Shift+Insert",
+                            mode == "ShiftInsert",
+                            accent, text, border, pal,
+                            move |cx| {
+                                let _ = tx1.send(AppEvt::CfgChoice("paste".into(), "ShiftInsert".into()));
+                                cx.stop_propagation();
+                            },
+                        ))
+                    });
                 col = col
                     .child(row)
                     .child(self.toggle_row(
@@ -626,7 +665,7 @@ impl OnboardingWindow {
                         "键",
                         t("数字快贴与多选"),
                         t("主键+数字快贴第 N 条；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。"),
-                        "Ctrl + 1…9",
+                        if cfg!(target_os = "macos") { "Control + 1…9" } else { "Ctrl + 1…9" },
                     ),
                     (
                         "短",
@@ -754,6 +793,10 @@ impl OnboardingWindow {
                 ];
                 let mut list = div().flex().flex_col().gap(px(8.));
                 for c in cards {
+                    // 预览窗格 / 空格预览依赖 Windows 资源管理器，mac 上不展示。
+                    if cfg!(target_os = "macos") && matches!(c.key, "shellprev" | "spaceprev") {
+                        continue;
+                    }
                     list = list.child(self.enh_card(pal, c));
                 }
                 col = col.child(list).child(
@@ -867,7 +910,9 @@ impl OnboardingWindow {
                 col
             }
             Step::Done => {
-                let paste = if snap.paste_mode == "ShiftInsert" {
+                let paste = if cfg!(target_os = "macos") {
+                    "Cmd+V"
+                } else if snap.paste_mode == "ShiftInsert" {
                     "Shift+Insert"
                 } else {
                     "Ctrl+V"
@@ -898,8 +943,8 @@ impl OnboardingWindow {
                     ),
                     (
                         tf("输入增强：{n} / {total} 项已启用")
-                            .replace("{n}", &snap.enhancers_enabled().to_string())
-                            .replace("{total}", &crate::onboarding::ENHANCER_TOTAL.to_string()),
+                            .replace("{n}", &snap.platform_enhancers().0.to_string())
+                            .replace("{total}", &snap.platform_enhancers().1.to_string()),
                         String::new(),
                     ),
                 ];
@@ -1335,7 +1380,8 @@ impl Render for OnboardingWindow {
         let tx_skip = self.evt_tx.clone();
         let tx_close = self.evt_tx.clone();
         let header = div()
-            .h(px(if cfg!(target_os = "macos") { 30. } else { 44. }))
+            .h(px(if cfg!(target_os = "macos") { 28. } else { 44. }))
+            .when(cfg!(target_os = "macos"), |this| this.relative())
             .px(px(16.))
             .flex_shrink_0()
             .flex()
@@ -1348,13 +1394,17 @@ impl Render for OnboardingWindow {
                     .text_size(px(14.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(text)
+                    // mac：标题居中，避开左侧红绿灯。
+                    .when(cfg!(target_os = "macos"), |this| {
+                        this.absolute().left(px(0.)).right(px(0.)).text_center()
+                    })
                     .child(title),
             )
             .child(div().flex_1())
             .child(
                 div()
                     .id("onb-skip")
-                    .h(px(26.))
+                    .h(px(if cfg!(target_os = "macos") { 22. } else { 26. }))
                     .px(px(10.))
                     .rounded(px(6.))
                     .flex()
@@ -1493,6 +1543,7 @@ impl Render for OnboardingWindow {
             .child(progress_bar)
             .child(body)
             .child(footer)
+            .when_some(self.mac_focus(), |this, f| this.track_focus(&f))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 // Esc = 跳过；Enter = 下一步 / 开始使用（按钮点击之外顺手支持键盘）。
                 match event.keystroke.key.as_str() {

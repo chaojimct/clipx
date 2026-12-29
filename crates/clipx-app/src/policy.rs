@@ -143,6 +143,13 @@ fn contains_any(haystack_lower: &str, kws: &[String]) -> bool {
     kws.iter().any(|k| haystack_lower.contains(k.as_str()))
 }
 
+/// 是否配置了标题过滤词（没有时采集侧可省掉取标题的开销）。
+#[cfg(target_os = "macos")]
+pub fn has_ignored_titles() -> bool {
+    let (t, _) = ignore_cache();
+    t.lock().map(|l| !l.is_empty()).unwrap_or(false)
+}
+
 /// 前台窗口标题命中不记录名单（银行/支付/收银类窗口复制不入库）。
 /// 传原始标题，内部归一；空表/空标题直接通过。
 pub fn is_ignored_title(title: &str) -> bool {

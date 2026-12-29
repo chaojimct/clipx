@@ -86,6 +86,7 @@ extern "C" {
     static kCGWindowOwnerPID: *const c_void;
     static kCGWindowBounds: *const c_void;
     static kCGWindowAlpha: *const c_void;
+    static kCGWindowNumber: *const c_void;
 }
 
 // CGEventTapLocation / Placement / Options
@@ -173,6 +174,24 @@ fn point_in_own_window(x: f64, y: f64) -> bool {
                 && y >= r.origin.y
                 && y <= r.origin.y + r.size.height
             {
+                // 悬浮球承载窗大部分是透明穿透区：只有球体和右键菜单算内部。
+                let ball_no = crate::mac_win::BALL_WINDOW_NO.load(Ordering::SeqCst);
+                if ball_no > 0 {
+                    let no_ref = CFDictionaryGetValue(dict, kCGWindowNumber);
+                    let mut no: i32 = 0;
+                    if !no_ref.is_null()
+                        && CFNumberGetValue(no_ref, CF_NUMBER_SINT32, &mut no as *mut i32 as *mut c_void)
+                        && no == ball_no
+                    {
+                        let lx = ((x - r.origin.x) / r.size.width.max(1.0)) as f32
+                            * crate::float_ball::BALLOON_W;
+                        let ly = ((y - r.origin.y) / r.size.height.max(1.0)) as f32
+                            * crate::float_ball::BALLOON_H;
+                        if !crate::gpui_float::ball_hit_logical(lx, ly) {
+                            continue;
+                        }
+                    }
+                }
                 inside = true;
                 break;
             }

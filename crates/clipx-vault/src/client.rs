@@ -116,6 +116,14 @@ impl Vault {
                 }
             }
         }
+        // mac GUI 应用的 PATH 不含 Homebrew 目录，额外查常见安装位置。
+        #[cfg(target_os = "macos")]
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let p = Path::new(dir).join("bw");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
         None
     }
 
@@ -353,6 +361,7 @@ impl Vault {
         with: impl FnOnce(&mut Command),
     ) -> Result<String, VaultError> {
         let mut cmd = Command::new(&self.exe);
+        crate::serve::extend_mac_path(&mut cmd);
         // Windows GUI 下起控制台子进程必须 CREATE_NO_WINDOW，否则每次 spawn
         // 都闪一个黑窗（vault 操作一次登录要 spawn 四次，用户以为中毒了）。
         // 全仓库其他 Command::new 都有这行，唯独这里漏了。

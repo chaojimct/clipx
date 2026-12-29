@@ -337,6 +337,41 @@ pub fn parse_app_list(text: &str) -> Vec<String> {
     out
 }
 
+/// macOS 应用名常含空格（`google chrome`）：只按逗号/分号/换行切分，去掉 `.app` 后缀。
+pub fn parse_app_list_spaced(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split([',', '，', ';', '；', '\n']) {
+        let lower = raw.trim().to_lowercase();
+        let name = lower
+            .strip_suffix(".app")
+            .or_else(|| lower.strip_suffix(".exe"))
+            .unwrap_or(&lower)
+            .trim();
+        if !name.is_empty() && !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// 按当前平台解析设置页输入的排除应用。
+pub fn parse_app_list_platform(text: &str) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        parse_app_list_spaced(text)
+    } else {
+        parse_app_list(text)
+    }
+}
+
+/// 按当前平台归一已保存的排除应用。
+pub fn normalize_app_list_platform(list: &[String]) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        parse_app_list_spaced(&list.join(","))
+    } else {
+        normalize_app_list(list)
+    }
+}
+
 /// 归一 `Settings::inline_blacklist`（可含多词项，逐个展开）。
 pub fn normalize_app_list(list: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -359,6 +394,12 @@ mod tests {
         let v = parse_app_list(" WeChat.exe, chrome.exe  WeChat；Code;  ");
         assert_eq!(v, vec!["wechat", "chrome", "code"]);
         assert!(parse_app_list("   ").is_empty());
+    }
+
+    #[test]
+    fn parse_app_list_spaced_keeps_inner_spaces() {
+        let v = parse_app_list_spaced(" Google Chrome.app, WeChat；google chrome, ");
+        assert_eq!(v, vec!["google chrome", "wechat"]);
     }
 
     #[test]

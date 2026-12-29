@@ -10886,7 +10886,15 @@ pub(crate) fn popup_follow_base(
         }
         Some(((ball_x, ball_y), (rc.left, rc.top)))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let raw = crate::mouse_hook::POPUP_HWND.load(std::sync::atomic::Ordering::SeqCst);
+        if !crate::mac_win::is_visible(raw) {
+            return None;
+        }
+        Some(((ball_x, ball_y), crate::mac_win::window_origin(raw)))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = (ball_x, ball_y);
         None
@@ -10934,7 +10942,23 @@ pub(crate) fn queue_popup_follow_move(x: i32, y: i32) {
         };
         queue_drag_move(raw, cx, cy, preview, pw, 0.0);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::Ordering;
+        let raw = crate::mouse_hook::POPUP_HWND.load(Ordering::SeqCst);
+        if !crate::mac_win::is_visible(raw) {
+            return;
+        }
+        let (cx, cy) = crate::mac_win::clamp_follow(raw, x, y);
+        let preview_raw = crate::mouse_hook::PREVIEW_HWND.load(Ordering::SeqCst);
+        let (preview, pw) = if crate::mac_win::is_visible(preview_raw) {
+            (preview_raw, f32::from_bits(PREVIEW_LOGICAL_W.load(Ordering::SeqCst)))
+        } else {
+            (0, 0.0)
+        };
+        queue_drag_move(raw, cx, cy, preview, pw, 0.0);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = (x, y);
     }

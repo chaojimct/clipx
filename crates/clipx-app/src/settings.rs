@@ -895,7 +895,7 @@ impl Settings {
         }
         self.inline_max_items = self.inline_max_items.clamp(1, 20);
         // 排除应用旧配置可能含大小写/后缀/重复项：加载时统一归一到小写进程名。
-        self.inline_blacklist = crate::inline::normalize_app_list(&self.inline_blacklist);
+        self.inline_blacklist = crate::inline::normalize_app_list_platform(&self.inline_blacklist);
         self.explorer_everything_quickfind_max_results =
             self.explorer_everything_quickfind_max_results.clamp(1, 2000);
         if !["System", "Dark", "Light"].contains(&self.theme.as_str()) {

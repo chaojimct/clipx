@@ -606,7 +606,12 @@ pub(crate) fn set_ball_click_through(raw: isize, through: bool) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn set_ball_click_through(raw: isize, through: bool) {
+    crate::mac_win::set_ignores_mouse(raw, through);
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn set_ball_click_through(_raw: isize, _through: bool) {}
 
 #[cfg(not(windows))]
@@ -630,33 +635,37 @@ pub(crate) fn show_balloon_at_ball(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn show_balloon(raw: isize, _dark: bool, x: i32, y: i32, w: f32, h: f32) {
-    crate::mac_win::show_float(raw, x, y, w, h);
+    crate::mac_win::show_ball(raw, x, y, w, h);
+    crate::mouse_hook::BALL_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+    if let Some(over) = cursor_over_ball(raw) {
+        set_ball_click_through(raw, !over);
+    }
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn show_balloon(_raw: isize, _dark: bool, _x: i32, _y: i32, _w: f32, _h: f32) {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static BALL_HIT_SIZE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 /// 悬浮球右键菜单矩形（承载窗逻辑像素）。Some = 菜单打开，命中测试/穿透判断把这块
 /// 区域也当作可交互区；菜单收起后立即清空。用 Mutex 存 Option 比四个原子位好读。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static BALL_MENU_RECT: std::sync::Mutex<Option<(f32, f32, f32, f32)>> =
     std::sync::Mutex::new(None);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn set_ball_menu_rect(rect: Option<(f32, f32, f32, f32)>) {
     if let Ok(mut g) = BALL_MENU_RECT.lock() {
         *g = rect;
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn set_ball_menu_rect(_rect: Option<(f32, f32, f32, f32)>) {}
 
 /// 逻辑坐标点是否落在当前打开的右键菜单矩形内（窗口逻辑尺寸 300×236，按实际窗口缩放换算）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn in_ball_menu_logical(lx: f32, ly: f32) -> bool {
     match BALL_MENU_RECT.lock() {
         Ok(g) => match *g {
@@ -668,7 +677,7 @@ fn in_ball_menu_logical(lx: f32, ly: f32) -> bool {
 }
 
 /// 当前球尺寸档（命中测试换算圆半径用）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn set_ball_hit_size(size: crate::float_ball::BallSize) {
     use std::sync::atomic::Ordering;
     let v = match size {
@@ -679,7 +688,7 @@ pub(crate) fn set_ball_hit_size(size: crate::float_ball::BallSize) {
     BALL_HIT_SIZE.store(v, Ordering::Relaxed);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn ball_hit_size() -> crate::float_ball::BallSize {
     use std::sync::atomic::Ordering;
     match BALL_HIT_SIZE.load(Ordering::Relaxed) {
@@ -1189,12 +1198,58 @@ pub(crate) fn cursor_over_ball(raw: isize) -> Option<bool> {
     }
 }
 
-#[cfg(not(windows))]
+/// 承载窗逻辑坐标是否落在球体圆内（mac 主线程轮询与鼠标监听线程共用）。
+#[cfg(target_os = "macos")]
+fn in_ball_logical(lx: f32, ly: f32) -> bool {
+    let d = ball_hit_size().diameter();
+    let cx = crate::float_ball::BALLOON_W - crate::float_ball::BALLOON_RIGHT_INSET - d / 2.0;
+    let cy = crate::float_ball::BALLOON_TOP_INSET + d / 2.0;
+    let r = d / 2.0 + 1.0;
+    let (dx, dy) = (lx - cx, ly - cy);
+    dx * dx + dy * dy <= r * r
+}
+
+/// 悬浮球承载窗内某点是否属于可交互区（球体或已打开的右键菜单）；线程安全。
+#[cfg(target_os = "macos")]
+pub(crate) fn ball_hit_logical(lx: f32, ly: f32) -> bool {
+    in_ball_logical(lx, ly) || in_ball_menu_logical(lx, ly)
+}
+
+#[cfg(target_os = "macos")]
+fn ball_cursor_logical(raw: isize) -> Option<(f32, f32)> {
+    let (lx, ly, w, h) = crate::mac_win::cursor_in_window(raw)?;
+    Some((
+        lx as f32 * crate::float_ball::BALLOON_W / w as f32,
+        ly as f32 * crate::float_ball::BALLOON_H / h as f32,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn clamp_ball_pos(x: i32, y: i32, size: crate::float_ball::BallSize) -> (i32, i32) {
+    let d = size.diameter();
+    crate::mac_win::clamp_ball(x, y, d).unwrap_or_else(|| default_ball_pos(d))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn cursor_over_ball(raw: isize) -> Option<bool> {
+    static FORCE_HOVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FORCE_HOVER.get_or_init(|| std::env::var_os("CLIPX_FLOATBALL_FORCE_HOVER").is_some()) {
+        return Some(true);
+    }
+    Some(ball_cursor_logical(raw).map(|(x, y)| in_ball_logical(x, y)).unwrap_or(false))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn cursor_in_ball_menu(raw: isize) -> bool {
+    ball_cursor_logical(raw).map(|(x, y)| in_ball_menu_logical(x, y)).unwrap_or(false)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn clamp_ball_pos(x: i32, y: i32, _size: crate::float_ball::BallSize) -> (i32, i32) {
     (x, y)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn cursor_over_ball(_raw: isize) -> Option<bool> {
     None
 }
@@ -1227,7 +1282,7 @@ pub(crate) fn cursor_in_ball_menu(raw: isize) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn cursor_in_ball_menu(_raw: isize) -> bool {
     false
 }
@@ -1253,7 +1308,8 @@ pub(crate) fn ball_window_pos(ball_x: i32, ball_y: i32, size: crate::float_ball:
 #[cfg(target_os = "macos")]
 pub(crate) fn ball_window_pos(ball_x: i32, ball_y: i32, size: crate::float_ball::BallSize) -> (i32, i32) {
     let (ix, iy) = crate::float_ball::logical_ball_inset(size, 1.0, 1.0);
-    (ball_x - ix, ball_y - iy)
+    // AppKit 坐标 y 向上：窗顶在球顶之上。
+    (ball_x - ix, ball_y + iy)
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -1347,7 +1403,7 @@ pub(crate) fn ball_origin_from_window(
     size: crate::float_ball::BallSize,
 ) -> (i32, i32) {
     let (ix, iy) = crate::float_ball::logical_ball_inset(size, 1.0, 1.0);
-    (win_x + ix, win_y + iy)
+    (win_x + ix, win_y - iy)
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]

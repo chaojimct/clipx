@@ -290,6 +290,7 @@ pub fn ensure_client(data_dir: &Path, exe: &Path) -> Result<ServeClient, String>
     // 起新的：找空端口 → 隐藏起进程 → 等 /status 就绪（进程先死就快速失败）。
     let port = free_port().ok_or_else(|| "8087-8099 全被占了起不了 bw serve".to_string())?;
     let mut cmd = std::process::Command::new(exe);
+    extend_mac_path(&mut cmd);
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -779,14 +780,43 @@ fn pid_is_bw(pid: u32) -> bool {
 
 #[cfg(not(windows))]
 fn pid_is_bw(pid: u32) -> bool {
-    std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("bw"))
-        .unwrap_or(false)
+    let ps = |field: &str| {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", field])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let comm = ps("comm=");
+    let base = comm.rsplit('/').next().unwrap_or("");
+    if base.contains("bw") {
+        return true;
+    }
+    // npm 安装的 bw 由 node 承载：看命令行里是否有 bw 脚本。
+    base == "node"
+        && ps("command=")
+            .split_whitespace()
+            .any(|a| a.ends_with("/bw") || a.ends_with("/bw.js") || a == "bw")
+}
+
+/// mac GUI 应用继承的 PATH 很短：补上 Homebrew 目录，让裸名 bw 与 node 能被找到。
+pub(crate) fn extend_mac_path(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "macos")]
+    {
+        let cur = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let mut parts: Vec<String> = cur.split(':').map(str::to_string).collect();
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            if !parts.iter().any(|p| p == extra) {
+                parts.push(extra.into());
+            }
+        }
+        cmd.env("PATH", parts.join(":"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = cmd;
 }
 
 /// 进程是否是另一个 clipx（用于锁文件 app_pid 归属校验，防抢正在运行的实例）。

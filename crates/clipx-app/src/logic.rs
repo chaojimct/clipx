@@ -728,7 +728,11 @@ fn history_affinity_exe() -> String {
         }
         crate::win_popup::foreground_exe_base()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::win_popup::foreground_exe_base()
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         String::new()
     }
@@ -2855,7 +2859,7 @@ fn cfg_text_apply(settings: &mut crate::settings::Settings, key: &str, text: &st
         "inlinemin" => t.parse::<i64>().map(|v| s.inline_min_len = v).is_ok(),
         "inlinemax" => t.parse::<i64>().map(|v| s.inline_max_items = v).is_ok(),
         "inlinelist" => {
-            s.inline_blacklist = crate::inline::parse_app_list(t);
+            s.inline_blacklist = crate::inline::parse_app_list_platform(t);
             true
         }
         // 密码库：纯字符串，直收（trim）；validate 不碰这三个字段，normalize 回滚无影响。
@@ -3189,7 +3193,21 @@ fn onboarding_snapshot(state: &State) -> crate::onboarding::OnboardingSnapshot {
         step: state.onboarding_step,
         version: crate::onboarding::APP_VERSION.to_string(),
         language: s.language.clone(),
-        hotkey_text: s.hotkey.display(),
+        hotkey_text: if cfg!(target_os = "macos") {
+            s.hotkey
+                .display()
+                .split('+')
+                .map(|p| match p {
+                    "Ctrl" => "Control",
+                    "Alt" => "Option",
+                    "Win" => "Cmd",
+                    other => other,
+                })
+                .collect::<Vec<_>>()
+                .join("+")
+        } else {
+            s.hotkey.display()
+        },
         hotkey_preset: crate::onboarding::hotkey_preset(
             s.hotkey.modifiers,
             s.hotkey.key,
@@ -8406,6 +8424,22 @@ fn fill_open_request(state: &mut State, deps: &LogicDeps, auto: bool) -> bool {
         dlog("vaultkey_watch.log", "fill: no-field-ctx>big");
         return false;
     };
+    // mac：点钥匙按钮或解锁窗关闭后前台可能停在本应用，先还给输入框所在应用。
+    #[cfg(target_os = "macos")]
+    if !auto
+        && fg > 0
+        && crate::mac_win::frontmost_pid() == 0
+        && crate::mac_win::paste_target_pid() == fg
+        && at.elapsed() <= std::time::Duration::from_secs(3)
+    {
+        crate::win_popup::restore_foreground(fg);
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(20));
+            if crate::mac_win::frontmost_pid() == fg {
+                break;
+            }
+        }
+    }
     // 前台已换（探针上下文过期）：不瞎弹，调用方回落大窗。
     if fg != crate::win_popup::foreground_hwnd() {
         dlog("vaultkey_watch.log", "fill: fg-moved>big");
@@ -8791,7 +8825,12 @@ fn system_idle_secs() -> u64 {
     0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn system_idle_secs() -> u64 {
+    crate::mac_ax::system_idle_secs()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn system_idle_secs() -> u64 {
     0
 }
@@ -8840,7 +8879,12 @@ fn system_session_locked() -> Option<bool> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn system_session_locked() -> Option<bool> {
+    crate::mac_ax::session_locked()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn system_session_locked() -> Option<bool> {
     None
 }
@@ -8935,6 +8979,21 @@ fn fill_pick(
     #[cfg(windows)]
     {
         state.foreground_at_show = crate::win_popup::foreground_hwnd();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let fg = crate::vault_inline::last_field_ctx()
+            .map(|(_, pid, _)| pid)
+            .filter(|p| *p > 0)
+            .unwrap_or_else(crate::mac_win::paste_target_pid);
+        if fg != 0 {
+            state.foreground_at_show = fg;
+            // 鼠标点填充行可能把本应用激活：先把前台还给输入框所在应用。
+            if crate::mac_win::frontmost_pid() != fg {
+                crate::win_popup::restore_foreground(fg);
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
     }
     fill_hide(state, deps);
     if let Err(msg) = autotype_fill_item(state, deps, clipboard, &cached) {
@@ -9248,7 +9307,12 @@ fn is_file_manager_target(target: isize) -> bool {
         || crate::explorer_shell::find_cabinet_frame(target).is_some()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn is_file_manager_target(target: isize) -> bool {
+    crate::mac_filejump::is_finder_pid(target)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn is_file_manager_target(_target: isize) -> bool {
     false
 }
@@ -9267,7 +9331,22 @@ fn edit_focused_at(target: isize) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// mac：直接问目标 Finder 进程的焦点控件（前台此刻可能是被点过的弹窗）。
+/// 未授权辅助功能时无法确认，保守按输入框处理，保持普通粘贴。
+#[cfg(target_os = "macos")]
+fn edit_focused_at(target: isize) -> bool {
+    if !is_file_manager_target(target) {
+        return false;
+    }
+    if !crate::mac_ax::trusted() {
+        return true;
+    }
+    crate::mac_ax::app(target as i32)
+        .and_then(|a| a.elem("AXFocusedUIElement"))
+        .is_some_and(|e| crate::mac_ax::is_text_input(&e))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn edit_focused_at(_target: isize) -> bool {
     false
 }
@@ -9362,7 +9441,18 @@ fn paste_timestamp() -> String {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn paste_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let local = (secs as i64 + crate::mac_win::local_utc_offset_secs()).max(0) as u64;
+    let (y, mo, d, h, mi, s) = unix_to_ymd_hms(local);
+    format_stamp(y, mo, d, h, mi, s)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn paste_timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -9736,7 +9826,10 @@ fn paste_from_ball(
         }
         #[cfg(target_os = "macos")]
         {
-            state.foreground_at_show = crate::mac_win::frontmost_pid();
+            let fg = crate::mac_win::paste_target_pid();
+            if fg != 0 {
+                state.foreground_at_show = fg;
+            }
         }
     }
     // 弹窗此前若已打开：paste_list_item 会先收起再贴，避免列表与粘贴抢焦点。
@@ -15411,8 +15504,11 @@ fn inline_guard_reason(state: &State) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
     {
         // 前台是自己（frontmost_pid 对自身返回 0）/ 密码框 / 黑名单应用：不补全。
-        if crate::win_popup::foreground_hwnd() == 0 || crate::win_popup::focus_is_password() {
-            return Some("unfocused-or-password");
+        if crate::win_popup::foreground_hwnd() == 0 {
+            return Some("own-window");
+        }
+        if crate::win_popup::focus_is_password() {
+            return Some("password");
         }
         if !state.settings.inline_in_terminal && crate::mac_win::frontmost_is_terminal() {
             return Some("terminal");
@@ -15439,7 +15535,16 @@ fn inline_ime_active() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn inline_ime_active() -> bool {
+    if crate::mac_ax::focused_element().is_some_and(|e| e.is_composing()) {
+        crate::win_popup::write_data_log("inline_focus.log", "ime composing (ax), suppress");
+        return true;
+    }
+    false
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn inline_ime_active() -> bool {
     false
 }
@@ -15509,7 +15614,7 @@ fn handle_inline_key(
                 state.inline_buffer.clear();
                 return;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::win_popup::write_data_log(
                 "inline_focus.log",
                 &format!(
@@ -15535,7 +15640,7 @@ fn handle_inline_key(
             {
                 return;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::win_popup::write_data_log(
                 "inline_focus.log",
                 &format!(
@@ -15561,7 +15666,7 @@ fn handle_inline_key(
                 return;
             }
             let idx = state.inline_selected as i32;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::win_popup::write_data_log(
                 "inline_focus.log",
                 &format!(
@@ -15577,7 +15682,7 @@ fn handle_inline_key(
             // 收起态的回车：钩子已放行给原程序，这里只关窗清 buffer；
             // 列表展开的回车在 InlineEnter 分支里吞键粘贴。
             // 组字中回车本就直达输入法，无需重放。
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if state.inline_visible || state.inline_preview_on {
                 crate::win_popup::write_data_log(
                     "inline_focus.log",
@@ -15610,7 +15715,7 @@ fn inline_on_dismissed(state: &mut State, deps: &LogicDeps) {
 
 fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
     if let Some(reason) = inline_guard_reason(state) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::win_popup::write_data_log(
             "inline_focus.log",
             &format!(
@@ -15640,7 +15745,7 @@ fn inline_refresh(state: &mut State, deps: &LogicDeps, keep_selection: bool) {
         &state.inline_buffer,
         &fg_exe,
     );
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if items.is_empty()
         && (state.inline_buffer.chars().count() as i64) >= state.settings.inline_min_len
     {
@@ -15726,7 +15831,7 @@ fn inline_activate(
     } else {
         full_text.clone()
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::win_popup::write_data_log(
         "inline_focus.log",
         &format!(
@@ -15790,8 +15895,17 @@ fn inline_activate(
             // mac：Tab/Enter 的 keyup 先落地，再删词（已提交文本整段替换时才有退格）。
             #[cfg(target_os = "macos")]
             {
-                let _ = (composing, synthetic_blocked);
+                let _ = synthetic_blocked;
                 std::thread::sleep(std::time::Duration::from_millis(30));
+                // 鼠标点选候选可能把本应用激活：先把前台还给目标应用。
+                if target > 0 && crate::mac_win::frontmost_pid() == 0 {
+                    crate::win_popup::restore_foreground(target);
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                if composing {
+                    crate::paste::send_vk_tap(0x1B);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
                 crate::paste::send_backspaces(backspaces);
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -15815,7 +15929,7 @@ fn inline_activate(
                 crate::paste::write_text(&ctx, payload).is_ok()
             };
             if !ok {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 crate::win_popup::write_data_log(
                     "inline_focus.log",
                     "accept-result ok=false reason=clipboard-write",
@@ -15871,7 +15985,7 @@ fn inline_activate(
                 Some(t) => crate::paste::write_text(&ctx, t).is_ok(),
                 None => crate::paste::write_text(&ctx, "").is_ok(),
             };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             crate::win_popup::write_data_log(
                 "inline_focus.log",
                 &format!(
@@ -19344,7 +19458,11 @@ mod tests {
         assert_eq!(s.explorer_everything_quickfind_max_results, 7);
         // 行内补全排除应用：多分隔符、大小写、.exe、去重、空清空。
         assert!(cfg_text_apply(&mut s, "inlinelist", " WeChat.exe, chrome.exe  WeChat；Code; "));
-        assert_eq!(s.inline_blacklist, vec!["wechat", "chrome", "code"]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(s.inline_blacklist, vec!["wechat", "chrome.exe  wechat", "code"]);
+        } else {
+            assert_eq!(s.inline_blacklist, vec!["wechat", "chrome", "code"]);
+        }
         assert!(cfg_text_apply(&mut s, "inlinelist", "   "));
         assert!(s.inline_blacklist.is_empty());
         assert!(!cfg_text_apply(&mut s, "nope", "1"));

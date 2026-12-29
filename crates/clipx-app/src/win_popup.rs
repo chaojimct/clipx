@@ -1053,7 +1053,36 @@ pub fn write_data_log(file: &str, line: &str) {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS 诊断日志：写入实际数据目录（`.app` 内运行时为 Application Support/clipx），
+/// 仅 `CLIPX_DEBUG=1` 时落盘。
+#[cfg(target_os = "macos")]
+pub fn append_debug_log(file: &str, line: &str) {
+    use std::io::Write as _;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        std::env::var("CLIPX_DEBUG")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false)
+    });
+    if !enabled {
+        return;
+    }
+    let Ok(mut path) = crate::default_data_dir() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&path);
+    path.push(file);
+    rotate_file_if_oversized(&path, 512 * 1024);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn append_debug_log(_file: &str, _line: &str) {}
 
 /// 非 Windows 存根：`write_data_log` 的 Windows 版写 exe 旁 `Data/`，
@@ -1064,7 +1093,13 @@ pub fn append_debug_log(_file: &str, _line: &str) {}
 /// （本机 `cargo check` 是 Windows target，看不见）。同目录的 `append_debug_log`/
 /// `resolve_popup_anchor`/`fg_debug` 都早有 `not(windows)` 存根，这个当初漏了。
 #[cfg(not(windows))]
-pub fn write_data_log(_file: &str, _line: &str) {}
+pub fn write_data_log(_file: &str, _line: &str) {
+    // mac 上行内补全诊断按设置页说明走 CLIPX_DEBUG 门控。
+    #[cfg(target_os = "macos")]
+    if _file == "inline_focus.log" {
+        append_debug_log(_file, _line);
+    }
+}
 
 #[cfg(not(windows))]
 pub fn fg_debug() -> String {
@@ -5240,7 +5275,15 @@ pub fn restore_foreground(target: isize) {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn restore_foreground(_target: isize) {}
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn fg_info_line(pid: isize) -> String {
+    match crate::mac_win::app_of_pid(pid) {
+        Some(a) => format!("exe={} bundle={} pid={pid}", a.exe, a.bundle_id),
+        None => format!("exe=? bundle=? pid={pid}"),
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn fg_info_line(_hwnd: isize) -> String {
     "exe=? class=? hwnd=0".to_string()
 }
@@ -5338,7 +5381,34 @@ pub fn foreground_title() -> String {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS：前台应用焦点窗口的 AXTitle（带 300ms 缓存，避免每次键入都跨进程查询）。
+#[cfg(target_os = "macos")]
+pub fn foreground_title() -> String {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(isize, Instant, String)>> = Mutex::new(None);
+    let pid = crate::mac_win::frontmost_pid();
+    if pid == 0 || !crate::mac_ax::trusted() {
+        return String::new();
+    }
+    if let Ok(g) = CACHE.lock() {
+        if let Some((p, at, t)) = g.as_ref() {
+            if *p == pid && at.elapsed() < Duration::from_millis(300) {
+                return t.clone();
+            }
+        }
+    }
+    let title = crate::mac_ax::app(pid as i32)
+        .and_then(|a| a.elem("AXFocusedWindow"))
+        .and_then(|w| w.string("AXTitle"))
+        .unwrap_or_default();
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((pid, Instant::now(), title.clone()));
+    }
+    title
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn foreground_title() -> String {
     String::new()
 }
