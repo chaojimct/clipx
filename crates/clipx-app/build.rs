@@ -115,3 +115,5 @@ mod tests {
         assert_eq!(four_part("garbage"), (0, 0, 0, 0));
     }
 }
+// 版本号变更时强制重跑本脚本（生成 rc 里的 VERSIONINFO 依赖 CARGO_PKG_VERSION）。
+// marker: force-rebuild-on-version-bump

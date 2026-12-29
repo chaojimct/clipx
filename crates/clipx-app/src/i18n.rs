@@ -1872,6 +1872,22 @@ const EN_POPUP: &[(&str, &str)] = &[
     ("共 {} 项 · 固定 {} 项", "{} items · {} pinned"),
     ("{} 条结果", "{} results"),
     ("图片 {dims}", "Image {dims}"),
+    // ---- 文件型图片条目原图丢失（源是输入法/临时目录，被清理）时的预览口径 ----
+    (
+        "原图片文件已不在磁盘：{path}",
+        "The original image file is gone from disk: {path}",
+    ),
+    (
+        "下面只是入库时识别出的文字，图片本身已无法预览或粘贴。",
+        "What follows is only the text recognised when it was captured — the image itself can no longer be previewed or pasted.",
+    ),
+    ("原图已不在磁盘", "original image gone"),
+    ("显示入库缩略图", "showing cached thumbnail"),
+    (
+        "显示入库副本",
+        "showing the copy kept when it was captured",
+    ),
+    ("行文字", "lines of text"),
     ("正在获取网页概述…", "Fetching page summary…"),
     ("PDF 位图数据无效", "Invalid PDF bitmap data"),
     ("全部", "All"),

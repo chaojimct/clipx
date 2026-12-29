@@ -2,6 +2,18 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.3 — 2026-12-29
+
+**图片条目不再被 OCR 文字冒名顶替（入库留原图 + 预览三级兜底）**
+
+- **现象**：预览里明明是张图片（列表条目 `…_d.jpg`，来源 omnipanel-native），右侧却只显示身份证 OCR 文字，徽标还写着「文件」。
+- **根因（只读查库取证，不是猜）**：这些条目 `kind=2`（文件型），`file_paths_json` 全部指向**别人的临时目录** `C:\Users\<user>\AppData\LocalLow\Tencent\WeType\ClipboardTmp\`（微信输入法剪贴板暂存），实测文件早已被清理；全库 758 条文件型条目里 `payloads.image_blob` 有值的**为 0**，`thumb_blob` 只有 264 条。旧 `load_files_preview_at` 在解码失败时把 `ocr_text` 直接当正文，UI 侧 `image.is_none()` 就渲染文字 —— 于是"图片预览"变成了纯文本。
+- **改法**：
+  - **采集侧留档**（`clipx-core::first_image_file_copy`）：文件型条目里第一张图片（≤4MiB、文件仍在、魔数确认是图片）把原图字节 + 尺寸 + mime 一并写进 `payloads.image_blob/image_w/image_h/image_mime`。原来这一列对文件条目完全空着，源文件一被清理就永久失图；现在预览/粘贴都有本地副本可依。
+  - **预览侧三级兜底**（`logic.rs::load_files_preview_at`）：原路径 → 入库原图副本 → 入库缩略图；三者都没有时才退到文字，并且**正文第一行**先写「原图片文件已不在磁盘：<path>」+「下面只是入库时识别出的文字，图片本身已无法预览或粘贴。」，底栏同步给出「原图已不在磁盘 · 显示入库副本 / 显示入库缩略图 / N 行文字」。
+  - 中/繁/英三语词条补齐（`原图片文件已不在磁盘：{path}`、`显示入库副本` 等 6 条；繁中走既有字词转换）。
+- **测试**：`clipx-core` 新增 `keep_original_copy_of_image_file`（原图字节原样、尺寸、mime、混合列表跳过文本、文件消失返回 None）；`clipx-store` 新增 `files_payload_keeps_image_copy_for_later_preview`（入库后能取到原图、源文件删掉后仍在、纯文本文件不留图）；`clipx-app` 新增 `stale_image_notice_states_the_truth` 与 `stale_image_info_prefers_thumbnail_then_text`。
+
 ## v0.16.2 — 2026-12-28
 
 **安装后终于有图标了（exe 资源 + 每个窗口 + 安装包）**

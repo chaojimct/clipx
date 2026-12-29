@@ -181,6 +181,26 @@ fn hash_files(paths: &[String]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+/// 由魔数给出图片 mime（留档时写进 payloads.image_mime）。
+fn image_mime_from_bytes(b: &[u8]) -> &'static str {
+    if b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF {
+        return "image/jpeg";
+    }
+    if b.len() >= 8 && b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "image/png";
+    }
+    if b.len() >= 6 && (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")) {
+        return "image/gif";
+    }
+    if b.len() >= 2 && b.starts_with(b"BM") {
+        return "image/bmp";
+    }
+    if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    "image/png"
+}
+
 /// 文件路径是否像图片（扩展名，对齐 WPF `ImageExtensions`）。
 pub fn is_image_file_path(path: &str) -> bool {
     matches!(
@@ -267,6 +287,41 @@ pub fn make_file_list_thumbnail(paths: &[String]) -> (Vec<u8>, u32, u32) {
         }
     }
     (Vec::new(), 0, 0)
+}
+
+/// 文件列表里的图片原图留档上限：≤4MiB 的原样存一份。
+/// 采集源常是别人的临时目录（微信输入法 `ClipboardTmp`、`%TEMP%` 等），
+/// 文件几小时后就被清掉；不留档的话条目只能剩 OCR 文字，预览会退化成文本。
+const FILE_IMAGE_KEEP_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 文件列表里第一张图片 → 原图字节 + 尺寸 + mime；不是图片 / 文件不在 / 超过上限返回 None。
+pub fn first_image_file_copy(paths: &[String]) -> Option<(Vec<u8>, u32, u32, String)> {
+    for p in paths {
+        if p.is_empty() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > FILE_IMAGE_KEEP_MAX_BYTES {
+            continue;
+        }
+        if !is_image_file_path(p) && !file_header_is_image(p) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        if !looks_like_image_bytes(&bytes) {
+            continue;
+        }
+        let Ok((w, h)) = image::image_dimensions(p) else {
+            continue;
+        };
+        let mime = image_mime_from_bytes(&bytes).to_string();
+        return Some((bytes, w, h, mime));
+    }
+    None
 }
 
 fn make_thumbnail_from_path(path: &str) -> (Vec<u8>, u32, u32) {
@@ -555,6 +610,46 @@ mod tests {
 
         let _ = std::fs::remove_file(&png_path);
         let _ = std::fs::remove_file(&no_ext);
+        let _ = std::fs::remove_file(&txt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 图片型文件的原图留档：拿到字节、真实尺寸与 mime；源文件不在 / 不是图片 / 超大都不留。
+    #[test]
+    fn keep_original_copy_of_image_file() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir()
+            .join(format!("clipx-keep-image-test-{}-{uniq}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png_path = dir.join("1798308018079_d.png");
+        let png = tiny_png(120, 60);
+        std::fs::write(&png_path, &png).unwrap();
+
+        let kept = first_image_file_copy(&[png_path.to_string_lossy().into()])
+            .expect("存在的 png 必须留档");
+        assert_eq!(kept.0, png, "留档必须是原图字节，不是重编码结果");
+        assert_eq!((kept.1, kept.2), (120, 60));
+        assert_eq!(kept.3, "image/png");
+
+        // 混合列表：前面是文本文件，后面是图片 → 跳过文本取图片。
+        let txt = dir.join("note.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        let kept2 = first_image_file_copy(&[
+            txt.to_string_lossy().into(),
+            png_path.to_string_lossy().into(),
+        ])
+        .expect("应跳过文本文件");
+        assert_eq!((kept2.1, kept2.2), (120, 60));
+
+        // 文件已被清理（输入法临时目录的常态）→ None，交给缩略图/文字兜底。
+        let _ = std::fs::remove_file(&png_path);
+        assert!(first_image_file_copy(&[png_path.to_string_lossy().into()]).is_none());
+        assert!(first_image_file_copy(&[txt.to_string_lossy().into()]).is_none());
+        assert!(first_image_file_copy(&[]).is_none());
+
         let _ = std::fs::remove_file(&txt);
         let _ = std::fs::remove_dir_all(&dir);
     }

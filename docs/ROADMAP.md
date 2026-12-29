@@ -1,6 +1,6 @@
 # clipx 路线图
 
-> 状态：v2.9 · 2026-12-28 · 当前版本 **v0.16.2**（修复安装后无图标：新增 `build.rs` 把 `assets/clipboard.ico` + VERSIONINFO 编进 exe、`win_icon` 给所有窗口设 `WM_SETICON`、Inno 补 `SetupIconFile` / 快捷方式 `IconFilename`；0.16.1 为托盘一键修复剪贴板 + 更新器黑窗/进度提示闪烁修复；0.16.0 为面向 Agent 的只读 MCP 服务：Streamable HTTP `127.0.0.1:52888` + `--mcp-stdio`、Bearer 令牌、5 个只读工具、设置页服务状态 / 工具清单 / 一键添加至 Claude Desktop·Cursor·VS Code·Windsurf·Claude Code、托盘直达、引导页插件步骤与 `docs/MCP.md` 同步）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 状态：v3.0 · 2026-12-29 · 当前版本 **v0.16.3**（修复「图片条目预览被 OCR 文字顶替」：文件型图片条目采集时把原图（≤4MiB）留档进 `payloads.image_blob`，预览按「原路径 → 入库原图 → 入库缩略图 → 明示原图已不在磁盘」四级兜底；0.16.2 修复安装后无图标：新增 `build.rs` 把 `assets/clipboard.ico` + VERSIONINFO 编进 exe、`win_icon` 给所有窗口设 `WM_SETICON`、Inno 补 `SetupIconFile` / 快捷方式 `IconFilename`；0.16.1 为托盘一键修复剪贴板 + 更新器黑窗/进度提示闪烁修复；0.16.0 为面向 Agent 的只读 MCP 服务：Streamable HTTP `127.0.0.1:52888` + `--mcp-stdio`、Bearer 令牌、5 个只读工具、设置页服务状态 / 工具清单 / 一键添加至 Claude Desktop·Cursor·VS Code·Windsurf·Claude Code、托盘直达、引导页插件步骤与 `docs/MCP.md` 同步）。完整历史见 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 1. 当前状态
 

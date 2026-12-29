@@ -1,6 +1,6 @@
 # clipx 交互规范（呼出 / 轮选 / 队列 / 行内 / 浮窗）
 
-> 状态：v2.5 · 2026-12-28 · 对应 **v0.16.2**。本文是**行为规格书**，覆盖主面板呼出、轮选、入队出队、队列 HUD、行内补全、选区锚点与预览交互。实现必须与本文对齐；变更交互需同步更新本文与单测。
+> 状态：v2.6 · 2026-12-29 · 对应 **v0.16.3**。本文是**行为规格书**，覆盖主面板呼出、轮选、入队出队、队列 HUD、行内补全、选区锚点与预览交互。实现必须与本文对齐；变更交互需同步更新本文与单测。
 
 ## 1. 术语
 
@@ -114,6 +114,7 @@
 - **复制**：任意文档存在窗口选区时顶栏按钮文案由「复制文字」变为「复制选区」；点击后复制选区文本并写入剪贴板历史（`PreviewDocCopied`）。预览打开且有选区时，全局 `Ctrl+C` 钩子直接复制选区文本并入库，不依赖系统默认复制。
 - **多文件条目**：Files 条目含多个文件时，预览底部显示缩略图切换条（`‹` / 缩略图 / `›`）；`Left/Right`、`PgUp/PgDn` 逐文件切换；顶栏显示当前序号 `i / n`。切换条文件名必须单行省略、不得折行覆盖页码；页码独立一行；可见 chip 较少时按剩余横向空间加宽（上限 168px）。支持图片与文档/PDF 混合：图片文件按需加载缩略图并读取独立 OCR 结果（选词/框选复制），文档/PDF 重新走对应富预览。切换时重置滚动、工作表选区/缓存、PDF 页码与文本选区。
 - **文件图片 OCR**：Files 条目内图片自动逐文件入队 OCR，完成后预览内可直接选词/框选复制，并可按图中文字搜索命中该 Files 条目。
+- **原图丢失时的预览口径（v0.16.3）**：文件型条目只存路径，源文件常位于别人的临时目录（输入法 `ClipboardTmp`、`%TEMP%`）而被清理。采集时对图片型文件把原图（≤4MiB）留档进 `payloads.image_blob`；预览按「原路径 → 入库原图副本 → 入库缩略图 → 明示缺失」取图，**绝不用 OCR 文字顶替图片**：只有三者都没有时才退到文字，且正文第一行必须是「原图片文件已不在磁盘：<path>」+「下面只是入库时识别出的文字，图片本身已无法预览或粘贴。」，底栏状态写「原图已不在磁盘 · 显示入库副本 / 显示入库缩略图 / N 行文字」。
 
 ### R13 资源管理器预览插件（预览窗格 / 空格预览）
 - **预览窗格（`IPreviewHandler`）**：设置 → 插件 → 预览窗格 开启后注册 `clipx_preview_handler.dll`（HKCU CLSID + 各支持扩展名 `shellex` 默认值；对 WPS/Office 等已在 ProgID 下声明预览处理器的类型，同时写 HKCU `<ProgID>\ShellEx\{8895…}` 覆盖，否则 Explorer 会绕过扩展名映射继续使用原 ProgID 预览器）。`FALLBACK_EXTS`（`.exe/.msi/.zip/.7z/.iso` 等无法提取正文的类型）仅在未检测到第三方预览器时加入映射，展示结构化文件信息卡（文件名、类型、大小、修改时间、路径）；检测到已有预览器则保持原样。所有扩展名与 ProgID 覆盖均先备份原值到 `CLSID\{…}\ClipxBackup`。CLSID 写入 `DisplayName` 与预览处理器代理宿主 `AppID={6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`，由 `prevhost.exe` 加载而不是进入 `explorer.exe` UI 线程；同时写 `DisableLowILProcessIsolation=1`（HKCU + 尽量写 HKLM，Explorer 实际只采纳 HKLM，需主进程管理员权限）让 `prevhost` 与 Explorer 处于同一中完整性级别——否则低完整性 `prevhost` 看不到 Explorer 的父窗口句柄（`IsWindow=false`、`CreateWindowEx` 报 `ERROR_INVALID_WINDOW_HANDLE`），窗格会一片空白。处理器兼容 Explorer 的真实调用顺序：先 `SetWindow(父窗口, 0 尺寸矩形)` 后立刻 `DoPreview`（首次预览前不调 `SetRect`），因此父窗口有效时零尺寸也先建 1×1 子窗口并加载，随后 `SetRect`/`SetWindow` 带真实矩形再调整贴齐；父窗口暂不可用则记 pending，由后续调用补建。处理器只实现 `IInitializeWithFile`（低完整性 prevhost 无法依赖临时文件解析 Zip 文档）。**界面与空格预览、主面板剪贴板预览走同一 GPUI 引擎与画面**：处理器通过 `WM_COPYDATA` 向主进程隐藏桥 `ClipxExplorerPaneBridge` 发送 `SHOW(子窗口句柄, Explorer 顶层窗口, 路径)` / `HIDE(子窗口句柄)`，主进程调用 `space_preview::open_pane` 复用同一 `clipx_doc::load_file_preview` 加载链路，并在**独立的窗格 `PreviewFloat` 窗口**（独立通道与代际，与空格预览窗口分开）用 `xdoc-gpui` 渲染，浮窗精确贴齐 Explorer 预览窗格子窗口的屏幕矩形与 DPI（**普通非置顶顶层窗**、不抢焦点，通过 `SetWindowPos(..., hWndInsertAfter=owner 前一个普通层窗口)` 插在 Explorer 正上方；owner 已处于普通窗层最顶端时用 `HWND_TOP`，不能直接传 owner 否则会被插到 owner 下方：Explorer 在前台时压住它，切到其他程序时被那个程序自然遮挡而不是隐藏窗格，资源管理器最小化/关闭时隐藏、回到前台自动恢复；直角/无边框/无阴影/无系统阴影、内容区边到边铺满以贴合 Windows 原生窗格；窗口材质跟随全局 Acrylic/Glass 设置并配半透明面板底色，保持原生轮廓的同时更通透，标题栏显示「资源管理器预览」并隐藏 `Esc 关闭`），25ms watcher 跟踪子窗口矩形、DPI 与所属 Explorer 是否最小化/回到前台（不把 `IsWindowVisible(child)` 当硬条件，兼容隐藏式 Shell 预览宿主；窗格不随前台切换隐藏，失焦/截图不会露出底层留白或「正在加载预览…」占位）；仅当主进程未运行或桥不可用时回退 DLL 内置 GDI 渲染兜底（表格按最小可读列宽分配列数）。下载文件带 Mark-of-the-Web 标记时，Explorer 在调用处理器前会显示自己的「仍然预览」安全确认，处理器无法绕过；点击确认或文件属性解除锁定即可。注册或反注册后资源管理器即时生效或重新打开预览窗格即可；关闭插件时清空窗格会话与浮窗。关闭时仅当映射仍指向 Clipx 时按备份恢复或删除，恢复原 ProgID 覆盖（含删除临时新建的空键）。设置页显示各扩展名当前有效预览器（扩展名映射缺失时回落到默认 ProgID / UserChoice），便于发现与 Office/PDF/第三方预览器的覆盖关系。

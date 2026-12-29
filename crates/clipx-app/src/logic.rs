@@ -7916,6 +7916,49 @@ fn ocr_preview_parts(ocr: Option<clipx_store::OcrRow>) -> (Vec<OcrLineView>, Str
     (ocr_lines, text, suffix)
 }
 
+/// 死链图片条目的正文提示（原图不在磁盘，正文里只剩历史 OCR 文字）。
+///
+/// 必须在正文最前面说清前提：这是文字，不是图片预览（2026-12-29 用户报
+/// 「明明是图片，怎么展示成了 OCR 之后的文字」——条目指向输入法临时目录，
+/// 文件被清理后就成了这样，旧实现直接把 OCR 文字当正文顶上，看着像预览坏了）。
+fn stale_image_notice(path: &str) -> String {
+    format!(
+        "{}\n{}\n\n",
+        crate::i18n::fill("原图片文件已不在磁盘：{path}", &[("{path}", path)]),
+        crate::i18n::t("下面只是入库时识别出的文字，图片本身已无法预览或粘贴。"),
+    )
+}
+
+/// 死链图片条目的底栏状态片段：说明原图不在，以及当前显示的是入库原图副本、
+/// 入库缩略图还是历史文字（`from_thumb` 区分后两者）。
+fn stale_image_info(
+    image: &ImageData,
+    lines: &[OcrLineView],
+    text: &str,
+    from_thumb: bool,
+) -> String {
+    let mut out = String::from(" · ");
+    out.push_str(crate::i18n::t("原图已不在磁盘"));
+    if image.w > 0 {
+        out.push_str(" · ");
+        out.push_str(if from_thumb {
+            crate::i18n::t("显示入库缩略图")
+        } else {
+            crate::i18n::t("显示入库副本")
+        });
+        return out;
+    }
+    let n = if !lines.is_empty() {
+        lines.len()
+    } else {
+        text.lines().filter(|l| !l.trim().is_empty()).count()
+    };
+    if n > 0 {
+        out.push_str(&format!(" · {n} {}", crate::i18n::t("行文字")));
+    }
+    out
+}
+
 fn load_files_preview_at(
     meta: &EntryMeta,
     store: &Store,
@@ -7948,7 +7991,7 @@ fn load_files_preview_at(
     let path = paths[idx].clone();
     match clipx_doc::load_file_preview(&path, decode_width) {
         clipx_doc::LoadedFilePreview::Image(img) => {
-            let image = img.map(decoded_image_to_data).unwrap_or_default();
+            let mut image = img.map(decoded_image_to_data).unwrap_or_default();
             let ocr = store.get_file_ocr(meta.id, &path);
             let (ocr_lines, ocr_text, ocr_suffix) = ocr_preview_parts(ocr);
             let seg = if n > 1 {
@@ -7956,17 +7999,60 @@ fn load_files_preview_at(
             } else {
                 String::new()
             };
-            let dims = if image.w > 0 {
-                format!("{}×{}", image.w, image.h)
-            } else {
+            // 源图可能早就没了：典型是文件条目指向**别人的临时目录**
+            //（输入法 `Tencent\WeType\ClipboardTmp`、`%TEMP%` 之类），被清理后就只剩路径 + OCR 文字。
+            // 这种条目绝不能把 OCR 文字当成"图片预览"顶上（用户 2026-12-29 报「明明是图片，
+            // 怎么展示成了 OCR 之后的文字」）：先拿入库时生成的缩略图顶住，实在没有就在正文
+            // 第一行写清「原图已不在磁盘」，下面的文字只是历史识别结果。
+            let stale = image.w == 0;
+            let mut stale_info = String::new();
+            if stale {
+                // 先看入库留档的原图副本（新条目才有），再看入库缩略图。
+                if let Some(row) = store.get_image(meta.id) {
+                    if !row.blob.is_empty() {
+                        let d = decode_image_limited(&row.blob, decode_width);
+                        if d.w > 0 {
+                            image = d;
+                        }
+                    }
+                }
+            }
+            let restored = image.w > 0 && stale;
+            let mut from_thumb = false;
+            if stale && !restored {
+                if let Some(t) = store.get_thumb(meta.id) {
+                    if t.blob.len() > 0 {
+                        let d = decode_image_limited(&t.blob, decode_width);
+                        if d.w > 0 {
+                            image = d;
+                            from_thumb = true;
+                        }
+                    }
+                }
+            }
+            let dims = if image.w == 0 {
                 "无法解码".into()
+            } else {
+                format!("{}×{}", image.w, image.h)
+            };
+            if stale {
+                stale_info = stale_image_info(&image, &ocr_lines, &ocr_text, from_thumb);
+            }
+            let (text, info) = if image.w == 0 {
+                // 连缩略图都没有：正文只放历史文字，但必须先声明前提，不让它冒充图片。
+                (
+                    format!("{}{}", stale_image_notice(&path), ocr_text),
+                    format!("文件 · {n} 项{seg} · {stale_info}"),
+                )
+            } else {
+                (ocr_text, format!("文件 · {n} 项{seg} · {dims}{ocr_suffix}{stale_info}"))
             };
             let qr = qr_codes_for_image(&image);
             PreviewData {
                 has_image: image.w > 0,
                 image,
-                text: ocr_text,
-                info: format!("文件 · {n} 项{seg} · {dims}{ocr_suffix}"),
+                text,
+                info,
                 mono: false,
                 file_paths: paths,
                 file_idx: idx,
@@ -18464,6 +18550,37 @@ fn push_update_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 文件型图片条目原图丢失时，正文必须先声明「原图不在磁盘」，不能只剩 OCR 文字。
+    #[test]
+    fn stale_image_notice_states_the_truth() {
+        let path = r"C:\Users\x\AppData\LocalLow\Tencent\WeType\ClipboardTmp\1798308018079_d.jpg";
+        let notice = stale_image_notice(path);
+        assert!(notice.contains("已不在磁盘"), "notice={notice}");
+        assert!(notice.contains(path), "必须写明原路径：{notice}");
+        assert!(notice.contains("文字"), "必须说清下面是文字：{notice}");
+        assert!(notice.ends_with("\n\n"), "提示与正文之间要留空行");
+    }
+
+    /// 有原图副本/缩略图 → 底栏明确说明是入库副本还是缩略图；都没有 → 报剩余行数，不谎称能看图。
+    #[test]
+    fn stale_image_info_prefers_thumbnail_then_text() {
+        let mut image = ImageData::default();
+        let info = stale_image_info(&image, &[], "第一行\n第二行\n", false);
+        assert!(info.contains("原图已不在磁盘"), "info={info}");
+        assert!(info.contains("2 行文字"), "info={info}");
+        assert!(!info.contains("缩略图"), "没有图就不能提缩略图：{info}");
+
+        image.w = 320;
+        image.h = 200;
+        let info2 = stale_image_info(&image, &[], "第一行", true);
+        assert!(info2.contains("显示入库缩略图"), "info2={info2}");
+        assert!(!info2.contains("行文字"), "有图时不该再报文字行数：{info2}");
+
+        let info3 = stale_image_info(&image, &[], "第一行", false);
+        assert!(info3.contains("显示入库副本"), "info3={info3}");
+        assert!(!info3.contains("显示入库缩略图"), "info3={info3}");
+    }
 
     /// 造一条最小 EntryMeta（批次排序测试只关心 id）。
     fn meta(id: i64) -> EntryMeta {

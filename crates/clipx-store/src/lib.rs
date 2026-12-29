@@ -2853,10 +2853,18 @@ fn insert_payload(tx: &Transaction, id: i64, payload: &Payload) -> Result<()> {
             let joined = paths.join("\n");
             let json = serde_json::to_string(paths)?;
             let (thumb, thumb_w, thumb_h) = clipx_core::make_file_list_thumbnail(paths);
+            // 图片型文件留一份原图（≤4MiB）：采集源往往是别人的临时目录，文件很快被清掉，
+            // 只存路径会导致条目永久退化成 OCR 文字（用户 2026-12-29 报障）。
+            let kept = clipx_core::first_image_file_copy(paths);
+            let (img_blob, img_w, img_h, img_mime) = match kept {
+                Some((blob, w, h, mime)) => (blob, w as i64, h as i64, mime),
+                None => (Vec::new(), 0i64, 0i64, String::new()),
+            };
             tx.execute(
                 "INSERT INTO payloads (entry_id, full_text, file_paths_json, pinyin_blob,
-                                       thumb_blob, thumb_w, thumb_h)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                       thumb_blob, thumb_w, thumb_h,
+                                       image_blob, image_w, image_h, image_mime)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     id,
                     joined,
@@ -2865,6 +2873,10 @@ fn insert_payload(tx: &Transaction, id: i64, payload: &Payload) -> Result<()> {
                     thumb,
                     thumb_w as i64,
                     thumb_h as i64,
+                    img_blob,
+                    img_w,
+                    img_h,
+                    img_mime,
                 ],
             )?;
             tx.execute(
@@ -3321,9 +3333,53 @@ mod tests {
         buf
     }
 
+    /// 文件型条目里的图片要留一份原图：源文件（输入法临时目录）被清理后，
+    /// 预览还能显示真图，而不是退化成 OCR 文字（2026-12-29 用户报障）。
     #[test]
-    fn insert_and_list_roundtrip() {
-        let (store, _keep) = temp_store();
+    fn files_payload_keeps_image_copy_for_later_preview() {
+        let (store, keep) = temp_store();
+        let dir = keep.path().join("WeTypeClipboardTmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("1798308018079_d.png");
+        let bytes = tiny_png(120, 60);
+        std::fs::write(&png, &bytes).unwrap();
+        let path = png.to_string_lossy().to_string();
+
+        let outcome = store
+            .insert(NewEntry::from_files(vec![path.clone()]))
+            .unwrap();
+        let InsertOutcome::Inserted(id) = outcome else {
+            panic!("首次复制文件必须插入");
+        };
+        let row = store.get_image(id).expect("文件图片条目要留档原图");
+        assert_eq!(row.blob, bytes, "留档应是原图字节");
+        assert_eq!((row.w, row.h), (120, 60));
+        assert_eq!(row.mime, "image/png");
+        assert!(store.get_thumb(id).map(|t| !t.blob.is_empty()).unwrap_or(false));
+
+        // 源文件被清理后，留档依然在（预览兜底的事实基础）。
+        std::fs::remove_file(&png).unwrap();
+        let again = store.get_image(id).expect("源文件没了也要能从库里取原图");
+        assert_eq!((again.w, again.h), (120, 60));
+
+        // 纯文本型文件不留图，别白占空间（行仍在，但没有图数据）。
+        let txt = dir.join("note.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        let InsertOutcome::Inserted(tid) = store
+            .insert(NewEntry::from_files(vec![txt.to_string_lossy().to_string()]))
+            .unwrap()
+        else {
+            panic!("必须插入");
+        };
+        let empty = store
+            .get_image(tid)
+            .map(|r| r.blob.is_empty() && r.w == 0)
+            .unwrap_or(true);
+        assert!(empty, "非图片文件不该留原图");
+    }
+
+    #[test]
+    fn insert_and_list_roundtrip() {        let (store, _keep) = temp_store();
         let outcome = store
             .insert(NewEntry::from_text("第一条记录".into()))
             .unwrap();
