@@ -2,6 +2,25 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.4 — 2026-12-30
+
+**呼出后的 Ctrl 组合键不再被吞（断链清理 / 记账 / 自愈 / 未绑定组合四处收口）**
+
+- **现象**：呼出剪贴板后用 Ctrl 类全局快捷键，试几次就把 Ctrl 弄丢一次；用户多次强调「快捷键不许穿透」，实际表现是「吞修饰键」。
+- **根因（四条独立路径，都在改用户的 Ctrl）**：
+  1. 断链清理**不看用户有没有按着 Ctrl**：热键带 `Alt`/`Win` 时，`take_phases` 第四段吞掉真实的修饰键抬起、补发 `Ctrl↓ Ctrl↑` 让前台恢复，并在 12ms 后再补一发 `Ctrl↑` 尾巴。呼出后紧接着 `Ctrl+C` / `Ctrl+Tab` 的正常节奏正好落在这两发上，系统把 Ctrl 打成已松开，应用只收到孤立字符。
+  2. 我们自己注入的 `Ctrl↑` 被 `note_modifier` 当成真实抬起写记账，`CTRL_HELD` 被抹掉，而用户手上还按着 —— 记账与物理从此不一致。
+  3. `heal_stuck_modifiers` 对 Ctrl 命中 `(物理 down, 记账 up)` 时**注入 Ctrl↑ 替用户松手**，而每次呼出都会跑一遍自愈，于是「真按着 → 被松手」。
+  4. 面板可见时 `rung_unknown_visible_key` 对绑定表不认识的键一律吞掉：`Ctrl+Shift+S` 这类系统/第三方全局快捷键，修饰键放行、字母键被吞，前台只收到半个组合。
+- **改法（`modifier.rs` 全部抽成纯函数，便于断言）**：
+  - `chord_plan(ctrl_phys, re_pressed)` → `CtrlPairThenUp` / `CtrlPairOnly` / `ModifierUpOnly` / `Nothing`：物理 Ctrl 按着就**只补修饰键抬起**，一个 Ctrl 事件都不发；`chord_actions(plan)` 返回实际要发的动作；`chord_tail_allowed(sent_ctrl_up, ctrl_phys)` 规定只有本次真发过 `Ctrl↑` 且此刻没按 Ctrl 才补尾巴。
+  - `ctrl_heal(physical, latch)` → `None` / `LatchOn`：Ctrl 自愈只补记账，**永不注入 keyup**。
+  - `inject_chord_cleanup` 清理前读物理 Ctrl（0x11 / 0xA2 / 0xA3，`GetAsyncKeyState`），按计划发键；尾巴前再查一次，按着就跳过并记日志 `chord cleanup tail skipped (ctrl held by user)`。
+  - `note_modifier` 的 Ctrl 抬起加 `!injected` 门控：合成抬起不改写记账，真实抬起照旧。
+  - `heal_stuck_modifiers` 的 Ctrl 分支改走 `ctrl_heal`，`LatchOn` 时补记账并记 ring 日志，彻底去掉「替用户松手」。
+  - `rung_unknown_visible_key` 新增 `if ctrl_or_win_down() { Pass }`（新增 `ctrl_or_win_down()`：物理 0x11/0xA2/0xA3 + 0x5B/0x5C 与 `CTRL_HELD`/`WIN_HELD` 记账取并集）。
+- **测试**：`cargo test -p clipx-app --bin clipx --quiet` → **415 passed / 0 failed / 6 ignored**。新增 `chord_never_touches_ctrl_the_user_is_holding`（四象限全表 + `chord_actions` 期望）、`chord_tail_is_skipped_while_ctrl_is_held`、`ctrl_heal_never_injects_keyup`；同时删掉被取代的 `ChordInjection` / `chord_injection()` 与旧用例，避免两套口径并存。
+- **真机**：本机部署 v0.16.4 后按「呼出 → Ctrl+C / Ctrl+Tab / Ctrl+Shift+S 连续多轮」复测；需要取证时以 `CLIPX_DEBUG=1` 启动，`Data\hotkey_debug.log` 里可看到 `chord cleanup vk=… ctrl_phys=… plan=…` 与 `tail skipped (ctrl held by user)`。
 ## v0.16.3 — 2026-12-29
 
 **图片条目不再被 OCR 文字冒名顶替（入库留原图 + 预览三级兜底）**

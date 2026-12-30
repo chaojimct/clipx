@@ -75,24 +75,52 @@ pub fn held_any_in(
     false
 }
 
-/// 断链（呼出修饰键抬起）时要注入什么。
+/// 断链注入计划（v0.16.4 重写）。
+///
+/// 历史坑（2026-12-30 用户报「呼出剪贴板后用 Ctrl 全局快捷键，试几次就吞 Ctrl」）：
+/// 旧计划只看「呼出修饰键是否被重新按下」，**从不看用户手上是否已经按着 Ctrl**，
+/// 于是呼出后紧接着按 Ctrl+C / Ctrl+Tab 这种很常见的节奏里，注入的 `Ctrl↑`
+/// 会把系统侧的 Ctrl 状态打成松开 —— 应用只收到孤立的 `c`，用户看到的正是
+/// 「Ctrl 被吞了」。补发的尾巴 `Ctrl↑`（12ms 后）又把这个窗口拉长一倍。
+/// 所以现在把「物理 Ctrl 按着」当成硬约束：已经按着就一个 Ctrl 事件都不发，
+/// 宿主看到 Ctrl 处于按下态，(Alt|Win)↑ 到达时本来就不会弹菜单/开始菜单。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChordInjection {
-    /// 补 `Ctrl↓ Ctrl↑` 之后再补修饰键抬起（常规路径）。
+pub enum ChordPlan {
+    /// `Ctrl↓ Ctrl↑` + 修饰键抬起（常规路径）。
     CtrlPairThenUp,
-    /// **只**补 `Ctrl↓ Ctrl↑`：用户已经重新按下了同一个修饰键，
-    /// 这时候再补一发合成抬起会把系统侧状态打成“已松开”——
-    /// 之后热键不响应、Alt+点击不入队，必须松手重按才恢复（2026-12-14 现场）。
+    /// 只补 `Ctrl↓ Ctrl↑`：用户已经重新按下了同一个修饰键，补抬起会把系统态打成松开。
     CtrlPairOnly,
+    /// 用户正按着 Ctrl：只补修饰键抬起，绝不碰 Ctrl。
+    ModifierUpOnly,
+    /// 用户正按着 Ctrl，且修饰键也已重新按下：什么都不补。
+    Nothing,
 }
 
-/// 断链注入计划（纯函数）。`re_pressed` = 注入前查到的物理态。
-pub fn chord_injection(re_pressed: bool) -> ChordInjection {
-    if re_pressed {
-        ChordInjection::CtrlPairOnly
-    } else {
-        ChordInjection::CtrlPairThenUp
+/// 断链注入计划（纯函数）。`ctrl_phys` = 注入前读到的物理 Ctrl 状态，
+/// `re_pressed` = 呼出修饰键是否在我们吞掉抬起之后又被真实按下。
+pub fn chord_plan(ctrl_phys: bool, re_pressed: bool) -> ChordPlan {
+    match (ctrl_phys, re_pressed) {
+        (true, false) => ChordPlan::ModifierUpOnly,
+        (true, true) => ChordPlan::Nothing,
+        (false, true) => ChordPlan::CtrlPairOnly,
+        (false, false) => ChordPlan::CtrlPairThenUp,
     }
+}
+
+/// 一套注入动作：`(补 Ctrl 对, 补修饰键抬起)`。纯函数，便于断言。
+pub fn chord_actions(plan: ChordPlan) -> (bool, bool) {
+    match plan {
+        ChordPlan::CtrlPairThenUp => (true, true),
+        ChordPlan::CtrlPairOnly => (true, false),
+        ChordPlan::ModifierUpOnly => (false, true),
+        ChordPlan::Nothing => (false, false),
+    }
+}
+
+/// 尾巴补偿（12ms 后再补一发 `Ctrl↑`）能不能发：只有本次真的补过 Ctrl↑，
+/// 并且**用户此刻没有按着 Ctrl** 才可以。用户按着还补，就是替用户松手。
+pub fn chord_tail_allowed(sent_ctrl_up: bool, ctrl_phys: bool) -> bool {
+    sent_ctrl_up && !ctrl_phys
 }
 
 /// 自愈动作（系统物理态 vs 钩子记账不一致时）。
@@ -123,6 +151,28 @@ pub fn heal_action(physical: bool, latch: bool, inject_allowed: bool) -> HealAct
         // 之前跑）；真丢了 keyup，会话结束时 `set_visible(false)` 会整体清零。
         // 宁可在极少数情况下留一个「按着」的假象，也不能逐次抹掉真相。
         _ => HealAction::None,
+    }
+}
+
+/// Ctrl 的自愈动作（v0.16.4）。
+///
+/// 与 [`HealAction`] 的区别：Ctrl 永远不注入抬起。`HealAction::InjectUp` 在
+/// 「物理按着、记账松开」时补一发 `Ctrl↑`，可那条前提本身就有歧义 —— 记账被
+/// 我们自己的断链注入抹过时，物理按着的正是用户真实按着 Ctrl，补这一发等于
+/// 替用户松手（2026-12-30 报障）。所以这里只往「补记账」一个方向修。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtrlHeal {
+    /// 两边一致（或物理已松），不动。
+    None,
+    /// 物理按着、记账丢了 → 补记账。
+    LatchOn,
+}
+
+/// 物理按着、记账松开 → **补记账**（绝不再注入抬起）。
+pub fn ctrl_heal(physical: bool, latch: bool) -> CtrlHeal {
+    match (physical, latch) {
+        (true, false) => CtrlHeal::LatchOn,
+        _ => CtrlHeal::None,
     }
 }
 
@@ -245,11 +295,6 @@ mod tests {
     }
 
     #[test]
-    fn chord_skips_synthetic_up_when_re_pressed() {
-        assert_eq!(chord_injection(true), ChordInjection::CtrlPairOnly);
-        assert_eq!(chord_injection(false), ChordInjection::CtrlPairThenUp);
-    }
-
     #[test]
     fn heal_both_directions() {
         assert_eq!(heal_action(true, false, true), HealAction::InjectUp);
@@ -259,5 +304,38 @@ mod tests {
         assert_eq!(heal_action(false, true, true), HealAction::None);
         assert_eq!(heal_action(true, true, true), HealAction::None);
         assert_eq!(heal_action(false, false, true), HealAction::None);
+    }
+
+    /// 用户按着 Ctrl 时，断链注入一个 Ctrl 事件都不许发（2026-12-30「吞 Ctrl」）。
+    #[test]
+    fn chord_never_touches_ctrl_the_user_is_holding() {
+        // 物理 Ctrl 按着：无论修饰键是否重按，都不补 Ctrl 对。
+        assert_eq!(chord_plan(true, false), ChordPlan::ModifierUpOnly);
+        assert_eq!(chord_plan(true, true), ChordPlan::Nothing);
+        assert_eq!(chord_actions(ChordPlan::ModifierUpOnly), (false, true));
+        assert_eq!(chord_actions(ChordPlan::Nothing), (false, false));
+
+        // 物理 Ctrl 没按着：维持原语义（先补 Ctrl 对，必要时再补修饰键抬起）。
+        assert_eq!(chord_plan(false, false), ChordPlan::CtrlPairThenUp);
+        assert_eq!(chord_plan(false, true), ChordPlan::CtrlPairOnly);
+        assert_eq!(chord_actions(ChordPlan::CtrlPairThenUp), (true, true));
+        assert_eq!(chord_actions(ChordPlan::CtrlPairOnly), (true, false));
+    }
+
+    /// 尾巴那发 `Ctrl↑`：只有本次真的补过 Ctrl↑、且用户没按着，才允许发。
+    #[test]
+    fn chord_tail_is_skipped_while_ctrl_is_held() {
+        assert!(chord_tail_allowed(true, false), "没按着 → 可以补");
+        assert!(!chord_tail_allowed(true, true), "按着 → 绝不能补");
+        assert!(!chord_tail_allowed(false, false), "没补过 Ctrl↑ → 不必补尾巴");
+    }
+
+    /// Ctrl 的自愈只往「补记账」一个方向修，永不注入抬起。
+    #[test]
+    fn ctrl_heal_never_injects_keyup() {
+        assert_eq!(ctrl_heal(true, false), CtrlHeal::LatchOn);
+        assert_eq!(ctrl_heal(true, true), CtrlHeal::None);
+        assert_eq!(ctrl_heal(false, true), CtrlHeal::None);
+        assert_eq!(ctrl_heal(false, false), CtrlHeal::None);
     }
 }

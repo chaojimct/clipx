@@ -796,7 +796,11 @@ fn note_modifier(vk: u32, down: bool, injected: bool) {
                 if !injected {
                     CTRL_HELD.store(true, Ordering::SeqCst);
                 }
-            } else {
+            } else if !injected {
+                // 注入的 Ctrl↑ 只可能是我们自己（断链清理 / 自愈）合成的。真实 Ctrl↑
+                // 从不被吞（`handle_keyup` 对修饰键一律放行），所以拿注入抬起改记账
+                // 只会把「用户仍按着 Ctrl」记成松开 → 下一次组合判定看不见 Ctrl
+                // （2026-12-30「吞 Ctrl」的另一半）。真实抬起一定会来，那时再清。
                 CTRL_HELD.store(false, Ordering::SeqCst);
                 CTRL_CLICK_OK.store(true, Ordering::SeqCst);
             }
@@ -1847,6 +1851,11 @@ mod platform {
     ///
     /// - 修饰键：放行，好让 keyup 更新记账（`note_modifier`）。
     /// - 系统截图键、系统级组合（`Alt+Tab` / `Win+*` 等）：放行给系统。
+    /// - **未绑定的 Ctrl/Win 组合：放行**（v0.16.4）。用户按住 Ctrl 再按一个我们
+    ///   不认识的键，意图基本必然是系统或第三方的全局快捷键（Ctrl+Shift+S 截图、
+    ///   Win+Shift+S、Ctrl+Alt+… 等），面板把它吃掉的表现就是「Ctrl 被吞了」——
+    ///   2026-12-30 用户报的正是这个。修饰键本身早已放行，这里放行字母键，
+    ///   前台才收得到完整组合。
     /// - 其余一律吞（含幽灵修饰导致 `translate` 返回 None 的情形）：
     ///   漏给前台会出现「Electron 宿主收到半个组合再出一次字符」这类怪事。
     fn rung_unknown_visible_key(_s: &Snap, kb: &KBDLLHOOKSTRUCT) -> Option<Act> {
@@ -1856,6 +1865,9 @@ mod platform {
         if super::is_system_screenshot_key(kb.vkCode)
             || crate::keymap::pass_through_combo(hotkey_modifiers(), kb.vkCode)
         {
+            return Some(Act::Pass);
+        }
+        if ctrl_or_win_down() {
             return Some(Act::Pass);
         }
         Some(Act::Swallow)
@@ -3089,6 +3101,12 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
     ///
     /// 不在钩子回调里 `SendInput`：LL 钩子有 ~300ms 硬超时，超时会被系统静默摘钩
     /// （`18924c5` 的教训）。开独立线程，真实 keyup 已被吞，顺序可控。
+    ///
+    /// v0.16.4（2026-12-30「试几次就吞 Ctrl」）：注入前先看**用户手上是不是按着 Ctrl**。
+    /// 旧实现无条件发 `Ctrl↓ Ctrl↑`，还在 12ms 后补一发尾巴 `Ctrl↑` —— 呼出后立刻
+    /// 按 Ctrl+C / Ctrl+Tab 的正常节奏里，那一发会把系统 Ctrl 打成松开，应用只收到
+    /// 孤立的字符。现在按着 Ctrl 就一个 Ctrl 事件都不发（`ChordPlan::ModifierUpOnly`
+    /// / `Nothing`），宿主看到 Ctrl 仍是按下态，(Alt|Win)↑ 本来就不会弹菜单。
     fn inject_chord_cleanup(vk: u32, extended: bool, down_seq: u64) {
         let _ = std::thread::Builder::new()
             .name("clipx-alt-chord".into())
@@ -3108,6 +3126,15 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
                         Anonymous: INPUT_0 { ki },
                     }
                 }
+                /// 用户此刻是否真的按着 Ctrl（左右任一）。物理态是唯一可信的判据：
+                /// 记账可能被我们自己的注入 evento 抹过，不能用来决定要不要注入。
+                fn phys_ctrl_down() -> bool {
+                    unsafe {
+                        (GetAsyncKeyState(0x11) as u16) & 0x8000 != 0
+                            || (GetAsyncKeyState(0xA2) as u16) & 0x8000 != 0
+                            || (GetAsyncKeyState(0xA3) as u16) & 0x8000 != 0
+                    }
+                }
                 use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_EXTENDEDKEY;
                 let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { Default::default() };
                 // 真实 keyup 已被吞掉，这里只需保证「Ctrl 在一对修饰键事件之间」。
@@ -3117,32 +3144,48 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
                 // 判据必须是「吞掉之后有没有新的真实 keydown」，不能读物理态：
                 // 钩子回调发生在系统更新键态之前，被吞掉的 keyup 会让物理态一直是 down。
                 let pressed_again = super::MOD_DOWN_SEQ.load(Ordering::SeqCst) != down_seq;
+                let ctrl_phys = phys_ctrl_down();
+                let plan = crate::modifier::chord_plan(ctrl_phys, pressed_again);
+                let (send_ctrl_pair, send_mod_up) = crate::modifier::chord_actions(plan);
                 let mut buf: Vec<INPUT> = Vec::with_capacity(3);
-                buf.push(key(0x11, Default::default()));
-                buf.push(key(
-                    0x11,
-                    windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,
-                ));
-                if crate::modifier::chord_injection(pressed_again)
-                    == crate::modifier::ChordInjection::CtrlPairThenUp
-                {
+                // 只有「系统需要看到一对 Ctrl」时才发 —— 用户按着就不发（见函数注释）。
+                if send_ctrl_pair {
+                    buf.push(key(0x11, Default::default()));
+                    buf.push(key(
+                        0x11,
+                        windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,
+                    ));
+                }
+                if send_mod_up {
                     buf.push(key(vk as u16, up_flags));
                 }
-                let inputs = buf;
                 crate::win_popup::append_debug_log(
                     "hotkey_debug.log",
                     &format!(
-                        "chord cleanup vk=0x{vk:X} seq=ctrlD/ctrlU/{}",
-                        if pressed_again { "skip-up(re-pressed)" } else { "up" }
+                        "chord cleanup vk=0x{vk:X} ctrl_phys={ctrl_phys} re_pressed={pressed_again} plan={plan:?} n={}",
+                        buf.len()
                     ),
                 );
-                unsafe {
-                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                if !buf.is_empty() {
+                    unsafe {
+                        let _ = SendInput(&buf, std::mem::size_of::<INPUT>() as i32);
+                    }
                 }
                 // 尾巴再补一发 Ctrl↑：注入的按键偶尔会被第三方钩子/键盘软件吃掉一发，
                 // 结果就是用户看到「Ctrl 卡住、Ctrl+A 不生效」（2026-12-14 现场）。
-                // 重复的 keyup 是幂等的，补上不影响任何语义。
+                // 但**只在本次真的发过 Ctrl↑、且用户此刻没按着 Ctrl** 时才补：
+                // 用户按着 Ctrl 时补这一发，正是「吞掉用户 Ctrl」的直接原因。
+                if !send_ctrl_pair {
+                    return;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(12));
+                if !crate::modifier::chord_tail_allowed(true, phys_ctrl_down()) {
+                    crate::win_popup::append_debug_log(
+                        "hotkey_debug.log",
+                        "chord cleanup tail skipped (ctrl held by user)",
+                    );
+                    return;
+                }
                 let tail = [key(
                     0x11,
                     windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,
@@ -3230,15 +3273,16 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
             }
         }
         let shell_fg = crate::win_popup::is_shell_foreground();
-        // Ctrl：物理按下 + 记账松开 → 注入 keyup；反向 → 清位。
+        // Ctrl：物理按着、记账松开 → **补记账**，永不注入 Ctrl↑（v0.16.4）。
+        // 旧实现在这里发 `HealAction::InjectUp`：一旦记账被断链注入抹过，
+        // 物理按着的就是用户真实按着的 Ctrl，补一发抬起等于替用户松手，
+        // 后续 Ctrl+C / Ctrl+Tab 全变成孤立字符（2026-12-30「试几次就吞 Ctrl」）。
         let ctrl_phys = phys_down(0x11) || phys_down(0xA2) || phys_down(0xA3);
-        match crate::modifier::heal_action(ctrl_phys, super::CTRL_HELD.load(Ordering::SeqCst), true) {
-            crate::modifier::HealAction::InjectUp => release(&[0x11, 0xA2, 0xA3], false),
-            crate::modifier::HealAction::ClearLatch => {
-                super::CTRL_HELD.store(false, Ordering::SeqCst);
-                super::CTRL_CLICK_OK.store(true, Ordering::SeqCst);
-            }
-            crate::modifier::HealAction::None => {}
+        if crate::modifier::ctrl_heal(ctrl_phys, super::CTRL_HELD.load(Ordering::SeqCst))
+            == crate::modifier::CtrlHeal::LatchOn
+        {
+            super::CTRL_HELD.store(true, Ordering::SeqCst);
+            super::ring_push(super::RING_LATCH_CLEAR, 0x11, true, ctrl_phys, false);
         }
         // Alt：**接管期间整体跳过**，理由同 Win（见下方注释）：Alt↓ 被
         // `rung_alt_down` 吞掉时物理态报 up，heal 会以为「记账说按下、系统说抬起」
@@ -3889,6 +3933,36 @@ pub(crate) fn chord_cleanup_should_fire(pending: bool, alt_armed: bool) -> bool 
     }
     fn shift_latch() -> bool {
         super::SHIFT_HELD.load(Ordering::SeqCst)
+    }
+
+    /// 此刻是否按着 Ctrl 或 Win（物理态与自记账取并集，左右分键都算）。
+    ///
+    /// 只给「未绑定组合键放行」用：面板可见时用户按 Ctrl+Shift+S 这类系统/第三方
+    /// 全局快捷键，若我们把字母键吞掉，前台只收到 Ctrl（2026-12-30「吞 Ctrl」）。
+    /// 吞键会让 `GetAsyncKeyState` 失真，所以物理读数必须并上 `note_modifier` 的记账。
+    fn ctrl_or_win_down() -> bool {
+        unsafe {
+            let mut bits = 0u32;
+            for vk in [VK_CONTROL.0 as i32, 0xA2, 0xA3] {
+                if (GetAsyncKeyState(vk) as u16) & 0x8000 != 0 {
+                    bits |= crate::settings::MOD_CONTROL;
+                    break;
+                }
+            }
+            for vk in [VK_LWIN.0 as i32, VK_RWIN.0 as i32] {
+                if (GetAsyncKeyState(vk) as u16) & 0x8000 != 0 {
+                    bits |= crate::settings::MOD_WIN;
+                    break;
+                }
+            }
+            if super::CTRL_HELD.load(Ordering::SeqCst) {
+                bits |= crate::settings::MOD_CONTROL;
+            }
+            if super::WIN_HELD.load(Ordering::SeqCst) {
+                bits |= crate::settings::MOD_WIN;
+            }
+            bits != 0
+        }
     }
 
     fn ctrl_or_alt_or_win_down() -> bool {

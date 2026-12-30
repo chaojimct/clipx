@@ -22,7 +22,7 @@
       "hero.meta1": "纯本地 · 无账号 · 无云同步",
       "hero.meta2": "Rust + GPUI 原生渲染",
       "hero.meta3": "SQLite + FTS5 本地存储",
-      "hero.imgalt": "clipx v0.16.3 深色主题真实界面：主面板与 Markdown 富文档预览",
+      "hero.imgalt": "clipx v0.16.4 深色主题真实界面：主面板与 Markdown 富文档预览",
       "mock.search": "jianTieBan",
       "mock.row1m": "终端 · 12 秒前",
       "mock.row2m": "浏览器 · 3 分钟前",
@@ -290,7 +290,7 @@
       "hero.meta1": "Local-first · no account · no cloud",
       "hero.meta2": "Rust + GPUI native rendering",
       "hero.meta3": "SQLite + FTS5 storage",
-      "hero.imgalt": "clipx v0.16.3 dark theme: main panel with a Markdown document preview",
+      "hero.imgalt": "clipx v0.16.4 dark theme: main panel with a Markdown document preview",
       "mock.search": "jiantieban",
       "mock.row1m": "Terminal · 12s ago",
       "mock.row2m": "Browser · 3m ago",
@@ -544,7 +544,7 @@
 
   var state = {
     lang: "zh",
-    version: "0.16.3",
+    version: "0.16.4",
     assets: []
   };
 
