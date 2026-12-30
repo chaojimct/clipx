@@ -2,6 +2,29 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.9 — 2026-12-30
+
+### 修复：资源管理器预览窗格「直接打开一片空白」—— 预览子窗口被推到屏幕外
+
+**现象**：资源管理器停在 100% 副屏、打开预览窗格，窗格区域**完全空白**；有时又能显示，但内容明显比以前小。0.16.8 把跨屏 DPI 折算修对了，这一版才摸到真正的错位来源。
+
+**取证（枚举真实窗口树，非推测）**：主屏 200% / 副屏 100% 的机器上，副屏资源管理器窗口在屏幕 `(3092,147) 1391×753`，Shell 预览宿主 `Shell Preview Extension Host` 在 `(4166,283) 309×583`，而我们的预览子窗口 `ClipxPreviewHandlerWindow` 实测在 **`(8332,566) 309×583`**。
+
+`8332 = 4166 + 4166`、`566 = 283 + 283` —— 子窗口位置被**多加了一次父窗口原点**，正好等于 2 倍的宿主屏幕坐标，于是跑到屏幕外（副屏右边界只到 4800）。主进程的窗格浮窗是贴着这个子窗口的屏幕矩形显示的，所以也跟着贴到屏幕外，用户看到的就是「窗格一片空白」。
+
+**根因**：`IPreviewHandler::SetWindow` 的 `prc` 规范上是「相对 `hwnd` 客户区」，但 Windows 11 的 Shell 在这一路径上给下来的是**屏幕坐标**（至少在 Explorer 处于非主屏、混合 DPI 时如此）。我们把 `prc` 直接交给 `SetWindowPos`，而 `SetWindowPos` 对 `WS_CHILD` 子窗口要求的是**相对父窗口客户区**的坐标 —— 等于又加了一次父窗口原点。
+
+**改法**：
+
+1. 新增 `child_rect_in_parent(parent, rc)`：按父窗口的屏幕矩形判断 `prc` 是哪一种基准 —— 明显超出父客户区范围、却正好落在父窗口屏幕矩形里 → 判为屏幕坐标，用 `MapWindowPoints(HWND_DESKTOP → parent)` 转回父客户区；已经是客户区坐标（或父窗口在屏幕原点、两种基准等价）则原样使用。`create_ui` 与 `Ui::set_rect` 都走这一处归一。
+2. `SetWindow` 切换父窗口后**同步更新 `ui.parent`**：Shell 会先用一个临时宿主窗口调一次 `SetWindow`，再换到真正的预览宿主；不更新的话后续归一化会按旧父窗口的屏幕矩形判断。
+3. 新增处理器侧落盘日志 `%LOCALAPPDATA%\clipx\pane-handler.log`（记录 `SetWindow` 收到的矩形与归一前后结果）；主进程侧新增 `%LOCALAPPDATA%\clipx\pane-trace.log`（记录 `[pane-place]` / `[present]` / `[place-pane]` / `[dpi-sync]` 的矩形、`gpui_scale`、`win_dpi`）。GUI 子系统本来没有可见 stderr，这两份日志让这类问题能直接取证。
+4. 新增 `--pane-host-demo <path> [x,y,WxH]` 自检：真实建出「顶层宿主窗 + 填满它的 `WS_CHILD` 子窗口」这对窗口，再走 `open_pane`，`GetWindowRect(child)` / `GetDpiForWindow(child)` 全部来自真窗口 —— 原来的 `--pane-demo` 用钉死的探针矩形短路了这些取值，所以复现不出这类错位。
+
+**回归锁**：`rect_basis_tests` 四组断言（副屏宿主屏幕坐标要识别、正常客户区坐标不许误判、父窗口在原点时按客户区处理、主屏宿主同样要识别），`cargo test -p clipx-preview-handler` → **11 passed / 0 failed**。
+
+**自检实测（副屏 `3000,200,760x560`，真实宿主窗口结构）**：`pane-trace.log` 显示 `rect=760x560@3000,200`、`gpui=1.00`、`win_dpi=96`、窗口实测 `760x560`，跨屏那次 `[dpi-sync] cur=192 target=96` 成功把 `GetDpiForWindow` 从 192 校正到 96。
+
 ## v0.16.8 — 2026-12-30
 
 ### 修复：只要资源管理器在副屏（100%），预览窗格内容就放大一倍 —— 不用拖动也会出现

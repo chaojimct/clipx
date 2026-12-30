@@ -281,6 +281,71 @@ fn demo_rect_spec(flag: &str) -> Option<(i32, i32, i32, i32)> {
     (w > 80 && h > 80).then_some((x, y, w, h))
 }
 
+/// 自检用：建出与真实 Explorer 预览宿主同构的窗口对。
+///
+/// 真实链路是「Explorer 顶层窗 → 预览宿主（`prevhost.exe`）→ 预览子窗口」，
+/// 我们的窗格浮窗只是贴在**子窗口**的屏幕矩形上。`--pane-demo` 用探针矩形
+/// 短路了 `GetWindowRect(child)` / `GetDpiForWindow(child)`，所以复现不了
+/// 跨屏 DPI 偏差；这里真建出「顶层宿主 + 填满它的 `WS_CHILD` 子窗口」，
+/// 摆在指定物理矩形里，`open_pane` 走的就是真实取值路径。
+///
+/// 返回 `(owner, child)`；失败返回 `None`（自检打印原因后退出）。
+#[cfg(windows)]
+fn pane_host_windows(rect: (i32, i32, i32, i32)) -> Option<(isize, isize)> {
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+    let (x, y, w, h) = rect;
+    unsafe {
+        let hinst = GetModuleHandleW(None).ok()?;
+        let hinstance = HINSTANCE(hinst.0);
+        let class = windows::core::w!("clipx_pane_host");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinstance,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        // 宿主窗：无边框弹出窗，摆在目标物理矩形（副屏则是 100%）。
+        let owner = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            windows::core::w!("clipx-pane-host"),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .ok()?;
+        // 预览子窗口：与真实预览宿主一样是 WS_CHILD，填满宿主客户区。
+        let child = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            windows::core::w!("clipx-pane-child"),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            w,
+            h,
+            Some(owner),
+            None,
+            Some(hinstance),
+            None,
+        )
+        .ok()?;
+        Some((owner.0 as isize, child.0 as isize))
+    }
+}
+
 fn main() -> Result<()> {
     // panic 钩子：把崩溃现场写到 Data/panic.log（闪退排查用）。
     // 不装 hook 的话 Rust panic 直接 abort，什么线索都不留。
@@ -955,6 +1020,18 @@ fn main() -> Result<()> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // --pane-host-demo <path> [x,y,WxH]：窗格自检的「忠实版」——真实建出
+    //   Explorer 预览宿主那套结构（顶层宿主窗 + 填满它的 `WS_CHILD` 子窗口），
+    //   再走 `open_pane(child, owner)`，于是 `GetWindowRect(child)` /
+    //   `GetDpiForWindow(child)` / `IsIconic(owner)` 全部来自真窗口，
+    //   而不是 `--pane-demo` 里钉死的探针矩形。用它才能复现真实跨屏 DPI 偏差。
+    let pane_host_demo: Option<String> = {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|a| a == "--pane-host-demo")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     if uitest
         || preview_demo
         || toast_demo
@@ -969,6 +1046,7 @@ fn main() -> Result<()> {
         || vault_fill_demo.is_some()
         || space_demo.is_some()
         || pane_demo.is_some()
+        || pane_host_demo.is_some()
     {
         let tx = evt_tx.clone();
         std::thread::Builder::new()
@@ -1048,6 +1126,47 @@ fn main() -> Result<()> {
                         );
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2000));
+                    crate::quit();
+                    return;
+                }
+                // --pane-host-demo <path> [x,y,WxH]：窗格自检的忠实版（真宿主窗 +
+                // 真 WS_CHILD 子窗口，走真实 GetWindowRect/GetDpiForWindow 路径）。
+                if let Some(p) = pane_host_demo.clone() {
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    let style = crate::space_preview::current_style();
+                    let sized = demo_rect_spec("--pane-host-demo");
+                    #[cfg(windows)]
+                    {
+                        let rect = sized.unwrap_or((3000, 200, 760, 560));
+                        match pane_host_windows(rect) {
+                            Some((owner, child)) => {
+                                eprintln!(
+                                    "[pane-host-demo] owner=0x{owner:X} child=0x{child:X} rect={rect:?}"
+                                );
+                                crate::space_preview::open_pane(p, child, owner, style);
+                            }
+                            None => {
+                                eprintln!("[pane-host-demo] 模拟宿主窗口创建失败");
+                                crate::quit();
+                                return;
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (p, sized, style);
+                        crate::quit();
+                        return;
+                    }
+                    for _ in 0..14 {
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        let raw = crate::gpui_popup::space_preview_hwnd();
+                        eprintln!(
+                            "[pane-host-demo] pane=0x{raw:X} {}",
+                            crate::win_popup::hwnd_summary(raw)
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
                     crate::quit();
                     return;
                 }

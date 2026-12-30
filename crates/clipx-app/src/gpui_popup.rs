@@ -5824,6 +5824,14 @@ impl PreviewFloat {
                 // 按它会算出「物理/2」的逻辑宽，窗口随即被缩成一条。
                 // 跨屏 DPI 由 `place_pane_hwnd` 补发 `WM_DPICHANGED` 校正。
                 let (lw, lh) = pane_logical_size(rect, rect_target_scale(rect));;
+                pane_trace(format!(
+                    "[pane-place] rect={rect:?} child_scale={scale:.2} gpui={:.2} target={:.2} lw={lw:.0}x{lh:.0} shown={} placed={:?} win={:?}",
+                    window.scale_factor(),
+                    rect_target_scale(rect),
+                    self.space_shown,
+                    self.space_placed,
+                    hwnd_raw(window).and_then(pane_window_rect),
+                ));
                 if std::env::var_os("CLIPX_DEBUG").is_some()
                     && (scale - window.scale_factor()).abs() > 0.01
                 {
@@ -6150,6 +6158,30 @@ impl PreviewFloat {
         let Some((x, y, pw, ph)) = self.space_rect else {
             return;
         };
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 200 {
+                #[cfg(windows)]
+                let win_dpi = unsafe {
+                    windows::Win32::UI::HiDpi::GetDpiForWindow(
+                        windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void),
+                    )
+                };
+                #[cfg(not(windows))]
+                let win_dpi = 0;
+                pane_trace(format!(
+                    "[present] rect={pw}x{ph}@{x},{y} space={:.0}x{:.0} gpui={:.2} win_dpi={win_dpi} target={:.2} win={:?} pane={} shown={}",
+                    self.space_w,
+                    self.space_h,
+                    window.scale_factor(),
+                    rect_target_scale((x, y, pw, ph)),
+                    pane_window_rect(raw),
+                    self.pane_mode,
+                    self.space_shown,
+                ));
+            }
+        }
         if std::env::var_os("CLIPX_DEBUG").is_some()
             && PRESENT_LOG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24
         {
@@ -10732,6 +10764,10 @@ fn sync_hwnd_dpi_to_rect(raw: isize, rect: (i32, i32, i32, i32)) -> bool {
     if std::env::var_os("CLIPX_DEBUG").is_some() {
         eprintln!("[dpi-sync] hwnd={raw:#x} cur_dpi={cur_dpi} target_dpi={target_dpi} rect={rect:?}");
     }
+    pane_trace(format!(
+        "[dpi-sync] hwnd={raw:#x} cur={cur_dpi} target={target_dpi} rect={rect:?} win={:?}",
+        pane_window_rect(raw)
+    ));
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         SendMessageW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WM_DPICHANGED,
@@ -10788,6 +10824,39 @@ fn sync_hwnd_dpi_to_rect(raw: isize, rect: (i32, i32, i32, i32)) -> bool {
 #[cfg(not(windows))]
 fn sync_hwnd_dpi_to_rect(_raw: isize, _rect: (i32, i32, i32, i32)) -> bool {
     false
+}
+
+/// 窗格链路落盘诊断（`%LOCALAPPDATA%\clipx\pane-trace.log`）。
+///
+/// 本程序是 GUI 子系统，没有可见 stderr；而「副屏预览窗格」这类偏差只在真实
+/// Explorer 场景出现（预览内容由 `prevhost.exe` 里的子窗口承载，与自检里
+/// 自己建的窗口不是一回事）。所以把关键几何/DPI 数据落到文件，真实场景出问题时
+/// 可以直接取证，不必再靠猜。每次启动重置，累计上限 3000 行。
+fn pane_trace(line: String) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n >= 3000 {
+        return;
+    }
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(base).join("clipx");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    if n == 0 {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(dir.join("pane-trace.log")) {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 /// 窗格浮窗的逻辑尺寸：物理矩形 ÷ **GPUI 自己的** `scale_factor`。
@@ -10939,10 +11008,11 @@ fn set_pane_z_above_owner(hwnd: isize, owner: isize, x: i32, y: i32, w: i32, h: 
 fn set_pane_z_above_owner(_hwnd: isize, _owner: isize, _x: i32, _y: i32, _w: i32, _h: i32, _move_resize: bool) {}
 
 fn place_pane_hwnd(raw: isize, owner: isize, x: i32, y: i32, w: i32, h: i32) {
+    let before = pane_window_rect(raw);
     // 先把窗口 DPI 校正到窗格所在屏：浮窗通常在主屏创建、在隐藏状态下被直接
     // 挪到副屏，系统不会补 `WM_DPICHANGED`，GPUI 的 scale 会一直停在主屏那档
     // （副屏上「内容放大一倍、每行只剩两三个字」就是这么来的）。
-    sync_hwnd_dpi_to_rect(raw, (x, y, w, h));
+    let synced = sync_hwnd_dpi_to_rect(raw, (x, y, w, h));
     #[cfg(windows)]
     {
         set_pane_z_above_owner(raw, owner, x, y, w, h, true);
@@ -10950,6 +11020,10 @@ fn place_pane_hwnd(raw: isize, owner: isize, x: i32, y: i32, w: i32, h: i32) {
     }
     #[cfg(not(windows))]
     let _ = (raw, owner, x, y, w, h);
+    pane_trace(format!(
+        "[place-pane] want={x},{y},{w}x{h} sync={synced} before={before:?} after={:?}",
+        pane_window_rect(raw)
+    ));
 }
 
 fn raise_pane_hwnd(raw: isize, owner: isize) {
