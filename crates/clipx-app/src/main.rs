@@ -260,6 +260,27 @@ fn hotkey_modifiers(m: u32) -> Option<global_hotkey::hotkey::Modifiers> {
     Some(out)
 }
 
+/// 解析自检参数里的矩形规格（物理像素）：`WxH` 或 `x,y,WxH`。
+/// 省略坐标时回落 `240,120`（复现窄小窗口）；给出坐标即可把自检窗
+/// 直接摆到副屏，用于验收混合 DPI 下的渲染。
+fn demo_rect_spec(flag: &str) -> Option<(i32, i32, i32, i32)> {
+    let spec = std::env::args().skip_while(|a| a != flag).nth(2)?;
+    let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+    let (x, y, wh) = match parts.len() {
+        3 => (
+            parts[0].parse::<i32>().ok()?,
+            parts[1].parse::<i32>().ok()?,
+            parts[2],
+        ),
+        1 => (240, 120, parts[0]),
+        _ => return None,
+    };
+    let (w, h) = wh.split_once(['x', 'X'])?;
+    let w: i32 = w.trim().parse().ok()?;
+    let h: i32 = h.trim().parse().ok()?;
+    (w > 80 && h > 80).then_some((x, y, w, h))
+}
+
 fn main() -> Result<()> {
     // panic 钩子：把崩溃现场写到 Data/panic.log（闪退排查用）。
     // 不装 hook 的话 Rust panic 直接 abort，什么线索都不留。
@@ -924,6 +945,16 @@ fn main() -> Result<()> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // --pane-demo <path> [x,y,WxH]：直接渲染**资源管理器预览窗格**那一路
+    //   （`pane_mode`，同一 `PreviewFloat` 引擎、同一逻辑尺寸口径），并把窗格
+    //   矩形钉到指定物理位置 —— 副屏 DPI 与主屏不同时用它复现/验收。
+    let pane_demo: Option<String> = {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|a| a == "--pane-demo")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     if uitest
         || preview_demo
         || toast_demo
@@ -937,6 +968,7 @@ fn main() -> Result<()> {
         || vault_dialog_demo.is_some()
         || vault_fill_demo.is_some()
         || space_demo.is_some()
+        || pane_demo.is_some()
     {
         let tx = evt_tx.clone();
         std::thread::Builder::new()
@@ -996,21 +1028,37 @@ fn main() -> Result<()> {
                     crate::quit();
                     return;
                 }
+                // --pane-demo <path>：**资源管理器预览窗格**渲染自检。
+                // 走真实 `pane_mode` 链路（同一 PreviewFloat 引擎、同一逻辑尺寸
+                // 口径 `pane_logical_size`），只是把窗格矩形钉到指定物理坐标，
+                // 这样不必在真实桌面操控 Explorer 也能复现副屏（不同 DPI）渲染。
+                if let Some(p) = pane_demo.clone() {
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    let style = crate::space_preview::current_style();
+                    let sized = demo_rect_spec("--pane-demo");
+                    crate::space_preview::set_probe_pane_rect(sized);
+                    let owner = crate::win_popup::ensure_owner_window();
+                    crate::space_preview::open_pane(p, owner, owner, style);
+                    for _ in 0..12 {
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        let raw = crate::gpui_popup::space_preview_hwnd();
+                        eprintln!(
+                            "[pane-demo] hwnd=0x{raw:X} {}",
+                            crate::win_popup::hwnd_summary(raw)
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
+                    crate::quit();
+                    return;
+                }
                 // --space-demo <path>：空格预览渲染自检（加载→渲染→拍完即退）。
                 if let Some(p) = space_demo.clone() {
                     std::thread::sleep(std::time::Duration::from_millis(1200));
                     let style = crate::space_preview::current_style();
-                    // `--space-demo <path> [WxH]`：给了 WxH 就按该物理矩形渲染
-                    // （x/y 取 240,120 固定摆放），用来复现窄小窗口下的排版表现。
-                    let sized = std::env::args()
-                        .skip_while(|a| a != "--space-demo")
-                        .nth(2)
-                        .and_then(|spec| {
-                            let (w, h) = spec.split_once(['x', 'X'])?;
-                            let w: i32 = w.trim().parse().ok()?;
-                            let h: i32 = h.trim().parse().ok()?;
-                            (w > 80 && h > 80).then_some((240, 120, w, h))
-                        });
+                    // `--space-demo <path> [x,y,WxH | WxH]`：给了尺寸就按该物理矩形
+                    // 渲染（不带 x,y 时取 240,120），可把自检窗直接放到副屏复现
+                    // 混合 DPI 下的排版。坐标格式 `x,y,WxH`，例如 `3000,200,760x560`。
+                    let sized = demo_rect_spec("--space-demo");
                     crate::space_preview::open_probe(p, style, sized);
                     // 逐拍打印空格浮窗 HWND 与屏幕矩形：能直接看出窗口是被
                     // Place 钉成 1525x940，还是随后被系统/DPICHANGED 改成 763x470。

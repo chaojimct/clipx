@@ -2,6 +2,31 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.8 — 2026-12-30
+
+### 修复：只要资源管理器在副屏（100%），预览窗格内容就放大一倍 —— 不用拖动也会出现
+
+**现象**：主屏 200%、副屏 100% 的机器上，资源管理器只要开在副屏并打开预览窗格，窗格里正文的字号就约两倍、每行只剩 2–3 个字，整页被裁。**不需要拖动窗口**，稳定复现。0.16.7 把「物理矩形 ÷ GPUI `scale_factor`」统一到两处口径后仍然错，因为问题不在折算公式，而在 GPUI 的 `scale_factor` 本身没跟上。
+
+**根因（两层）**：
+
+1. 浮窗一律在主屏创建，之后在**隐藏状态**下被 `SetWindowPos` 直接挪到副屏。Windows 不给隐藏窗口发 `WM_DPICHANGED`，GPUI 的 `scale_factor` 就一直停在主屏那档（2.00）。它随后按 2.0 排版：逻辑宽 = 物理宽 ÷ 2，内容按两倍宽绘制、被窗口裁掉，看到的就是「只剩中间两三个字」。
+2. 即使补发 `WM_DPICHANGED`，若建议矩形与当前物理尺寸**完全相同**，系统不会发 `WM_SIZE`，GPUI 的 `bounds`（逻辑尺寸）仍停在旧 DPI 下算出的值（物理 ÷ 2）。于是它每帧把窗口拉回那个小尺寸，与我们的落位反复拉扯——实测窗口会停在 380×280（目标 760×560）。
+
+**改法**：
+
+1. 新增 `rect_target_scale(rect)`：排版逻辑尺寸按**目标矩形所在显示器**的 DPI 折算，不再按 `window.scale_factor()`。浮窗刚挪到副屏的那几拍 GPUI 还停在主屏那档，按它会算错；按目标屏算，等 DPI 消息生效后两者恰好一致。
+2. 新增 `sync_hwnd_dpi_to_rect(raw, rect)`：`GetDpiForWindow` 与目标屏 DPI 不一致时，先把物理尺寸**错开 1px**（`(w-1).max(1)`，肉眼不可见），再同步 `SendMessageW(WM_DPICHANGED, dpi|dpi<<16, 建议矩形)`。1px 的差让随后的建议矩形产生真实尺寸变化 → 系统发 `WM_SIZE` → GPUI 按新 scale 重算 `bounds`。
+3. 该校正放在 `place_pane_hwnd` / `place_space_hwnd`（HWND ops 阶段，已不持 GPUI 借用）：放在 `cx.update_window` 里做同步 `SendMessage` 会重入窗口过程、二次借用 App，直接 `RefCell already borrowed` panic（本轮实测踩到过）。空格浮窗同样接入。
+4. 窗格模式改为**先亮窗再落位**：Windows 只在可见窗口跨屏移动时补发 `WM_DPICHANGED`，顺序反过来是静默的。
+5. 新增 `--pane-demo <path> [x,y,WxH]` 自检入口：走真实 `pane_mode` 渲染链路，把窗格矩形钉到任意物理坐标，可在副屏复现/验收，不必在真实桌面操控资源管理器；`--space-demo` 也支持 `x,y,WxH` 了。
+
+**验收（本机双屏：主屏 200% / 副屏 100%）**：
+
+- 副屏 `3000,200,760x560`：窗口实测 **760×560 @96dpi**，GPUI `scale=1.00`，标题与正文一行到底、字号正常（截图对照 0.16.7 的「大字裁切」）。
+- 主屏 `400,500,700x600`：`scale=2.00`、逻辑 350×300、渲染正常，无回退。
+- `cargo test -p clipx-app --bin clipx --quiet` → **418 passed / 0 failed / 6 ignored**；`pane_float_logical_size_uses_gpui_scale` 增补三组源码回归锁：禁止用 `window.scale_factor()` 折算窗格、必须补发 `WM_DPICHANGED`、必须先错开 1px 触发 `WM_SIZE`。
+
 ## v0.16.7 — 2026-12-30
 
 ### 修复：双屏不同 DPI 之间拖动，资源管理器预览窗格内容「缩成一条」

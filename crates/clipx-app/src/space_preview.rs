@@ -575,6 +575,25 @@ pub fn probe_rect() -> Option<(i32, i32, i32, i32)> {
     PROBE_RECT.get().and_then(|m| m.lock().ok().and_then(|g| *g))
 }
 
+/// `--pane-demo x,y,WxH` 指定的资源管理器预览窗格矩形（物理像素）。
+/// 与空格预览的 `PROBE_RECT` 分开：两条链路的窗口/代际不同，混用会让
+/// 空格自检把窗格钉到奇怪的位置。
+static PROBE_PANE_RECT: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32, i32, i32)>>> =
+    std::sync::OnceLock::new();
+
+pub fn probe_pane_rect() -> Option<(i32, i32, i32, i32)> {
+    PROBE_PANE_RECT
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| *g))
+}
+
+pub fn set_probe_pane_rect(rect: Option<(i32, i32, i32, i32)>) {
+    let m = PROBE_PANE_RECT.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = m.lock() {
+        *g = rect;
+    }
+}
+
 /// 诊断用（`--space-demo`）：直接渲染空格预览，**不挂前台 watcher**。
 ///
 /// 真实链路要求前台是目标资源管理器，自检时没有 Explorer 窗口上下文，
@@ -819,6 +838,17 @@ fn pane_dock_impl(child: isize, owner: isize) -> PaneDock {
     let mut rect = (0, 0, 0, 0);
     let mut scale = 1.0f32;
     let mut visible = false;
+    // `--pane-demo x,y,WxH`：直接把窗格矩形钉到指定物理位置，
+    // 用来在副屏（不同 DPI）复现资源管理器预览窗格的真实渲染。
+    if let Some(fixed) = probe_pane_rect() {
+        return PaneDock {
+            child,
+            owner,
+            rect: fixed,
+            scale: 1.0,
+            visible: true,
+        };
+    }
     unsafe {
         let h = HWND(child as *mut std::ffi::c_void);
         let o = HWND(owner as *mut std::ffi::c_void);

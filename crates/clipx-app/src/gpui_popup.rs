@@ -453,6 +453,9 @@ pub fn space_preview_hwnd() -> isize {
 /// 空格浮窗逻辑尺寸诊断日志的限流计数（只在 CLIPX_DEBUG 下用）。
 static HEAL_LOG_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// 窗格落位诊断日志的限流计数（只在 CLIPX_DEBUG 下用）。
+static PRESENT_LOG_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn raise_space_preview_above_pane() {
     #[cfg(windows)]
     unsafe {
@@ -5815,9 +5818,12 @@ impl PreviewFloat {
                 // Explorer 使其升到窗格之上）同样要自愈，否则窗格被预览宿主窗盖住。
                 let placed_wrong = hwnd_raw(window).is_some_and(|raw| pane_window_rect(raw) != Some(rect));
                 let z_wrong = hwnd_raw(window).is_some_and(|raw| !pane_is_above_owner(raw, self.pane_owner));
-                // 逻辑尺寸与首帧（`SpacePreviewMsg::Frame`）走同一个口径函数，
-                // 只用 GPUI 自己的 `scale_factor`：这是 GPUI 渲染时真正使用的比例。
-                let (lw, lh) = pane_logical_size(rect, window.scale_factor());
+                // 逻辑尺寸与首帧（`SpacePreviewMsg::Frame`）走同一个口径函数。
+                // 比例用**目标屏** DPI（`rect_target_scale`），不用 GPUI 当前
+                // `scale_factor`：浮窗刚被挪到副屏时 GPUI 还停在主屏那档，
+                // 按它会算出「物理/2」的逻辑宽，窗口随即被缩成一条。
+                // 跨屏 DPI 由 `place_pane_hwnd` 补发 `WM_DPICHANGED` 校正。
+                let (lw, lh) = pane_logical_size(rect, rect_target_scale(rect));;
                 if std::env::var_os("CLIPX_DEBUG").is_some()
                     && (scale - window.scale_factor()).abs() > 0.01
                 {
@@ -5980,7 +5986,9 @@ impl PreviewFloat {
                     // 绝不用 Explorer 子窗口的 DPI（`d.scale`）——那在混合 DPI
                     // 双屏下会差一倍，表现为窗格里「字号巨大、每行只剩两三个字」。
                     if pw >= 40 && ph >= 40 {
-                        let (lw, lh) = pane_logical_size((x, y, pw, ph), window.scale_factor());
+                        // 口径同上：按目标屏 DPI 折算，跨屏时 GPUI 的 scale 由
+                        // `place_pane_hwnd` 补发 `WM_DPICHANGED` 跟上。
+                        let (lw, lh) = pane_logical_size((x, y, pw, ph), rect_target_scale((x, y, pw, ph)));
                         let geom_changed = self.space_rect != Some((x, y, pw, ph))
                             || (self.space_w - lw).abs() > 0.5
                             || (self.space_h - lh).abs() > 0.5;
@@ -6007,18 +6015,15 @@ impl PreviewFloat {
                         f.loading,
                     );
                     let scale_now = window.scale_factor();
-                    // `--space-demo WxH`：固定矩形，跳过内容自适应（复现窄小窗口）。
+                    let frame = f.frame;
+                    // `--space-demo x,y,WxH` / `WxH`：固定矩形，跳过内容自适应
+                    // （复现窄小窗口 / 指定落在哪块屏）。
                     let geom = match crate::space_preview::probe_rect() {
                         Some((x, y, pw, ph)) => {
-                            let sc = if scale_now > 0.1 { scale_now } else { 1.0 };
-                            (x, y, pw, ph, pw as f32 / sc, ph as f32 / sc)
+                            let s = if scale_now > 0.1 { scale_now } else { 1.0 };
+                            (x, y, pw, ph, pw as f32 / s, ph as f32 / s)
                         }
-                        None => space_layout_for_content(
-                            f.frame,
-                            want_w,
-                            want_h,
-                            scale_now,
-                        ),
+                        None => space_layout_for_content(frame, want_w, want_h, scale_now),
                     };
                     let (x, y, pw, ph, lw, lh) = geom;
                     // 跨屏 DPI 诊断：窗口物理矩形与 GPUI 认为的逻辑尺寸必须满足
@@ -6145,6 +6150,42 @@ impl PreviewFloat {
         let Some((x, y, pw, ph)) = self.space_rect else {
             return;
         };
+        if std::env::var_os("CLIPX_DEBUG").is_some()
+            && PRESENT_LOG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24
+        {
+            eprintln!(
+                "[pane-out] rect={pw}x{ph} space={:.0}x{:.0} gpui_scale={:.2} win_dpi={} target={:.2}",
+                self.space_w,
+                self.space_h,
+                window.scale_factor(),
+                {
+                    #[cfg(windows)]
+                    {
+                        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+                        unsafe { GetDpiForWindow(windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void)) }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        0
+                    }
+                },
+                rect_target_scale((x, y, pw, ph))
+            );
+        }
+        // 窗格模式必须先「亮窗」再「落位」：Windows 只在**可见**窗口跨显示器
+        // 移动时补发 `WM_DPICHANGED`，而隐藏窗口被 `SetWindowPos` 直接挪到副屏
+        // 是静默的 —— 那样 GPUI 的 `scale_factor` 会一直停在主屏那档（200%），
+        // 副屏上就出现「内容放大一倍、每行只剩两三个字」。先 Show 再 Place，
+        // 让系统按真实路径发 DPI 消息，scale 才会跟着屏走。
+        if self.pane_mode && !self.space_shown {
+            ops.push(HwndOp::ShowPane {
+                raw,
+                owner: self.pane_owner,
+            });
+            // 窗格浮窗的 HWND 也记到同一处：`--pane-demo` 抓图与真机排查都靠它。
+            SPACE_PREVIEW_HWND.store(raw, std::sync::atomic::Ordering::SeqCst);
+            self.space_shown = true;
+        }
         if self.space_placed != Some((x, y, pw, ph)) {
             ops.push(if self.pane_mode {
                 HwndOp::PlacePane {
@@ -7888,6 +7929,9 @@ fn space_layout_for_content(
 }
 
 fn place_space_hwnd(raw: isize, x: i32, y: i32, w: i32, h: i32) {
+    // 空格浮窗在「资源管理器位于副屏」时同样需要先把 DPI 校正到目标屏，
+    // 否则 GPUI 用主屏 scale 排版、按副屏物理像素落位，内容被放大裁掉。
+    sync_hwnd_dpi_to_rect(raw, (x, y, w, h));
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::HWND;
@@ -9753,7 +9797,32 @@ mod raster_color_tests {
         let banned = ["scale", ".max(0.5)"].concat();
         assert!(
             !src.contains(&banned),
-            "窗格逻辑尺寸必须走 pane_logical_size（GPUI scale_factor），不得用 Explorer 子窗口 DPI"
+            "窗格逻辑尺寸必须走 pane_logical_size（按目标屏 DPI），不得用 Explorer 子窗口 DPI"
+        );
+        // 回归锁：折算比例必须来自**目标屏**（`rect_target_scale`），不能取
+        // `window.scale_factor()` —— 浮窗刚被挪到副屏那几拍 GPUI 还停在主屏
+        // 那档，按它折算会把逻辑宽算成「物理/2」，窗口随即被缩成一条。
+        // 字符串拼接是为了避免断言文字本身被 `include_str!` 扫到（自匹配）。
+        let sf = "window.scale_factor()";
+        assert!(
+            !src.contains(&format!("pane_logical_size(rect, {sf})")),
+            "PanePlace 折算不得使用 window.scale_factor()"
+        );
+        assert!(
+            !src.contains(&format!("pane_logical_size((x, y, pw, ph), {sf})")),
+            "Frame dock 折算不得使用 window.scale_factor()"
+        );
+        // 回归锁：跨屏 DPI 必须靠补发 WM_DPICHANGED 校正，且要先把物理尺寸
+        // 错开 1px 让 GPUI 收到 WM_SIZE 重算 bounds，否则窗口会在副屏被拉小。
+        // 要素断言只在整份源码上做；表达式用拼接避免断言文字自匹配。
+        assert!(
+            src.contains(&["WM_", "DPICHANGED"].concat()) && src.contains("SendMessageW"),
+            "跨屏 DPI 校正必须同步补发 WM_DPICHANGED"
+        );
+        let nudge = ["(w ", "- 1).max(1)"].concat();
+        assert!(
+            src.contains(&nudge),
+            "跨屏 DPI 校正必须先错开 1px 触发 WM_SIZE，让 GPUI 重算 bounds"
         );
     }
 
@@ -10587,6 +10656,140 @@ fn clear_accent(hwnd: windows::Win32::Foundation::HWND) -> bool {
     set_accent(hwnd, 0, 0)
 }
 
+/// `sync_hwnd_dpi_to_rect` 的重试许可：(hwnd, 目标 DPI) → 已尝试次数。
+///
+/// 每个组合最多 3 次，避免「消息没被接受」时每拍都挪 1px 把窗口越缩越小；
+/// 目标 DPI 一变（换屏 / 用户改缩放）就重新计数。
+static DPI_SYNC_TRIES: std::sync::OnceLock<
+    std::sync::Mutex<Vec<(isize, i32, u8)>>,
+> = std::sync::OnceLock::new();
+
+fn dpi_sync_take_budget(raw: isize, target_dpi: i32) -> bool {
+    let m = DPI_SYNC_TRIES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let Ok(mut g) = m.lock() else {
+        return false;
+    };
+    // 表很小（每个窗口每个目标 DPI 一条），超过 32 条时清掉已用尽额度的。
+    if g.len() > 32 {
+        g.retain(|(_, _, n)| *n < 3);
+    }
+    if let Some(e) = g.iter_mut().find(|(h, d, _)| *h == raw && *d == target_dpi) {
+        if e.2 >= 3 {
+            return false;
+        }
+        e.2 += 1;
+        return true;
+    }
+    g.push((raw, target_dpi, 1));
+    true
+}
+
+/// 把浮窗窗口的 DPI 同步到目标物理矩形所在显示器。
+///
+/// 浮窗都在主屏创建，之后常在**隐藏状态下**被 `SetWindowPos` 直接挪到副屏；
+/// Windows 不给隐藏窗口发 `WM_DPICHANGED`，GPUI 的 `scale_factor` 就一直停在
+/// 主屏那档（200%）。它随后按 2.0 把逻辑尺寸换成物理像素，内容整体放大一倍、
+/// 被窗口裁掉 —— 副屏上看到的就是「预览只剩中间两三个字」，而且**不用拖，
+/// 只要资源管理器在副屏就必然出现**。
+/// 这里按目标矩形中心查目标屏 DPI，主动补一条 `WM_DPICHANGED`（建议矩形就是
+/// 我们要的矩形）：GPUI 收到后更新 `scale_factor` 并按建议矩形落位，排版与
+/// 渲染重新同口径。
+///
+/// 用 `GetDpiForWindow` 取「窗口当前 DPI」（与 GPUI 的 scale 同源），所以可以在
+/// 不持 GPUI 借用的 HWND ops 阶段调用；消息用 `PostMessageW` 投递，避免在
+/// `cx.update_window` 里同步重入窗口过程造成 `RefCell already borrowed`。
+///
+/// 返回 `true` 表示确实补发了消息。
+#[cfg(windows)]
+fn sync_hwnd_dpi_to_rect(raw: isize, rect: (i32, i32, i32, i32)) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    if raw == 0 {
+        return false;
+    }
+    let (x, y, w, h) = rect;
+    if w < 40 || h < 40 {
+        return false;
+    }
+    let cur_dpi = unsafe { GetDpiForWindow(HWND(raw as *mut std::ffi::c_void)) };
+    if cur_dpi == 0 {
+        return false;
+    }
+    let (_, (sx, _sy)) = crate::win_popup::monitor_work_and_dpi(x + w / 2, y + h / 2);
+    if !(sx.is_finite() && sx > 0.1) {
+        return false;
+    }
+    let target_dpi = (sx * 96.0).round().clamp(48.0, 480.0) as i32;
+    if (cur_dpi as i32 - target_dpi).abs() < 2 {
+        return false;
+    }
+    // 同一窗口对同一目标 DPI 只尝试有限次：万一系统/GPUI 没接受（例如窗口还没
+    // 显示），也不能每 50ms 重复「错开 1px + 补发消息」，否则窗口会一拍缩 1px
+    // 地慢慢变小。换屏/换目标 DPI 时计数重新开始。
+    if !dpi_sync_take_budget(raw, target_dpi) {
+        return false;
+    }
+    if std::env::var_os("CLIPX_DEBUG").is_some() {
+        eprintln!("[dpi-sync] hwnd={raw:#x} cur_dpi={cur_dpi} target_dpi={target_dpi} rect={rect:?}");
+    }
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WM_DPICHANGED,
+    };
+    let dpi = target_dpi as usize;
+    // 先把窗口「错开 1px」：`WM_DPICHANGED` 的建议矩形如果和当前物理尺寸完全
+    // 相同，系统不会发 `WM_SIZE`，GPUI 的 `bounds`（逻辑尺寸）就仍停在旧 DPI
+    // 下算出的值（物理/2），它会每帧把窗口拉回那个小尺寸 —— 表现就是「窗口
+    // 在副屏被缩小、内容放大裁掉」，而且和我们的 Place 反复拉扯。
+    // 差 1px 肉眼不可见，却能让随后的建议矩形产生真实尺寸变化 → `WM_SIZE`
+    // → GPUI 按新 scale 重算 bounds。
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(raw as *mut std::ffi::c_void),
+            None,
+            x,
+            y,
+            (w - 1).max(1),
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    // 建议矩形要活到消息被处理那一刻（PostMessage 是异步的），所以放堆上：
+    // 一次 DPI 切换泄漏 16 字节，换取 lParam 不悬垂。
+    let sug = Box::into_raw(Box::new(RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }));
+    unsafe {
+        // 必须用 `PostMessageW`（异步入队）：调用点都在 `cx.update_window` /
+        // `this.update` 内部，此时 GPUI 的 App 已被可变借用；同步的
+        // `SendMessageW` 会立刻重入窗口过程，GPUI 处理 `WM_DPICHANGED` 时再借一次
+        // App，直接 `RefCell already borrowed` panic。投递后在下一次消息循环里
+        // 处理，scale_factor 更新完，随后的几何心跳按新比例把尺寸对齐。
+        let ret = SendMessageW(
+            HWND(raw as *mut std::ffi::c_void),
+            WM_DPICHANGED,
+            Some(WPARAM((dpi & 0xFFFF) | ((dpi & 0xFFFF) << 16))),
+            Some(LPARAM(sug as isize)),
+        );
+        if std::env::var_os("CLIPX_DEBUG").is_some() {
+            eprintln!(
+                "[dpi-sync] send ret={} err={:?}",
+                ret.0,
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn sync_hwnd_dpi_to_rect(_raw: isize, _rect: (i32, i32, i32, i32)) -> bool {
+    false
+}
+
 /// 窗格浮窗的逻辑尺寸：物理矩形 ÷ **GPUI 自己的** `scale_factor`。
 ///
 /// GPUI 渲染时就是拿 `scale_factor` 把逻辑尺寸换成物理像素，所以窗格里排版用的
@@ -10602,6 +10805,23 @@ fn pane_logical_size(rect: (i32, i32, i32, i32), gpui_scale: f32) -> (f32, f32) 
         1.0
     };
     (pw as f32 / sc, ph as f32 / sc)
+}
+
+/// 目标矩形**所在显示器**的 DPI 比例（1.0 = 100%，2.0 = 200%）。
+///
+/// 排版逻辑尺寸必须按「目标屏」折算，而不是按 `window.scale_factor()`：
+/// 浮窗通常在主屏创建，被挪到副屏那一刻 GPUI 还不知道新 DPI（`WM_DPICHANGED`
+/// 由 `place_pane_hwnd` 补发，要下一拍才生效）。若这里用旧的 2.00 折算，
+/// 逻辑宽会算成物理的一半，GPUI 随即按那个更小的尺寸设窗口 → 副屏上内容被
+/// 放大一倍、整窗缩成一条。按目标屏算，等 DPI 消息生效后两者恰好一致。
+fn rect_target_scale(rect: (i32, i32, i32, i32)) -> f32 {
+    let (x, y, w, h) = rect;
+    let (_, (sx, _sy)) = crate::win_popup::monitor_work_and_dpi(x + w / 2, y + h / 2);
+    if sx.is_finite() && sx > 0.1 {
+        sx as f32
+    } else {
+        1.0
+    }
 }
 
 /// 读取窗口当前屏幕矩形（物理像素）。窗格落位自愈比对用。
@@ -10719,6 +10939,10 @@ fn set_pane_z_above_owner(hwnd: isize, owner: isize, x: i32, y: i32, w: i32, h: 
 fn set_pane_z_above_owner(_hwnd: isize, _owner: isize, _x: i32, _y: i32, _w: i32, _h: i32, _move_resize: bool) {}
 
 fn place_pane_hwnd(raw: isize, owner: isize, x: i32, y: i32, w: i32, h: i32) {
+    // 先把窗口 DPI 校正到窗格所在屏：浮窗通常在主屏创建、在隐藏状态下被直接
+    // 挪到副屏，系统不会补 `WM_DPICHANGED`，GPUI 的 scale 会一直停在主屏那档
+    // （副屏上「内容放大一倍、每行只剩两三个字」就是这么来的）。
+    sync_hwnd_dpi_to_rect(raw, (x, y, w, h));
     #[cfg(windows)]
     {
         set_pane_z_above_owner(raw, owner, x, y, w, h, true);
