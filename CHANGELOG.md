@@ -2,6 +2,22 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.7 — 2026-12-30
+
+### 修复：双屏不同 DPI 之间拖动，资源管理器预览窗格内容「缩成一条」
+
+**现象**：把资源管理器窗口从 100% 屏拖到 200%（或 150%/125%）屏，完全落到新屏后，右侧预览窗格里的正文只剩中间一列字、字号巨大、整片被裁——看起来就像预览「尺寸变得很小」。
+
+**根因**：窗格浮窗的逻辑尺寸（GPUI 排版用的宽高）是按「物理矩形 ÷ Explorer 预览宿主子窗口的 DPI」折算的。首帧（`SpacePreviewMsg::Frame`）当时已改成按 GPUI 自己的 `scale_factor` 折算，但随后每 200ms 一次的定位心跳（`SpacePreviewMsg::PanePlace`）还留着旧口径 `let sc = scale.max(0.5)` —— 那个 `scale` 是 Explorer 子窗口的 DPI。混合 DPI 双屏下这个子窗口常停在旧屏的 DPI（96），于是逻辑宽被算成物理宽的 1 倍（该除 2），内容按两倍于窗口的宽度排版，只剩中间一列可见。两处口径不一致，是这次反复的根源。
+
+**改法**：
+
+1. 抽出唯一口径 `pane_logical_size(rect, gpui_scale)`：物理矩形 ÷ **GPUI 自己的 `scale_factor`**（GPUI 渲染时就是用它把逻辑换成物理的），并对非法/退化 scale 用 1.0 兜底。`Frame` 与 `PanePlace` 两处都只走这个函数，不再各写一份。
+2. 窗格定位心跳从每 8 拍（≈200ms）提到每 2 拍（≈50ms）：跨屏瞬间系统会用 `WM_DPICHANGED` 的建议矩形把我们的浮窗改小/挪位，心跳负责尽快钉回 Explorer 的预览窗格矩形，消除「跟随延迟」的观感。
+3. `CLIPX_DEBUG` 下新增 `[pane-dpi] child_scale=… gpui_scale=… rect=… logical=…` 诊断行，下次遇到跨屏问题能直接看出是哪边的比例错。
+
+**测试**：`cargo test -p clipx-app --bin clipx --quiet` → **418 passed / 0 failed / 6 ignored**（新增 `pane_float_logical_size_uses_gpui_scale`：验证 100%/125%/150%/200% 与退化 scale 的折算，并用源码回归锁禁止 `scale.max(0.5)` 这类「拿子窗口 DPI 折算窗格宽」的写法再出现）。
+
 ## v0.16.6 — 2026-12-30
 
 **引导页 / 面板 / 文档文案与真实实现逐条对齐（八处描述性错误 + 快捷键速查面板补齐三语）**

@@ -5815,9 +5815,17 @@ impl PreviewFloat {
                 // Explorer 使其升到窗格之上）同样要自愈，否则窗格被预览宿主窗盖住。
                 let placed_wrong = hwnd_raw(window).is_some_and(|raw| pane_window_rect(raw) != Some(rect));
                 let z_wrong = hwnd_raw(window).is_some_and(|raw| !pane_is_above_owner(raw, self.pane_owner));
-                let sc = scale.max(0.5);
-                let lw = pw as f32 / sc;
-                let lh = ph as f32 / sc;
+                // 逻辑尺寸与首帧（`SpacePreviewMsg::Frame`）走同一个口径函数，
+                // 只用 GPUI 自己的 `scale_factor`：这是 GPUI 渲染时真正使用的比例。
+                let (lw, lh) = pane_logical_size(rect, window.scale_factor());
+                if std::env::var_os("CLIPX_DEBUG").is_some()
+                    && (scale - window.scale_factor()).abs() > 0.01
+                {
+                    eprintln!(
+                        "[pane-dpi] child_scale={scale:.2} gpui_scale={:.2} rect={pw}x{ph} logical={lw:.0}x{lh:.0}",
+                        window.scale_factor()
+                    );
+                }
                 let changed = placed_wrong
                     || z_wrong
                     || self.space_rect != Some(rect)
@@ -5967,13 +5975,12 @@ impl PreviewFloat {
                 let mut pane_show = false;
                 if let Some(d) = dock {
                     let (x, y, pw, ph) = d.rect;
-                    // 逻辑尺寸一律按 GPUI 自己的 scale 折算：GPUI 就是用它渲染的。
-                    // 若改用 Explorer 子窗口的 DPI（d.scale），混合 DPI 下会差一倍，
-                    // 表现为窗格里「字号巨大、每行只剩两三个字」。
-                    let sc = window.scale_factor().max(0.5);
+                    // 逻辑尺寸走统一口径 `pane_logical_size`（与后续每 100ms 的
+                    // `PanePlace` 完全一致）：只用 GPUI 自己的 `scale_factor`，
+                    // 绝不用 Explorer 子窗口的 DPI（`d.scale`）——那在混合 DPI
+                    // 双屏下会差一倍，表现为窗格里「字号巨大、每行只剩两三个字」。
                     if pw >= 40 && ph >= 40 {
-                        let lw = pw as f32 / sc;
-                        let lh = ph as f32 / sc;
+                        let (lw, lh) = pane_logical_size((x, y, pw, ph), window.scale_factor());
                         let geom_changed = self.space_rect != Some((x, y, pw, ph))
                             || (self.space_w - lw).abs() > 0.5
                             || (self.space_h - lh).abs() > 0.5;
@@ -9721,6 +9728,35 @@ mod raster_color_tests {
         assert_eq!(px, vec![30, 10, 200, 255, 3, 2, 1, 0]);
     }
 
+    /// 窗格浮窗的逻辑尺寸必须按 GPUI 自己的 `scale_factor` 折算，不得用 Explorer
+    /// 预览宿主子窗口的 DPI：混合 DPI 双屏下子窗口常停在旧屏 DPI，整窗拖到另一块
+    /// 屏后逻辑宽被放大 1.5~2 倍，预览就「缩成中间一条」。
+    #[test]
+    fn pane_float_logical_size_uses_gpui_scale() {
+        use super::pane_logical_size;
+        let close = |a: (f32, f32), b: (f32, f32)| {
+            (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
+        };
+        // 100% 屏：物理 300x400 → 逻辑 300x400。
+        assert!(close(pane_logical_size((0, 0, 300, 400), 1.0), (300.0, 400.0)));
+        // 200% 屏：同一块物理矩形 → 逻辑 150x200（不能用子窗口的 96dpi 算成 300x400）。
+        assert!(close(pane_logical_size((0, 0, 300, 400), 2.0), (150.0, 200.0)));
+        // 125% / 150% 常见档位。
+        assert!(close(pane_logical_size((0, 0, 300, 250), 1.25), (240.0, 200.0)));
+        assert!(close(pane_logical_size((0, 0, 300, 300), 1.5), (200.0, 200.0)));
+        // 退化 scale 兜底 1.0，绝不产生 0 或 inf。
+        assert!(close(pane_logical_size((0, 0, 300, 400), 0.0), (300.0, 400.0)));
+        assert!(close(pane_logical_size((0, 0, 300, 400), f32::NAN), (300.0, 400.0)));
+
+        // 回归锁：源码里再出现「拿 PaneDock 的子窗口 DPI 折算逻辑尺寸」就失败。
+        let src = include_str!("gpui_popup.rs");
+        let banned = ["scale", ".max(0.5)"].concat();
+        assert!(
+            !src.contains(&banned),
+            "窗格逻辑尺寸必须走 pane_logical_size（GPUI scale_factor），不得用 Explorer 子窗口 DPI"
+        );
+    }
+
     #[test]
     fn notch_wheel_does_not_request_frame_outside_paint_phase() {
         // 回归 2026-12-15 panic：滚轮事件里直接 request_animation_frame 会触发
@@ -10549,6 +10585,23 @@ fn set_accent(hwnd: windows::Win32::Foundation::HWND, state: u32, gradient: u32)
 #[cfg(windows)]
 fn clear_accent(hwnd: windows::Win32::Foundation::HWND) -> bool {
     set_accent(hwnd, 0, 0)
+}
+
+/// 窗格浮窗的逻辑尺寸：物理矩形 ÷ **GPUI 自己的** `scale_factor`。
+///
+/// GPUI 渲染时就是拿 `scale_factor` 把逻辑尺寸换成物理像素，所以窗格里排版用的
+/// 逻辑宽高只能按它折算。Explorer 预览宿主子窗口的 DPI（`PaneDock::scale`）不能
+/// 用来折算：混合 DPI 双屏下那个子窗口常停在旧屏的 DPI，整窗拖到另一块屏后
+/// 逻辑宽会被算成 1.5~2 倍，内容按更大的宽度排版，而窗口只有原来那么宽 →
+/// 只剩中间一列字（用户看到的就是「预览缩得很小」）。
+fn pane_logical_size(rect: (i32, i32, i32, i32), gpui_scale: f32) -> (f32, f32) {
+    let (_, _, pw, ph) = rect;
+    let sc = if gpui_scale.is_finite() && gpui_scale > 0.1 {
+        gpui_scale
+    } else {
+        1.0
+    };
+    (pw as f32 / sc, ph as f32 / sc)
 }
 
 /// 读取窗口当前屏幕矩形（物理像素）。窗格落位自愈比对用。
