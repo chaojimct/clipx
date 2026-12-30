@@ -638,6 +638,10 @@ pub fn open_pane(path: String, child: isize, owner: isize, style: SpaceStyle) {
     // 初始帧不要求前台匹配/子窗口可见：Explorer 已经明确发来 SHOW 与有效矩形，
     // 先把同引擎窗格亮出来，避免前台过渡或隐藏式预览宿主造成「一片空白」。
     let dock = pane_dock_impl(child, owner);
+    crate::gpui_popup::pane_diag(format!(
+        "[open-pane] child=0x{child:X} owner=0x{owner:X} dock=[vis={} rect={:?} scale={:.2}] path={path}",
+        dock.visible, dock.rect, dock.scale
+    ));
     send_pane(sync_frame(
         gen,
         path.clone(),
@@ -964,6 +968,9 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
                         IsWindow(Some(h)).as_bool()
                     };
                     if !alive {
+                        crate::gpui_popup::pane_diag(format!(
+                            "[watcher] child-dead child=0x{child:X} gen={gen}"
+                        ));
                         if PANE_CHILD
                             .compare_exchange(child, 0, Ordering::SeqCst, Ordering::SeqCst)
                             .is_ok()
@@ -983,6 +990,12 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
                     };
                     let heartbeat = last.is_some() && beat % 8 == 0;
                     beat = beat.wrapping_add(1);
+                    if changed {
+                        crate::gpui_popup::pane_diag(format!(
+                            "[watcher] changed child=0x{child:X} gen={gen} vis={} rect={:?} scale={:.2}",
+                            dock.visible, dock.rect, dock.scale
+                        ));
+                    }
                     if changed || heartbeat {
                         last = Some(cur);
                         send_pane(SpacePreviewMsg::PanePlace {

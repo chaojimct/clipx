@@ -380,6 +380,52 @@ struct PdfPages {
     content_h: i32,
 }
 
+/// 临时把当前线程切到 PerMonitorV2 坐标系。
+///
+/// 预览宿主进程（prevhost / Shell Preview Extension Host）的线程可能是 DPI 虚拟化
+/// 上下文（system-aware）：这时读到的父窗口矩形、`SetWindowPos` 的像素都是「虚拟
+/// 像素」，在「主屏 200% + 副屏 100%」混合 DPI 下，子窗口会被摆到父窗口之外或缩成
+/// 一半（实测 prevhost 里父窗口 4166,273 读成 8332,546，给 309x583 实得 155x292）。
+/// 在窗口几何操作期间把线程切到 PMv2，保证与 Explorer（PMv2）处于同一物理坐标系。
+#[cfg(windows)]
+struct DpiPm2Scope {
+    prev: windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT,
+    changed: bool,
+}
+
+#[cfg(windows)]
+impl DpiPm2Scope {
+    fn enter() -> Self {
+        use windows::Win32::UI::HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let prev =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let changed = !prev.0.is_null() && prev != DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+        DpiPm2Scope { prev, changed }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DpiPm2Scope {
+    fn drop(&mut self) {
+        if self.changed {
+            unsafe {
+                let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.prev);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct DpiPm2Scope;
+#[cfg(not(windows))]
+impl DpiPm2Scope {
+    fn enter() -> Self {
+        DpiPm2Scope
+    }
+}
+
 pub struct Ui {
     pub hwnd: HWND,
     pub parent: HWND,
@@ -439,9 +485,30 @@ impl Ui {
         }
     }
 
+    /// 把 Shell 传进来的矩形折算成「父窗口客户区坐标」。
+    ///
+    /// Explorer 的现代预览宿主（Shell Preview Extension Host / Previewer）有两套
+    /// 传参习惯：普通窗口走客户区坐标 `0,0 宽x高`；经过预览扩展宿主时会把父宿主
+    /// 的**屏幕矩形**原样传进来（在宿主/prevhost 的逻辑坐标里）。后者若被当成客户区
+    /// 坐标应用，子窗口会偏移到宿主窗口之外（等于再加一次宿主原点），预览窗格就只剩
+    /// 一片空白。这里识别并归一，同时夹取到父客户区内，保证子窗口始终落在宿主可见范围。
+    fn client_rect_for(&self, rc: &RECT) -> RECT {
+        client_rect_for(self.parent, rc)
+    }
+
     pub fn set_rect(&mut self, rc: &RECT) {
+        let _dpi_scope = DpiPm2Scope::enter();
+        let rc = &client_rect_for(self.parent, rc);
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
+        handler_trace(&format!(
+            "[setrect] hwnd=0x{:X} rc={},{} {}x{}",
+            self.hwnd.0 as isize,
+            rc.left,
+            rc.top,
+            w,
+            h
+        ));
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -497,7 +564,12 @@ impl Ui {
         // 首选：委托主进程 GPUI 预览浮窗（和空格预览/剪贴板预览同一套渲染）。
         // 桥不可用（主进程没开/旧版本）才回退本 DLL 的 GDI 渲染。
         let child = self.hwnd.0 as isize;
-        if !self.hwnd.0.is_null() && crate::pane_bridge::show(child, &path) {
+        let bridged = !self.hwnd.0.is_null() && crate::pane_bridge::show(child, &path);
+        handler_trace(&format!(
+            "[load] child=0x{:X} bridged={bridged} path={path}",
+            child
+        ));
+        if bridged {
             self.delegated = true;
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -544,6 +616,7 @@ impl Ui {
 
     pub fn unload(&mut self) {
         self.gen = self.gen.wrapping_add(1);
+        handler_trace(&format!("[unload] hwnd=0x{:X}", self.hwnd.0 as isize));
         self.slot = None;
         self.image = None;
         self.flow = None;
@@ -1484,16 +1557,133 @@ fn ensure_class_registered() -> HINSTANCE {
     hinst
 }
 
+/// 把 Shell 传入的矩形归一到「父窗口客户区坐标」（见 `Ui::client_rect_for` 说明）。
+/// - 已是客户区坐标（从 (0,0) 起、尺寸不超过父客户区）→ 原样使用；
+/// - 落在父窗口屏幕矩形内、却不像客户区坐标 → 按屏幕基准经 `MapWindowPoints`
+///   换算到父客户区；
+/// - 其余异常值（父窗口尚未布局等）→ 退回 (0,0) + 原尺寸；
+/// - 最后夹取到父客户区范围，避免子窗口跑出宿主导致预览空白。
+pub(crate) fn client_rect_for(parent: HWND, rc: &RECT) -> RECT {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::MapWindowPoints;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    if parent.0.is_null() {
+        return *rc;
+    }
+    unsafe {
+        let mut pr = RECT::default();
+        if GetWindowRect(parent, &mut pr).is_err() {
+            return *rc;
+        }
+        let pw = (pr.right - pr.left).max(0);
+        let ph = (pr.bottom - pr.top).max(0);
+        if pw == 0 || ph == 0 {
+            return RECT {
+                left: 0,
+                top: 0,
+                right: (rc.right - rc.left).max(1),
+                bottom: (rc.bottom - rc.top).max(1),
+            };
+        }
+        let looks_client = rc.left >= 0
+            && rc.top >= 0
+            && rc.left <= pw + 8
+            && rc.top <= ph + 8
+            && rc.right <= pw + 64
+            && rc.bottom <= ph + 64;
+        let within_parent_screen = rc.left >= pr.left - 64
+            && rc.top >= pr.top - 64
+            && rc.right <= pr.right + 64
+            && rc.bottom <= pr.bottom + 64;
+        let mut out = *rc;
+        if !looks_client {
+            if within_parent_screen {
+                let mut pts = [
+                    POINT { x: rc.left, y: rc.top },
+                    POINT { x: rc.right, y: rc.bottom },
+                ];
+                MapWindowPoints(Some(HWND::default()), Some(parent), &mut pts);
+                out = RECT {
+                    left: pts[0].x,
+                    top: pts[0].y,
+                    right: pts[1].x,
+                    bottom: pts[1].y,
+                };
+            } else {
+                out = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (rc.right - rc.left).max(1),
+                    bottom: (rc.bottom - rc.top).max(1),
+                };
+            }
+        }
+        let w = (out.right - out.left).clamp(1, pw.max(1));
+        let h = (out.bottom - out.top).clamp(1, ph.max(1));
+        let l = out.left.clamp(0, (pw - w).max(0));
+        let t = out.top.clamp(0, (ph - h).max(0));
+        RECT {
+            left: l,
+            top: t,
+            right: l + w,
+            bottom: t + h,
+        }
+    }
+}
+
+/// 处理器侧落盘诊断（`%LOCALAPPDATA%\clipx\pane-handler.log`）。
+/// 只记录参数，不改变任何行为。上限 600 行。
+/// 仅在设置环境变量 `CLIPX_PANE_TRACE=1` 时开启（默认关闭，避免常驻磁盘写入）。
+pub(crate) fn handler_trace(msg: &str) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var_os("CLIPX_PANE_TRACE").is_some_and(|v| !v.is_empty() && v != "0")
+    });
+    if !on {
+        return;
+    }
+    static N: AtomicUsize = AtomicUsize::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 600 {
+        return;
+    }
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(base).join("clipx");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("pane-handler.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 /// 在 Explorer 提供的父窗口里创建子窗，返回带窗口句柄的 Ui（Box 地址稳定，
 /// 窗口过程通过 GWLP_USERDATA 持有裸指针；Ui 必须在 DestroyWindow 之后才 drop）。
 pub fn create_ui(parent: HWND, rect: &RECT) -> Result<Box<Ui>, String> {
+    let _dpi_scope = DpiPm2Scope::enter();
     let hinst = ensure_class_registered();
     let mut ui = Box::new(Ui::new(parent));
     let ptr = &*ui as *const Ui as *const c_void;
+    let rect = client_rect_for(parent, rect);
     let x = rect.left;
     let y = rect.top;
     let w = (rect.right - rect.left).max(1);
     let h = (rect.bottom - rect.top).max(1);
+    handler_trace(&format!(
+        "[create-in] parent=0x{:X} rc={},{} {}x{}",
+        parent.0 as isize,
+        x,
+        y,
+        w,
+        h
+    ));
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -1513,6 +1703,49 @@ pub fn create_ui(parent: HWND, rect: &RECT) -> Result<Box<Ui>, String> {
     .map_err(|e| format!("创建预览子窗口失败：{e}"))?;
     ui.hwnd = hwnd;
     ui.dpi = ui.current_dpi(hwnd);
+    handler_trace(&format!(
+        "[create-ok] hwnd=0x{:X} dpi={}",
+        hwnd.0 as isize,
+        ui.dpi
+    ));
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::HiDpi::{
+            GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut cr = RECT::default();
+        let mut pr = RECT::default();
+        let mut cpt = POINT::default();
+        let mut ppt = POINT::default();
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut cr);
+            let _ = GetWindowRect(parent, &mut pr);
+            let _ = ClientToScreen(hwnd, &mut cpt);
+            let _ = ClientToScreen(parent, &mut ppt);
+        }
+        let th = unsafe { GetThreadDpiAwarenessContext() };
+        let pa = unsafe { GetWindowDpiAwarenessContext(hwnd) };
+        let mp = unsafe { GetWindowDpiAwarenessContext(parent) };
+        let th_aw = unsafe {
+            windows::Win32::UI::HiDpi::GetAwarenessFromDpiAwarenessContext(th)
+        };
+        handler_trace(&format!(
+            "[create-geo] child={:?} parent={:?} c2s_child={:?} c2s_parent={:?} th={:p} th_aw={:?} child_ctx={:p} parent_ctx={:p} dpi_child={} dpi_parent={}",
+            (cr.left, cr.top, cr.right - cr.left, cr.bottom - cr.top),
+            (pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top),
+            (cpt.x, cpt.y),
+            (ppt.x, ppt.y),
+            th.0,
+            th_aw,
+            pa.0,
+            mp.0,
+            unsafe { GetDpiForWindow(hwnd) },
+            unsafe { GetDpiForWindow(parent) },
+        ));
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }

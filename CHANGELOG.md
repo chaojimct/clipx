@@ -2,6 +2,25 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.10 — 2026-12-30
+
+### 修复：资源管理器预览窗格在双屏混合 DPI 下的显示异常（副屏尺寸不对 / 切文件后消失 / 拖动后错位）
+
+在 **主屏 200%（2880×1920，DPI 192）+ 副屏 100%（1920×1080，DPI 96）** 的真实双屏上逐窗口取证，修复三处彼此叠加的根因：
+
+1. **预览处理器线程处在 DPI 虚拟化坐标系（`ClipxPreviewHandlerWindow` 被缩成一半 / 摆到父窗口之外）**
+   - 实测（`pane-handler.log`）：同一台机器上，Shell 交给我们建子窗口的父窗口 `0x805C0`，在 pmv2 探针里是 `4166,273 309×583`，但处理器线程 `GetWindowRect(parent)` 读到的是 `8332,546 0×0`、`GetAwarenessFromDpiAwarenessContext(th)` 为「非 PerMonitor」—— 线程处于 2 倍虚拟化空间，于是 `SetRect(0,0,309×583)` 造出来的真实窗口只有 `155×292`，并且贴着屏幕外。
+   - 修法：新增 `DpiPm2Scope`（`SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)` + Drop 还原），在 `create_ui`、`Ui::set_rect` 的窗口几何操作期间把处理器线程切到物理像素坐标系。修复后实测：`create-geo` 里 `th=0x22 th_aw=DPI_AWARENESS(2)`、`parent=(4166,273,309,583)`、`child=(4166,273,309,583)`，与 Explorer 完全一致。
+2. **GPUI 窗口的 `scale_factor` 跨屏后不更新（内容放大一倍/字号巨大）**
+   - GPUI 的 `Window.scale_factor()` 只在 `bounds_changed()`（由平台 `WM_SIZE` 触发）时从平台层重读；窗口被我们 `SetWindowPos` 摆到另一块屏幕时系统不会补发 `WM_DPICHANGED`，且即使收到、建议矩形与当前相同也不会产生 `WM_SIZE`。
+   - 修法：`SpacePreviewMsg::PanePlace` 改用 `window.scale_factor()` 折算逻辑尺寸（不再用 Explorer 子窗口的 DPI），并新增 `nudge_pane_dpi()`：当 GPUI 的 scale 与目标屏不一致时，后台线程 `SendMessageTimeoutW(WM_DPICHANGED)` 投递「建议矩形宽 +1px」，迫使 GPUI 走一次 `WM_SIZE → bounds_changed` 刷新 scale，下一拍心跳自愈贴回精确矩形。
+   - 实测：副屏 `child_scale=1.00 / gpui=1.00 / lw=309.0`；主屏 `child_scale=2.00 / gpui=2.00 / lw=309.0`；`[nudge-dpi] cur=192 want=96 sent=true after=96`。
+3. **`SetWindow` 换父窗口后未更新 `ui.parent`**：后续矩形归一（屏幕基准 → 父客户区）会拿旧父窗口判断，导致 `client_rect_for` 误判。已同步更新。
+
+**回归自证（真实双屏 + 真实 Explorer 窗口树）**：副屏新开窗口选中 png / pdf / png 反复切换，`Zed::Window` 实测始终 `309×517`、位于 Explorer 窗口内；主副屏来回移动后 `gpui` 自动在 `1.00 ↔ 2.00` 切换、窗格尺寸稳定。
+
+**另外**：`pane-diag.log` / `pane-handler.log` 两份诊断日志改为默认关闭（仅在 `CLIPX_PANE_TRACE=1` 时写盘），避免窗格打开期间每拍心跳都写盘的常驻 I/O。
+
 ## v0.16.9 — 2026-12-30
 
 ### 修复：资源管理器预览窗格「直接打开一片空白」—— 预览子窗口被推到屏幕外

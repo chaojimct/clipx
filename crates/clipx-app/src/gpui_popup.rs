@@ -5815,15 +5815,37 @@ impl PreviewFloat {
                 // Explorer 使其升到窗格之上）同样要自愈，否则窗格被预览宿主窗盖住。
                 let placed_wrong = hwnd_raw(window).is_some_and(|raw| pane_window_rect(raw) != Some(rect));
                 let z_wrong = hwnd_raw(window).is_some_and(|raw| !pane_is_above_owner(raw, self.pane_owner));
-                let sc = scale.max(0.5);
+                // 逻辑尺寸一律按 GPUI 自己的 scale 折算（GPUI 就是用它布局/渲染的）。
+                // 之前这里用的是 Explorer 子窗口的 DPI（scale 入参），而 GPUI 窗口创建在
+                // 主屏、scale 恒为 2.0：副屏 100% 时窗格按 309 逻辑宽排进只有 154.5 逻辑宽
+                // 的视口，内容整体放大一倍被裁切，表现为「副屏预览尺寸不对」。
+                let sc = window.scale_factor().max(0.5);
                 let lw = pw as f32 / sc;
                 let lh = ph as f32 / sc;
+                // 若窗格落在 DPI 与 GPUI 当前 scale 不一致的显示器上，让 GPUI 窗口
+                // 自身也切到该 DPI（原生分辨率渲染，字号/清晰度才对）。
+                if let Some(raw) = hwnd_raw(window) {
+                    nudge_pane_dpi(raw, scale, sc, rect);
+                }
                 let changed = placed_wrong
                     || z_wrong
                     || self.space_rect != Some(rect)
                     || (self.space_w - lw).abs() > 0.5
                     || (self.space_h - lh).abs() > 0.5
                     || !self.space_shown;
+                pane_diag(format!(
+                    "[pane-place] rect={:?} child_scale={:.2} lw={:.1}x{:.1} gpui={:.2} win={:?} placed_wrong={} z_wrong={} changed={} shown={}",
+                    rect,
+                    scale,
+                    lw,
+                    lh,
+                    window.scale_factor(),
+                    hwnd_raw(window).and_then(pane_window_rect),
+                    placed_wrong,
+                    z_wrong,
+                    changed,
+                    self.space_shown
+                ));
                 if changed {
                     self.space_rect = Some(rect);
                     self.space_w = lw;
@@ -5848,6 +5870,10 @@ impl PreviewFloat {
                 }
             }
             SpacePreviewMsg::PaneHide { child } => {
+                pane_diag(format!(
+                    "[pane-hide-msg] child=0x{child:X} pane_mode={} pane_child=0x{:X} shown={}",
+                    self.pane_mode, self.pane_child, self.space_shown
+                ));
                 if !self.pane_mode || self.pane_child != child {
                     return;
                 }
@@ -10551,6 +10577,41 @@ fn clear_accent(hwnd: windows::Win32::Foundation::HWND) -> bool {
     set_accent(hwnd, 0, 0)
 }
 
+/// 窗格诊断落盘（`%LOCALAPPDATA%\clipx\pane-diag.log`，每进程首次截断，上限 4000 行）。
+/// 只记录几何/DPI 参数，不改变任何行为。
+pub(crate) fn pane_diag(line: String) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 排查开关：设置环境变量 CLIPX_PANE_TRACE=1 时才写日志（默认关闭，
+    // 避免窗格打开期间每拍心跳都写盘的常驻 I/O）。
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var_os("CLIPX_PANE_TRACE").is_some_and(|v| !v.is_empty() && v != "0")
+    });
+    if !on {
+        return;
+    }
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n >= 4000 {
+        return;
+    }
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(base).join("clipx");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("pane-diag.log");
+    if n == 0 {
+        let _ = std::fs::write(&path, b"");
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// 读取窗口当前屏幕矩形（物理像素）。窗格落位自愈比对用。
 #[cfg(windows)]
 fn pane_window_rect(raw: isize) -> Option<(i32, i32, i32, i32)> {
@@ -10670,10 +10731,114 @@ fn place_pane_hwnd(raw: isize, owner: isize, x: i32, y: i32, w: i32, h: i32) {
     {
         set_pane_z_above_owner(raw, owner, x, y, w, h, true);
         raise_space_preview_above_pane();
+        use windows::Win32::Foundation::HWND;
+        pane_diag(format!(
+            "[place-pane] req={},{},{},{} now={:?} dpi={}",
+            x,
+            y,
+            w,
+            h,
+            pane_window_rect(raw),
+            unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(raw as *mut std::ffi::c_void)) }
+        ));
     }
     #[cfg(not(windows))]
     let _ = (raw, owner, x, y, w, h);
 }
+
+/// 窗格落在 DPI 与 GPUI 窗口当前 scale 不一致的显示器上时（双屏混合 DPI 的典型
+/// 场景：主屏 200% + 副屏 100%），GPUI 的 Windows 平台层收到 `WM_DPICHANGED` 才会
+/// 更新 `scale_factor`。窗口此前一直隐藏、由我们 `SetWindowPos` 摆到副屏时系统不会
+/// 补发该消息，于是它一直按主屏 2.0 的 scale 布局渲染：
+/// 这里主动投递一次，wParam 为「新 DPI（高/低字重复）」，lParam 指向建议矩形——
+/// GPUI 的非最大化分支会直接解引用它并 `SetWindowPos` 到该矩形，所以必须指向一块
+/// 长期有效的内存（用 `Box::leak`，只有跨 DPI 切换才会分配且带节流，量级可忽略）。
+#[cfg(windows)]
+fn nudge_pane_dpi(raw: isize, target_scale: f32, gpui_scale: f32, rect: (i32, i32, i32, i32)) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    static LAST_MS: AtomicI64 = AtomicI64::new(0);
+    if raw == 0 || target_scale <= 0.1 {
+        return;
+    }
+    // 判据用 GPUI 自己的 scale（决定布局/渲染的那个），而不是窗口的系统 DPI：
+    // 跨屏拖动后系统可能已把窗口 DPI 改成 96，但 GPUI 的 Window.scale_factor
+    // 仍是旧值（2.0）且没人触发它重排，此时按系统 DPI 比较会误判「已经一致」而跳过。
+    if (gpui_scale - target_scale).abs() < 0.01 {
+        return;
+    }
+    let h = HWND(raw as *mut std::ffi::c_void);
+    let cur = unsafe { GetDpiForWindow(h) };
+    let want = (96.0 * target_scale).round() as u32;
+    if want == 0 {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if now - LAST_MS.load(Ordering::Relaxed) < 400 {
+        return;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+    // WM_DPICHANGED 是「只能同步发送」的系统消息（PostMessage 返回 1159
+    // ERROR_MESSAGE_SYNC_ONLY），而调用点就在 GPUI 自己的回调里，同步发会重入；
+    // 所以交给后台线程 SendMessageTimeout 投递。
+    let _ = std::thread::Builder::new()
+        .name("clipx-pane-dpi".into())
+        .spawn(move || {
+            use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_DPICHANGED,
+            };
+            let h = HWND(raw as *mut std::ffi::c_void);
+            // 建议矩形故意比目标宽 1px：GPUI 在 WM_DPICHANGED 里只是把
+            // state.scale_factor 改掉，随后按建议矩形 SetWindowPos；若矩形与当前
+            // 完全相同就不会产生 WM_SIZE，gpui 的 Window::scale_factor（只在
+            // bounds_changed 时从平台层重读）就一直停在旧值。宽 1px 迫使它重排
+            // 一次，下一拍心跳校验发现矩形差 1px 会自动贴回精确矩形。
+            let rc = Box::into_raw(Box::new(RECT {
+                left: rect.0,
+                top: rect.1,
+                right: rect.0 + rect.2.max(1) + 1,
+                bottom: rect.1 + rect.3.max(1),
+            }));
+            let wp = WPARAM(((want as usize) << 16) | want as usize);
+            let mut result: usize = 0;
+            let ok = unsafe {
+                SendMessageTimeoutW(
+                    h,
+                    WM_DPICHANGED,
+                    wp,
+                    LPARAM(rc as isize),
+                    SMTO_ABORTIFHUNG,
+                    800,
+                    Some(&mut result),
+                )
+            };
+            let after = unsafe { GetDpiForWindow(h) };
+            pane_diag(format!(
+                "[nudge-dpi] hwnd=0x{:X} cur={} want={} gpui_in={:.2} rect={:?} sent={} after={}",
+                raw,
+                cur,
+                want,
+                gpui_scale,
+                rect,
+                ok.0 != 0,
+                after
+            ));
+            // rc 已交给窗口过程读完，这里回收（若消息超时未处理则保留泄漏，量级可忽略）。
+            if ok.0 != 0 {
+                unsafe {
+                    drop(Box::from_raw(rc));
+                }
+            }
+        });
+}
+
+#[cfg(not(windows))]
+fn nudge_pane_dpi(_raw: isize, _target_scale: f32, _gpui_scale: f32, _rect: (i32, i32, i32, i32)) {}
 
 fn raise_pane_hwnd(raw: isize, owner: isize) {
     #[cfg(windows)]

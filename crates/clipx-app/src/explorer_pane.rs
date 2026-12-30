@@ -47,6 +47,9 @@ fn parse_cmd(text: &str) -> Option<BridgeCmd> {
 fn dispatch_cmd(cmd: BridgeCmd) {
     match cmd {
         BridgeCmd::Show { child, owner, path } => {
+            crate::gpui_popup::pane_diag(format!(
+                "[bridge-show] child=0x{child:X} owner=0x{owner:X} path={path}"
+            ));
             crate::space_preview::open_pane(
                 path,
                 child,
@@ -54,7 +57,10 @@ fn dispatch_cmd(cmd: BridgeCmd) {
                 crate::space_preview::current_style(),
             );
         }
-        BridgeCmd::Hide { child } => crate::space_preview::hide_pane(child),
+        BridgeCmd::Hide { child } => {
+            crate::gpui_popup::pane_diag(format!("[bridge-hide] child=0x{child:X}"));
+            crate::space_preview::hide_pane(child);
+        }
     }
 }
 

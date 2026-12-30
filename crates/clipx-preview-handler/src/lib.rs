@@ -147,6 +147,14 @@ mod win {
                 return Err(E_INVALIDARG.into());
             }
             let rc = unsafe { *prc };
+            crate::render::handler_trace(&format!(
+                "[setwindow-in] hwnd=0x{:X} rc={},{} {}x{}",
+                hwnd.0 as isize,
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top
+            ));
             {
                 let mut guard = self.ui.borrow_mut();
                 if let Some(ui) = guard.as_mut() {
@@ -155,6 +163,8 @@ mod win {
                             unsafe {
                                 let _ = SetParent(ui.hwnd, Some(hwnd));
                             }
+                            // 记下新的父窗口：后续矩形归一（屏幕基准→客户区）与夹取都以它为准。
+                            ui.parent = hwnd;
                         }
                         ui.set_rect(&rc);
                         *self.pending.borrow_mut() = Some((hwnd, rc));
@@ -193,6 +203,11 @@ mod win {
 
         fn DoPreview(&self) -> Result<()> {
             let source = self.path.borrow().clone();
+            let has_ui = self.ui.borrow().is_some();
+            crate::render::handler_trace(&format!(
+                "[dopreview] has_ui={has_ui} path={}",
+                source.as_deref().unwrap_or("<none>")
+            ));
             if self.ui.borrow().is_none() {
                 let _ = self.try_create_pending();
             }
@@ -211,6 +226,7 @@ mod win {
         }
 
         fn Unload(&self) -> Result<()> {
+            crate::render::handler_trace("[unload-call]");
             if let Some(mut ui) = self.ui.borrow_mut().take() {
                 ui.unload();
                 drop(ui);
