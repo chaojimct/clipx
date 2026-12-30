@@ -30,7 +30,10 @@ const PREVIEW_W: f32 = 440.0;
 const WIN_MIN_H: f32 = 200.0;
 const HEADER_H: f32 = 44.0;
 const SEARCH_H: f32 = 40.0;
-const FOOTER_H: f32 = 36.0;
+/// 底栏实际渲染高度。GPUI 弹窗的 footer 直接用这个常量（`px(FOOTER_H)`），
+/// 窗口高度公式也用它——以前渲染写 40、公式写 36，两处各一份，页码可见行数
+/// 又按 `win_h - 44 - 40` 自己反推，于是数字漂 4px。
+pub const FOOTER_H: f32 = 40.0;
 /// 圆角卡片外圈留白（阴影），对齐 WPF MainBorder Margin=16。
 const POPUP_CHROME: f32 = 16.0;
 const ROW_H: f32 = 40.0;
@@ -2957,10 +2960,13 @@ fn cfg_choice_apply(s: &mut crate::settings::Settings, key: &str, value: &str) -
         opts.iter().copied().find(|o| *o == value)
     }
     match key {
-        "theme" => match one_of(value, &["System", "Dark", "Light"]) {
-            Some(v) => s.theme = v.to_string(),
-            None => return false,
-        },
+        // 主题的校验与写回只有一份：面板「外观」菜单和设置下拉都走 apply_appearance_pref，
+        // 免得同样的白名单在两处各写一遍、日后一边加了值另一边不认。
+        "theme" => {
+            if !apply_appearance_pref(s, "theme", value) {
+                return false;
+            }
+        }
         "ballsize" => {
             let keys = [
                 crate::float_ball::BallSize::Small.key(),
@@ -3143,7 +3149,6 @@ fn open_unified_window_at(state: &mut State, deps: &LogicDeps, id: &str) {
         &state.settings_win,
         &deps.settings_path,
         state.plugin_clear_armed,
-        state.plugin_clear_unpinned_armed,
         &state.settings_win.vault_status_for_plugin(),
             state.vault_busy || state.vault_check_busy,
             &state.vault_msg,
@@ -3433,7 +3438,6 @@ fn plugin_win_snapshot(
         &state.settings_win,
         &deps.settings_path,
         state.plugin_clear_armed,
-        state.plugin_clear_unpinned_armed,
         &state.settings_win.vault_status_for_plugin(),
         state.vault_busy || state.vault_check_busy,
         &state.vault_msg,
@@ -4518,9 +4522,12 @@ fn handle(
             onboarding_action(state, deps, &action);
         }
         AppEvt::VaultPopupBtn => {
-            // 弹窗左下角按钮：忙就直说；已解锁点按即锁定；否则 Hello 优先，主密码兜底。
-            // 总开关关着时弹窗里不会有 vault 行/按钮，拒收兜底。
+            // 底栏这颗三态：未启用 = 去启用（落位设置 → 密码库）；
+            // 已启用未解锁 = 走解锁（Hello 优先，主密码兜底）；已解锁 = 锁定。
             if !state.settings.vault_enabled {
+                // 旧版这里直接 return，于是按钮永远点不动；现在把点击变成
+                // 唯一一条「去开启密码库」的路径，用户不用自己找设置分类。
+                open_unified_window_at(state, deps, "vault");
                 return;
             }
             if !state.visible {
@@ -12663,6 +12670,9 @@ pub(crate) struct PopupFrame {
     pub text_edit_open: bool,
     pub text_edit_buffer: String,
     pub row_height_px: f32,
+    /// 列表可视行数（`visible_rows()` 的结果，逻辑层唯一计算源）。
+    /// 底栏页码直接用它，不再自己按窗口高减固定值反推——两处各算一遍必然漂。
+    pub visible_rows: i32,
     pub window_pinned: bool,
     pub first_visible: i32,
     pub row_base: i32,
@@ -12745,6 +12755,7 @@ impl PopupFrame {
             text_edit_open: false,
             text_edit_buffer: String::new(),
             row_height_px: 40.0,
+            visible_rows: 1,
             window_pinned: false,
             first_visible: 0,
             row_base: 0,
@@ -12925,6 +12936,7 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         text_edit_open: bundle.text_edit_open,
         text_edit_buffer: bundle.text_edit_buffer,
         row_height_px: bundle.row_height_px,
+        visible_rows: bundle.visible_rows,
         window_pinned: bundle.window_pinned,
         first_visible: bundle.first_visible,
         row_base: bundle.row_base,
@@ -13011,6 +13023,8 @@ struct UiBundle {
     text_edit_open: bool,
     text_edit_buffer: String,
     row_height_px: f32,
+    /// 列表可视行数（`visible_rows()` 的同一份结果，底栏页码直接消费）。
+    visible_rows: i32,
     window_pinned: bool,
     first_visible: i32,
     /// 切片基址（rows[k] 对应全局行 row_base+k）与全局总行数（滚动条用）。
@@ -13180,7 +13194,10 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         search_text: state.query.clone(),
         query_sel: state.query_sel,
         search_count: crate::i18n::f1("{} 条结果", state.items.len()),
-        vault_label: if vault_is_unlocked(state) {
+        vault_label: if !state.settings.vault_enabled {
+            // 未启用时这颗不写「解锁」：它不是解锁动作，而是去启用的入口。
+            crate::i18n::t("密码库").to_string()
+        } else if vault_is_unlocked(state) {
             crate::i18n::t("已解锁").to_string()
         } else {
             crate::i18n::t("解锁").to_string()
@@ -13301,6 +13318,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
             .map(|e| e.buffer.clone())
             .unwrap_or_default(),
         row_height_px: row_h(&state.settings),
+        visible_rows: visible_rows(state) as i32,
         window_pinned: state.window_pinned,
         first_visible: state.first_visible as i32,
         list_insert_id,

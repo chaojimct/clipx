@@ -88,13 +88,12 @@ pub fn sections(
     win: &WinState,
     settings_path: &std::path::Path,
     clear_armed: bool,
-    clear_unpinned_armed: bool,
     vault_status: &str,
     vault_busy: bool,
     vault_msg: &str,
 ) -> Vec<SectionInfo> {
     let mut secs = vec![
-        regular_section(s, clear_armed, clear_unpinned_armed),
+        regular_section(s, clear_armed),
         clipboard_section(s, win),
         search_section(s),
         advanced_section(s, win),
@@ -358,6 +357,7 @@ fn clipboard_section(s: &Settings, win: &WinState) -> SectionInfo {
     rows.extend(with_group(
         "外观",
         vec![
+            info("面板右上角「外观」可当场改主题、窗口材质、布局、密度、主题色，并拖动即时预览透明度；这里只放尺寸与持久项，避免同一件事两套入口各改各的。".to_string()),
             ch("外观主题", "", "theme", &s.theme, O_THEME),
             CfgRow {
                 label: "不透明度",
@@ -464,7 +464,7 @@ fn search_section(s: &Settings) -> SectionInfo {
     }
 }
 
-fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) -> SectionInfo {
+fn regular_section(s: &Settings, clear_armed: bool) -> SectionInfo {
     let mut startup = vec![
         tg("开机自启动", "", "startup", s.run_at_startup),
         tg("显示悬浮球", "桌面常驻队列环，可拖到任意位置，点一下呼出剪贴板", "floatball", s.floating_ball_enabled),
@@ -525,7 +525,7 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
     rows.extend(with_group(
         "危险操作",
         vec![
-            info("下面的操作不可撤销。清空只影响历史记录，快捷短语会保留。".to_string()),
+            info("下面的操作不可撤销。清空只影响历史记录，快捷短语会保留。只清未固定的那一项在面板「更多」菜单里（同一个动作只留一处入口）。".to_string()),
             CfgRow {
                 label: "历史记录",
                 help: "两段确认，防误触",
@@ -538,21 +538,6 @@ fn regular_section(s: &Settings, clear_armed: bool, clear_unpinned_armed: bool) 
                         "清空历史".to_string()
                     },
                     danger: clear_armed,
-                    enabled: true,
-                },
-            },
-            CfgRow {
-                label: "非固定历史",
-                help: "只清理未固定的，置顶保留",
-                group: "",
-                kind: CfgKind::Action {
-                    key: "clear_unpinned",
-                    label: if clear_unpinned_armed {
-                        "再次点击确认清理".to_string()
-                    } else {
-                        "清理非固定历史".to_string()
-                    },
-                    danger: clear_unpinned_armed,
                     enabled: true,
                 },
             },
@@ -1565,7 +1550,7 @@ mod tests {
 
     fn secs() -> Vec<SectionInfo> {
         let dir = std::env::temp_dir();
-        sections(&settings(), &win(), &dir.join("settings.json"), false, false, "已锁定", false, "")
+        sections(&settings(), &win(), &dir.join("settings.json"), false, "已锁定", false, "")
     }
 
     #[test]
@@ -1635,7 +1620,7 @@ mod tests {
         s.vault_enabled = true;
         let mut w = win();
         w.set_vault_stage(stage);
-        sections(&s, &w, &dir.join("settings.json"), false, false, "已锁定", false, "")
+        sections(&s, &w, &dir.join("settings.json"), false, "已锁定", false, "")
     }
 
     /// 行 key 序列（只 Text/Action；不含 toggle/info/record）。
@@ -1678,7 +1663,7 @@ mod tests {
                 })
                 .collect()
         };
-        let rows = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "")
+        let rows = sections(&s, &w, &dir.join("settings.json"), false, "", false, "")
             .into_iter()
             .find(|x| x.id == "vault")
             .unwrap();
@@ -1687,7 +1672,7 @@ mod tests {
         assert!(!tks.contains(&"fillauto"), "父开关关着时不该出现子开关");
         // 父开关开：子开关随之出现。
         s.vault_inline = true;
-        let rows = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "")
+        let rows = sections(&s, &w, &dir.join("settings.json"), false, "", false, "")
             .into_iter()
             .find(|x| x.id == "vault")
             .unwrap();
@@ -1713,7 +1698,7 @@ mod tests {
         let mut w = win();
         w.set_vault_stage(VS::NoCli);
         w.set_bw_dl_progress(0.4);
-        let secs = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "");
+        let secs = sections(&s, &w, &dir.join("settings.json"), false, "", false, "");
         let v = secs.into_iter().find(|x| x.id == "vault").unwrap();
         assert_eq!(row_keys(&v), vec!["vault-selfcheck", "vault-adv"]);
         assert!(v
@@ -1770,7 +1755,7 @@ mod tests {
         let mut w = win();
         w.set_vault_stage(VS::Unlocked);
         w.set_vault_adv_open(true);
-        let secs = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "");
+        let secs = sections(&s, &w, &dir.join("settings.json"), false, "", false, "");
         let v = secs.into_iter().find(|x| x.id == "vault").unwrap();
         let keys = row_keys(&v);
         for k in ["vault-server", "vault-email", "vault-exe", "vault-matchwords"] {
@@ -1801,7 +1786,7 @@ mod tests {
         let mut w = win();
         w.set_vault_stage(VS::Unlocked);
         w.set_vault_adv_open(true);
-        let secs = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "");
+        let secs = sections(&s, &w, &dir.join("settings.json"), false, "", false, "");
         let v = secs.into_iter().find(|x| x.id == "vault").unwrap();
         let keys = row_keys(&v);
         assert!(keys.contains(&"vault-clear-assoc"), "展开后应有清除关联记忆动作");
@@ -1816,7 +1801,7 @@ mod tests {
         // 空记忆时动作禁用（不留可点死按钮），并有空态说明。
         let mut empty = settings();
         empty.vault_enabled = true;
-        let secs = sections(&empty, &w, &dir.join("settings.json"), false, false, "", false, "");
+        let secs = sections(&empty, &w, &dir.join("settings.json"), false, "", false, "");
         let v = secs.into_iter().find(|x| x.id == "vault").unwrap();
         assert!(v.rows.iter().any(|r| matches!(
             &r.kind,
@@ -1879,7 +1864,7 @@ mod tests {
             let mut w = win();
             // install 行只在有可用更新时出现（与 UI 同条件）。
             w.set_update_available(true);
-            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "已锁定", false, "");
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, "已锁定", false, "");
             let mut once = std::collections::HashSet::<String>::new();
             collect_keys(&secs, &mut once);
             keys.extend(once);
@@ -1891,7 +1876,7 @@ mod tests {
             let mut w = win();
             w.set_vault_stage(crate::ux_status::VaultStage::Locked);
             w.set_vault_adv_open(true);
-            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "已锁定", false, "");
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, "已锁定", false, "");
             let mut once = std::collections::HashSet::<String>::new();
             collect_keys(&secs, &mut once);
             keys.extend(once);
@@ -1902,7 +1887,7 @@ mod tests {
             st.vault_enabled = true;
             let mut w = win();
             w.set_vault_stage(crate::ux_status::VaultStage::NoCli);
-            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "", false, "");
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, "", false, "");
             let mut once = std::collections::HashSet::<String>::new();
             collect_keys(&secs, &mut once);
             keys.extend(once);
@@ -1913,7 +1898,7 @@ mod tests {
             st.vault_enabled = true;
             let mut w = win();
             w.set_vault_stage(crate::ux_status::VaultStage::LoggedOut);
-            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "", false, "");
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, "", false, "");
             let mut once = std::collections::HashSet::<String>::new();
             collect_keys(&secs, &mut once);
             keys.extend(once);
@@ -1924,7 +1909,7 @@ mod tests {
             st.vault_enabled = true;
             let mut w = win();
             w.set_vault_stage(crate::ux_status::VaultStage::Unlocked);
-            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "", false, "");
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, "", false, "");
             let mut once = std::collections::HashSet::<String>::new();
             collect_keys(&secs, &mut once);
             keys.extend(once);
@@ -1934,7 +1919,7 @@ mod tests {
             let mut st = settings();
             st.mcp_enabled = true;
             let w = win();
-            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "已锁定", false, "");
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, "已锁定", false, "");
             let mut once = std::collections::HashSet::<String>::new();
             collect_keys(&secs, &mut once);
             keys.extend(once);
@@ -1945,13 +1930,13 @@ mod tests {
             st.vault_enabled = true;
             st.vault_inline = true;
             let w = win();
-            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "已锁定", false, "");
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, "已锁定", false, "");
             let mut once = std::collections::HashSet::<String>::new();
             collect_keys(&secs, &mut once);
             keys.extend(once);
         }
         // spot check：关键键必须存在。
-        for k in ["capture", "dblclick", "dblms", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "mcp", "mcpport", "mcp-retry", "mcp-claude", "mcp-cursor", "mcp-vscode", "mcp-windsurf", "mcp-claude-code", "mcp-copy-http", "mcp-copy-stdio", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "vault-inline", "fillauto", "vaultsearch", "typemode"] {
+        for k in ["capture", "dblclick", "dblms", "theme", "opacity", "ocrengine", "startup", "clear", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "mcp", "mcpport", "mcp-retry", "mcp-claude", "mcp-cursor", "mcp-vscode", "mcp-windsurf", "mcp-claude-code", "mcp-copy-http", "mcp-copy-stdio", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "vault-inline", "fillauto", "vaultsearch", "typemode"] {
             assert!(keys.contains(k), "缺键：{k}");
         }
     }
@@ -1981,9 +1966,25 @@ mod tests {
         }
     }
 
+    /// 「清除未固定」只留面板「更多」菜单一处：设置页再放一颗同样的动作按钮，
+    /// 就是同一动作两套入口 + 两份 armed 状态，属于典型的功能堆叠。
     #[test]
-    fn ocr_section_explains_model_state_and_about_marks_prerelease() {
-        let secs = secs();
+    fn clear_unpinned_action_lives_only_in_panel_menu() {
+        let s = settings();
+        let w = win();
+        let dir = std::env::temp_dir();
+        let secs = sections(&s, &w, &dir.join("settings.json"), false, "已锁定", false, "");
+        let mut keys = std::collections::HashSet::<String>::new();
+        collect_keys(&secs, &mut keys);
+        assert!(!keys.contains("clear_unpinned"), "设置页不该再有 clear_unpinned");
+        assert!(keys.contains("clear"), "「清空历史」仍留在设置页");
+        // 面板菜单里的那颗仍在（否则动作彻底没入口）。
+        let menu = include_str!("gpui_popup.rs");
+        assert!(menu.contains("CfgAction(\"clear_unpinned\".into())"));
+    }
+
+    #[test]
+    fn ocr_section_explains_model_state_and_about_marks_prerelease() {        let secs = secs();
         let ocr = secs.iter().find(|s| s.id == "ocr").expect("缺 ocr 组");
         let infos: Vec<_> = ocr
             .rows
@@ -2054,7 +2055,7 @@ mod tests {
         let mut s = settings();
         s.mcp_enabled = true;
         s.mcp_port = 52999;
-        let secs = sections(&s, &win(), &dir.join("settings.json"), false, false, "已锁定", false, "");
+        let secs = sections(&s, &win(), &dir.join("settings.json"), false, "已锁定", false, "");
         let m = secs.into_iter().find(|x| x.id == "mcp").unwrap();
         let keys: Vec<&str> = m
             .rows

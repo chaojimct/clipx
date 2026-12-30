@@ -3035,11 +3035,10 @@ impl Popup {
             self.frame.selected,
             self.frame.first_visible,
             self.frame.total_count,
-            self.frame.row_height_px,
-            self.frame.height,
+            self.frame.visible_rows,
         );
         div()
-            .h(px(40.))
+            .h(px(crate::logic::FOOTER_H))
             .flex_shrink_0()
             .px(px(12.))
             .flex()
@@ -3099,23 +3098,20 @@ impl Popup {
                             .child(page),
                     ),
             )
-            // 密码库入口：总开关关着时整块不画。
-            // 原来不管开没开都画「解锁」，而关着时点它会被逻辑层直接拒收——
-            // 一个永远点不动的按钮比没有按钮更糟。不画时右侧补等宽占位，
-            // 让中间页码仍停在整行中央，不会突然偏移。
-            .child(if self.frame.vault_enabled {
+            // 密码库入口：常驻一颗，不随开关消失——未启用时它就是「去启用」的入口
+            // （点开落位设置 → 密码库），启用后才是解锁/已解锁。
+            .child(
                 vault_chip(
                     &self.frame.vault_label,
                     self.frame.vault_unlocked,
                     self.frame.vault_busy,
                     &self.frame.vault_busy_label,
+                    self.frame.vault_enabled,
                     pal,
                     entity,
                 )
-                .into_any_element()
-            } else {
-                div().w(px(64.)).flex_shrink_0().into_any_element()
-            })
+                .into_any_element(),
+            )
     }
 
     fn type_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8462,30 +8458,28 @@ fn localize_size(size_text: &str) -> String {
     tf("大小 {size_text}").replace("{size_text}", size_text)
 }
 
-fn footer_page_label(
-    selected: i32,
-    first_visible: i32,
-    total: i32,
-    row_h: f32,
-    win_h: f32,
-) -> String {
+fn footer_page_label(selected: i32, first_visible: i32, total: i32, visible_rows: i32) -> String {
     if total <= 0 {
         return String::new();
     }
-    let vis = ((win_h - 44.0 - 40.0) / row_h.max(1.0)).floor().max(1.0) as i32;
-    let page_items = vis.max(1);
+    // 可视行数由逻辑层 `visible_rows()` 算好后随 frame 下发，这里不再按窗口高反推，
+    // 免得渲染高（40）与公式里的 FOOTER_H 各写一份、页码跟着漂。
+    let page_items = visible_rows.max(1);
     let page = (first_visible.max(0) / page_items) + 1;
     let pages = ((total + page_items - 1) / page_items).max(1);
     let sel = (selected + 1).clamp(1, total);
     tf("第 {page}/{pages} 页 · {sel}/{total}").replace("{page}", &page.to_string()).replace("{pages}", &pages.to_string()).replace("{sel}", &sel.to_string()).replace("{total}", &total.to_string())
 }
 
-/// 底栏密码库快捷钮。锁定空心「解锁」、已解锁实心「已解锁」；忙时换 busy 文案。
+/// 底栏密码库快捷钮，三态：
+/// 未启用（`enabled=false`）= 空心点 + 「密码库」，点进设置启用；
+/// 已启用未解锁 = 「解锁」；已解锁 = 实心「已解锁」。忙时换 busy 文案。
 fn vault_chip(
     label: &str,
     unlocked: bool,
     busy: bool,
     busy_label: &str,
+    enabled: bool,
     pal: Pal,
     entity: Entity<Popup>,
 ) -> impl IntoElement {
@@ -8504,7 +8498,7 @@ fn vault_chip(
     } else {
         label.to_string()
     };
-    let filled = unlocked && !busy;
+    let filled = enabled && unlocked && !busy;
     div()
         .id("clipx-vault")
         .h(px(28.))
@@ -8536,16 +8530,29 @@ fn vault_chip(
             }
         })
         .child(
+            // 6px 圆点：已解锁实心、未解锁灰实心、未启用空心描边（=.「还没接上」）。
             div()
                 .w(px(6.))
                 .h(px(6.))
                 .rounded(px(3.))
+                .border_1()
+                .border_color(if filled {
+                    paint(0xFFFFFF)
+                } else if unlocked && enabled {
+                    paint(pal.accent_ink)
+                } else if enabled {
+                    rgba_hex(pal.muted, 0xCC)
+                } else {
+                    rgba_hex(pal.muted, 0x66)
+                })
                 .bg(if filled {
                     paint(0xFFFFFF)
-                } else if unlocked {
+                } else if unlocked && enabled {
                     paint(pal.accent_ink)
-                } else {
+                } else if enabled {
                     rgba_hex(pal.muted, 0xCC)
+                } else {
+                    rgba_hex(0x000000, 0x00)
                 }),
         )
         .child(
@@ -8558,8 +8565,10 @@ fn vault_chip(
                 })
                 .text_color(if filled {
                     paint(0xFFFFFF)
-                } else {
+                } else if enabled {
                     ink_secondary(pal)
+                } else {
+                    ink_muted(pal)
                 })
                 .child(text),
         )
