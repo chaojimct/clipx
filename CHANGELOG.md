@@ -2,6 +2,29 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.5 — 2026-12-30
+
+**跨屏 / 混合 DPI 下的空格预览与窗格预览不再错位、不再空白（四处口径统一 + 尺寸自愈）**
+
+- **现象**：双屏（一块 200%、一块 100%）来回切换后，空格预览和资源管理器右侧窗格预览出现「尺寸不对、字号显得巨大、标题折三行、每行只剩两三个字」，甚至窗口开着但正文**整片空白**；同时"空格浮窗与窗格浮窗互不干扰、可同时存在"的能力看起来也退化了。
+- **取证（不是猜）**：新增 `--space-demo <path> [WxH]` 自检入口（直接渲染空格预览、不挂前台 watcher，`WxH` 用来复现窄小窗口）。用它 + `CLIPX_DEBUG=1` 打印的 `[space-geom]` 拿到的实测值：
+  - 200% 屏：`want=763x470 rect=(678,442) 1525x940 gpui_bounds=460x210 scale=2.00` —— 物理/逻辑换算本身对，但 **GPUI 的 bounds 落后一拍**，下一帧才追上。
+  - 另有一次抓图踩到自己的坑：DPI-unaware 进程调 `GetWindowRect`/`PrintWindow` 会被 96-DPI 虚拟化，返回「物理/2」的假尺寸（1525x940 报成 763x470），一开始据此误判成"窗口被系统改小"。抓图脚本已改为先 `SetProcessDpiAwarenessContext(PerMonitorV2)`。
+  - 窄窗 620x420 上 docx 正文正常，**但块高为 0 时虚拟列表会整体塌成 0 高**，这是"空白"的可复现路径之一。
+- **根因（四处口径不一致，各自独立）**：
+  1. **空格浮窗没有尺寸自愈**：它只在 `space_rect` 变化时才 `PlaceSpace`，跨屏 `WM_DPICHANGED` 用系统建议矩形把它改掉之后就再也不会恢复（窗格有 200ms 心跳，空格没有外部驱动）。
+  2. **落位用的 scale 不是渲染用的 scale**：`space_layout_for_content` 用 `GetDpiForMonitor` 的 effective dpi 折算物理/逻辑，而 GPUI 用自己窗口的 `scale_factor` 排版；两者短暂不同步时物理与逻辑差一倍。
+  3. **窗格的逻辑宽按 Explorer 子窗口 DPI 折算**：`lw = pw / d.scale`，与 GPUI 渲染用的 scale 不一致 → 窗格变窄一半，就是「每行两三个字」。
+  4. **docx 虚拟列表没有块高下限**：`avg_block_height()` 返回 0 / NaN 时 `reset_with_uniform_height(n, 0)` 让整份正文塌成 0 高，窗口开着也是空白。
+- **改法**：
+  - `space_layout_for_content(frame, want_lw, want_lh, gpui_scale)`：物理尺寸一律 `逻辑 × GPUI scale`，monitor dpi 只做 `gpui_scale <= 0.1` 时的兜底；macOS 分支同步。
+  - 新增 `PreviewFloat::heal_space_place`（每 250ms 心跳，独立于消息通道）：①物理矩形与期望不符 → 重钉 `PlaceSpace`；②物理对但 GPUI 的 bounds 与排版尺寸差 >2px → 以真实 bounds 修正 `space_w/space_h/main_h` 并 `cx.notify()` 重画。这样"窗口被改小/排版画到窗外"两种错位都能自愈。
+  - 窗格分支的 `sc` 改用 `window.scale_factor()`（GPUI 真实渲染口径），不再用 Explorer 子窗口 DPI。
+  - docx 块高兜底：`avg` 非有限或 <8 时按 40 处理。
+  - 诊断常驻但在新版本里默认静音：`CLIPX_DEBUG=1` 才会打印 `[space-geom]` / `[space-heal]`。
+- **测试**：`cargo test -p clipx-app --bin clipx --quiet` → **415 passed / 0 failed / 6 ignored**。
+- **真机**：同一台双屏机（`(0,0,2880,1824) dpi=2.00` + `(2880,-1,4800,1031) dpi=1.00`）上，`--space-demo` 三档（默认/620x420/文本）实拍：标题居中、正文完整、右侧滚动条正常，`[space-heal]` 无告警。
+
 ## v0.16.4 — 2026-12-30
 
 **呼出后的 Ctrl 组合键不再被吞（断链清理 / 记账 / 自愈 / 未绑定组合四处收口）**

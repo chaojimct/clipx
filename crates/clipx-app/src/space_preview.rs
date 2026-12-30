@@ -566,6 +566,60 @@ pub fn open(path: String, frame: isize, style: SpaceStyle) {
     spawn_watcher(gen, frame);
 }
 
+/// `--space-demo WxH` 指定的固定矩形（物理像素）：跳过内容自适应布局，
+/// 用来复现 Explorer 预览窗格那类窄小窗口下的渲染表现。
+static PROBE_RECT: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32, i32, i32)>>> =
+    std::sync::OnceLock::new();
+
+pub fn probe_rect() -> Option<(i32, i32, i32, i32)> {
+    PROBE_RECT.get().and_then(|m| m.lock().ok().and_then(|g| *g))
+}
+
+/// 诊断用（`--space-demo`）：直接渲染空格预览，**不挂前台 watcher**。
+///
+/// 真实链路要求前台是目标资源管理器，自检时没有 Explorer 窗口上下文，
+/// 所以这里跳过 watcher 与落位依赖（frame=0 走工作区居中分支），
+/// 只验证「加载 → 渲染 → 窗口尺寸/DPI」这一段的视觉回归。
+/// `sized` 给出 (物理 x, y, w, h) 时跳过内容自适应布局，直接按该矩形渲染
+/// （用来复现 Explorer 预览窗格那类窄小窗口下的空白/挤压）。
+pub fn open_probe(path: String, style: SpaceStyle, sized: Option<(i32, i32, i32, i32)>) {
+    if path.trim().is_empty() {
+        return;
+    }
+    if let Some(rect) = sized {
+        let m = PROBE_RECT.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut g) = m.lock() {
+            *g = Some(rect);
+        }
+    }
+    SPACE_ACTIVE.store(true, Ordering::SeqCst);
+    let gen = SPACE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::keyboard_hook::set_space_preview_open(true);
+    send(sync_frame(
+        gen,
+        path.clone(),
+        0,
+        None,
+        &style,
+        true,
+        format!("{} · 加载中…", file_name(&path)),
+        String::new(),
+        false,
+        ImageData::default(),
+        Vec::new(),
+        None,
+        String::new(),
+    ));
+    if let Ok(guard) = ensure_loader().lock() {
+        let _ = guard.send(LoadReq {
+            gen,
+            path,
+            kind: LoadKind::Space { frame: 0 },
+            style,
+        });
+    }
+}
+
 /// 打开资源管理器预览窗格内容：独立 GPUI 窗口，与空格预览共用加载链路与
 /// `PreviewFloat` 渲染引擎，但两者窗口/代际分开，空格预览打开时窗格不消失。
 pub fn open_pane(path: String, child: isize, owner: isize, style: SpaceStyle) {

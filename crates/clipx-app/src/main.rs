@@ -914,6 +914,16 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| "list".into())
         })
     };
+    // --space-demo <path>：直接渲染空格快速预览并保持窗口（外部 PrintWindow 抓图，
+    //   拍完即退）。真实链路要求前台是资源管理器，无法在自检里伪造；
+    //   这里 skip watcher，只回归「加载 → 渲染 → 窗口尺寸/DPI」。
+    let space_demo: Option<String> = {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|a| a == "--space-demo")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     if uitest
         || preview_demo
         || toast_demo
@@ -926,6 +936,7 @@ fn main() -> Result<()> {
         || plugin_demo.is_some()
         || vault_dialog_demo.is_some()
         || vault_fill_demo.is_some()
+        || space_demo.is_some()
     {
         let tx = evt_tx.clone();
         std::thread::Builder::new()
@@ -982,6 +993,36 @@ fn main() -> Result<()> {
                         std::thread::sleep(std::time::Duration::from_millis(300));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(300));
+                    crate::quit();
+                    return;
+                }
+                // --space-demo <path>：空格预览渲染自检（加载→渲染→拍完即退）。
+                if let Some(p) = space_demo.clone() {
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    let style = crate::space_preview::current_style();
+                    // `--space-demo <path> [WxH]`：给了 WxH 就按该物理矩形渲染
+                    // （x/y 取 240,120 固定摆放），用来复现窄小窗口下的排版表现。
+                    let sized = std::env::args()
+                        .skip_while(|a| a != "--space-demo")
+                        .nth(2)
+                        .and_then(|spec| {
+                            let (w, h) = spec.split_once(['x', 'X'])?;
+                            let w: i32 = w.trim().parse().ok()?;
+                            let h: i32 = h.trim().parse().ok()?;
+                            (w > 80 && h > 80).then_some((240, 120, w, h))
+                        });
+                    crate::space_preview::open_probe(p, style, sized);
+                    // 逐拍打印空格浮窗 HWND 与屏幕矩形：能直接看出窗口是被
+                    // Place 钉成 1525x940，还是随后被系统/DPICHANGED 改成 763x470。
+                    for _ in 0..12 {
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        let raw = crate::gpui_popup::space_preview_hwnd();
+                        eprintln!(
+                            "[space-demo] hwnd=0x{raw:X} {}",
+                            crate::win_popup::hwnd_summary(raw)
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(3000));
                     crate::quit();
                     return;
                 }

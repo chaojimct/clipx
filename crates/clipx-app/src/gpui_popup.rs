@@ -445,6 +445,14 @@ fn slow_span(label: &str, started: std::time::Instant) {
 static SPACE_PREVIEW_HWND: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 
+/// 诊断用：当前空格浮窗的 HWND（`--space-demo` 打印，外部据此精确抓图）。
+pub fn space_preview_hwnd() -> isize {
+    SPACE_PREVIEW_HWND.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 空格浮窗逻辑尺寸诊断日志的限流计数（只在 CLIPX_DEBUG 下用）。
+static HEAL_LOG_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn raise_space_preview_above_pane() {
     #[cfg(windows)]
     unsafe {
@@ -4632,6 +4640,34 @@ impl PreviewFloat {
             }
         })
         .detach();
+        // 空格浮窗尺寸自愈心跳：跨屏 / 混合 DPI 切换时系统会把窗口改小，
+        // 而 space 通道只在 rect 变化时 Place，自己不会恢复。250ms 比对一次。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let mut ops: Vec<HwndOp> = Vec::new();
+                let res = cx.update_window(handle, |_, window, cx| {
+                    let _ = this.update(cx, |ui, cx| {
+                        if let Some(raw) = hwnd_raw(window) {
+                            ui.hwnd_raw = raw;
+                        }
+                        let dirty = ui.heal_space_place(window, &mut ops);
+                        if !ops.is_empty() || dirty {
+                            cx.notify();
+                        }
+                    });
+                });
+                if res.is_err() {
+                    break;
+                }
+                if !ops.is_empty() {
+                    run_hwnd_ops(ops);
+                }
+            }
+        })
+        .detach();
         Self {
             active: false,
             loading: false,
@@ -4740,6 +4776,68 @@ impl PreviewFloat {
 
     fn take_logical_sync(&mut self) -> Option<(f32, f32)> {
         self.pending_logical_sync.take()
+    }
+
+    /// 空格浮窗尺寸自愈（每 250ms 心跳调用）。
+    ///
+    /// 跨屏 / DPI 切换时系统会用 `WM_DPICHANGED` 的建议矩形把窗口改小
+    /// （实测 1525x940 → 763x470，正好被除了一次 scale）。空格浮窗只在
+    /// `space_rect` 变化时才发 `PlaceSpace`，所以一旦被系统改小就再也不会恢复：
+    /// GPUI 仍按逻辑 763x470 排版，而窗口只有 381x235 逻辑宽 —— 内容被挤成
+    /// 「每行 2~3 个字、标题折三行」，虚拟列表还会算错高度整片空白。
+    /// 资源管理器窗格的 rect 来自 Explorer 子窗口（不会自己变），所以它有
+    /// 200ms 心跳；空格浮窗没有外部驱动，必须由这里自己比对并重钉。
+    fn heal_space_place(&mut self, window: &Window, ops: &mut Vec<HwndOp>) -> bool {
+        if !self.space_mode || !self.space_active || self.pane_mode || !self.space_shown {
+            return false;
+        }
+        let Some((x, y, w, h)) = self.space_placed else {
+            return false;
+        };
+        let raw = self.hwnd_raw;
+        if raw == 0 || w < 40 || h < 40 {
+            return false;
+        }
+        let b = window.bounds().size;
+        let bw = b.width.as_f32();
+        let bh = b.height.as_f32();
+        let rect_now = pane_window_rect(raw);
+        if (bw - self.space_w).abs() > 2.0
+            || (bh - self.space_h).abs() > 2.0
+            || rect_now != Some((x, y, w, h))
+        {
+            if HEAL_LOG_N.load(std::sync::atomic::Ordering::Relaxed) < 6 {
+                HEAL_LOG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "[space-heal] bounds={bw:.0}x{bh:.0} want={:.0}x{:.0} rect_now={:?} rect_want=({x},{y}) {w}x{h} scale={:.2}",
+                    self.space_w, self.space_h, rect_now, window.scale_factor()
+                );
+            }
+        }
+        // A) 物理矩形被系统改掉（跨屏 DPICHANGED 的建议矩形）→ 重钉回期望尺寸。
+        //    这一拍负责「窗口突然变小」。
+        if rect_now != Some((x, y, w, h)) {
+            ops.push(HwndOp::PlaceSpace { raw, x, y, w, h });
+            return false;
+        }
+        // B) 物理对、但 GPUI 的排版逻辑尺寸与窗口对不上（bounds 落后/超前一档）：
+        //    此时内容会按错误宽度绘制 —— 太宽就被窗口裁掉（看起来「字号巨大、
+        //    每行只剩几个字」），太高就把正文排到窗口外（整片空白）。
+        //    以真实 bounds 为准修正排版尺寸，并让 GPUI 重画一帧。
+        let scale = window.scale_factor().max(0.1);
+        let real_lw = w as f32 / scale;
+        let real_lh = h as f32 / scale;
+        let mut changed = false;
+        if (self.space_w - bw).abs() > 2.0 && (bw - real_lw).abs() <= 2.0 {
+            self.space_w = bw;
+            changed = true;
+        }
+        if (self.space_h - bh).abs() > 2.0 && (bh - real_lh).abs() <= 2.0 {
+            self.space_h = bh;
+            self.main_h = bh;
+            changed = true;
+        }
+        changed
     }
 
     fn pal(&self) -> Pal {
@@ -4959,7 +5057,11 @@ impl PreviewFloat {
                 // 长文档按块虚拟滚动：只渲染可见块，避免几千段每帧全量重建。
                 let n = d.blocks.len();
                 if self.doc_list.item_count() != n {
-                    self.doc_avg_h = d.avg_block_height();
+                    // 平均块高为 0 / NaN 时，按 uniform 高度初始化的虚拟列表会整体
+                    // 塌成 0 高 —— 表现就是「窗口开着、正文一片空白」。兜一层下限：
+                    // 宁可高度估大一点，也不要空白。
+                    let avg = d.avg_block_height();
+                    self.doc_avg_h = if avg.is_finite() && avg >= 8.0 { avg } else { 40.0 };
                     self.doc_hint_restored = false;
                     self.doc_list.reset_with_uniform_height(n, px(self.doc_avg_h));
                 }
@@ -5865,7 +5967,10 @@ impl PreviewFloat {
                 let mut pane_show = false;
                 if let Some(d) = dock {
                     let (x, y, pw, ph) = d.rect;
-                    let sc = d.scale.max(0.5);
+                    // 逻辑尺寸一律按 GPUI 自己的 scale 折算：GPUI 就是用它渲染的。
+                    // 若改用 Explorer 子窗口的 DPI（d.scale），混合 DPI 下会差一倍，
+                    // 表现为窗格里「字号巨大、每行只剩两三个字」。
+                    let sc = window.scale_factor().max(0.5);
                     if pw >= 40 && ph >= 40 {
                         let lw = pw as f32 / sc;
                         let lh = ph as f32 / sc;
@@ -5894,8 +5999,41 @@ impl PreviewFloat {
                         self.doc.as_ref(),
                         f.loading,
                     );
-                    let geom = space_layout_for_content(f.frame, want_w, want_h);
+                    let scale_now = window.scale_factor();
+                    // `--space-demo WxH`：固定矩形，跳过内容自适应（复现窄小窗口）。
+                    let geom = match crate::space_preview::probe_rect() {
+                        Some((x, y, pw, ph)) => {
+                            let sc = if scale_now > 0.1 { scale_now } else { 1.0 };
+                            (x, y, pw, ph, pw as f32 / sc, ph as f32 / sc)
+                        }
+                        None => space_layout_for_content(
+                            f.frame,
+                            want_w,
+                            want_h,
+                            scale_now,
+                        ),
+                    };
                     let (x, y, pw, ph, lw, lh) = geom;
+                    // 跨屏 DPI 诊断：窗口物理矩形与 GPUI 认为的逻辑尺寸必须满足
+                    // bounds == 物理 / scale；两者不一致就会出现「字号巨大/标题折行」
+                    // 或「正文空白」（内容排到窗口外）。仅 CLIPX_DEBUG 时打印。
+                    if std::env::var_os("CLIPX_DEBUG").is_some() {
+                        let b = window.bounds();
+                        eprintln!(
+                            "[space-geom] want={:.0}x{:.0} rect=({},{}) {}x{} lw={:.0} lh={:.0} gpui_bounds={:.0}x{:.0} scale={:.2}",
+                            want_w,
+                            want_h,
+                            x,
+                            y,
+                            pw,
+                            ph,
+                            lw,
+                            lh,
+                            b.size.width.as_f32(),
+                            b.size.height.as_f32(),
+                            window.scale_factor()
+                        );
+                    }
                     let geom_changed = self.space_rect != Some((x, y, pw, ph))
                         || (self.space_w - lw).abs() > 0.5
                         || (self.space_h - lh).abs() > 0.5;
@@ -7668,6 +7806,7 @@ fn space_layout_for_content(
     frame: isize,
     want_lw: f32,
     want_lh: f32,
+    gpui_scale: f32,
 ) -> (i32, i32, i32, i32, f32, f32) {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -7689,9 +7828,21 @@ fn space_layout_for_content(
     }
     let cx = (rc.left + rc.right) / 2;
     let cy = (rc.top + rc.bottom) / 2;
-    let (work, (sx, sy)) = crate::win_popup::monitor_work_and_dpi(cx, cy);
-    let sx = sx.max(0.5);
-    let sy = sy.max(0.5);
+    let (work, (msx, msy)) = crate::win_popup::monitor_work_and_dpi(cx, cy);
+    // 唯一的口径是 GPUI 自己渲染用的 scale：窗口物理尺寸必须等于「逻辑 × scale」，
+    // 否则 GPUI 会按另一套尺寸排版。跨屏 / 混合 DPI 时 monitor 的 effective dpi
+    // 与窗口的 scale 可能短暂不同步（实测窗口被系统改成 763x470 而逻辑仍是 763），
+    // 表现就是「标题折三行、字号巨大」甚至整片空白。monitor dpi 只做兜底。
+    let sx = if gpui_scale > 0.1 {
+        gpui_scale as f64
+    } else {
+        msx.max(0.5)
+    };
+    let sy = if gpui_scale > 0.1 {
+        gpui_scale as f64
+    } else {
+        msy.max(0.5)
+    };
     let frame_lw = (rc.right - rc.left) as f32 / sx as f32;
     let frame_lh = (rc.bottom - rc.top) as f32 / sy as f32;
     let avail_lw = (work.2 - work.0) as f32 / sx as f32;
@@ -7714,10 +7865,19 @@ fn space_layout_for_content(
     _frame: isize,
     want_lw: f32,
     want_lh: f32,
+    gpui_scale: f32,
 ) -> (i32, i32, i32, i32, f32, f32) {
+    let sc = if gpui_scale > 0.1 { gpui_scale } else { 1.0 };
     let lw = want_lw.clamp(280.0, 760.0);
     let lh = want_lh.clamp(170.0, 640.0);
-    (100, 100, lw as i32, lh as i32, lw, lh)
+    (
+        100,
+        100,
+        (lw * sc).round() as i32,
+        (lh * sc).round() as i32,
+        lw,
+        lh,
+    )
 }
 
 fn place_space_hwnd(raw: isize, x: i32, y: i32, w: i32, h: i32) {
