@@ -294,8 +294,13 @@ jobs:
           name: clipx-linux
           path: dist/*
 
+  # 注意（2026-12-30）：publish 只等 Windows 与 Linux。
+  # macOS runner 会被 GitHub 侧取消（排队后 cancelled、日志都拿不到），
+  # 以前 publish 的 needs 里带 build-macos，一个 runner 抖动就把整版发布挡死。
+  # 现在 macOS 走独立的 publish-macos：它成功就把 dmg 追加到同一个 Release，
+  # 失败也只缺 macOS 资产，不影响 Windows / Linux 出货。
   publish:
-    needs: [meta, build-windows, build-macos, build-linux]
+    needs: [meta, build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -315,3 +320,24 @@ jobs:
           name: clipx ${{ needs.meta.outputs.version }}
           files: dist/*
           generate_release_notes: true
+
+  publish-macos:
+    needs: [meta, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: clipx-macos
+          path: dist
+
+      - name: List
+        run: ls -la dist
+
+      # 只是把 dmg 追加到已有 Release（同名文件覆盖，不会新建 Release）。
+      - name: Attach macOS dmg
+        uses: softprops/action-gh-release@v2
+        with:
+          name: clipx ${{ needs.meta.outputs.version }}
+          files: dist/*
