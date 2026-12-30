@@ -582,9 +582,15 @@ pub struct Settings {
     /// 示例：`mockplus 阿里云 RAM`。
     #[serde(default)]
     pub vault_match_words: String,
+    /// 输入框内填充总开关（默认关）：打开后才会在任意应用的账号/密码框旁
+    /// 出现钥匙按钮，并（按 `vault_fill_auto`）自动贴框弹出候选。
+    /// 关着时行内探针完全停摆、不介入任何输入框，只用主窗检索（Ctrl+Alt+L）——
+    /// 行内填充在各类站点上误报与错位偏多，默认不打扰输入。
+    #[serde(default)]
+    pub vault_inline: bool,
     /// 账号填充下拉窗（独立于剪贴板弹窗）：焦点落在账号/密码框时自动贴框
-    /// 弹出候选（对标 Bitwarden 浏览器插件形态）。默认开；关则只剩钥匙按钮
-    /// 手动入口。误弹在对应框点 Esc 即藏一次（会话级，不改设置）。
+    /// 弹出候选（对标 Bitwarden 浏览器插件形态）。仅在 `vault_inline` 开启时有效；
+    /// 关则只剩钥匙按钮手动入口。误弹在对应框点 Esc 即藏一次（会话级，不改设置）。
     #[serde(default = "default_true")]
     pub vault_fill_auto: bool,
     /// 主窗检索通道（`bw ` 前缀 + 热键大窗快选；默认开）。
@@ -828,6 +834,7 @@ impl Settings {
             vault_type_mode: false,
             vault_assoc: HashMap::new(),
             vault_match_words: String::new(),
+            vault_inline: false,
             vault_fill_auto: true,
             vault_search: true,
             vault_auto_lock_minutes: default_vault_auto_lock_minutes(),

@@ -3099,15 +3099,23 @@ impl Popup {
                             .child(page),
                     ),
             )
-            // 解锁挪到右下角，解锁态实心显示「已解锁」。
-            .child(vault_chip(
-                &self.frame.vault_label,
-                self.frame.vault_unlocked,
-                self.frame.vault_busy,
-                &self.frame.vault_busy_label,
-                pal,
-                entity,
-            ))
+            // 密码库入口：总开关关着时整块不画。
+            // 原来不管开没开都画「解锁」，而关着时点它会被逻辑层直接拒收——
+            // 一个永远点不动的按钮比没有按钮更糟。不画时右侧补等宽占位，
+            // 让中间页码仍停在整行中央，不会突然偏移。
+            .child(if self.frame.vault_enabled {
+                vault_chip(
+                    &self.frame.vault_label,
+                    self.frame.vault_unlocked,
+                    self.frame.vault_busy,
+                    &self.frame.vault_busy_label,
+                    pal,
+                    entity,
+                )
+                .into_any_element()
+            } else {
+                div().w(px(64.)).flex_shrink_0().into_any_element()
+            })
     }
 
     fn type_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8119,7 +8127,7 @@ const HELP_LINES: &[&str] = &[
     "↑↓ 选择 · ←→ / PgUp/Dn 翻页 · Home/End 首尾",
     "Enter 粘贴（多选连贴；队列模式贴队首） · Ctrl+Enter 换行连贴/队列全贴",
     "Shift+Enter 粘贴图片 OCR 文字",
-    "Tab 循环 全部 → 文本 → 图片 → 文件 · 主键+Tab 仅看短语",
+    "Tab 依次切八种类型（含代码 / 链接 / 颜色 / 短语）· 主键+Tab 仅看短语",
     "a-z 拼音搜索 · Space/中键 预览",
     "Shift+↑↓ / Shift+单击 连选 · Ctrl+单击 加减",
     "Del×2 删除 · Alt/按住呼出键+单击 入队",

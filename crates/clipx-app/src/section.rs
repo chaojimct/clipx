@@ -1110,6 +1110,28 @@ fn vault_plugin(
     }
     rows.extend(with_group("状态与操作", play));
     if s.vault_enabled {
+        // 输入框辅助：**默认关闭**。行内探针在各类站点上误报、贴框错位偏多，
+        // 与其半成品地打扰每一次输入，不如默认不介入，把力气放在主窗检索
+        // （`Ctrl+Alt+L` / `bw ` 前缀）——那也是用户实际在用的那条路。
+        // 想用行内填充的人在这里一次打开，两个开关形成明确的父子关系：
+        // 父开关关着时，「贴框自动弹出」根本不出现（调了也没效果的开关不该出现）。
+        let mut inline = vec![tg(
+            "输入框内填充",
+            "在任意应用的账号/密码框旁显示钥匙按钮，按需弹出匹配登录项；关闭时完全不介入输入框，只用主窗检索（Ctrl+Alt+L）",
+            "vault-inline",
+            s.vault_inline,
+        )];
+        if s.vault_inline {
+            inline.push(tg(
+                "贴框自动弹出",
+                "焦点落在账号/密码框时自动贴框弹出候选；关则只留钥匙按钮手动入口",
+                "fillauto",
+                s.vault_fill_auto,
+            ));
+        }
+        rows.extend(with_group("输入框辅助", inline));
+    }
+    if s.vault_enabled {
         // 高级配置（低频：服务器/账号/CLI 路径/热键/记住设备/逐字）默认折叠。
         let mut adv = vec![act(
             "高级配置",
@@ -1148,12 +1170,6 @@ fn vault_plugin(
                 concat!("解锁成功后记会话（", crate::hello::hello_store!(), "）；之后解锁可走 ", crate::hello::hello_name!()),
                 "hello",
                 s.vault_hello_remember,
-            ));
-            adv.push(tg(
-                "贴框自动弹出",
-                "焦点落在账号/密码框时自动贴框弹出候选（Bitwarden 插件形态）；关则只留钥匙按钮手动入口",
-                "fillauto",
-                s.vault_fill_auto,
             ));
             adv.push(ch(
                 "自动锁定",
@@ -1645,6 +1661,42 @@ mod tests {
     }
 
     #[test]
+    fn vault_inline_parents_fillauto() {
+        use crate::ux_status::VaultStage as VS;
+        let dir = std::env::temp_dir();
+        let mut s = settings();
+        s.vault_enabled = true;
+        let mut w = win();
+        w.set_vault_stage(VS::Unlocked);
+        // 父开关关（默认）：只留「输入框内填充」一行，子开关不出现。
+        let toggle_keys = |sec: &SectionInfo| -> Vec<&'static str> {
+            sec.rows
+                .iter()
+                .filter_map(|r| match &r.kind {
+                    CfgKind::Toggle { key, .. } => Some(*key),
+                    _ => None,
+                })
+                .collect()
+        };
+        let rows = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "")
+            .into_iter()
+            .find(|x| x.id == "vault")
+            .unwrap();
+        let tks = toggle_keys(&rows);
+        assert!(tks.contains(&"vault-inline"), "应常驻「输入框内填充」开关");
+        assert!(!tks.contains(&"fillauto"), "父开关关着时不该出现子开关");
+        // 父开关开：子开关随之出现。
+        s.vault_inline = true;
+        let rows = sections(&s, &w, &dir.join("settings.json"), false, false, "", false, "")
+            .into_iter()
+            .find(|x| x.id == "vault")
+            .unwrap();
+        let tks = toggle_keys(&rows);
+        assert!(tks.contains(&"vault-inline"));
+        assert!(tks.contains(&"fillauto"), "父开关开了，子开关应出现");
+    }
+
+    #[test]
     fn vault_rows_are_stage_gated() {
         use crate::ux_status::VaultStage as VS;
         // 阶段 A（没装 CLI）：唯一动作是下载；绝不出现登录/解锁。
@@ -1713,6 +1765,8 @@ mod tests {
         let dir = std::env::temp_dir();
         let mut s = settings();
         s.vault_enabled = true;
+        // 「输入框内填充」是父开关（默认关）：打开后子开关「贴框自动弹出」才出现。
+        s.vault_inline = true;
         let mut w = win();
         w.set_vault_stage(VS::Unlocked);
         w.set_vault_adv_open(true);
@@ -1885,8 +1939,19 @@ mod tests {
             collect_keys(&secs, &mut once);
             keys.extend(once);
         }
+        // 行内填充打开态独有键（父开关默认关，「贴框自动弹出」只在开后渲染）。
+        {
+            let mut st = settings();
+            st.vault_enabled = true;
+            st.vault_inline = true;
+            let w = win();
+            let secs = sections(&st, &w, &dir.join("settings.json"), false, false, "已锁定", false, "");
+            let mut once = std::collections::HashSet::<String>::new();
+            collect_keys(&secs, &mut once);
+            keys.extend(once);
+        }
         // spot check：关键键必须存在。
-        for k in ["capture", "dblclick", "dblms", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "mcp", "mcpport", "mcp-retry", "mcp-claude", "mcp-cursor", "mcp-vscode", "mcp-windsurf", "mcp-claude-code", "mcp-copy-http", "mcp-copy-stdio", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "fillauto", "vaultsearch", "typemode"] {
+        for k in ["capture", "dblclick", "dblms", "theme", "opacity", "ocrengine", "startup", "clear", "clear_unpinned", "vault", "fj", "follow", "inline", "qf", "pt", "check", "install", "updates", "qfmax", "shellprev", "spaceprev", "mcp", "mcpport", "mcp-retry", "mcp-claude", "mcp-cursor", "mcp-vscode", "mcp-windsurf", "mcp-claude-code", "mcp-copy-http", "mcp-copy-stdio", "custom-path", "probe", "panel", "pos", "hide", "paste", "filepaste", "engine", "qfopen", "qffollow", "vault-server", "vault-email", "vault-exe", "vault-matchwords", "vault-dl-cli", "vault-login", "vault-unlock", "vault-lock", "vault-logout", "vault-sync", "vault-adv", "hello", "vault-inline", "fillauto", "vaultsearch", "typemode"] {
             assert!(keys.contains(k), "缺键：{k}");
         }
     }

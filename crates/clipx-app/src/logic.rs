@@ -2818,6 +2818,15 @@ fn cfg_bool_apply(s: &mut crate::settings::Settings, key: &str) -> bool {
         }
         "hello" => s.vault_hello_remember ^= true,
         "typemode" => s.vault_type_mode ^= true,
+        "vault-inline" => {
+            s.vault_inline ^= true;
+            // 关掉的一瞬间就要收回已经贴在输入框里的钥匙与候选窗：
+            // 否则开关关了、屏幕上还留着按钮，点它又被门控拒收——又是个"点了没反应"。
+            if !s.vault_inline {
+                crate::vault_key::publish(crate::vault_key::VaultKeyMsg::Hide);
+                crate::vault_fill::hide();
+            }
+        }
         "fillauto" => s.vault_fill_auto ^= true,
         "vaultsearch" => s.vault_search ^= true,
         "pt" => s.passthrough_enabled ^= true,
@@ -3669,8 +3678,9 @@ fn handle(
             }
         }
         AppEvt::VaultKey { show, x, y } => {
-            // 总开关关着：探针本就不该发 show；收到也强制藏（关开关后首拍兜底）。
-            if !state.settings.vault_enabled {
+            // 总开关关着、或「输入框内填充」关着：探针本就不该发 show；收到也强制藏
+            // （关开关后首拍兜底）。行内填充默认关——不介入输入框是默认姿态。
+            if !state.settings.vault_enabled || !state.settings.vault_inline {
                 if state.vaultkey_state.0 {
                     set_vaultkey_visible(state, deps, false, 0, 0);
                 }
@@ -3701,8 +3711,8 @@ fn handle(
             }
         }
         AppEvt::VaultFillOpen => {
-            // 钥匙点击入口：总开关门控 + 去抖（与 VaultShow 同口径）。
-            if !state.settings.vault_enabled {
+            // 钥匙点击入口：总开关 + 输入框内填充双门控（与 VaultShow 同口径）。
+            if !state.settings.vault_enabled || !state.settings.vault_inline {
                 return;
             }
             let now = std::time::Instant::now();
@@ -4133,12 +4143,11 @@ fn handle(
         }
         AppEvt::FilterCycle => {
             if state.visible {
-                state.phrase_only = false;
-                state.soft_filter = None;
                 if state.source_filter.take().is_some() {
                     refresh(state, deps, true);
                 } else {
-                    state.filter = cycle_filter(state.filter);
+                    let next = next_filter_kind(&filter_kind(state));
+                    apply_filter_set(state, next);
                     refresh(state, deps, true);
                 }
             }
@@ -6331,12 +6340,13 @@ fn handle_key(
             refresh(state, deps, true);
         }
         KeyEvt::Tab => {
-            state.phrase_only = false;
-            state.soft_filter = None;
+            // 有「只看此来源」在生效时，第一下先退出它（类型不动），
+            // 第二下起才在八档里轮换——否则用户分不清「是换了类型还是换了来源」。
             if state.source_filter.take().is_some() {
                 refresh(state, deps, true);
             } else {
-                state.filter = cycle_filter(state.filter);
+                let next = next_filter_kind(&filter_kind(state));
+                apply_filter_set(state, next);
                 refresh(state, deps, true);
             }
         }
@@ -12579,6 +12589,9 @@ pub(crate) struct PopupFrame {
     pub vault_busy: bool,
     pub vault_busy_label: String,
     pub filter_label: String,
+    /// 密码库总开关。关着时底栏不画密码库入口——原来它照样画一个「解锁」，
+    /// 而关着时点它会被逻辑层直接拒收，等于一个永远点不动的按钮。
+    pub vault_enabled: bool,
     pub item_count: String,
     pub preview_active: bool,
     pub preview_has_image: bool,
@@ -12681,6 +12694,7 @@ impl PopupFrame {
             vault_busy: false,
             vault_busy_label: String::new(),
             filter_label: String::new(),
+            vault_enabled: false,
             item_count: String::new(),
             preview_active: false,
             preview_has_image: false,
@@ -12860,6 +12874,7 @@ fn frame_of(bundle: UiBundle) -> PopupFrame {
         vault_busy: bundle.vault_busy,
         vault_busy_label: bundle.vault_busy_label,
         filter_label: bundle.filter_label,
+        vault_enabled: bundle.vault_enabled,
         item_count: bundle.item_count,
         preview_active: bundle.preview_active,
         preview_has_image: bundle.preview_has_image,
@@ -12932,6 +12947,8 @@ struct UiBundle {
     vault_busy: bool,
     vault_busy_label: String,
     filter_label: String,
+    /// 密码库总开关（关着时主窗底栏不画密码库入口）。
+    vault_enabled: bool,
     item_count: String,
     width: f32,
     height: f32,
@@ -13172,6 +13189,7 @@ fn ui_bundle(state: &mut State) -> UiBundle {
         vault_busy: state.vault_busy,
         vault_busy_label: state.vault_busy_label.clone(),
         filter_label: filter_label(state),
+        vault_enabled: state.settings.vault_enabled,
         item_count: {
             let n = state.items.len();
             if n == 0 {
@@ -13499,6 +13517,23 @@ fn kind_sub(item: &ListItem, settings: &Settings) -> String {
     parts.join(" · ")
 }
 
+/// 当前类型键：与 `apply_filter_set` 的入参同一套取值（all/text/code/image/link/color/files/phrase）。
+/// Tab 轮换与顶栏筛选文案都从它出，确保「按 Tab 走到的档」和「菜单点到的档」是同一套。
+fn filter_kind(state: &State) -> String {
+    if state.phrase_only {
+        return "phrase".into();
+    }
+    if let Some(k) = state.soft_filter {
+        return k.into();
+    }
+    match state.filter {
+        None => "all".into(),
+        Some(EntryKind::Text | EntryKind::RichText) => "text".into(),
+        Some(EntryKind::Image) => "image".into(),
+        Some(EntryKind::Files) => "files".into(),
+    }
+}
+
 fn filter_label(state: &State) -> String {
     if state.phrase_only {
         return "短语".into();
@@ -13520,13 +13555,19 @@ fn filter_label(state: &State) -> String {
     }
 }
 
-fn cycle_filter(filter: Option<EntryKind>) -> Option<EntryKind> {
-    match filter {
-        None => Some(EntryKind::Text),
-        Some(EntryKind::Text | EntryKind::RichText) => Some(EntryKind::Image),
-        Some(EntryKind::Image) => Some(EntryKind::Files),
-        Some(EntryKind::Files) => None,
-    }
+/// 类型筛选的轮换顺序：与类型菜单里的八项完全同序。
+///
+/// 以前 Tab 只走四档（全部 → 文本 → 图片 → 文件），代码/链接/颜色/短语
+/// 必须点开底栏类型菜单才到得了——同一条「换一种类型看」的动作被劈成两种入口，
+/// 文案还得解释"另外四项请去菜单点"。现在 Tab 一次走完八档。
+const FILTER_CYCLE: &[&str] = &[
+    "all", "text", "code", "image", "link", "color", "files", "phrase",
+];
+
+/// Tab 的下一个类型（未知键按「全部」起算，保证第一下一定从全部开始）。
+fn next_filter_kind(cur: &str) -> &'static str {
+    let i = FILTER_CYCLE.iter().position(|k| *k == cur).unwrap_or(0);
+    FILTER_CYCLE[(i + 1) % FILTER_CYCLE.len()]
 }
 
 /// GPUI 搜索条一直占 40px；Slint 只在有查询时画出来。
@@ -15056,7 +15097,6 @@ fn apply_live_settings(
     state: &mut State,
     deps: &LogicDeps,
 ) -> Option<String> {
-    let vault_enabled = state.settings.vault_enabled;
     let want_shell_preview = state.settings.explorer_preview_handler_enabled;
     let want_space_preview = state.settings.explorer_space_preview_enabled;
     let mcp_enabled = state.settings.mcp_enabled;
@@ -15112,7 +15152,10 @@ fn apply_live_settings(
     crate::keyboard_hook::set_app_hotkeys(s.hotkey, s.batch_hotkey, s.filejump_hotkey);
     crate::keyboard_hook::set_vault_hotkey(s.vault_hotkey);
     crate::keyboard_hook::set_vault_enabled(s.vault_enabled);
-    crate::vault_inline::set_poller_enabled(s.vault_enabled);
+    // 行内探针只在「密码库启用 + 输入框内填充开」时轮询：默认关，
+    // 关着时连 500ms 一轮的轮询都不跑，不做任何无用的前台窗口打探。
+    let vault_field_inline = s.vault_enabled && s.vault_inline;
+    crate::vault_inline::set_poller_enabled(vault_field_inline);
     crate::keyboard_hook::set_passthrough(
         s.passthrough_enabled,
         s.passthrough_mask,
@@ -15149,12 +15192,15 @@ fn apply_live_settings(
     crate::settings_win::set_last_mode(&s.batch_mode);
     sync_batch_watch(state);
     refresh_tray(state, deps);
-    // 关密码库开关即时收尾（`s` 已无后续使用，免借用冲突）：
+    // 关密码库开关 / 关「输入框内填充」即时收尾（`s` 已无后续使用，免借用冲突）：
     // 钥匙按钮立即藏（探针下拍也会发隐藏，双保险），武装位清零
     // （免下次开窗误带自动填充），探针记忆丢弃（免残留 show 重发）。
-    if !vault_enabled {
+    if !vault_field_inline {
         set_vaultkey_visible(state, deps, false, 0, 0);
         state.vault_autotype = false;
+        if state.fill_visible {
+            fill_hide(state, deps);
+        }
     }
     // 系统预览插件：预览处理器注册/反注册 + 空格预览钩子开关。
     // 注册失败（DLL 缺失/注册表被拒）时把开关回滚为关并存盘，避免界面显示「已开」但实际未生效。

@@ -676,7 +676,7 @@ impl OnboardingWindow {
                     (
                         "速",
                         t("快捷键与类型筛选"),
-                        t("方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 在 全部 → 文本 → 图片 → 文件 间循环，代码 / 链接 / 颜色 / 短语在底栏类型菜单里点。"),
+                        t("方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 在 全部 → 文本 → 代码 → 图片 → 链接 → 颜色 → 文件 → 短语 八档间循环。"),
                         "Space · Tab",
                     ),
                     (
@@ -832,10 +832,10 @@ impl OnboardingWindow {
                         glyph: "钥",
                         title: t("密码库只读填充"),
                         platform: "Windows / macOS",
-                        desc: t("只读填充 Bitwarden / Vaultwarden 的登录类条目：对接官方 bw CLI，在登录框贴框弹出候选，填入账号、密码与验证码；不保存主密码，也不写回或修改密码库。"),
-                        trigger: t("先在 设置 → 密码库 启用并下载或指定 bw CLI（未启用不会安装或拉起 bw / bw serve 进程），登录并解锁后，光标进入账号 / 密码框自动出现候选；也可按专属热键呼出"),
+                        desc: t("只读填充 Bitwarden / Vaultwarden 的登录类条目：对接官方 bw CLI，填入账号、密码与验证码；不保存主密码，也不写回或修改密码库。"),
+                        trigger: t("先在 设置 → 密码库 启用并下载或指定 bw CLI（未启用不会安装或拉起 bw / bw serve 进程），登录并解锁后，可用面板 bw 检索或专属热键呼出；想在某应用的账号 / 密码框旁直接填，再到 设置 → 密码库 → 输入框辅助 打开「输入框内填充」（默认关闭）"),
                         how: t("↑↓ 选择 · Enter 全填 · Alt+1/2/3 分别填账号 / 密码 / 验证码 · Esc 关闭；Windows 支持空闲超时 / 系统锁屏自动锁定"),
-                        trial: t("打开 设置 → 密码库，点「下载」自动获取 bw CLI（或手动填路径）→ 登录 → 解锁，再到任一登录页点一下密码框"),
+                        trial: t("打开 设置 → 密码库，点「下载」自动获取 bw CLI（或手动填路径）→ 登录 → 解锁 → 需要行内填充再打开「输入框内填充」，然后到登录页点一下密码框"),
                         note: Some(t("仅支持登录类条目的只读填充（不支持新建 / 编辑 / 删除条目）；支持 Bitwarden 官方云与 Vaultwarden 自建服务器；Windows 完整支持（浏览器站点严格匹配、自动锁定），macOS 支持识别与填充。")),
                         on: snap.vault_enabled,
                         key: "vault",
