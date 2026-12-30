@@ -116,4 +116,4 @@ mod tests {
     }
 }
 // 版本号变更时强制重跑本脚本（生成 rc 里的 VERSIONINFO 依赖 CARGO_PKG_VERSION）。
-// marker: force-rebuild-on-version-bump (bumped in v0.16.5)
+// marker: force-rebuild-on-version-bump (bumped in v0.16.6)

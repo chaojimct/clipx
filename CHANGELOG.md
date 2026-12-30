@@ -2,6 +2,24 @@
 
 本项目遵循里程碑发版（见 docs/ROADMAP.md），tag `v*` 触发 CI。
 
+## v0.16.6 — 2026-12-30
+
+**引导页 / 面板 / 文档文案与真实实现逐条对齐（八处描述性错误 + 快捷键速查面板补齐三语）**
+
+- **起因**：引导页「选择呼出快捷键」一步被指「文案是错的」。对着实现逐条核完，确认不是一句话的问题，而是同一批错误描述在引导页、面板底栏与快捷键速查、README、官网四处重复。
+- **改法（对齐实现，不是改实现去迁就文案）**：
+  1. **推荐热键与理由**：出厂默认其实是 `Ctrl+``（`settings.rs::default_hotkey`），原文写「推荐 Alt+`，避开与系统 Win+V 的冲突」——`Ctrl+`` 与 Win+V 毫无关系。改为「`Alt + `（少冲突）`」/「`Ctrl + `（出厂默认）`」，理由改成「VS Code、终端、JetBrains 常把 `Ctrl+`` 占作切换面板，撞车就换 `Alt+``」。
+  2. **按住功能键的键位**：`gesture.rs::cycle_nav` 只映射 `↑↓←→`（单测明确 PgUp/PgDn 返回 None），原文却写「↑↓←→ / PgUp·PgDn」。删掉 PgUp·PgDn。
+  3. **「不穿透」说过头**：`keymap.rs::pass_through_combo` 明确放行任何 `Win+*`、`Alt+Tab`、`Alt+Esc`、`Alt+F4`、`Alt+Space`、`Ctrl+Esc`。改为「这四个方向键由面板接管、不漏给系统（Alt+Tab、Alt+F4、Win+其他 等系统组合仍照常放行）」，引导页、悬浮球尾注、README、官网交互段同步。
+  4. **Tab 筛选不是 8 档**：`logic.rs::cycle_filter` 只有 全部 → 文本（含富文本）→ 图片 → 文件 → 全部；7–8 档（代码/链接/颜色/短语）来自 `apply_filter_set`，是底栏「类型」菜单点选。原文「Tab 循环筛选 8 种类型」在 README、官网、面板底栏、面板快捷键速查里各写了一遍，全部改为「Tab 四档循环 + 底栏类型菜单」。
+  5. **文件快搜快选是 `Ctrl+1…9`**：`KeyEvt::QfQuickSelect` / `reindex_labels` 给前 9 行标 1–9，原文写 `Ctrl+N`——连产品自身的 `explorer_quickfind.rs::DEFAULT_HINT` 也是错的。引导页、官网、README 与该 hint 一起改。
+  6. **数字快贴**：`index_of_display` 只认 1–9（`Ctrl+0` 无效），且「主键」指面板主键（默认 Ctrl）。明确写成「`Ctrl+1…9` 快贴当前列表第 N 条（主键默认 Ctrl，可设改）」。
+  7. **快捷键速查面板（F1）**：「主键+N 快贴当前可见序号」同上改法；「Tab 筛选类型」同上改法。
+  8. **快捷键速查面板原来整块没进多语言**：9 行中文在英文/繁中界面下原样回退中文。这次给 9 行全部补上英文与 macOS 三元组（Control / Option / fn+Delete 键位差异），并同步 `EN_POPUP` 与 `MAC_TEXT`。
+- **同步面**：`gpui_onboarding.rs`（热键步 desc + 两个选项 + 如何触发 / 如何操作 + Welcome 卡 + 悬浮球尾注 + Features 两张卡 + 文件快搜 how）、`i18n.rs`（MAC_TEXT / EN_ONBOARDING / EN_POPUP 三表）、`gpui_popup.rs`（`HELP_LINES` 两行）、`explorer_quickfind.rs`（`DEFAULT_HINT`）、`README.md`（4 处）、`site/app.js` 与 `site/index.html`（中英 6 处）。
+- **测试**：`cargo test -p clipx-app --bin clipx --quiet` → **417 passed / 0 failed / 6 ignored**。新增两条回归锁：`onboarding_and_help_copy_match_implementation`（源码里再出现「Ctrl+N 快选」「PgUp·PgDn + 按住功能键」「Tab 筛选 文本/代码」「主键+N 快贴当前可见序号」「绝不会穿透给系统」等与实现不符的说法就直接失败）与 `help_panel_lines_have_translations`（快捷键速查九行必须简/繁/英齐全，漏词条会静默回退中文）。
+- **本机**：release 热替换部署到安装目录（单实例、托盘正常），`--onb-demo` 实拍核对引导首屏排版与三语切换按钮。
+
 ## v0.16.5 — 2026-12-30
 
 **跨屏 / 混合 DPI 下的空格预览与窗格预览不再错位、不再空白（四处口径统一 + 尺寸自愈）**

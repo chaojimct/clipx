@@ -14,7 +14,7 @@ use clipx_everything::ResultItem;
 use clipx_everything::search::{build_parent_scoped_search, build_path_subtree_scoped_search};
 use crate::keyboard_hook::{self, KeyEvt};
 
-pub const DEFAULT_HINT: &str = "↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭";
+pub const DEFAULT_HINT: &str = "↑↓ 选择 · ←→ 翻页 · Ctrl+1…9 快选 · Enter 定位 · Esc 关闭";
 /// 查询 debounce（对齐 WPF：Everything 单查 <5ms，30ms 合并连按足够且无感知延迟）。
 const QUERY_DEBOUNCE: Duration = Duration::from_millis(30);
 /// 有检索词时一次 FindX/Everything 关键词查询（FindX GUI 同款，应 <50ms）。

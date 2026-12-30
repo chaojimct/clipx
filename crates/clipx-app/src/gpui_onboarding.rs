@@ -271,7 +271,7 @@ impl OnboardingWindow {
                         (t("全局悬浮球"), t("桌面常驻的队列环：单击呼出剪贴板、双击直接粘贴、右键切换队列模式与预览，不占任务栏也不抢焦点。")),
                         (t("FIFO / LIFO 批量队列"), t("Alt+/ 循环切换普通 → LIFO → FIFO；Alt+点击 入队，Enter 贴下一条，Ctrl+Enter 一次贴完全部。")),
                         (t("呼出面板"), t("任意应用里按热键呼出面板，焦点不丢；直接打字即可用拼音/首字母模糊搜索。")),
-                        (t("按住功能键 + 方向键"), t("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴；连点呼出键也能循环选下一条。按键被面板吞掉，不会穿透给系统。")),
+                        (t("按住功能键 + 方向键"), t("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴；连点呼出键也能循环选下一条。↑↓←→ 由面板接管，不会漏给系统（Alt+Tab、Win+其他 等系统组合仍照常生效）。")),
                         (t("输入增强五件套"), t("文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR——后面可以逐项了解、启用并试用。")),
                     ];
                     let mut card = div()
@@ -338,7 +338,7 @@ impl OnboardingWindow {
                         div()
                             .text_size(px(11.5))
                             .text_color(muted)
-                            .child(t("悬浮球不抢焦点、不挡键盘；呼出后的按键全部由面板处理，不会穿透给系统。")),
+                            .child(t("悬浮球不抢焦点、不挡键盘；面板打开后方向键、数字键等由 clipx 接管，Alt+Tab、Win+其他 等系统组合仍照常生效。")),
                     );
                 col
             }
@@ -531,7 +531,7 @@ impl OnboardingWindow {
             Step::Hotkey => {
                 let mut col = Self::head(
                     t("选择呼出快捷键"),
-                    t("呼出剪贴板面板的全局热键。推荐 Alt+`，避开与系统 Win+V 的冲突。"),
+                    t("呼出面板的全局热键。出厂默认 Ctrl+`；它在 VS Code、终端、JetBrains 里常被占作「切换面板」，撞车就换成 Alt+`。"),
                     text,
                     secondary,
                 );
@@ -542,7 +542,7 @@ impl OnboardingWindow {
                     .child(
                         div().flex().flex_col().gap(px(8.))
                             .child(option_row(
-                                t("Alt + `（推荐）"),
+                                t("Alt + `（少冲突）"),
                                 if cfg!(target_os = "macos") { "⌥ + `" } else { "Alt + `" },
                                 preset == "Alt",
                                 accent, text, secondary, border, pal,
@@ -552,7 +552,7 @@ impl OnboardingWindow {
                                 },
                             ))
                             .child(option_row(
-                                t("Ctrl + `（默认）"),
+                                t("Ctrl + `（出厂默认）"),
                                 if cfg!(target_os = "macos") { "⌃ + `" } else { "Ctrl + `" },
                                 preset == "Ctrl",
                                 accent, text, secondary, border, pal,
@@ -580,8 +580,8 @@ impl OnboardingWindow {
                         pal,
                         t("按住方向键 · 连点轮选"),
                         t("呼出面板后不用离开手位：继续按住功能键，↑↓ 上下选择、←→ 左右翻页，松开直接粘贴当前条；也可以按住功能键连点呼出键循环选下一条。"),
-                        t("按住功能键点 ↑↓←→ / PgUp·PgDn，或按住功能键连点呼出键（Alt+` / Ctrl+` / Win+V 均适用）"),
-                        t("导航或轮选即算选过，松开功能键直接粘贴并关窗；带功能键的按键全部由面板吞掉，不会穿透给系统"),
+                        t("按住功能键点 ↑↓←→，或按住功能键连点呼出键（Alt+` / Ctrl+` / Win+V 均适用）"),
+                        t("↑↓←→ 导航或连点轮选都算选过，松开功能键直接粘贴并关窗；这四个方向键由面板接管、不漏给系统（Alt+Tab、Alt+F4、Win+其他 等系统组合仍照常放行）"),
                         t("呼出面板，按住 Alt 点几下 ↓，再松开 Alt 看它直接粘贴到当前窗口"),
                     ));
                 col
@@ -664,7 +664,7 @@ impl OnboardingWindow {
                     (
                         "键",
                         t("数字快贴与多选"),
-                        t("主键+数字快贴第 N 条；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。"),
+                        t("Ctrl+1…9 快贴当前列表第 N 条（面板主键默认 Ctrl，可在设置改）；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。"),
                         if cfg!(target_os = "macos") { "Control + 1…9" } else { "Ctrl + 1…9" },
                     ),
                     (
@@ -676,7 +676,7 @@ impl OnboardingWindow {
                     (
                         "速",
                         t("快捷键与类型筛选"),
-                        t("方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语。"),
+                        t("方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 在 全部 → 文本 → 图片 → 文件 间循环，代码 / 链接 / 颜色 / 短语在底栏类型菜单里点。"),
                         "Space · Tab",
                     ),
                     (
@@ -744,7 +744,7 @@ impl OnboardingWindow {
                         platform: "Windows / macOS",
                         desc: t("在资源管理器里直接打字：当前文件夹优先，再搜全盘。"),
                         trigger: t("打开资源管理器窗口，直接敲中英文、拼音或首字母"),
-                        how: t("↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭"),
+                        how: t("↑↓ 选择 · ←→ 翻页 · Ctrl+1…9 快选 · Enter 定位 · Esc 关闭"),
                         trial: t("随便打开一个文件夹，打两个字，按 Enter 定位文件"),
                         note: None,
                         on: snap.quickfind_enabled,

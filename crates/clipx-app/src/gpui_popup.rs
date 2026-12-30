@@ -8089,11 +8089,11 @@ fn card_sheen(_pal: Pal) -> impl IntoElement {
 }
 
 const HELP_LINES: &[&str] = &[
-    "主键+N 快贴当前可见序号",
+    "Ctrl+1…9 快贴前 9 条（主键默认 Ctrl，可在设置改）",
     "↑↓ 选择 · ←→ / PgUp/Dn 翻页 · Home/End 首尾",
     "Enter 粘贴（多选连贴；队列模式贴队首） · Ctrl+Enter 换行连贴/队列全贴",
     "Shift+Enter 粘贴图片 OCR 文字",
-    "Tab 筛选类型 · 主键+Tab 仅看短语",
+    "Tab 循环 全部 → 文本 → 图片 → 文件 · 主键+Tab 仅看短语",
     "a-z 拼音搜索 · Space/中键 预览",
     "Shift+↑↓ / Shift+单击 连选 · Ctrl+单击 加减",
     "Del×2 删除 · Alt/按住呼出键+单击 入队",

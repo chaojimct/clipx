@@ -632,24 +632,24 @@ const MAC_TEXT: &[(&str, &str, &str)] = &[
         "Enter pastes the next item and dequeues it · Cmd+Enter (or Cmd+Shift+V) pastes the whole queue in order · once empty it returns to Normal automatically (when that option is on)",
     ),
     (
-        "呼出剪贴板面板的全局热键。推荐 Alt+`，避开与系统 Win+V 的冲突。",
-        "呼出剪贴板面板的全局热键。推荐 Control+`，不占用常用的 Cmd 快捷键。",
-        "The global hotkey that opens the clipboard panel. Control+` is recommended and leaves common Cmd shortcuts free.",
+        "呼出面板的全局热键。出厂默认 Ctrl+`；它在 VS Code、终端、JetBrains 里常被占作「切换面板」，撞车就换成 Alt+`。",
+        "呼出面板的全域快速鍵。出廠預設 Control+`；它在 VS Code、終端、JetBrains 裡常被佔作「切換面板」，撞車就換成 Option+`。",
+        "The global hotkey that opens the panel. Ships with Control+`; editors, terminals and IDEs often use Control+` to toggle a panel, so switch to Option+` if it clashes.",
     ),
     (
-        "Alt + `（推荐）",
-        "Option + `",
-        "Option + `",
+        "Alt + `（少冲突）",
+        "Option + `（少衝突）",
+        "Option + ` (fewest clashes)",
     ),
     (
-        "Ctrl + `（默认）",
-        "Control + `（默认 · 推荐）",
-        "Control + ` (default · recommended)",
+        "Ctrl + `（出厂默认）",
+        "Control + `（出廠預設）",
+        "Control + ` (factory default)",
     ),
     (
-        "按住功能键点 ↑↓←→ / PgUp·PgDn，或按住功能键连点呼出键（Alt+` / Ctrl+` / Win+V 均适用）",
-        "按住功能键点 ↑↓←→ / PgUp·PgDn，或按住功能键连点呼出键（Control+` / Option+` 均适用）",
-        "Hold the modifier and press ↑↓←→ / PgUp·PgDn, or hold it and tap the summon key (Control+` and Option+` both work)",
+        "按住功能键点 ↑↓←→，或按住功能键连点呼出键（Alt+` / Ctrl+` / Win+V 均适用）",
+        "按住功能鍵點 ↑↓←→，或按住功能鍵連點呼出鍵（Option+` / Control+` 均適用）",
+        "Hold the modifier and press ↑↓←→, or hold it and tap the summon key (Option+` / Control+` both work)",
     ),
     (
         "呼出面板，按住 Alt 点几下 ↓，再松开 Alt 看它直接粘贴到当前窗口",
@@ -662,14 +662,14 @@ const MAC_TEXT: &[(&str, &str, &str)] = &[
         "Tip: rich text pastes back in its original HTML format into Word / browsers; pasting text or images on the desktop or in Finder automatically creates a timestamped file (right-click an item to pick “Paste as file” or “Paste as JSON file” instead).",
     ),
     (
-        "主键+数字快贴第 N 条；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。",
-        "主键+数字快贴第 N 条；Shift+↑↓ 或 Shift/Cmd+单击多选，Enter 一次连贴；Option+单击入队，中键预览。",
-        "Modifier + number pastes the Nth item; Shift+↑↓ or Shift/Cmd+click selects many, Enter pastes all; Option+click queues, middle-click previews.",
+        "Ctrl+1…9 快贴当前列表第 N 条（面板主键默认 Ctrl，可在设置改）；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。",
+        "Control+1…9 快貼目前清單第 N 條（面板主鍵預設 Control，可在設定改）；Shift+↑↓ 或 Shift/Cmd+單擊多選，Enter 一次連貼；Option+單擊入隊，中鍵預覽。",
+        "Control+1…9 pastes the Nth item in the list (the panel modifier is Control by default and configurable); Shift+↑↓ or Shift/Cmd+click selects many, Enter pastes all; Option+click queues, middle-click previews.",
     ),
     (
-        "方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语。",
-        "方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Cmd+P 置顶、fn+Delete×2 删除；Tab 筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语。",
-        "Arrows / PgUp·PgDn / Home·End move; Space previews, Cmd+P pins, fn+Delete×2 deletes; Tab filters Text / Code / Image / Link / Color / File / Snippet.",
+        "方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 在 全部 → 文本 → 图片 → 文件 间循环，代码 / 链接 / 颜色 / 短语在底栏类型菜单里点。",
+        "方向鍵 / PgUp·PgDn / Home·End 導覽；Space 預覽、Control+P 置頂、fn+Delete×2 刪除；Tab 在 全部 → 文字 → 圖片 → 檔案 間循環，程式碼 / 連結 / 顏色 / 短語在底欄類型選單裡點。",
+        "Arrows / PgUp·PgDn / Home·End move; Space previews, Control+P pins, fn+Delete×2 deletes; Tab cycles All → Text → Image → File, and Code / Link / Color / Snippet are picked from the type menu in the footer.",
     ),
     (
         "右键可编辑文本、OCR 粘贴、另存图片、复制路径、只看来自；可作文件 / JSON 粘贴，桌面或资源管理器直接粘贴自动落成时间戳文件。",
@@ -712,9 +712,9 @@ const MAC_TEXT: &[(&str, &str, &str)] = &[
         "Open a Finder window and type letters, pinyin or initials",
     ),
     (
-        "↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭",
-        "↑↓ 选择 · ←→ 翻页 · Cmd+数字 快选 · Enter 定位 · Esc 关闭",
-        "↑↓ select · ←→ page · Cmd+number quick pick · Enter reveal · Esc close",
+        "↑↓ 选择 · ←→ 翻页 · Ctrl+1…9 快选 · Enter 定位 · Esc 关闭",
+        "↑↓ 選擇 · ←→ 翻頁 · Cmd+數字 快選 · Enter 定位 · Esc 關閉",
+        "↑↓ select · ←→ page · Ctrl+1…9 quick pick · Enter reveal · Esc close",
     ),
     (
         "预览窗格与空格预览还支持多文件逐文件切换、文档正文拖选复制（Ctrl+C 入历史）；所有开关都会即时保存，之后可在 设置 的对应插件页随时调整或查看详细选项。",
@@ -735,6 +735,51 @@ const MAC_TEXT: &[(&str, &str, &str)] = &[
         "仅支持登录类条目的只读填充（不支持新建 / 编辑 / 删除条目）；支持 Bitwarden 官方云与 Vaultwarden 自建服务器；Windows 完整支持（浏览器站点严格匹配、自动锁定），macOS 支持识别与填充。",
         "仅支持登录类条目的只读填充（不支持新建 / 编辑 / 删除条目）；支持 Bitwarden 官方云与 Vaultwarden 自建服务器；支持浏览器站点严格匹配与自动锁定。",
         "Read-only fill for login items only (creating / editing / deleting items is not supported); works with Bitwarden cloud and self-hosted Vaultwarden; with strict browser site matching and auto-lock.",
+    ),
+    (
+        "Ctrl+1…9 快贴前 9 条（主键默认 Ctrl，可在设置改）",
+        "Control+1…9 快貼前 9 條（主鍵預設 Control，可在設定改）",
+        "Control+1…9 pastes one of the first 9 items (the panel modifier is Control by default, configurable)",
+    ),
+    (
+        "↑↓ 选择 · ←→ / PgUp/Dn 翻页 · Home/End 首尾",
+        "↑↓ 選擇 · ←→ / PgUp/Dn 翻頁 · Home/End 首尾",
+        "↑↓ select · ←→ / PgUp/Dn page · Home/End first & last",
+    ),
+    (
+        "Enter 粘贴（多选连贴；队列模式贴队首） · Ctrl+Enter 换行连贴/队列全贴",
+        "Enter 貼上（多選連貼；佇列模式貼隊首） · Control+Enter 換行連貼/佇列全貼",
+        "Enter pastes (multi-select pastes all; queue mode pastes the head) · Control+Enter pastes line by line / flushes the whole queue",
+    ),
+    (
+        "Shift+Enter 粘贴图片 OCR 文字",
+        "Shift+Enter 貼上圖片 OCR 文字",
+        "Shift+Enter pastes OCR text of an image",
+    ),
+    (
+        "Tab 循环 全部 → 文本 → 图片 → 文件 · 主键+Tab 仅看短语",
+        "Tab 循環 全部 → 文字 → 圖片 → 檔案 · 主鍵+Tab 僅看短語",
+        "Tab cycles All → Text → Image → File · modifier+Tab shows snippets only",
+    ),
+    (
+        "a-z 拼音搜索 · Space/中键 预览",
+        "a-z 拼音搜尋 · Space/中鍵 預覽",
+        "a-z pinyin search · Space / middle-click previews",
+    ),
+    (
+        "Shift+↑↓ / Shift+单击 连选 · Ctrl+单击 加减",
+        "Shift+↑↓ / Shift+單擊 連選 · Cmd+單擊 加減",
+        "Shift+↑↓ / Shift+click extends · Cmd+click toggles",
+    ),
+    (
+        "Del×2 删除 · Alt/按住呼出键+单击 入队",
+        "fn+Delete×2 刪除 · Option/按住呼出鍵+單擊 入隊",
+        "fn+Delete×2 deletes · Option / hold the hotkey + click queues",
+    ),
+    (
+        "Esc 关菜单/预览/搜索/面板",
+        "Esc 關選單/預覽/搜尋/面板",
+        "Esc closes menu / preview / search / panel",
     ),
     (
         "以后可在 托盘右键 → 新手引导 重新打开本页",
@@ -1256,9 +1301,9 @@ const EN_ONBOARDING: &[(&str, &str)] = &[
     ("文件夹快速跳转、文件快搜、预览窗格替代、空格预览与 OCR——下一步可以逐项了解、启用并试用。", "Folder quick jump, instant file search, preview pane replacement, space preview and OCR — learn, enable and try each one in the next step."),
     // 热键步
     ("选择呼出快捷键", "Pick your summon hotkey"),
-    ("呼出剪贴板面板的全局热键。推荐 Alt+`，避开与系统 Win+V 的冲突。", "The global hotkey that opens the clipboard panel. Alt+` is recommended and avoids clashing with system Win+V."),
-    ("Alt + `（推荐）", "Alt + ` (recommended)"),
-    ("Ctrl + `（默认）", "Ctrl + ` (default)"),
+    ("呼出面板的全局热键。出厂默认 Ctrl+`；它在 VS Code、终端、JetBrains 里常被占作「切换面板」，撞车就换成 Alt+`。", "The global hotkey that opens the panel. Ships with Ctrl+`; editors, terminals and IDEs often use Ctrl+` to toggle a panel, so switch to Alt+` if it clashes."),
+    ("Alt + `（少冲突）", "Alt + ` (fewest clashes)"),
+    ("Ctrl + `（出厂默认）", "Ctrl + ` (factory default)"),
     ("接管系统 Win+V", "Take over system Win+V"),
     ("开启后按 Win+V 会直接打开 clipx，而不是 Windows 自带的剪贴板历史。", "When on, Win+V opens clipx instead of the built-in Windows clipboard history."),
     ("当前生效：{hk}", "Active now: {hk}"),
@@ -1282,7 +1327,7 @@ const EN_ONBOARDING: &[(&str, &str)] = &[
     ("任意应用里按热键呼出面板，焦点不丢；直接打字即可用拼音/首字母模糊搜索。", "Press the hotkey in any app — focus stays put. Just type to search with fuzzy pinyin or initials."),
     ("↑↓ 选择 · Enter 粘贴 · Tab 预览 · Esc 关闭", "↑↓ select · Enter paste · Tab preview · Esc close"),
     ("按住功能键 + 方向键", "Hold modifier + arrow keys"),
-    ("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴。按键被面板吞掉，不会穿透给系统。", "Keep the summon modifier held after opening: ↑↓ moves, ←→ pages, and releasing pastes. Keys are swallowed by the panel and never leak to the system."),
+    ("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴；连点呼出键也能循环选下一条。↑↓←→ 由面板接管，不会漏给系统（Alt+Tab、Win+其他 等系统组合仍照常生效）。", "Keep the modifier held after opening: ↑↓ moves, ←→ pages, and releasing it pastes. Tap the summon key repeatedly with the modifier held to cycle to the next item. The arrow keys are handled by the panel and never leak to the system (system chords such as Alt+Tab or Win+anything still work)."),
     ("批量队列", "Batch queue"),
     ("Alt+/ 切换 FIFO / LIFO 队列，Ctrl+Enter 按顺序一次贴完全部。", "Alt+/ toggles FIFO / LIFO queue mode; Ctrl+Enter pastes everything in order."),
     ("预览与资源管理器", "Preview & Explorer"),
@@ -1306,7 +1351,7 @@ const EN_ONBOARDING: &[(&str, &str)] = &[
     ("文件快搜", "Instant file search"),
     ("在资源管理器里直接打字：当前文件夹优先，再搜全盘。", "Just start typing in Explorer: the current folder first, then the whole disk."),
     ("打开资源管理器窗口，直接敲中英文、拼音或首字母", "Open an Explorer window and type letters, pinyin or initials"),
-    ("↑↓ 选择 · ←→ 翻页 · Ctrl+N 快选 · Enter 定位 · Esc 关闭", "↑↓ select · ←→ page · Ctrl+N quick pick · Enter reveal · Esc close"),
+    ("↑↓ 选择 · ←→ 翻页 · Ctrl+1…9 快选 · Enter 定位 · Esc 关闭", "↑↓ select · ←→ page · Ctrl+1…9 quick pick · Enter reveal · Esc close"),
     ("随便打开一个文件夹，打两个字，按 Enter 定位文件", "Open any folder, type a few characters, press Enter to reveal the file"),
     ("预览窗格替代", "Preview pane replacement"),
     ("用 clipx 原生渲染接管资源管理器右侧预览窗格，选中即预览。", "clipx's native renderer takes over Explorer's right-hand preview pane — select a file to preview it."),
@@ -1400,6 +1445,34 @@ const EN_POPUP: &[(&str, &str)] = &[
     ("筛选", "Filter"),
     ("关于剪贴板", "About clipboard"),
     ("快捷键", "Shortcuts"),
+    // ---- 快捷键速查面板（F1） ----
+    (
+        "Ctrl+1…9 快贴前 9 条（主键默认 Ctrl，可在设置改）",
+        "Ctrl+1…9 pastes one of the first 9 items (the panel modifier is Ctrl by default, configurable)",
+    ),
+    (
+        "↑↓ 选择 · ←→ / PgUp/Dn 翻页 · Home/End 首尾",
+        "↑↓ select · ←→ / PgUp/Dn page · Home/End first & last",
+    ),
+    (
+        "Enter 粘贴（多选连贴；队列模式贴队首） · Ctrl+Enter 换行连贴/队列全贴",
+        "Enter pastes (multi-select pastes all; queue mode pastes the head) · Ctrl+Enter pastes line by line / flushes the whole queue",
+    ),
+    ("Shift+Enter 粘贴图片 OCR 文字", "Shift+Enter pastes OCR text of an image"),
+    (
+        "Tab 循环 全部 → 文本 → 图片 → 文件 · 主键+Tab 仅看短语",
+        "Tab cycles All → Text → Image → File · modifier+Tab shows snippets only",
+    ),
+    ("a-z 拼音搜索 · Space/中键 预览", "a-z pinyin search · Space / middle-click previews"),
+    (
+        "Shift+↑↓ / Shift+单击 连选 · Ctrl+单击 加减",
+        "Shift+↑↓ / Shift+click extends · Ctrl+click toggles",
+    ),
+    (
+        "Del×2 删除 · Alt/按住呼出键+单击 入队",
+        "Del×2 deletes · Alt / hold the hotkey + click queues",
+    ),
+    ("Esc 关菜单/预览/搜索/面板", "Esc closes menu / preview / search / panel"),
     ("清除未固定", "Clear unpinned"),
     ("普通", "Normal"),
     // ---- 外观面板 ----
@@ -1844,7 +1917,7 @@ const EN_POPUP: &[(&str, &str)] = &[
     ("环外进度弧与右下角数字徽标实时显示队列剩余条数与下一条", "The outer arc and the corner count badge show the remaining queue count and the next item in real time"),
     ("单击呼出剪贴板 · 双击直接粘贴队首 · 右键打开菜单（普通 / FIFO / LIFO、内容预览、打开或关闭面板、设置…）", "Click to open the clipboard · Double-click to paste the queue head directly · Right-click for the menu (Normal / FIFO / LIFO, content preview, open or close panel, settings…)"),
     ("打开「显示悬浮球」，把球拖到屏幕右侧，单击呼出面板，再按 Esc 关闭", "Turn on “Show floating ball”, drag it to the right edge of your screen, click to open the panel, then press Esc to close"),
-    ("悬浮球不抢焦点、不挡键盘；呼出后的按键全部由面板处理，不会穿透给系统。", "The floating ball never steals focus or blocks the keyboard; once the panel is open every key is handled by clipx and never leaks to the system."),
+    ("悬浮球不抢焦点、不挡键盘；面板打开后方向键、数字键等由 clipx 接管，Alt+Tab、Win+其他 等系统组合仍照常生效。", "The floating ball never steals focus or blocks the keyboard; while the panel is open, arrows and number keys are handled by clipx, while system chords such as Alt+Tab or Win+anything still work as usual."),
     ("批量队列：FIFO / LIFO 两种特殊模式", "Batch queues: two special modes, FIFO & LIFO"),
     ("一次整理多条、按顺序连续粘贴。Alt+/ 循环切换 普通 → LIFO → FIFO，顶栏与悬浮球徽标实时显示剩余条数。", "Collect several items and paste them one after another in order. Alt+/ cycles Normal → LIFO → FIFO; the header and floating-ball badge show the remaining count in real time."),
     ("选一条贴一条，一次只贴当前条目。", "Pick one, paste one — only the current item is pasted."),
@@ -1914,25 +1987,25 @@ const EN_POPUP: &[(&str, &str)] = &[
     ("快捷短语与右键转换：历史条目右键设为短语或编辑文本；作为文件 / JSON 粘贴；桌面与资源管理器直接粘贴文字或图片会自动落成时间戳文件", "Snippets & right-click transforms: save an item as a snippet or edit its text; paste as file / JSON; pasting text or images straight into the desktop or Explorer automatically drops a timestamped file"),
     ("隐私与数据：托盘暂停采集、退出清空历史（保留短语）、标题 / 内容关键词过滤、排除应用不触发热键、历史导出 / 导入 JSON，敏感剪贴板格式自动跳过", "Privacy & data: pause capture from the tray, clear history on exit (snippets kept), title / content keyword filters, excluded apps never trigger the hotkey, JSON history export / import, sensitive clipboard formats skipped automatically"),
     ("外观与可选增强：面板右上角调材质 / 布局 / 密度 / 主题色 / 透明度；行内补全与密码库只读填充在 设置 → 行内补全 / 密码库 开启", "Appearance & optional add-ons: tune material / layout / density / theme colour / opacity from the panel's top-right menu; inline completion and read-only vault fill live in Settings → Inline completion / Vault"),
-    ("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴；连点呼出键也能循环选下一条。按键被面板吞掉，不会穿透给系统。", "Keep the modifier held after opening: ↑↓ moves, ←→ pages, and releasing it pastes. Tap the summon key repeatedly with the modifier held to cycle to the next item. Keys are swallowed by the panel and never leak to the system."),
+    ("呼出后继续按住功能键：↑↓ 上下选择、←→ 左右翻页，松开功能键直接粘贴；连点呼出键也能循环选下一条。↑↓←→ 由面板接管，不会漏给系统（Alt+Tab、Win+其他 等系统组合仍照常生效）。", "Keep the modifier held after opening: ↑↓ moves, ←→ pages, and releasing it pastes. Tap the summon key repeatedly with the modifier held to cycle to the next item. The arrow keys are handled by the panel and never leak to the system (system chords such as Alt+Tab or Win+anything still work)."),
     ("按住方向键 · 连点轮选", "Hold arrows · tap to cycle"),
     ("呼出面板后不用离开手位：继续按住功能键，↑↓ 上下选择、←→ 左右翻页，松开直接粘贴当前条；也可以按住功能键连点呼出键循环选下一条。", "Your hand stays on the summon keys after the panel opens: keep the modifier held for ↑↓ selection or ←→ paging, then release to paste the current item; or keep the modifier held and tap the summon key repeatedly to cycle to the next item."),
-    ("按住功能键点 ↑↓←→ / PgUp·PgDn，或按住功能键连点呼出键（Alt+` / Ctrl+` / Win+V 均适用）", "Hold the modifier and press ↑↓←→ / PgUp·PgDn, or hold it and tap the summon key (Alt+`, Ctrl+`, Win+V all work)"),
-    ("导航或轮选即算选过，松开功能键直接粘贴并关窗；带功能键的按键全部由面板吞掉，不会穿透给系统", "Any navigation or cycle counts as a pick — release the modifier to paste and close. Every key pressed with the modifier is swallowed by the panel and never leaks to the system"),
+    ("按住功能键点 ↑↓←→，或按住功能键连点呼出键（Alt+` / Ctrl+` / Win+V 均适用）", "Hold the modifier and press ↑↓←→, or hold it and tap the summon key (Alt+`, Ctrl+`, Win+V all work)"),
+    ("↑↓←→ 导航或连点轮选都算选过，松开功能键直接粘贴并关窗；这四个方向键由面板接管、不漏给系统（Alt+Tab、Alt+F4、Win+其他 等系统组合仍照常放行）", "Navigating with ↑↓←→ or cycling with repeated taps both count as a pick — release the modifier to paste and close. The four arrow keys are captured by the panel and never leak to the system (system chords such as Alt+Tab, Alt+F4 or Win+anything are still passed through)"),
     ("呼出面板，按住 Alt 点几下 ↓，再松开 Alt 看它直接粘贴到当前窗口", "Open the panel, hold Alt and tap ↓ a few times, then release Alt and watch it paste straight into your window"),
     ("小贴士：富文本会按原 HTML 格式粘回 Word / 浏览器；在桌面或资源管理器直接粘贴文字 / 图片会自动落成时间戳文件（右键可随时改选「作为文件粘贴」或「粘贴为 JSON 文件」）。", "Tip: rich text pastes back in its original HTML format into Word / browsers; pasting text or images on the desktop or in Explorer automatically creates a timestamped file (right-click an item to pick “Paste as file” or “Paste as JSON file” instead)."),
     ("主面板里的效率操作", "Productivity inside the panel"),
     ("除了呼出与粘贴，这些能力都在面板里直接完成——不用进设置，也不用死记快捷键。", "Everything below works right inside the panel — no settings, no long shortcut list."),
     ("数字快贴与多选", "Number quick-paste & multi-select"),
     ("面板主键（默认 Ctrl）+数字快贴第 N 条；Shift+↑↓ / Shift·Ctrl+单击 多选，Enter 一次连贴；Alt+单击入队，中键预览。", "Modifier (Ctrl by default) + number pastes the Nth visible item; Shift+↑↓ / Shift·Ctrl+click to multi-select, Enter pastes them all; Alt+click enqueues, middle-click previews."),
-    ("主键+数字快贴第 N 条；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。", "Modifier + number pastes the Nth item; Shift+↑↓ or Shift/Ctrl+click selects many, Enter pastes all; Alt+click queues, middle-click previews."),
+    ("Ctrl+1…9 快贴当前列表第 N 条（面板主键默认 Ctrl，可在设置改）；Shift+↑↓ 或 Shift/Ctrl+单击多选，Enter 一次连贴；Alt+单击入队，中键预览。", "Ctrl+1…9 pastes the Nth item in the list (the panel modifier is Ctrl by default and configurable); Shift+↑↓ or Shift/Ctrl+click selects many, Enter pastes all; Alt+click queues, middle-click previews."),
     ("快捷短语", "Snippets"),
     ("历史条目右键「设为快捷短语」，或到 设置 → 记录与检索 管理；主键+Tab 只看短语，行内补全也会带出。", "Right-click a history item → Save as snippet, or manage them in Settings → History & search; modifier+Tab shows snippets only, and inline completion offers them too."),
     ("右键历史条目「设为快捷短语」，或到 设置 → 记录与检索 管理；主键+Tab 只看短语。", "Right-click a history item → Save as snippet, or edit in Settings → History & search; modifier+Tab shows snippets."),
     ("主键 + Tab", "Modifier + Tab"),
     ("快捷键与类型筛选", "Shortcuts & type filter"),
     ("↑↓←→ / PgUp·PgDn / Home·End 导航；Space 预览（检索中 Ctrl+Space）、Ctrl+P 置顶、Del×2 删除；Tab 循环筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语。", "↑↓←→ / PgUp·PgDn / Home·End navigate; Space previews (Ctrl+Space while typing), Ctrl+P pins, Del×2 deletes; Tab cycles Text / Code / Image / Link / Color / File / Snippet."),
-    ("方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 筛选 文本 / 代码 / 图片 / 链接 / 颜色 / 文件 / 短语。", "Arrows / PgUp·PgDn / Home·End move; Space previews, Ctrl+P pins, Del×2 deletes; Tab filters Text / Code / Image / Link / Color / File / Snippet."),
+    ("方向键 / PgUp·PgDn / Home·End 导航；Space 预览、Ctrl+P 置顶、Del×2 删除；Tab 在 全部 → 文本 → 图片 → 文件 间循环，代码 / 链接 / 颜色 / 短语在底栏类型菜单里点。", "Arrows / PgUp·PgDn / Home·End move; Space previews, Ctrl+P pins, Del×2 deletes; Tab cycles All → Text → Image → File, and Code / Link / Color / Snippet are picked from the type menu in the footer."),
     ("右键菜单与粘贴为文件", "Right-click menu & paste as file"),
     ("右键可编辑文本、OCR 粘贴 / 复制、另存图片、复制路径、只看来自；作为文件或 JSON 粘贴；桌面 / 资源管理器直接粘贴文字或图片会自动落成时间戳文件。", "Right-click to edit text, paste / copy OCR text, save an image, copy path, or show only one app; paste as a file or JSON file — and pasting text or images on the desktop / in Explorer creates a timestamped file automatically."),
     ("右键可编辑文本、OCR 粘贴、另存图片、复制路径、只看来自；可作文件 / JSON 粘贴，桌面或资源管理器直接粘贴自动落成时间戳文件。", "Right-click to edit text, paste OCR, save image, copy path or filter by app; paste as file / JSON — pasting on desktop or Explorer drops a timestamped file."),
@@ -2056,6 +2129,65 @@ mod tests {
             "Clipboard is held by a.exe (PID 7), which may be stuck: click “Repair clipboard” in the tray again within 30 seconds to force it closed and repair."
         );
         set_lang(Lang::ZhCn);
+    }
+
+    /// 文案回归锁：这些描述与实现不符过（PgUp·PgDn 从未在 `gesture.rs::cycle_nav` 映射、
+    /// `logic.rs::cycle_filter` 只有四档、文件快搜快选是 `Ctrl+1…9` 而不是 `Ctrl+N`、
+    /// 出厂热键是 `Ctrl+`` 而不是「推荐 Alt+`` 躲 Win+V」），曾被同时写进引导页、
+    /// 面板快捷键速查、README 与官网。锁死它们不再回到产品文案里。
+    #[test]
+    fn onboarding_and_help_copy_match_implementation() {
+        let sources = [
+            include_str!("gpui_onboarding.rs"),
+            include_str!("i18n.rs"),
+            include_str!("gpui_popup.rs"),
+            include_str!("explorer_quickfind.rs"),
+        ];
+        // 断言串本身也在这份源码里，故用拼接构造，免得断言命中自己。
+        let banned = [
+            ["Ctrl", "+N 快选"].concat(),
+            ["PgUp·PgDn", "，或按住功能键"].concat(),
+            ["Tab 筛选 ", "文本 / 代码"].concat(),
+            ["Tab ", "筛选类型"].concat(),
+            ["主键+", "数字快贴第 N 条"].concat(),
+            ["主键+N ", "快贴当前可见序号"].concat(),
+            ["呼出剪贴板面板的", "全局热键"].concat(),
+        ];
+        for (i, src) in sources.iter().enumerate() {
+            for b in &banned {
+                assert!(!src.contains(b.as_str()), "源码[{i}] 里还有与实现不符的文案：{b}");
+            }
+            // 「带功能键的按键全部由面板吞掉」这类绝对说法同样与
+            // `keymap.rs::pass_through_combo` 的放行规则冲突。
+            assert!(
+                !src.contains(&["绝不", "穿透给系统"].concat())
+                    && !src.contains(&["不会", "穿透给系统"].concat()),
+                "源码[{i}] 仍宣称按键绝不穿透（Win+*、Alt+Tab 等系统组合是放行的）",
+            );
+        }
+    }
+
+    /// 面板「快捷键速查」九行必须三语齐全：漏词条时英文界面会静默回退中文。
+    #[test]
+    fn help_panel_lines_have_translations() {
+        let lines = [
+            "Ctrl+1…9 快贴前 9 条（主键默认 Ctrl，可在设置改）",
+            "↑↓ 选择 · ←→ / PgUp/Dn 翻页 · Home/End 首尾",
+            "Enter 粘贴（多选连贴；队列模式贴队首） · Ctrl+Enter 换行连贴/队列全贴",
+            "Shift+Enter 粘贴图片 OCR 文字",
+            "Tab 循环 全部 → 文本 → 图片 → 文件 · 主键+Tab 仅看短语",
+            "a-z 拼音搜索 · Space/中键 预览",
+            "Shift+↑↓ / Shift+单击 连选 · Ctrl+单击 加减",
+            "Del×2 删除 · Alt/按住呼出键+单击 入队",
+            "Esc 关菜单/预览/搜索/面板",
+        ];
+        for line in lines {
+            assert_ne!(tr(Lang::En, line), line, "缺英文：{line}");
+            assert!(
+                MAC_TEXT.iter().any(|(zh, _, _)| *zh == line),
+                "缺 macOS 词条：{line}",
+            );
+        }
     }
 }
 
