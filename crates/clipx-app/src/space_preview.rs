@@ -575,25 +575,6 @@ pub fn probe_rect() -> Option<(i32, i32, i32, i32)> {
     PROBE_RECT.get().and_then(|m| m.lock().ok().and_then(|g| *g))
 }
 
-/// `--pane-demo x,y,WxH` 指定的资源管理器预览窗格矩形（物理像素）。
-/// 与空格预览的 `PROBE_RECT` 分开：两条链路的窗口/代际不同，混用会让
-/// 空格自检把窗格钉到奇怪的位置。
-static PROBE_PANE_RECT: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32, i32, i32)>>> =
-    std::sync::OnceLock::new();
-
-pub fn probe_pane_rect() -> Option<(i32, i32, i32, i32)> {
-    PROBE_PANE_RECT
-        .get()
-        .and_then(|m| m.lock().ok().and_then(|g| *g))
-}
-
-pub fn set_probe_pane_rect(rect: Option<(i32, i32, i32, i32)>) {
-    let m = PROBE_PANE_RECT.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut g) = m.lock() {
-        *g = rect;
-    }
-}
-
 /// 诊断用（`--space-demo`）：直接渲染空格预览，**不挂前台 watcher**。
 ///
 /// 真实链路要求前台是目标资源管理器，自检时没有 Explorer 窗口上下文，
@@ -838,17 +819,6 @@ fn pane_dock_impl(child: isize, owner: isize) -> PaneDock {
     let mut rect = (0, 0, 0, 0);
     let mut scale = 1.0f32;
     let mut visible = false;
-    // `--pane-demo x,y,WxH`：直接把窗格矩形钉到指定物理位置，
-    // 用来在副屏（不同 DPI）复现资源管理器预览窗格的真实渲染。
-    if let Some(fixed) = probe_pane_rect() {
-        return PaneDock {
-            child,
-            owner,
-            rect: fixed,
-            scale: 1.0,
-            visible: true,
-        };
-    }
     unsafe {
         let h = HWND(child as *mut std::ffi::c_void);
         let o = HWND(owner as *mut std::ffi::c_void);
@@ -966,16 +936,15 @@ fn spawn_watcher(gen: u64, frame: isize) {
 }
 
 /// 窗格跟随线程：25ms 检查子窗口是否仍存在/所属 Explorer 是否最小化、
-/// 屏幕矩形与 DPI 是否变化，变化时立即通知 GPUI；另外每 2 拍（≈50ms）心跳
-/// 复报一次几何，让 GPUI 侧比对窗口实际矩形与 z-order 做自愈
-/// （跨屏 DPI 切换时系统会用 DPICHANGED 建议矩形把窗口改小，心跳负责尽快钉回）。
+/// 屏幕矩形与 DPI 是否变化，变化时立即通知 GPUI；另外每 8 拍（≈200ms）心跳
+/// 复报一次几何，让 GPUI 侧比对窗口实际矩形与 z-order 做自愈。
 /// Explorer 重新回到前台时额外通知 GPUI 把非置顶窗格插回 Explorer 正上方。
 fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
     let _ = std::thread::Builder::new()
         .name("clipx-pane-watch".into())
         .spawn(move || {
             let mut last: Option<(bool, (i32, i32, i32, i32), f32)> = None;
-            // 心跳复报计数：每 2 拍（≈50ms）即使几何没变也重发一次 PanePlace，
+            // 心跳复报计数：每 8 拍（≈200ms）即使几何没变也重发一次 PanePlace，
             // GPUI 侧据此比对窗口实际矩形 / z-order 并自愈（落位被钳制、被顶掉时重新贴齐）。
             let mut beat: u32 = 0;
             #[cfg(windows)]
@@ -1012,7 +981,7 @@ fn spawn_pane_watcher(gen: u64, child: isize, owner: isize) {
                             v != cur.0 || r != cur.1 || (s - cur.2).abs() > 0.001
                         }
                     };
-                    let heartbeat = last.is_some() && beat % 2 == 0;
+                    let heartbeat = last.is_some() && beat % 8 == 0;
                     beat = beat.wrapping_add(1);
                     if changed || heartbeat {
                         last = Some(cur);

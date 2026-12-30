@@ -155,20 +155,7 @@ mod win {
                             unsafe {
                                 let _ = SetParent(ui.hwnd, Some(hwnd));
                             }
-                            // 必须同步记下新父窗口：`set_rect` 归一化坐标时要按**当前**
-                            // 父窗口的屏幕矩形判断 `prc` 是客户区坐标还是屏幕坐标，
-                            // 用旧父窗口（Shell 的临时 Windows.UI.Core 宿主）会判错。
-                            ui.parent = hwnd;
                         }
-                        crate::render::handler_trace(&format!(
-                            "[setwindow] hwnd=0x{:X} parent=0x{:X} rc={},{} {}x{}",
-                            hwnd.0 as isize,
-                            ui.parent.0 as isize,
-                            rc.left,
-                            rc.top,
-                            rc.right - rc.left,
-                            rc.bottom - rc.top
-                        ));
                         ui.set_rect(&rc);
                         *self.pending.borrow_mut() = Some((hwnd, rc));
                         return Ok(());

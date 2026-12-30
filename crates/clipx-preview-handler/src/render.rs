@@ -440,7 +440,6 @@ impl Ui {
     }
 
     pub fn set_rect(&mut self, rc: &RECT) {
-        let rc = child_rect_in_parent(self.parent, rc);
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
         unsafe {
@@ -1487,126 +1486,10 @@ fn ensure_class_registered() -> HINSTANCE {
 
 /// 在 Explorer 提供的父窗口里创建子窗，返回带窗口句柄的 Ui（Box 地址稳定，
 /// 窗口过程通过 GWLP_USERDATA 持有裸指针；Ui 必须在 DestroyWindow 之后才 drop）。
-/// 处理器侧落盘诊断（`%LOCALAPPDATA%\clipx\pane-handler.log`）。
-///
-/// 处理器跑在预览宿主进程（`prevhost.exe`）里，日志不能写主进程的那份文件，
-/// 否则两个进程互相截断。只在发生坐标归一/异常时写，量很小。
-pub(crate) fn handler_trace(msg: &str) {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static N: AtomicUsize = AtomicUsize::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) >= 500 {
-        return;
-    }
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return;
-    };
-    let dir = std::path::PathBuf::from(base).join("clipx");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("pane-handler.log"))
-    {
-        let _ = writeln!(f, "{msg}");
-    }
-}
-
-/// 把 Shell 传下来的 `prc` 归一成「相对 parent 客户区」的坐标。
-///
-/// 规范说 `IPreviewHandler::SetWindow` 的 `prc` 是「相对 `hwnd` 客户区」，
-/// 但实测不一致：Explorer 开在 100% 副屏、预览宿主窗口位于屏幕 (4166,283) 时，
-/// Shell 传下来的是**屏幕坐标**。直接拿去 `SetWindowPos` 给 `WS_CHILD`，等于
-/// 再加一次父窗口原点 —— 子窗口被推到 (8332,566)，跑到屏幕外，主进程的窗格
-/// 浮窗也跟着贴到屏幕外。用户看到的就是「预览窗格一片空白」。
-///
-/// 判据：明显超出父窗口客户区范围、却正好落在父窗口屏幕矩形里 → 屏幕坐标，
-/// 用 `MapWindowPoints` 从桌面坐标系转回父客户区坐标系。父窗口在原点附近时
-/// 两种基准等价，走「已经是客户区坐标」分支即可，不做转换。
-/// `prc` 是否按**屏幕坐标**给下来的（纯函数，供单测锁定判定口径）。
-///
-/// 判据两条同时成立：
-/// 1. 不像「相对父客户区」的坐标 —— 有负坐标，或者右/下界明显超出父窗口尺寸；
-/// 2. 正好落在父窗口的屏幕矩形里。
-///
-/// 父窗口在屏幕原点附近时这两种基准等价，函数返回 `false`（不做转换），
-/// 结果一样是正确的。
-fn rect_uses_screen_basis(rc: &RECT, parent_screen: &RECT, slack: i32) -> bool {
-    let pw = parent_screen.right - parent_screen.left;
-    let ph = parent_screen.bottom - parent_screen.top;
-    let looks_client =
-        rc.left >= 0 && rc.top >= 0 && rc.right <= pw + slack && rc.bottom <= ph + slack;
-    if looks_client {
-        return false;
-    }
-    rc.left >= parent_screen.left - slack
-        && rc.top >= parent_screen.top - slack
-        && rc.right <= parent_screen.right + slack
-        && rc.bottom <= parent_screen.bottom + slack
-}
-
-fn child_rect_in_parent(parent: HWND, rc: &RECT) -> RECT {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::MapWindowPoints;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    if parent.0.is_null() {
-        return *rc;
-    }
-    let mut pr = RECT::default();
-    if unsafe { GetWindowRect(parent, &mut pr) }.is_err() {
-        return *rc;
-    }
-    let pw = pr.right - pr.left;
-    let ph = pr.bottom - pr.top;
-    let slack = 8;
-    if !rect_uses_screen_basis(rc, &pr, slack) {
-        return *rc;
-    }
-    let mut pts = [
-        POINT {
-            x: rc.left,
-            y: rc.top,
-        },
-        POINT {
-            x: rc.right,
-            y: rc.bottom,
-        },
-    ];
-    unsafe {
-        MapWindowPoints(Some(HWND(std::ptr::null_mut())), Some(parent), &mut pts);
-    }
-    let out = RECT {
-        left: pts[0].x,
-        top: pts[0].y,
-        right: pts[1].x,
-        bottom: pts[1].y,
-    };
-    handler_trace(&format!(
-        "[rect] parent=0x{:X} parent_screen={},{} {}x{} in={},{} {}x{} out={},{} {}x{}",
-        parent.0 as isize,
-        pr.left,
-        pr.top,
-        pw,
-        ph,
-        rc.left,
-        rc.top,
-        rc.right - rc.left,
-        rc.bottom - rc.top,
-        out.left,
-        out.top,
-        out.right - out.left,
-        out.bottom - out.top,
-    ));
-    out
-}
-
 pub fn create_ui(parent: HWND, rect: &RECT) -> Result<Box<Ui>, String> {
     let hinst = ensure_class_registered();
     let mut ui = Box::new(Ui::new(parent));
     let ptr = &*ui as *const Ui as *const c_void;
-    let rect = child_rect_in_parent(parent, rect);
     let x = rect.left;
     let y = rect.top;
     let w = (rect.right - rect.left).max(1);
@@ -1634,51 +1517,4 @@ pub fn create_ui(parent: HWND, rect: &RECT) -> Result<Box<Ui>, String> {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
     Ok(ui)
-}
-#[cfg(test)]
-mod rect_basis_tests {
-    use super::*;
-
-    fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
-        RECT {
-            left: l,
-            top: t,
-            right: rr,
-            bottom: b,
-        }
-    }
-
-    /// 真实复现：Explorer 开在 100% 副屏，宿主窗口屏幕矩形 (4166,283) 309x583，
-    /// Shell 传下来的 `prc` 是屏幕坐标 (4166,283)-(4475,866)。此前直接拿去
-    /// `SetWindowPos`，子窗口被推到 (8332,566) —— 跑到屏幕外，预览窗格一片空白。
-    #[test]
-    fn screen_basis_detected_for_offscreen_host() {
-        let parent = r(4166, 283, 4475, 866);
-        let prc = r(4166, 283, 4475, 866);
-        assert!(rect_uses_screen_basis(&prc, &parent, 8));
-    }
-
-    /// 正常客户区坐标（父窗口在副屏）：不得误判成屏幕坐标。
-    #[test]
-    fn client_basis_kept_normal() {
-        let parent = r(4166, 283, 4475, 866);
-        let prc = r(0, 0, 309, 583);
-        assert!(!rect_uses_screen_basis(&prc, &parent, 8));
-    }
-
-    /// 父窗口在屏幕原点：两种基准等价，按客户区处理（不转换）结果也正确。
-    #[test]
-    fn ambiguous_at_origin_kept_as_client() {
-        let parent = r(0, 0, 309, 583);
-        let prc = r(0, 0, 309, 583);
-        assert!(!rect_uses_screen_basis(&prc, &parent, 8));
-    }
-
-    /// 主屏宿主窗口在 (1056,179) 时同样要能识别屏幕坐标。
-    #[test]
-    fn screen_basis_detected_on_primary() {
-        let parent = r(1056, 179, 1365, 762);
-        let prc = r(1056, 179, 1365, 762);
-        assert!(rect_uses_screen_basis(&prc, &parent, 8));
-    }
 }

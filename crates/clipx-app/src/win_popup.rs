@@ -35,12 +35,6 @@ static OWNER_HWND: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 /// 调用方此时退回无 owner，即今日行为，不崩）。
 /// 主线程启动时调一次；窗口永不显示，只当 owner 用（不进任务栏/Alt+Tab，
 /// 不抢焦点；owner 永不最小化，被拥窗口不受影响）。
-/// 非 Windows：没有 owner 窗口概念，统一返回 0（= 无 owner，调用方照常走）。
-#[cfg(not(windows))]
-pub fn ensure_owner_window() -> isize {
-    0
-}
-
 #[cfg(windows)]
 pub fn ensure_owner_window() -> isize {
     *OWNER_HWND.get_or_init(|| {
