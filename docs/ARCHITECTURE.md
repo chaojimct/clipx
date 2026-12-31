@@ -16,7 +16,7 @@ clipx/
 │   ├── clipx-doc/        共享单文件预览加载（load_file_preview：图片 WIC/`image` 解码 + 富文档/文本/元数据卡 + 格式矩阵），纯库无 UI
 │   ├── xdoc-model/       文档解析/版式模型 + PDF 跨平台页面光栅（docx/xlsx/pptx/markdown/odf/msg/csv/pdf；无 UI 依赖）
 │   ├── xdoc-gpui/        GPUI 文档渲染组件（docx/markdown/pptx/xlsx/pdf + 可选中文字；主题与图片解码由宿主注入）
-│   ├── findx2-pinyin/    xdoc-model 依赖的拼音检索库
+│   ├── xdoc-pinyin/    xdoc-model 依赖的拼音检索库
 │   ├── clipx-everything/ 全盘检索：Windows Everything WM_COPYDATA / macOS Spotlight `mdfind`
 │   ├── clipx-filejump/   文件对话框跳转采集/注入调度（Windows / macOS 后端）
 │   ├── clipx-jump/       跨平台 reveal / open_path
@@ -42,7 +42,7 @@ clipx/
 | clipx-doc | core + xdoc-model；纯 Rust 解析依赖 + Windows 下 WIC（cfg(windows)） | 三端唯一预览加载层：`load_file_preview(path, max_image_width)` 统一做图片（WIC 边解边缩 / `image` 回退）与富文档/文本/目录/元数据卡分派；`SUPPORTED_EXTS` 完整预览格式矩阵、`FALLBACK_EXTS` 仅在无既有预览器时接入的文件信息卡兜底扩展名；富预览调度（模型或文本/元数据卡）、类型嗅探，不进 FTS |
 | xdoc-model | 纯解析/光栅库；无 UI 依赖（feature `docx/xlsx/pptx/markdown/csv/odf/msg/text/pdf/pinyin` 均启用；`pdf` 为纯 Rust `hayro`，MSRV 1.92） | 结构化模型：`DocxDoc` / `Workbook` / `Deck` / `MdDoc`（PPT 备注过滤日期/页码/页眉/页脚占位符）；`pdf::PdfDocument` 页面光栅（RGBA/PNG，Send+Sync，CJK 系统字体回退）；流式文件解析，可跨线程 |
 | xdoc-gpui | `gpui-kit =0.9.1` + xdoc-model；默认 feature `pdf` | 文档渲染：docx/md 单块渲染、pptx 绝对坐标版式（`render_pptx_deck` / 单页 `render_pptx_slide`：背景/母版装饰/形状/图片裁切旋转翻转/表格/组合/文本，备注独立块在下，旧 `.ppt` 回退文字流）、xlsx 虚拟表格（列宽估算预截断 + 格浮层 occlude，浮层正文可拖选）、PDF 单页纸张样式；`SelectableStyledText`（`selectable.rs`）把正文接入 `gpui_kit::base::TextSelection` 窗口选区；`DocTheme` / `ImageProvider`（含 `image_box` 裁切/旋转/翻转钩子）宿主注入 |
-| findx2-pinyin | 无 UI 依赖 | xdoc-model 的拼音匹配依赖 |
+| xdoc-pinyin | 无 UI 依赖 | xdoc-model 的拼音匹配依赖 |
 | clipx-vault | core；serde_json + zeroize；外部 `bw` | 只读会话与搜索/get，缺失即降级 |
 | clipx-tsf | windows（仅 Windows 编译为 DLL） | 宿主进程内 TSF 观察者，写共享内存光标矩形 |
 | clipx-everything / clipx-filejump / clipx-jump | 平台/无 UI 依赖 | 全盘检索、文件对话框跳转、open/reveal |

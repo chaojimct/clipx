@@ -35,8 +35,8 @@ clipx-jump = { path = "crates/clipx-jump" }
 clipx-everything = { path = "crates/clipx-everything" }
 clipx-filejump = { path = "crates/clipx-filejump" }
 # xdoc 三库在独立仓库 https://github.com/chaojimct/xdoc（按 tag 固定）
-xdoc-model = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.3.0", default-features = false, features = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin", "pdf"] }
-xdoc-gpui = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.3.0" }
+xdoc-model = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.4.0", default-features = false, features = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin", "pdf"] }
+xdoc-gpui = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.4.0" }
 
 [profile.release]
 lto = "thin"

@@ -268,7 +268,7 @@ clipx-ocr         OCR trait 与调度（RapidOCR / Windows Media OCR / macOS Vis
 clipx-doc         文档型预览解析与摘录（worker 线程解析，不进 FTS）
 xdoc-model        文档解析 / 版式模型库（docx/xlsx/pptx/markdown/odf/msg/csv/pdf，无 UI 依赖）
 xdoc-gpui         GPUI 文档渲染组件库（可选中文字，配色与图片由宿主注入）
-findx2-pinyin     xdoc-model 依赖的拼音检索库
+xdoc-pinyin     xdoc-model 依赖的拼音检索库
 clipx-everything  全盘检索（Everything / Spotlight / FindX）
 clipx-filejump    文件对话框跳转（Windows / macOS 后端）
 clipx-jump        跨平台 open / reveal

@@ -2029,14 +2029,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 
 [[package]]
-name = "findx2-pinyin"
-version = "0.3.0"
-source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.3.0#fb1cdd98b4c5bb3fae0bcc72b327fb2f06acd675"
-dependencies = [
- "pinyin 0.11.0",
-]
-
-[[package]]
 name = "flate2"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9708,8 +9700,8 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xdoc-gpui"
-version = "0.3.0"
-source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.3.0#fb1cdd98b4c5bb3fae0bcc72b327fb2f06acd675"
+version = "0.4.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.4.0#381256dd08b4df68f1a68f42a432cb95522619e8"
 dependencies = [
  "gpui-kit",
  "image",
@@ -9718,13 +9710,12 @@ dependencies = [
 
 [[package]]
 name = "xdoc-model"
-version = "0.3.0"
-source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.3.0#fb1cdd98b4c5bb3fae0bcc72b327fb2f06acd675"
+version = "0.4.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.4.0#381256dd08b4df68f1a68f42a432cb95522619e8"
 dependencies = [
  "calamine",
  "cfb",
  "encoding_rs",
- "findx2-pinyin",
  "hayro",
  "image",
  "pulldown-cmark",
@@ -9732,13 +9723,14 @@ dependencies = [
  "rdocx",
  "rdocx-oxml",
  "rwml",
+ "xdoc-pinyin",
  "zip 9.10.0",
 ]
 
 [[package]]
 name = "xdoc-ocr"
-version = "0.3.0"
-source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.3.0#fb1cdd98b4c5bb3fae0bcc72b327fb2f06acd675"
+version = "0.4.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.4.0#381256dd08b4df68f1a68f42a432cb95522619e8"
 dependencies = [
  "image",
  "objc2 0.6.5",
@@ -9748,6 +9740,14 @@ dependencies = [
  "serde",
  "windows 0.62.2",
  "xdoc-model",
+]
+
+[[package]]
+name = "xdoc-pinyin"
+version = "0.4.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.4.0#381256dd08b4df68f1a68f42a432cb95522619e8"
+dependencies = [
+ "pinyin 0.11.0",
 ]
 
 [[package]]

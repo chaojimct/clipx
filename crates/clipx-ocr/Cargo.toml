@@ -9,7 +9,7 @@ anyhow = { workspace = true }
 clipx-store = { workspace = true }
 serde_json = "1"
 # OCR 引擎/后处理/二维码在共享库 xdoc-ocr（xdoc 仓库）：本 crate 只留 Clipx 的队列壳。
-xdoc-ocr = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.3.0", default-features = false, features = ["qr"] }
+xdoc-ocr = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.4.0", default-features = false, features = ["qr"] }
 
 [features]
 # RapidOCR ONNX 由 clipx-app 的默认 feature `ocr-rapid` 打开（静态链接 ort，约 +25MB）。
