@@ -2052,6 +2052,7 @@ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 [[package]]
 name = "findx2-pinyin"
 version = "0.2.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.2.0#bfae3d70b88af7e76b6380da99c0247483c650d7"
 dependencies = [
  "pinyin 0.11.0",
 ]
@@ -9883,6 +9884,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 [[package]]
 name = "xdoc-gpui"
 version = "0.2.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.2.0#bfae3d70b88af7e76b6380da99c0247483c650d7"
 dependencies = [
  "gpui-kit",
  "image",
@@ -9892,6 +9894,7 @@ dependencies = [
 [[package]]
 name = "xdoc-model"
 version = "0.2.0"
+source = "git+https://github.com/chaojimct/xdoc?tag=xdoc-v0.2.0#bfae3d70b88af7e76b6380da99c0247483c650d7"
 dependencies = [
  "calamine",
  "cfb",
@@ -9904,7 +9907,6 @@ dependencies = [
  "rdocx",
  "rdocx-oxml",
  "rwml",
- "tempfile",
  "zip 9.10.0",
 ]
 

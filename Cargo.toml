@@ -14,9 +14,6 @@ members = [
     "crates/clipx-preview-handler",
     "crates/clipx-host",
     "crates/clipx-vault",
-    "crates/xdoc-model",
-    "crates/xdoc-gpui",
-    "crates/findx2-pinyin",
 ]
 
 [workspace.package]
@@ -37,9 +34,9 @@ clipx-doc = { path = "crates/clipx-doc" }
 clipx-jump = { path = "crates/clipx-jump" }
 clipx-everything = { path = "crates/clipx-everything" }
 clipx-filejump = { path = "crates/clipx-filejump" }
-xdoc-model = { path = "crates/xdoc-model", default-features = false, features = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin", "pdf"] }
-xdoc-gpui = { path = "crates/xdoc-gpui" }
-findx2-pinyin = { path = "crates/findx2-pinyin" }
+# xdoc 三库在独立仓库 https://github.com/chaojimct/xdoc（按 tag 固定）
+xdoc-model = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.2.0", default-features = false, features = ["docx", "xlsx", "pptx", "markdown", "csv", "odf", "msg", "text", "pinyin", "pdf"] }
+xdoc-gpui = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.2.0" }
 
 [profile.release]
 lto = "thin"
