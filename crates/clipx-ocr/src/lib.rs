@@ -1,201 +1,26 @@
-//! OCR 封装：引擎 trait（跨平台切换点）+ 单工作线程有界队列。
+//! Clipx 侧 OCR 封装：共享引擎（`xdoc-ocr` re-export）+ 单工作线程有界队列。
 //!
 //! 线程约定（ARCHITECTURE §3）：OCR 工作线程从队列取条目 id → store 懒加载原图
 //! → 引擎识别（图片 bytes 用完即弃）→ ocr_text 回填 store → 通知 UI 刷新。
 //! 队列有界（64），满则丢弃未入队项（下次启动 backfill 补做），不允许堆积。
+//!
+//! 引擎（Windows Media OCR / macOS Vision / RapidOCR）、后处理与二维码识别都已抽到
+//! 共享库 `xdoc-ocr`；这里保留 `clipx_ocr::*` 的对外路径（re-export）与 Clipx 的
+//! 队列/落库状态机。
 
-pub mod postprocess;
-pub mod qr;
-pub mod rapid;
-
-#[cfg(windows)]
-mod media_ocr;
-#[cfg(windows)]
-pub use media_ocr::MediaOcrEngine;
-#[cfg(target_os = "macos")]
-mod vision;
-#[cfg(target_os = "macos")]
-pub use vision::VisionOcrEngine;
+pub use xdoc_ocr::{
+    postprocess, qr, AutoOcrEngine, MediaOcrEngine, OcrDetailed, OcrEngine, OcrEngineMode,
+    OcrError, OcrLine, OcrResult, OcrWord,
+};
+#[cfg(feature = "rapid")]
+pub use xdoc_ocr::rapid;
 
 use std::sync::mpsc::{Receiver, SyncSender};
 
 use clipx_store::Store;
 
-/// 识别引擎抽象（uniOCR 角色，ADR-004 的直调替换路径：接口不变换实现）。
-pub trait OcrEngine: Send {
-    /// 输入 PNG 字节，返回后处理完成的 OCR 文本（空串表示图中无文字）。
-    fn recognize_png(&mut self, png: &[u8]) -> anyhow::Result<String>;
-
-    /// 带行框的识别（P1a）：文本与 `recognize_png` 一致，另附行级框
-    /// （归一化 0-1 坐标，相对送入引擎的缩放后位图）。
-    /// 默认实现只给文本、行框为空（旧引擎/单测 Mock 走此路径）。
-    fn recognize_lines(&mut self, png: &[u8]) -> anyhow::Result<OcrDetailed> {
-        Ok(OcrDetailed {
-            text: self.recognize_png(png)?,
-            lines: Vec::new(),
-        })
-    }
-}
-
-/// OCR 行框：文本 + 归一化外接框（相对识别用位图，0-1）。
-/// 存库时整体序列化为 JSON（payloads.ocr_boxes），每行约 30-60 字节。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct OcrLine {
-    pub text: String,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    /// 词级框（P1b-2）：中文引擎词多为 1-3 字，约等于按字选。
-    /// 缺失（P1a 旧数据）时反序列化默认为空，预览降级为行框。
-    #[serde(default)]
-    pub words: Vec<OcrWord>,
-}
-
-/// OCR 词框：归一化坐标（相对识别用位图，0-1）。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct OcrWord {
-    pub text: String,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-/// 带框识别结果：全文（后处理后）+ 行框。
-#[derive(Debug, Clone)]
-pub struct OcrDetailed {
-    pub text: String,
-    pub lines: Vec<OcrLine>,
-}
-
-impl OcrLine {
-    /// 归一化钳制（引擎浮点误差可能微超 0-1）。
-    pub fn clamped(mut self) -> Self {
-        self.x = self.x.clamp(0.0, 1.0);
-        self.y = self.y.clamp(0.0, 1.0);
-        self.w = self.w.clamp(0.0, 1.0 - self.x);
-        self.h = self.h.clamp(0.0, 1.0 - self.y);
-        self.words = self.words.into_iter().map(OcrWord::clamped).collect();
-        self
-    }
-}
-
-impl OcrWord {
-    pub fn clamped(mut self) -> Self {
-        self.x = self.x.clamp(0.0, 1.0);
-        self.y = self.y.clamp(0.0, 1.0);
-        self.w = self.w.clamp(0.0, 1.0 - self.x);
-        self.h = self.h.clamp(0.0, 1.0 - self.y);
-        self
-    }
-}
-
 /// 队列容量：入队与启动回填共用该上限
 pub const QUEUE_BOUND: usize = 64;
-
-/// OCR 引擎选择（设置 `ocr_engine`）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OcrEngineMode {
-    /// 有拓展包用拓展包，否则系统引擎（无系统引擎则无 OCR）。
-    Auto,
-    /// 只用系统引擎（Windows Media OCR）。
-    Media,
-    /// 只用拓展包（模型缺失时本任务回退系统引擎）。
-    Rapid,
-}
-
-impl OcrEngineMode {
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_lowercase().as_str() {
-            "media" | "system" | "系统" => Self::Media,
-            "rapid" | "pack" | "拓展包" | "高精度" => Self::Rapid,
-            _ => Self::Auto,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Media => "media",
-            Self::Rapid => "rapid",
-        }
-    }
-}
-
-/// 自动调度引擎：拓展包优先（按任务新建 session，用完即弃），
-/// 失败/缺失回退系统引擎。模式切换需重启（引擎在队列线程持有）。
-pub struct AutoOcrEngine {
-    /// 仅 `rapid` feature 下读取；默认构建用不到但保留，构造 API 三平台稳定。
-    #[cfg_attr(not(feature = "rapid"), allow(dead_code))]
-    mode: OcrEngineMode,
-    #[cfg_attr(not(feature = "rapid"), allow(dead_code))]
-    model_dir: std::path::PathBuf,
-    #[cfg(windows)]
-    media: Option<MediaOcrEngine>,
-    /// macOS 系统引擎（Vision）。
-    #[cfg(target_os = "macos")]
-    media: Option<VisionOcrEngine>,
-}
-
-impl AutoOcrEngine {
-    /// 在 OCR 工作线程上调用（MediaOcrEngine 与线程绑定）。
-    pub fn new(mode: OcrEngineMode, model_dir: std::path::PathBuf) -> Self {
-        #[cfg(windows)]
-        let media = MediaOcrEngine::new();
-        #[cfg(target_os = "macos")]
-        let media = VisionOcrEngine::new();
-        Self {
-            mode,
-            model_dir,
-            #[cfg(any(windows, target_os = "macos"))]
-            media,
-        }
-    }
-
-    /// 本次任务是否走拓展包（feature + 模式 + 模型齐）。
-    /// 默认构建无调用点（`run_detailed` 的调用在 `feature = "rapid"` 下）。
-    #[cfg_attr(not(feature = "rapid"), allow(dead_code))]
-    fn use_rapid(&self) -> bool {
-        #[cfg(feature = "rapid")]
-        {
-            matches!(self.mode, OcrEngineMode::Auto | OcrEngineMode::Rapid)
-                && rapid::models_ready(&self.model_dir)
-        }
-        #[cfg(not(feature = "rapid"))]
-        {
-            false
-        }
-    }
-
-    fn run_detailed(&mut self, png: &[u8]) -> anyhow::Result<OcrDetailed> {
-        #[cfg(feature = "rapid")]
-        if self.use_rapid() {
-            match rapid::RapidOcrEngine::new(&self.model_dir)
-                .and_then(|mut e| e.recognize_lines(png))
-            {
-                Ok(d) => return Ok(d),
-                Err(e) => eprintln!("RapidOCR 失败，回退系统引擎: {e:#}"),
-            }
-        }
-        #[cfg(any(windows, target_os = "macos"))]
-        if let Some(m) = self.media.as_mut() {
-            // Media 路径自带行框（P1a），保持原行为。
-            return m.recognize_lines(png);
-        }
-        anyhow::bail!("OCR 引擎不可用")
-    }
-}
-
-impl OcrEngine for AutoOcrEngine {
-    fn recognize_png(&mut self, png: &[u8]) -> anyhow::Result<String> {
-        Ok(self.run_detailed(png)?.text)
-    }
-
-    fn recognize_lines(&mut self, png: &[u8]) -> anyhow::Result<OcrDetailed> {
-        self.run_detailed(png)
-    }
-}
 
 /// OCR 队列任务：剪贴板图片条目（原图在库里）或文件条目内的磁盘图片。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,7 +111,7 @@ where
                         store.set_ocr_result(id, detailed.text, boxes_json);
                     }
                     Err(e) => {
-                        eprintln!("OCR 识别失败 (id={id}): {e:#}");
+                        eprintln!("OCR 识别失败 (id={id}): {e}");
                         store.mark_ocr_failed(id);
                     }
                 }
@@ -318,7 +143,7 @@ where
                         store.set_file_ocr_result(entry_id, &path, detailed.text, boxes_json);
                     }
                     Err(e) => {
-                        eprintln!("文件图片 OCR 失败 (entry={entry_id}, {path}): {e:#}");
+                        eprintln!("文件图片 OCR 失败 (entry={entry_id}, {path}): {e}");
                         store.mark_file_ocr_failed(entry_id, &path);
                     }
                 }
@@ -366,21 +191,9 @@ mod tests {
     }
 
     impl OcrEngine for MockEngine {
-        fn recognize_png(&mut self, _png: &[u8]) -> anyhow::Result<String> {
+        fn recognize_png(&mut self, _png: &[u8]) -> OcrResult<String> {
             Ok(self.reply.clone())
         }
-    }
-
-    #[test]
-    fn engine_mode_parse_and_roundtrip() {
-        assert_eq!(OcrEngineMode::parse("auto"), OcrEngineMode::Auto);
-        assert_eq!(OcrEngineMode::parse(""), OcrEngineMode::Auto);
-        assert_eq!(OcrEngineMode::parse("未知"), OcrEngineMode::Auto);
-        assert_eq!(OcrEngineMode::parse("media"), OcrEngineMode::Media);
-        assert_eq!(OcrEngineMode::parse("system"), OcrEngineMode::Media);
-        assert_eq!(OcrEngineMode::parse("rapid"), OcrEngineMode::Rapid);
-        assert_eq!(OcrEngineMode::parse("拓展包"), OcrEngineMode::Rapid);
-        assert_eq!(OcrEngineMode::Rapid.as_str(), "rapid");
     }
 
     fn tiny_png(w: u32, h: u32) -> Vec<u8> {
@@ -393,7 +206,8 @@ mod tests {
     }
 
     #[test]
-    fn queue_runs_ocr_and_stores_text() {        let dir = tempfile::tempdir().unwrap();
+    fn queue_runs_ocr_and_stores_text() {
+        let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("clipx.db"), StoreLimits::default()).unwrap();
         let outcome = store
             .insert(NewEntry::from_image(
@@ -481,11 +295,11 @@ mod tests {
     struct MockLinesEngine;
 
     impl OcrEngine for MockLinesEngine {
-        fn recognize_png(&mut self, _png: &[u8]) -> anyhow::Result<String> {
+        fn recognize_png(&mut self, _png: &[u8]) -> OcrResult<String> {
             Ok("ab".into())
         }
 
-        fn recognize_lines(&mut self, _png: &[u8]) -> anyhow::Result<OcrDetailed> {
+        fn recognize_lines(&mut self, _png: &[u8]) -> OcrResult<OcrDetailed> {
             Ok(OcrDetailed {
                 text: "ab".into(),
                 lines: vec![OcrLine {
@@ -548,19 +362,5 @@ mod tests {
         assert!(boxes.contains("\"text\":\"ab\""), "{boxes}");
         assert!(boxes.contains("\"words\""), "{boxes}");
         assert!(store.list_ocr_backfill(100).is_empty());
-    }
-
-    /// 旧行框 JSON（无 words 字段）向前兼容：反序列化出空词表。
-    #[test]
-    fn legacy_line_json_without_words_parses() {
-        let lines: Vec<OcrLine> =
-            serde_json::from_str(r#"[{"text":"ab","x":0.0,"y":0.0,"w":1.0,"h":0.5}]"#)
-                .unwrap();
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].words.is_empty());
-        // 新格式往返
-        let back = serde_json::to_string(&lines).unwrap();
-        let again: Vec<OcrLine> = serde_json::from_str(&back).unwrap();
-        assert_eq!(again[0].text, "ab");
     }
 }

@@ -7232,26 +7232,35 @@ fn ocr_unit_at(lines: &[OcrLineView], x: f32, y: f32) -> Option<(String, [f32; 4
     best.map(|(_, t, r)| (t, r))
 }
 
-/// 扁平阅读序「字」表：多字词盒均分为单字命中，才能拖选句中局部。
-/// 无 words 的整行也按字均分，避免整行一坨只能整选。
-/// 产出后再按视觉 Y/X 重排并重聚类行号——OCR 原 line 序常与屏幕上下不一致，
-/// 直接用原序做区间会「跳过」中间明明可单选的行。
+/// 共享字格模型（`xdoc_model::text_select`）：与 FindX 的 PDF 文本层选区同源。
+pub(crate) type OcrFlatWord = xdoc_model::text_select::XChar;
+
+/// 扁平阅读序「字」表：按共享实现把行/词盒切成单字格（多字词盒按字符权重分宽，
+/// 无 words 的整行按整行盒切字）。保留 OCR 原始行号与字盒几何，不按坐标重聚类，
+/// 否则高亮框会错位/被撑歪。
 pub(crate) fn flatten_ocr_words(lines: &[OcrLineView]) -> Vec<OcrFlatWord> {
-    let mut out = Vec::new();
-    let mut group = 0u32;
-    for (li, l) in lines.iter().enumerate() {
-        if l.words.is_empty() {
-            push_char_cells(&mut out, &l.text, l.x, l.y, l.w, l.h, li, group);
-            group = group.wrapping_add(1);
-            continue;
-        }
-        for w in &l.words {
-            push_char_cells(&mut out, &w.text, w.x, w.y, w.w, w.h, li, group);
-            group = group.wrapping_add(1);
-        }
-    }
-    // 保留 OCR 原始行号与字盒几何；不要按坐标重聚类，否则高亮框会错位/被撑歪。
-    out
+    let xlines: Vec<xdoc_model::text_select::XLine> = lines
+        .iter()
+        .map(|l| xdoc_model::text_select::XLine {
+            text: l.text.clone(),
+            x: l.x,
+            y: l.y,
+            w: l.w,
+            h: l.h,
+            words: l
+                .words
+                .iter()
+                .map(|w| xdoc_model::text_select::XWord {
+                    text: w.text.clone(),
+                    x: w.x,
+                    y: w.y,
+                    w: w.w,
+                    h: w.h,
+                })
+                .collect(),
+        })
+        .collect();
+    xdoc_model::text_select::flatten(&xlines)
 }
 
 /// PDF 矢量文本层 → 预览 OCR 行模型（坐标同为页面归一化 0..1），
@@ -7282,256 +7291,34 @@ pub(crate) fn pdf_text_to_ocr_lines(
         .collect()
 }
 
-fn push_char_cells(
-    out: &mut Vec<OcrFlatWord>,
-    text: &str,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    line: usize,
-    group: u32,
-) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() == 1 {
-        out.push(OcrFlatWord {
-            text: trimmed.to_string(),
-            x,
-            y,
-            w: w.max(0.0005),
-            h,
-            line,
-            group,
-        });
-        return;
-    }
-    // 一律按字切：拉丁长串（路径/文件名）若不拆，拖选只能整词，无法局部选。
-    // 宽度按字符类别加权，别用等宽均分：
-    //   中文/全角占满格，拉丁/数字约半格，空格更窄。
-    // 等宽均分会把「geomet=(ox=8, ...)」这种中英混排行的字盒摊到空白处，
-    // 表现就是「有的行很准、有的行整体飘」。
-    let weight = |c: char| -> f32 {
-        if c.is_whitespace() {
-            0.5
-        } else if (c as u32) < 0x2E80 {
-            0.55
-        } else {
-            1.0
-        }
-    };
-    let total: f32 = chars.iter().map(|c| weight(*c)).sum();
-    let total = if total > 0.0 { total } else { 1.0 };
-    let mut acc = 0.0f32;
-    for ch in chars {
-        let wk = weight(ch);
-        let x0 = x + w * (acc / total);
-        acc += wk;
-        let x1 = x + w * (acc / total);
-        if ch.is_whitespace() {
-            continue;
-        }
-        out.push(OcrFlatWord {
-            text: ch.to_string(),
-            x: x0,
-            y,
-            w: (x1 - x0).max(0.0005),
-            h,
-            line,
-            group,
-        });
-    }
-}
-
-#[derive(Clone, Debug)]
-
-pub(crate) struct OcrFlatWord {
-
-    pub text: String,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub line: usize,
-    /// 同一个 OCR 词拆出来的字共用一个 group。拼文本时同组直接相连，
-    /// 否则 7465 会被当成 4 个 Latin 词，拼成「7 4 6 5」。
-    pub group: u32,
-
-}
-
-/// 选区高亮带：同行且水平相邻的字合成一段；大空隙（左右栏）拆开。
+/// 选区高亮带（共享实现）：同行且水平相邻的字合成一段；大空隙（左右栏）拆开。
 /// 框体严格贴合字盒几何（min/max），不做中位数重算，避免选区错位。
 pub(crate) fn ocr_selection_runs(
     words: &[OcrFlatWord],
     from: usize,
     to: usize,
 ) -> Vec<[f32; 4]> {
-    if words.is_empty() {
-        return Vec::new();
-    }
-    let last = words.len() - 1;
-    let a = from.min(to).min(last);
-    let b = from.max(to).min(last);
-    let slice = &words[a..=b];
-    let mut runs = Vec::new();
-    let mut i = 0usize;
-    while i < slice.len() {
-        let line = slice[i].line;
-        let mut j = i + 1;
-        while j < slice.len() && slice[j].line == line {
-            let prev = &slice[j - 1];
-            let cur = &slice[j];
-            let gap = cur.x - (prev.x + prev.w);
-            let limit = (prev.w.max(cur.w).max(0.004) * 2.2).max(0.012);
-            if gap > limit {
-                break;
-            }
-            j += 1;
-        }
-        let run = &slice[i..j];
-        let mut x0 = f32::MAX;
-        let mut y0 = f32::MAX;
-        let mut x1 = 0.0f32;
-        let mut y1 = 0.0f32;
-        for w in run {
-            x0 = x0.min(w.x);
-            y0 = y0.min(w.y);
-            x1 = x1.max(w.x + w.w);
-            y1 = y1.max(w.y + w.h);
-        }
-        runs.push([x0, y0, x1, y1]);
-        i = j;
-    }
-    runs
+    xdoc_model::text_select::selection_runs(words, from, to)
 }
 
 /// 给定字下标，返回其所在视觉行的 [first, last]。
 pub(crate) fn ocr_line_range(words: &[OcrFlatWord], idx: usize) -> Option<(usize, usize)> {
-    let w = words.get(idx)?;
-    let line = w.line;
-    let mut a = idx;
-    let mut b = idx;
-    while a > 0 && words[a - 1].line == line {
-        a -= 1;
-    }
-    while b + 1 < words.len() && words[b + 1].line == line {
-        b += 1;
-    }
-    Some((a, b))
-
+    xdoc_model::text_select::line_range(words, idx)
 }
 
-/// 在归一化图坐标下找落点字：先命中盒内；否则按 Y 行带吸附，行内再按 X 投影。
-/// 不必压在字盒上——落在同行上下空白也算命中；离所有行都太远则 None。
+/// 在归一化图坐标下找落点字（共享实现）：先命中盒内；否则按 Y 行带吸附，
+/// 行内再按 X 投影；离所有行都太远则 None。
 pub(crate) fn ocr_nearest_word(words: &[OcrFlatWord], x: f32, y: f32) -> Option<usize> {
-    if words.is_empty() {
-        return None;
-    }
-    // 1) 严格命中
-    for (i, w) in words.iter().enumerate() {
-        if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
-            return Some(i);
-        }
-    }
-    // 2) 按行聚中心 Y / 行高，用 Y 行带命中（可超出字盒）
-    let mut line_stats: Vec<(usize, f32, f32)> = Vec::new(); // (line, cy, h)
-    for w in words {
-        match line_stats.iter_mut().find(|(l, _, _)| *l == w.line) {
-            Some((_, cy, h)) => {
-                *cy = (*cy + w.y + w.h * 0.5) * 0.5;
-                *h = h.max(w.h);
-            }
-            None => line_stats.push((w.line, w.y + w.h * 0.5, w.h.max(0.004))),
-        }
-    }
-    let mut best_line = None;
-    let mut best_line_d = f32::MAX;
-    for (line, cy, h) in &line_stats {
-        let d = (y - cy).abs();
-        // 约一行高的 Y 容差：字上/字下空白可命中，但跨到更远行仍拒绝
-        let thr = h.max(0.006) * 1.05;
-        if d <= thr && d < best_line_d {
-            best_line_d = d;
-            best_line = Some(*line);
-        }
-    }
-    let line = best_line?;
-    // 3) 该行内按 X 投影（左/中/右夹到字）
-    let mut best = None;
-    let mut best_dx = f32::MAX;
-    for (i, w) in words.iter().enumerate() {
-        if w.line != line {
-            continue;
-        }
-        let dx = if x < w.x {
-            w.x - x
-        } else if x > w.x + w.w {
-            x - (w.x + w.w)
-        } else {
-            0.0
-        };
-        if dx < best_dx {
-            best_dx = dx;
-            best = Some(i);
-            if dx == 0.0 {
-                break;
-            }
-        }
-    }
-    best
+    xdoc_model::text_select::nearest_char(words, x, y)
 }
 
-/// 阅读序区间拼文本：换行按 line 下标，行内走 CJK 感知拼接。
+/// 阅读序区间拼文本（共享实现）：空表 / 非法区间返回空串。
 pub(crate) fn ocr_text_in_word_range(words: &[OcrFlatWord], a: usize, b: usize) -> String {
     if words.is_empty() || a > b || b >= words.len() {
         return String::new();
     }
-    let mut out = String::new();
-    let mut cur_line = words[a].line;
-    // 同一 group（同一个 OCR 词）先拼成一个 token，再交给 join_words：
-    // 否则逐字条目会被当成多个 Latin 词，7465 变成「7 4 6 5」。
-    let mut line_buf: Vec<String> = Vec::new();
-    let mut cur_group = words[a].group;
-    let mut cur_tok = String::new();
-    let flush = |out: &mut String, buf: &mut Vec<String>| {
-        if buf.is_empty() {
-            return;
-        }
-        let refs: Vec<&str> = buf.iter().map(String::as_str).collect();
-        let joined = clipx_ocr::postprocess::join_words(&refs);
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&joined);
-        buf.clear();
-    };
-    for w in &words[a..=b] {
-        if w.line != cur_line {
-            if !cur_tok.is_empty() {
-                line_buf.push(std::mem::take(&mut cur_tok));
-            }
-            flush(&mut out, &mut line_buf);
-            cur_line = w.line;
-            cur_group = w.group;
-        }
-        if w.group != cur_group {
-            if !cur_tok.is_empty() {
-                line_buf.push(std::mem::take(&mut cur_tok));
-            }
-            cur_group = w.group;
-        }
-        cur_tok.push_str(w.text.trim());
-    }
-    if !cur_tok.is_empty() {
-        line_buf.push(cur_tok);
-    }
-    flush(&mut out, &mut line_buf);
-    out
+    xdoc_model::text_select::selection_text(words, a, b)
 }
-
 /// 框选命中：有词用词，无词回退行。行中心/词中心落在归一化矩形内即选中，
 /// 保持 OCR 阅读序，换行拼接。矩形过小返回空串。
 fn ocr_lines_in_rect(
@@ -20991,7 +20778,8 @@ mod tests {
 
     #[test]
     fn space_image_preview_carries_qr_result() {
-        let bytes: &[u8] = include_bytes!("../../clipx-ocr/src/test_data/qr_url.png");
+        // 夹具随 OCR 引擎迁到 xdoc 后，本测试用自己的副本（同 src/assets/tray.png）。
+        let bytes: &[u8] = include_bytes!("../assets/qr_url.png");
         let path = std::env::temp_dir().join(format!(
             "clipx-qr-test-{}-{}.png",
             std::process::id(),

@@ -7,34 +7,16 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 clipx-store = { workspace = true }
-image = { version = "0.25", default-features = false, features = ["png"] }
-# 图片预览二维码识别：纯 Rust，无系统依赖。
-rqrr = { version = "0.10.1", default-features = false }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# RapidOCR ONNX：由 clipx-app 的默认 feature `ocr-rapid` 打开（约 +25MB）。
-# 应急瘦身：cargo build -p clipx-app --no-default-features
-rapidocr-core = { version = "0.2.2", optional = true }
+# OCR 引擎/后处理/二维码在共享库 xdoc-ocr（xdoc 仓库）：本 crate 只留 Clipx 的队列壳。
+xdoc-ocr = { git = "https://github.com/chaojimct/xdoc", tag = "xdoc-v0.3.0", default-features = false, features = ["qr"] }
 
 [features]
-rapid = ["dep:rapidocr-core"]
-
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.59", features = [
-    "Media_Ocr",
-    "Globalization",
-    "Graphics_Imaging",
-    "Storage_Streams",
-    "Foundation",
-    "Foundation_Collections",
-    "Win32_System_WinRT",
-] }
-
-# macOS 系统 OCR（Vision）：objc2 消息发送直调，无 UI 依赖（与 clipx-app 同版本，已在依赖树中）
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSGeometry", "NSRange"] }
+# RapidOCR ONNX 由 clipx-app 的默认 feature `ocr-rapid` 打开（静态链接 ort，约 +25MB）。
+# 应急瘦身：cargo build -p clipx-app --no-default-features
+rapid = ["xdoc-ocr/rapid-bundled"]
 
 [dev-dependencies]
 clipx-core = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
